@@ -1,7 +1,7 @@
 //! Small custom widgets in the studio style.
 
 use crate::icons;
-use crate::theme::{Tokens, bold, regular};
+use crate::theme::{FaderColours, Tokens, bold, regular};
 use egui::{Align2, Color32, CornerRadius, Mesh, Painter, Rect, Response, Sense, Stroke, StrokeKind, Ui, Vec2, pos2, vec2};
 
 /// `c` moved towards white (`k > 0`) or black (`k < 0`).
@@ -481,6 +481,11 @@ pub(crate) fn selector_box_hovering(ui: &mut Ui, width: f32, height: f32, text: 
 /// Rotary knob for pan / send pan (-1..1). Drag vertically; double-click resets. While Ctrl
 /// (Command on a Mac) is held, a drag turns it a tenth as far, as on a [`fader`].
 pub fn pan_knob(ui: &mut Ui, size: f32, value: &mut f32, tip: &str) -> Response {
+    pan_knob_in(ui, size, value, tip, Tokens::current().fader_colours())
+}
+
+/// [`pan_knob`] in the colours of what it stands on.
+pub(crate) fn pan_knob_in(ui: &mut Ui, size: f32, value: &mut f32, tip: &str, colours: FaderColours) -> Response {
     let t = Tokens::current();
     let (r, resp) = ui.allocate_exact_size(vec2(size, size), Sense::click_and_drag());
     resp.widget_info(|| egui::WidgetInfo::slider(ui.is_enabled(), f64::from(*value), tip));
@@ -510,7 +515,7 @@ pub fn pan_knob(ui: &mut Ui, size: f32, value: &mut f32, tip: &str) -> Response 
     let at = start + sweep * (*value * 0.5 + 0.5);
     let (a0, a1) = if at < mid { (at, mid) } else { (mid, at) };
     p.add(egui::Shape::line(arc(start, start + sweep), Stroke::new(2.0, t.meter_bg)));
-    p.add(egui::Shape::line(arc(a0, a1), Stroke::new(2.0, t.counter_text)));
+    p.add(egui::Shape::line(arc(a0, a1), Stroke::new(2.0, colours.arc)));
     p.circle_filled(c + vec2(0.0, 1.0), rad, Color32::from_black_alpha(90));
     rounded_vgradient(p, Rect::from_center_size(c, Vec2::splat(2.0 * rad)), 2.0 * rad, shade(t.knob_bg, 0.14), shade(t.knob_bg, -0.2));
     p.circle_stroke(c, rad - 0.75, Stroke::new(1.5, t.knob_ring));
@@ -687,11 +692,10 @@ pub(crate) fn inside(corners: egui::CornerRadius) -> egui::CornerRadius {
 }
 
 /// The dB scale of a [`meter`] drawn in `r`, its numbers ending at `x`.
-pub fn meter_scale(p: &Painter, r: Rect, x: f32) {
-    let t = Tokens::current();
+pub fn meter_scale(p: &Painter, r: Rect, x: f32, ink: Color32) {
     for (db, y) in meter_marks(meter_bar(r)) {
-        p.text(pos2(x - 3.0, y), Align2::RIGHT_CENTER, format!("{}", db.abs()), regular(8.0), t.text_dim);
-        p.hline(x - 2.0..=x, y, Stroke::new(1.0, t.text_dim.gamma_multiply(0.7)));
+        p.text(pos2(x - 3.0, y), Align2::RIGHT_CENTER, format!("{}", db.abs()), regular(8.0), ink);
+        p.hline(x - 2.0..=x, y, Stroke::new(1.0, ink.gamma_multiply(0.7)));
     }
 }
 
@@ -760,17 +764,21 @@ fn fader_cap(p: &Painter, cap: Rect) {
 /// A fader: returns the new dB value when dragged. `db` in -144..12. `name` is its accessible
 /// name; it must be unique enough that a label query picks one strip's control.
 pub fn fader(ui: &mut Ui, r: Rect, db: f32, id: egui::Id, name: &str) -> Option<f32> {
-    let t = Tokens::current();
+    fader_in(ui, r, db, id, name, Tokens::current().fader_colours())
+}
+
+/// [`fader`] in the colours of what it stands on.
+pub(crate) fn fader_in(ui: &mut Ui, r: Rect, db: f32, id: egui::Id, name: &str, colours: FaderColours) -> Option<f32> {
     let resp = ui.interact(r, id, Sense::click_and_drag());
     resp.widget_info(|| egui::WidgetInfo::slider(ui.is_enabled(), f64::from(db), name));
     let p = ui.painter();
     let slot = fader_slot(r);
     let cap_w = (r.width() * 0.4).clamp(16.0, 18.0);
-    p.rect_filled(slot, 2.0, t.fader_track);
+    p.rect_filled(slot, 2.0, colours.slot);
     p.vline(slot.min.x + 0.5, slot.min.y + 1.0..=slot.max.y - 1.0, Stroke::new(1.0, Color32::from_black_alpha(120)));
     p.vline(slot.max.x + 0.5, slot.min.y + 2.0..=slot.max.y - 2.0, Stroke::new(1.0, Color32::from_white_alpha(18)));
     let numbers_x = slot.center().x - cap_w * 0.5 - 1.0;
-    let tick = Stroke::new(1.0, t.text_dim.gamma_multiply(0.7));
+    let tick = Stroke::new(1.0, colours.text.gamma_multiply(0.7));
     let mut last_number = f32::NEG_INFINITY;
     let mut above: Option<f32> = None;
     for mark in [12.0f32, 6.0, 0.0, -5.0, -10.0, -15.0, -20.0, -30.0, -40.0, -60.0, -144.0] {
@@ -785,7 +793,7 @@ pub fn fader(ui: &mut Ui, r: Rect, db: f32, id: egui::Id, name: &str) -> Option<
         p.hline(slot.min.x - 6.0..=slot.min.x - 2.0, y, tick);
         if numbers_x - r.min.x >= 10.0 && y - last_number >= 9.0 {
             let number = if mark <= -144.0 { "∞".to_owned() } else { format!("{}", mark.abs()) };
-            p.text(pos2(numbers_x, y), Align2::RIGHT_CENTER, number, regular(8.0), t.text_dim);
+            p.text(pos2(numbers_x, y), Align2::RIGHT_CENTER, number, regular(8.0), colours.text);
             last_number = y;
         }
     }

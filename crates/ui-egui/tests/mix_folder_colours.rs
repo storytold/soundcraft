@@ -112,7 +112,7 @@ fn tab_and_shift_tab_reach_the_folder_button_and_its_focus_ring_shows() {
                     _ => None,
                 })
                 .unwrap_or_else(|| panic!("{what}: no focus ring round the button"));
-            let ratio = contrast(ring.stroke.color, tokens.strip_bg);
+            let ratio = contrast(ring.stroke.color, tokens.rack().body);
             assert!(ratio >= 3.0, "{what}: the focus ring {:?} has {ratio:.2}:1 on the strip", ring.stroke.color);
         }
     }
@@ -200,7 +200,10 @@ fn a_folder_strips_painted_colours_read_in_both_themes_and_widths() {
                     let col = column(&h, folder);
                     let (ink, under, _) = text_on(&h, comment, col);
                     // A shade darker than the folder's colour round it.
-                    assert!(under != Tokens::current().strip_bg && contrast(under, fill) < 1.5, "{what}: the comments box is {under:?} on {fill:?}");
+                    assert!(
+                        under != Tokens::current().rack().body && contrast(under, fill) < 1.5,
+                        "{what}: the comments box is {under:?} on {fill:?}"
+                    );
                     assert!(contrast(ink, under) >= 4.5, "{what}: comments {:.2}:1", contrast(ink, under));
                     let (ink, under, _) = name_on(&h, folder, col);
                     assert!(contrast(ink, under) >= 4.5, "{what} selected={selected}: name {:.2}:1", contrast(ink, under));

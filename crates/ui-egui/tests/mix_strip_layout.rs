@@ -64,7 +64,7 @@ fn fader_scale_numbers_are_readable_and_clear_of_their_ticks() {
         assert!(numbers.len() >= SCALE.len() * 2, "{mode:?}: found {} scale numbers", numbers.len());
         for number in numbers {
             let color = number.override_text_color.unwrap_or(number.galley.job.sections[0].format.color);
-            let ratio = contrast(color, palette.strip_bg);
+            let ratio = contrast(color, palette.rack().body);
             assert!(ratio >= 4.5, "{mode:?}: scale number {:?} contrast {ratio:.2}:1", number.galley.job.text);
             let glyphs = number.visual_bounding_rect();
             for shape in &output.shapes {

@@ -4,8 +4,9 @@ use crate::SoundApp;
 use crate::controls::EditorUi as _;
 use crate::theme::{Tokens, bold, regular, rgb};
 use crate::widgets::{
-    PannerEdit, PannerSpeaker, SelectorLabels, db_text, fader, fader_slot, groove, inset, meter, meter_scale, multi_meter, pan_knob, pan_text,
-    raised_key, rec_toggle, record_safe_button, selector_box_hovering, selector_box_named, shade, surround_panner, text_toggle, vgradient,
+    PannerEdit, PannerSpeaker, SelectorLabels, db_text, fader, fader_in, fader_slot, groove, inset, meter, meter_scale, multi_meter, pan_knob,
+    pan_knob_in, pan_text, raised_key, rec_toggle, record_safe_button, selector_box_hovering, selector_box_named, shade, surround_panner,
+    text_toggle, vgradient,
 };
 use egui::{Align2, Color32, CornerRadius, Rect, Sense, Stroke, StrokeKind, Ui, pos2, vec2};
 use serde_json::json;
@@ -925,8 +926,12 @@ fn strip(app: &mut SoundApp, ui: &mut Ui, id: TrackId, place: StripPlace, scroll
         r.max.y -= foot_band;
     }
     let selected = app.engine.session().edit.selected_tracks.contains(&id);
-    vgradient(ui.painter(), column, shade(t.strip_bg, BODY_SHADE), t.strip_bg);
-    ui.painter().vline(column.min.x + 0.5, column.y_range(), Stroke::new(1.0, t.edge_light));
+    // The mid grey of a light strip is flat, as its comments box of the same grey is.
+    let ground = t.rack().body;
+    vgradient(ui.painter(), column, if t.dark_rack.is_some() { ground } else { shade(ground, BODY_SHADE) }, ground);
+    // A light strip's own edge would glare on its mid grey.
+    let edge = if t.dark_rack.is_some() { Tokens::DARK.edge_light } else { t.edge_light };
+    ui.painter().vline(column.min.x + 0.5, column.y_range(), Stroke::new(1.0, edge));
     // With Track Color shown, every strip has a band of colour across its top and its foot, so a strip is found by
     // colour at a glance and the folders round it read across neighbouring strips. With it hidden, a folder's strip
     // keeps a thin bar: it carries its colour more strongly than its members', round its name and comments too.
@@ -1543,7 +1548,8 @@ fn pan_section(app: &mut SoundApp, ui: &mut Ui, cx: &StripCtx<'_>, mut y: f32) -
             let mut c = ui.new_child(egui::UiBuilder::new().max_rect(kr));
             let mut v = track.mixer.pan.get(i).copied().unwrap_or(0.0);
             let before = v;
-            pan_knob(&mut c, ks, &mut v, &crate::localized_format!("{} pan {} (drag; double-click centres)", track.name, i + 1));
+            let tip = crate::localized_format!("{} pan {} (drag; double-click centres)", track.name, i + 1);
+            pan_knob_in(&mut c, ks, &mut v, &tip, t.rack().fader);
             if (v - before).abs() > f32::EPSILON {
                 let _ = app.engine.execute_merged("mix.pan", &json!({"track": id.0, "pan": v, "index": i}), &format!("pan:{}:{i}", id.0));
             }
@@ -1651,11 +1657,12 @@ fn toggle_rows(app: &mut SoundApp, ui: &mut Ui, cx: &StripCtx<'_>, mut y: f32) -
 /// The fader and its meter.
 fn fader_and_meter(app: &mut SoundApp, ui: &mut Ui, cx: &StripCtx<'_>, y: f32) {
     let StripCtx { track, id, narrow, x0, inner_w, .. } = *cx;
+    let colours = Tokens::current().rack().fader;
     // Fader + meter.
     let wide_meter = (if track.kind == TrackKind::Master { app.engine.session().main_format() } else { track.format }).channels() > 2;
     let fr = Rect::from_min_size(pos2(x0, y), vec2(inner_w * if wide_meter { 0.45 } else { 0.57 }, FADER_H));
     let display_db = mixer_display_volume_db(app, track, id);
-    if let Some(db) = fader(ui, fr, display_db, ui.scope_id().with(("fader", id.0)), &format!("{} level", track.name)) {
+    if let Some(db) = fader_in(ui, fr, display_db, ui.scope_id().with(("fader", id.0)), &format!("{} level", track.name), colours) {
         move_track_fader(app, id, display_db, db);
     }
     let md = app.meters.get(&id).copied().unwrap_or_default();
@@ -1673,7 +1680,7 @@ fn fader_and_meter(app: &mut SoundApp, ui: &mut Ui, cx: &StripCtx<'_>, y: f32) {
     };
     let mr = Rect::from_min_max(pos2(left, slot.min.y - METER_OVER), pos2(right, slot.max.y + METER_UNDER));
     if !narrow && !wide_meter {
-        meter_scale(ui.painter(), mr, mr.min.x - 1.0);
+        meter_scale(ui.painter(), mr, mr.min.x - 1.0, colours.text);
     }
     if all_chans > 2 {
         // One bar per channel, labelled (L R C LFE …). The last of a wider strip is for the channels left too.
@@ -1892,7 +1899,7 @@ fn name_and_readout(app: &mut SoundApp, ui: &mut Ui, cx: &StripCtx<'_>, bottom: 
         (vr.min.x, vr.max.x) = (x0, x0 + inner_w);
         let br = Rect::from_min_size(pos2(vr.max.x - FOLDER_BUTTON_W, vr.min.y), vec2(FOLDER_BUTTON_W, vr.height()));
         vr.max.x = br.min.x - 2.0;
-        folder_button(app, ui, track, br, t.strip_bg)
+        folder_button(app, ui, track, br, t.rack().body)
     } else {
         None
     };
@@ -1911,7 +1918,7 @@ fn name_and_readout(app: &mut SoundApp, ui: &mut Ui, cx: &StripCtx<'_>, bottom: 
         TrackKind::Folder | TrackKind::BasicFolder => "folder",
         TrackKind::Video => "video",
     };
-    ui.painter().text(pos2(vr.center().x, vr.max.y + 9.0), Align2::CENTER_CENTER, crate::localization::text(kind), regular(9.5), t.text_dim);
+    ui.painter().text(pos2(vr.center().x, vr.max.y + 9.0), Align2::CENTER_CENTER, crate::localization::text(kind), regular(9.5), t.rack().fader.text);
     let nr = Rect::from_min_size(pos2(x0, bottom - NAME_UP), vec2(inner_w, 18.0));
     // Only the name shows the selection: dark on a white plate. Otherwise it stands on the strip itself, or on a folder's
     // strip, on a plate of the same grey with the folder's colour round it.

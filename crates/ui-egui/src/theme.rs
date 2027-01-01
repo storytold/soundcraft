@@ -376,8 +376,19 @@ impl ReadoutColours {
     pub const LIGHT: ReadoutColours = Self::DARK;
 }
 
-/// The parts of a Mix strip over and under its fader and pan controls: the sections from the preamp down to the
-/// automation mode, and the name with the comments. They are dark in Light too, as the Edit window's track columns are.
+/// What a fader, its scales and a pan knob take from the ground they stand on.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct FaderColours {
+    /// The numbers and ticks of the scales.
+    pub text: Color32,
+    /// The slot the cap runs in.
+    pub slot: Color32,
+    /// The lit part of the arc round a pan knob.
+    pub arc: Color32,
+}
+
+/// The colours of a Mix strip. The sections from the preamp down to the automation mode and the name are dark in Light
+/// too, as the Edit window's track columns are, and the fader and pan controls between them stand on a mid grey.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct RackColours {
     /// What they stand on, and what is written on it: the name and the letters of empty slots.
@@ -392,6 +403,9 @@ pub struct RackColours {
     pub mark: Color32,
     /// The comments box.
     pub comments: Color32,
+    /// What the fader and pan controls stand on, and their colours there.
+    pub body: Color32,
+    pub fader: FaderColours,
 }
 
 impl RackColours {
@@ -403,8 +417,12 @@ impl RackColours {
         slot: Color32::from_rgb(70, 70, 70),
         panel_slot: Color32::from_rgb(70, 70, 70),
         mark: Color32::from_rgb(168, 168, 168),
-        comments: Color32::from_rgb(148, 148, 148),
+        comments: Self::LIGHT_BODY,
+        body: Self::LIGHT_BODY,
+        fader: FaderColours { text: Color32::from_rgb(246, 246, 246), slot: Color32::from_rgb(30, 30, 30), arc: Color32::from_rgb(140, 240, 155) },
     };
+    /// One grey for the comments box and the fader's part of the strip.
+    const LIGHT_BODY: Color32 = Color32::from_rgb(112, 112, 112);
 }
 
 /// The colours of the surround panner and of the Renderer window's room, which are dark in both modes.
@@ -1175,7 +1193,14 @@ impl Tokens {
             panel_slot: self.slot_empty,
             mark: self.slot_mark,
             comments: self.slot_bg,
+            body: self.strip_bg,
+            fader: self.fader_colours(),
         })
+    }
+
+    /// The colours of a fader and a pan knob that stand on a panel.
+    pub fn fader_colours(&self) -> FaderColours {
+        FaderColours { text: self.text_dim, slot: self.fader_track, arc: self.counter_text }
     }
 
     /// Fill of the edit-mode key while `mode` is the active one.
@@ -3121,6 +3146,7 @@ mod tests {
             let mut pairs = vec![
                 ("dimmed text on a panel", t.text_dim, t.panel_bg2),
                 ("dimmed text on a selected strip", t.text_dim, t.strip_selected),
+                ("a fader's scale on a Mix strip", t.rack().fader.text, t.rack().body),
                 ("a Mix strip's name", t.rack().text, t.rack().ground),
                 ("a Mix section's caption on its panel", t.rack().caption, t.rack().panel),
                 ("a Mix section's caption on the strip", t.rack().caption, t.rack().ground),
