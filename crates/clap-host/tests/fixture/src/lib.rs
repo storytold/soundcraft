@@ -44,6 +44,7 @@ use clap_sys::ext::note_ports::*;
 use clap_sys::ext::params::*;
 use clap_sys::ext::render::*;
 use clap_sys::ext::state::*;
+use clap_sys::ext::timer_support::*;
 use clap_sys::ext::track_info::*;
 use clap_sys::factory::plugin_factory::*;
 use clap_sys::host::clap_host;
@@ -208,6 +209,12 @@ unsafe extern "C" fn init(p: *const clap_plugin) -> bool {
         if !none.is_null() {
             return false;
         }
+        let timers = unsafe { ge(f.host, CLAP_EXT_TIMER_SUPPORT.as_ptr()) } as *const clap_host_timer_support;
+        if crashes_in("on_timer")
+            && let Some(add) = unsafe { timers.as_ref() }.and_then(|t| t.register_timer)
+        {
+            unsafe { add(f.host, 1, &mut 0) };
+        }
     }
     #[cfg(windows)]
     window::post(p as usize);
@@ -242,6 +249,10 @@ unsafe extern "C" fn activate(p: *const clap_plugin, sr: f64, min: u32, max: u32
     }
     f.active = true;
     f.latency = latency_for(f.mode);
+    if crashes_in("on_main_thread") {
+        let host = unsafe { &*f.host };
+        unsafe { (host.request_callback.unwrap())(f.host) };
+    }
     true
 }
 
@@ -616,8 +627,16 @@ unsafe extern "C" fn notes_get(_p: *const clap_plugin, index: u32, is_input: boo
 
 static NOTES: clap_plugin_note_ports = clap_plugin_note_ports { count: Some(notes_count), get: Some(notes_get) };
 
+/// While this file is there, the instance whose gain it holds doesn't come back from giving its state.
+fn hold_file() -> std::path::PathBuf {
+    std::env::temp_dir().join(format!("soundcraft-clap-hold-{}", std::process::id()))
+}
+
 unsafe extern "C" fn state_save(p: *const clap_plugin, stream: *const clap_ostream) -> bool {
     let f = unsafe { fx(p) };
+    while std::fs::read_to_string(hold_file()).is_ok_and(|gain| gain.parse() == Ok(f.gain)) {
+        std::thread::sleep(std::time::Duration::from_millis(5));
+    }
     let mut bytes = [0u8; 16];
     bytes[..8].copy_from_slice(&f.gain.to_le_bytes());
     bytes[8..].copy_from_slice(&f.mode.to_le_bytes());
@@ -923,7 +942,9 @@ static RENDER: clap_plugin_render = clap_plugin_render { has_hard_realtime_requi
 unsafe extern "C" fn get_extension(p: *const clap_plugin, id: *const c_char) -> *const c_void {
     let id = unsafe { CStr::from_ptr(id) };
     let synth = unsafe { fx(p) }.synth;
-    if id == CLAP_EXT_PARAMS {
+    if id == CLAP_EXT_TIMER_SUPPORT && crashes_in("on_timer") {
+        &TIMER as *const _ as *const c_void
+    } else if id == CLAP_EXT_PARAMS {
         &PARAMS as *const _ as *const c_void
     } else if id == CLAP_EXT_AUDIO_PORTS {
         &PORTS as *const _ as *const c_void
@@ -946,7 +967,29 @@ unsafe extern "C" fn get_extension(p: *const clap_plugin, id: *const c_char) -> 
     }
 }
 
+/// Whether the test wants the plugin to end the process in `at`: it is gone at once, and nothing of the host
+/// runs after it.
+fn crashes_in(at: &str) -> bool {
+    std::env::var("CLAP_FIXTURE_CRASH_IN").is_ok_and(|v| v == at)
+}
+
+fn crash() -> ! {
+    unsafe extern "C" {
+        fn _exit(status: i32) -> !;
+    }
+    unsafe { _exit(9) }
+}
+
+unsafe extern "C" fn on_timer(_p: *const clap_plugin, _id: clap_id) {
+    crash()
+}
+
+static TIMER: clap_plugin_timer_support = clap_plugin_timer_support { on_timer: Some(on_timer) };
+
 unsafe extern "C" fn on_main_thread(p: *const clap_plugin) {
+    if crashes_in("on_main_thread") {
+        crash()
+    }
     let f = unsafe { fx(p) };
     if !f.restart_wanted {
         return;

@@ -232,9 +232,6 @@ impl HostWindow {
         }
     }
 
-    /// Per-frame service (#1447): only Windows starves editor timers/paints while repaints run.
-    pub fn service(&self) {}
-
     /// The window is open: not closed by the user. (Before the delegate is set, the window's
     /// own visibility.)
     pub fn is_open(&self) -> bool {
@@ -277,6 +274,15 @@ impl HostWindow {
             }
         }
     }
+}
+
+/// Per-frame service (#1447): only Windows starves editor timers/paints while repaints run.
+pub fn service(_window: *mut c_void) {}
+
+/// Capturing a host window (`window` from [`HostWindow::raw`]) isn't built on this system yet
+/// (see `PluginEditor::capture`).
+pub fn capture(_window: *mut c_void) -> Result<(u32, u32, Vec<u8>), String> {
+    Err(soundcraft_dsp::CAPTURE_UNSUPPORTED.into())
 }
 
 /// Resizes a host window's content (`window` from [`HostWindow::raw`]); main thread only.

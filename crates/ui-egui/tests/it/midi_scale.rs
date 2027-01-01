@@ -1,4 +1,4 @@
-use egui::accesskit::Role;
+use egui::accesskit::{Role, Toggled};
 use egui::{Event, Key, Modifiers, PointerButton, Pos2, Rect, vec2};
 use egui_kittest::Harness;
 use egui_kittest::kittest::{NodeT, Queryable};
@@ -50,6 +50,8 @@ fn the_picker_follows_the_session_key_until_a_scale_is_chosen() {
     // Choosing a scale while following keeps the followed root.
     h.get_by_role_and_label(Role::ComboBox, "Scale").click();
     h.run();
+    assert_eq!(h.get_by_label("Follow Session Key").accesskit_node().toggled(), Some(Toggled::True));
+    assert_eq!(h.get_by_label("Dorian").accesskit_node().toggled(), Some(Toggled::False));
     h.get_by_label("Dorian").click();
     h.run();
     assert_eq!(choice(&h), ScaleChoice::Fixed(KeyScale::new(2, Scale::Dorian)));
@@ -82,6 +84,9 @@ fn the_scale_picker_works_from_the_keyboard() {
         press(&mut h, Key::ArrowDown);
     }
     assert_eq!(focused(&h), ["G"]);
+    // Moving focus previews a choice. The current root remains selected until Enter.
+    assert_eq!(h.get_by_label("D").accesskit_node().toggled(), Some(Toggled::True));
+    assert_eq!(h.get_by_label("G").accesskit_node().toggled(), Some(Toggled::False));
     press(&mut h, Key::Enter);
     assert_eq!(choice(&h), ScaleChoice::Fixed(KeyScale::new(7, Scale::NaturalMinor)), "a root keeps the followed scale");
     assert_eq!(h.query_all_by_label("G").count(), 0, "choosing closes the menu");

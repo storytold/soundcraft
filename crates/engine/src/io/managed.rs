@@ -291,9 +291,9 @@ impl Finder {
 
     /// AAF preflight charged the declared source length. Verify it before
     /// allocating a decoded buffer or building a streamed waveform overview.
-    pub(crate) fn load_aaf(&self, src: &Source, path: &Path, selected: Option<[u8; 32]>, rate: u32) -> Result<Loaded> {
+    pub(crate) fn load_aaf(&self, src: &Source, path: &Path, selected: Option<[u8; 32]>, rate: u32, stop: &dyn Fn() -> bool) -> Result<Loaded> {
         let file = self.open_candidate(path)?;
-        let how = How { aaf_frames: Some(src.frames), ..How::default() };
+        let how = How { described: Some((src.sample_rate, src.channels, src.frames)), stop };
         let loaded = load_open(file, path, src.media_identity.as_ref(), src.reference.digest.or(selected), Want::streamed(rate, self.quality), how)?;
         check_source(src, path, rate, loaded)
     }
@@ -319,7 +319,12 @@ impl Finder {
     /// A verified copy of the recording, and its digest. With `expected`, only those exact bytes
     /// count; without it, every copy must hold the same bytes.
     pub(crate) fn find(&mut self, identity: &MediaIdentity, expected: Option<[u8; 32]>) -> Result<(PathBuf, [u8; 32])> {
-        choose(self.candidates(identity, expected.is_none() && matches!(identity, MediaIdentity::Mxf { .. }))?, &self.settings, expected)
+        self.find_until(identity, expected, &|| false)
+    }
+
+    /// [`Self::find`], giving up (with an error) once `stop` says to: searching the Media Folders can take a while.
+    fn find_until(&mut self, identity: &MediaIdentity, expected: Option<[u8; 32]>, stop: &dyn Fn() -> bool) -> Result<(PathBuf, [u8; 32])> {
+        choose(self.candidates(identity, expected.is_none() && matches!(identity, MediaIdentity::Mxf { .. }), stop)?, &self.settings, expected)
     }
 
     /// A rejected AAF hint survives in the session path, even outside the catalog.
@@ -385,12 +390,12 @@ impl Finder {
 
     /// A verified copy of the recording in the Media Folders, for when the file at `path` could not
     /// be loaded. If that file is the same recording, the copy must hold the same bytes. If it
-    /// can't even be read, there is no telling, so no copy is taken.
-    pub(crate) fn find_instead_of(&mut self, identity: &MediaIdentity, path: &Path) -> Result<(PathBuf, [u8; 32])> {
+    /// can't even be read, there is no telling, so no copy is taken. `stop` as in [`Self::find_until`].
+    pub(crate) fn find_instead_of(&mut self, identity: &MediaIdentity, path: &Path, stop: &dyn Fn() -> bool) -> Result<(PathBuf, [u8; 32])> {
         if let Some(file) = self.open_recording(identity, path)? {
-            self.check_copies(identity, path, || file_digest(file))?;
+            self.check_copies(identity, path, || file_digest_until(file, stop), stop)?;
         }
-        self.find(identity, None)
+        self.find_until(identity, None, stop)
     }
 
     /// Where the recording is now: at `path`, or in the Media Folders. No audio is decoded.
@@ -398,7 +403,7 @@ impl Finder {
         match self.open_recording(identity, path)? {
             Some(file) => {
                 // Only hash the hint when there are catalog entries to compare.
-                self.check_copies(identity, path, || file_digest(file))?;
+                self.check_copies(identity, path, || file_digest(file), &|| false)?;
                 Ok(path.to_owned())
             }
             None if self.enabled() => self.find(identity, None).map(|(path, _)| path),
@@ -407,16 +412,22 @@ impl Finder {
     }
 
     /// An error when a Media Folder holds other audio under the identity of the file at `path`,
-    /// whose digest is `digest`.
-    pub(crate) fn agrees(&mut self, identity: &MediaIdentity, path: &Path, digest: [u8; 32]) -> Result<()> {
-        self.check_copies(identity, path, || Ok(digest))
+    /// whose digest is `digest`. `stop` as in [`Self::find_until`].
+    pub(crate) fn agrees(&mut self, identity: &MediaIdentity, path: &Path, digest: [u8; 32], stop: &dyn Fn() -> bool) -> Result<()> {
+        self.check_copies(identity, path, || Ok(digest), stop)
     }
 
-    fn check_copies(&mut self, identity: &MediaIdentity, path: &Path, digest: impl FnOnce() -> Result<[u8; 32]>) -> Result<()> {
+    fn check_copies(
+        &mut self,
+        identity: &MediaIdentity,
+        path: &Path,
+        digest: impl FnOnce() -> Result<[u8; 32]>,
+        stop: &dyn Fn() -> bool,
+    ) -> Result<()> {
         if !self.enabled() {
             return Ok(());
         }
-        let candidates = self.candidates(identity, true)?;
+        let candidates = self.candidates(identity, true, stop)?;
         if candidates.is_empty() {
             return Ok(());
         }
@@ -429,14 +440,14 @@ impl Finder {
     }
 
     /// The audio files of the recording in the Media Folders.
-    fn candidates(&mut self, identity: &MediaIdentity, unverified: bool) -> Result<Vec<Candidate>> {
+    fn candidates(&mut self, identity: &MediaIdentity, unverified: bool, stop: &dyn Fn() -> bool) -> Result<Vec<Candidate>> {
         // A saved digest needs only a lookup. Refresh once before trusting new bytes.
         if self.catalog.is_none() || (unverified && !self.scanned) {
             let open = || -> Result<Catalog> {
                 let (mut catalog, kept) = open_catalog(self.index.as_deref())?;
                 if !kept || unverified {
                     self.settings.validate_search()?;
-                    catalog.scan(&self.settings.folders, ScanMode::Incremental, || false).map_err(error)?;
+                    catalog.scan(&self.settings.folders, ScanMode::Incremental, stop).map_err(error)?;
                 }
                 Ok(catalog)
             };
@@ -459,12 +470,28 @@ impl Finder {
     }
 }
 
-fn file_digest(mut file: super::RegularFile) -> Result<[u8; 32]> {
+fn file_digest(file: super::RegularFile) -> Result<[u8; 32]> {
+    file_digest_until(file, &|| false)
+}
+
+fn file_digest_until(mut file: super::RegularFile, stop: &dyn Fn() -> bool) -> Result<[u8; 32]> {
     // Positional reads on Windows can move the file cursor.
     std::io::Seek::rewind(&mut file).map_err(error)?;
     let mut hash = blake3::Hasher::new();
-    hash.update_reader(file).map_err(error)?;
+    hash.update_reader(Until { file, stop }).map_err(error)?;
     Ok(*hash.finalize().as_bytes())
+}
+
+/// A file that can't be read on once `stop` says so.
+struct Until<'a> {
+    file: super::RegularFile,
+    stop: &'a dyn Fn() -> bool,
+}
+
+impl std::io::Read for Until<'_> {
+    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+        if (self.stop)() { Err(std::io::Error::other("stopped")) } else { self.file.read(buf) }
+    }
 }
 
 fn choose(found: Vec<Candidate>, settings: &Settings, expected: Option<[u8; 32]>) -> Result<(PathBuf, [u8; 32])> {
@@ -499,25 +526,31 @@ pub(crate) struct Loaded {
     /// The file's format, its time stamp at the session's rate, and the format of a new track made
     /// for it.
     pub metadata: (FileFormat, u64, ChannelFormat),
+    /// The places where its audio was lost ([`craft_audio::AudioInfo::damaged`]).
+    pub damaged: u64,
 }
 
-/// AAF preflight, in f32 samples. Short mono recordings are decoded in full.
+/// Whether a PCM recording of `frames` in `channels` is long enough to be played from disk.
+pub(crate) fn plays_from_disk(frames: u64, channels: u16) -> bool {
+    frames.saturating_mul(u64::from(channels)) >= super::session::stream_min_samples()
+}
+
+/// AAF preflight, in f32 samples. Short recordings are decoded in full.
 /// Long ones retain a block cache, one verification block, block hashes and
 /// a waveform overview (min, max, power). Allow for vector growth. Keep the
 /// original per-file ceiling even when the file can stream.
-pub(crate) fn linked_cost(frames: u64) -> Option<u64> {
+pub(crate) fn linked_cost(frames: u64, channels: u16) -> Option<u64> {
     use soundcraft_mix::{OVERVIEW_FRAMES, STREAM_BLOCK, STREAM_CACHE_BLOCKS};
-    if frames > MAX_IMPORT_SAMPLES as u64 {
-        return None;
+    let width = u64::from(channels);
+    let samples = frames.checked_mul(width).filter(|n| *n <= MAX_IMPORT_SAMPLES as u64)?;
+    if !plays_from_disk(frames, channels) {
+        return Some(samples);
     }
-    if frames < super::session::stream_min_samples() {
-        return Some(frames);
-    }
-    let cache = (STREAM_BLOCK * STREAM_CACHE_BLOCKS) as u64;
+    let cache = (STREAM_BLOCK * STREAM_CACHE_BLOCKS) as u64 * width;
     let verification = (verified::BLOCK / size_of::<f32>()) as u64;
-    let overview = frames.div_ceil(OVERVIEW_FRAMES as u64) * 6;
+    let overview = frames.div_ceil(OVERVIEW_FRAMES as u64) * 6 * width;
     // One 32-byte hash per verification block at up to four bytes per PCM sample.
-    let hashes = frames.div_ceil(verification) * 2 * (size_of::<blake3::Hash>() / size_of::<f32>()) as u64;
+    let hashes = samples.div_ceil(verification) * 2 * (size_of::<blake3::Hash>() / size_of::<f32>()) as u64;
     Some(cache + verification + overview + hashes)
 }
 
@@ -557,15 +590,15 @@ pub(crate) fn load_until(path: &Path, rate: u32, quality: SrcQuality, stop: &dyn
 
 /// How [`load_open`] reads a file, beside what is wanted of it.
 struct How<'a> {
-    /// The length an AAF gives for it.
-    aaf_frames: Option<u64>,
+    /// The sample rate, channels and frames an AAF import expects of it.
+    described: Option<(u32, u16, u64)>,
     /// Asked between blocks: whether to give up.
     stop: &'a dyn Fn() -> bool,
 }
 
 impl Default for How<'_> {
     fn default() -> Self {
-        How { aaf_frames: None, stop: &|| false }
+        How { described: None, stop: &|| false }
     }
 }
 
@@ -575,7 +608,7 @@ fn load_open(
     identity: Option<&MediaIdentity>,
     expected: Option<[u8; 32]>,
     Want { rate, quality, whole, overviews }: Want<'_>,
-    How { aaf_frames, stop }: How<'_>,
+    How { described, stop }: How<'_>,
 ) -> Result<Loaded> {
     let fail = |why: &dyn std::fmt::Display| error(format!("{}: {why}", path.display()));
     let store = overviews.and_then(|o| Some((file.try_clone().ok()?, o.file_of(path))));
@@ -587,7 +620,8 @@ fn load_open(
     let bytes = Arc::new(verified);
     let threshold = super::session::stream_min_samples();
     let other = "this is a different recording from the one the session used";
-    let (audio, metadata) = match identity {
+    let mut decoded = None;
+    let (audio, metadata, damaged) = match identity {
         Some(MediaIdentity::Mxf { file_package_umid, mxf_track_id, .. }) => {
             let file = mxf::open(&bytes).map_err(|e| fail(&e))?;
             let track = file
@@ -603,12 +637,12 @@ fn load_open(
             let frames = usize::try_from(track.stored_sample_frames()).map_err(|e| fail(&e))?;
             // The import plan is untrusted. Check the header before a short
             // file can trigger an unexpected decode or resample.
-            if aaf_frames.is_some_and(|n| n != frames as u64 || rate != sample_rate) {
+            if described.is_some_and(|(_, _, n)| n != frames as u64 || rate != sample_rate) {
                 return Err(fail(&"recording length or sample rate differs from the AAF"));
             }
             if !whole && rate == sample_rate && frames as u64 >= threshold && frames > 0 {
                 // op_atom_track_by_package requires exactly one mono sound track.
-                let audio = soundcraft_mix::open_streamed_mono(
+                let audio = soundcraft_mix::open_streamed_mono_until(
                     path,
                     rate,
                     frames as u64,
@@ -616,44 +650,52 @@ fn load_open(
                         file.read_pcm(&bytes, 0, start, len).map_err(|e| e.to_string())?.pop().ok_or_else(|| "missing mono audio".to_string())
                     },
                     keep,
+                    stop,
                 )
                 .map_err(|e| fail(&e))?;
-                return Ok(Loaded { audio, digest, metadata: (FileFormat::Mxf, 0, ChannelFormat::Mono) });
+                return Ok(Loaded { audio, digest, metadata: (FileFormat::Mxf, 0, ChannelFormat::Mono), damaged: 0 });
             }
             if frames == 0 || frames.saturating_mul(usize::try_from(sound.channels).unwrap_or(usize::MAX)) > MAX_IMPORT_SAMPLES {
                 return Err(fail(&"file is empty or too large to load"));
             }
             let channels = file.read_pcm(&bytes, 0, 0, frames).map_err(|e| fail(&e))?;
             let format = super::import::new_track_format(channels.len());
-            (craft_audio::AudioBuffer { sample_rate, channels }, (FileFormat::Mxf, 0, format))
+            (craft_audio::AudioBuffer { sample_rate, channels }, (FileFormat::Mxf, 0, format), 0)
         }
         Some(MediaIdentity::BroadcastWave(_)) | None => {
             let ext = path.extension().and_then(std::ffi::OsStr::to_str).map(str::to_ascii_lowercase);
             let mut dec = craft_audio::Decoder::open(bytes.clone(), ext.as_deref(), &Default::default()).map_err(|e| fail(&e))?;
-            let info = dec.info();
+            let info = dec.info().clone();
+            // An import counts a long recording at the session's rate as playing from disk, never as
+            // held whole.
+            let streams = info.channels <= soundcraft_mix::MAX_STREAM_CHANNELS
+                && dec.length_known()
+                && matches!(info.container, craft_audio::Container::Wav | craft_audio::Container::Aiff)
+                && info.codec == craft_audio::CodecId::Pcm;
+            // Checked before any audio is decoded, as above.
+            if described.is_some_and(|d| d != (info.sample_rate, info.channels, info.frames) || !streams || FileFormat::of(&info) != FileFormat::Wav)
+            {
+                return Err(fail(&"media changed since analysis"));
+            }
             if let Some(MediaIdentity::BroadcastWave(id)) = identity
                 && info.bwf.as_ref().and_then(|b| b.umid.as_deref()) != Some(id)
             {
                 return Err(fail(&other));
             }
-            let metadata = super::import::metadata(info, rate);
+            let metadata = super::import::metadata(&info, rate);
             let samples = info.frames.saturating_mul(u64::from(info.channels));
-            if !whole
-                && info.channels <= soundcraft_mix::MAX_STREAM_CHANNELS
-                && info.sample_rate == rate
-                && samples >= threshold
-                && dec.length_known()
-                && matches!(info.container, craft_audio::Container::Wav | craft_audio::Container::Aiff)
-                && info.codec == craft_audio::CodecId::Pcm
-            {
+            if !whole && streams && info.sample_rate == rate && samples >= threshold {
                 let audio =
                     soundcraft_mix::open_streamed_audio(path, rate, threshold, bytes, ext, dec, soundcraft_mix::Scan { stop, keep, recorded: None })
                         .map_err(|e| fail(&e))?
                         .ok_or_else(|| fail(&"cannot stream recording"))?;
-                return Ok(Loaded { audio, digest, metadata });
+                return Ok(Loaded { audio, digest, metadata, damaged: 0 });
             }
             let mut audio = craft_audio::AudioBuffer { sample_rate: info.sample_rate, channels: vec![Vec::new(); usize::from(info.channels)] };
             while let Some(block) = dec.next_block().map_err(|e| fail(&e))? {
+                if stop() {
+                    return Err(fail(&"stopped"));
+                }
                 if block.num_channels() != audio.num_channels()
                     || audio.frames().saturating_add(block.frames()).saturating_mul(audio.channels.len()) > MAX_IMPORT_SAMPLES
                 {
@@ -663,14 +705,20 @@ fn load_open(
                     out.extend(samples);
                 }
             }
-            (audio, metadata)
+            let damaged = dec.info().damaged;
+            decoded = Some(info);
+            (audio, metadata, damaged)
         }
     };
     let audio = at_rate(audio, rate, quality, MAX_IMPORT_SAMPLES).map_err(|e| fail(&e.message("too large to load")))?;
     if audio.frames() == 0 {
         return Err(fail(&"no audio"));
     }
-    Ok(Loaded { audio: Arc::new(SourceAudio::new(audio)), digest, metadata })
+    let audio = Arc::new(SourceAudio::new(audio));
+    if let Some(info) = decoded {
+        super::in_memory::note(&audio, &info, rate);
+    }
+    Ok(Loaded { audio, digest, metadata, damaged })
 }
 
 /// [`load`] for a source of a session at `rate`: the recording must be as long and wide as the
@@ -678,6 +726,21 @@ fn load_open(
 pub(crate) fn load_source(src: &Source, path: &Path, want: Want<'_>) -> Result<Loaded> {
     let loaded = load(path, src.media_identity.as_ref(), src.reference.digest, want)?;
     check_source(src, path, want.rate, loaded)
+}
+
+/// [`load_source`] for a WAV of an AAF import, which must have this sample rate, channel count and
+/// length in frames. One at another rate than the session's is read whole and converted.
+pub(crate) fn load_described(
+    src: &Source,
+    path: &Path,
+    (rate, quality): (u32, SrcQuality),
+    described: (u32, u16, u64),
+    stop: &dyn Fn() -> bool,
+) -> Result<Loaded> {
+    file_access::check_read(path).map_err(error)?;
+    let how = How { described: Some(described), stop };
+    let loaded = load_open(super::open_regular(path)?, path, None, None, Want::streamed(rate, quality), how)?;
+    check_source(src, path, rate, loaded)
 }
 
 fn check_source(src: &Source, path: &Path, rate: u32, loaded: Loaded) -> Result<Loaded> {
@@ -920,10 +983,71 @@ mod tests {
             e.execute("file.import_audio", &json!({"path":path,"link":true})).unwrap();
             let src = e.session().sources.last().unwrap();
             let finder = Finder::for_import(&e, dir.path());
-            let loaded = finder.load_aaf(src, &path, None, 48_000).unwrap();
+            let loaded = finder.load_aaf(src, &path, None, 48_000, &|| false).unwrap();
             assert_eq!(soundcraft_mix::streamed(&loaded.audio).is_some(), frames >= threshold);
-            assert_eq!(linked_cost(frames).unwrap() < frames, frames >= threshold);
+            assert_eq!(linked_cost(frames, 1).unwrap() < frames, frames >= threshold);
         }
+    }
+
+    /// Audio in another container isn't what an AAF import looked at, whatever the file's name says and
+    /// however well the rest matches: it's refused before it's decoded.
+    #[test]
+    fn a_wav_of_an_import_must_be_a_wav_inside() {
+        let _long = crate::io::StreamThreshold::set(1);
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("Take.wav");
+        let pcm = vec![1; 2000];
+        let mut wav = craft_audio::pcm_wav_header(2000, 1, 48_000, 16);
+        wav.extend(&pcm);
+        let mut caf = b"caff\0\x01\0\0desc\0\0\0\0\0\0\0\x20".to_vec();
+        caf.extend(48_000f64.to_be_bytes());
+        caf.extend(b"lpcm");
+        // Flags, bytes and frames per packet, channels, bits.
+        caf.extend([0u32, 2, 1, 1, 16].into_iter().flat_map(u32::to_be_bytes));
+        caf.extend(b"data\0\0\0\0\0\0\x07\xd4\0\0\0\0");
+        caf.extend(&pcm);
+        let mut s = soundcraft_model::Session::default();
+        let id = crate::io::add_source(&mut s, "Take", craft_audio::AudioBuffer::new(48_000, 1, 1000), None, FileFormat::Wav);
+        let src = s.source(id).unwrap();
+        for (bytes, ok) in [(wav, true), (caf, false)] {
+            std::fs::write(&path, bytes).unwrap();
+            assert!(load(&path, None, None, Want::streamed(48_000, SrcQuality::Better)).is_ok(), "both are readable audio");
+            assert_eq!(load_described(src, &path, (48_000, SrcQuality::Better), (48_000, 1, 1000), &|| false).is_ok(), ok);
+        }
+    }
+
+    /// Stop ends an import's search of the Media Folders, and the pass over a long recording that draws its waveform.
+    #[test]
+    fn stopping_an_import_ends_its_search_and_its_overview() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("dialogue.mxf");
+        let ids = PackageIds::from_seed("take", "Dialogue");
+        let opts = OpAtomPcm { sample_rate: 48_000, bits: 24, channels: 1, edit_rate: None, ids, timecode: None };
+        std::fs::write(&path, write_opatom_pcm(&opts, &[100_000; 200_000]).unwrap()).unwrap();
+        let mut e = Engine::default();
+        e.execute("media.configure", &json!({"enabled":true,"folders":[dir.path()]})).unwrap();
+        e.execute("file.import_audio", &json!({"path":path,"link":true})).unwrap();
+        let mut src = e.session().sources.last().unwrap().clone();
+        src.reference.digest = None;
+        let identity = src.media_identity.as_ref().unwrap();
+        let away = dir.path().join("away.mxf");
+        assert!(Finder::for_import(&e, dir.path()).find_instead_of(identity, &away, &|| true).is_err());
+        assert!(Finder::for_import(&e, dir.path()).agrees(identity, &path, [0; 32], &|| true).unwrap_err().to_string().contains("ancel"));
+        assert_eq!(Finder::for_import(&e, dir.path()).find_instead_of(identity, &away, &|| false).unwrap().0, path);
+
+        // How often it asks, and whether it loaded, when told to stop at the `at`th time.
+        let load = |at: usize| {
+            let asked = std::cell::Cell::new(0);
+            let stop = || asked.replace(asked.get() + 1) + 1 >= at;
+            let loaded = Finder::for_import(&e, dir.path()).load_aaf(&src, &path, None, 48_000, &stop).is_ok();
+            (asked.get(), loaded)
+        };
+        let (verifying, loaded) = load(usize::MAX);
+        assert!(loaded);
+        let _streams = crate::io::session::StreamThreshold::set(1);
+        let (asked, loaded) = load(usize::MAX);
+        assert!(loaded && asked > verifying, "asked {verifying} times to verify it, {asked} with the overview");
+        assert!(!load(verifying + 1).1);
     }
 
     #[test]
@@ -944,10 +1068,10 @@ mod tests {
         std::fs::copy(&path, &copy).unwrap();
         let (selected, digest) = finder.find(src.media_identity.as_ref().unwrap(), None).unwrap();
         let identity = src.media_identity.as_ref().unwrap();
-        finder.agrees(identity, &copy, digest).unwrap();
+        finder.agrees(identity, &copy, digest, &|| false).unwrap();
         std::fs::write(&selected, write_opatom_pcm(&opts, &[-100_000; 4096]).unwrap()).unwrap();
         let direct = if selected.ends_with("copy.mxf") { &path } else { &copy };
-        assert!(finder.agrees(identity, direct, digest).is_err());
+        assert!(finder.agrees(identity, direct, digest, &|| false).is_err());
         assert!(finder.find(identity, None).is_err());
         let err = finder.load_candidate(&src, &selected, Some(digest), Want::streamed(48_000, SrcQuality::Better)).err().unwrap();
         assert!(err.to_string().contains("audio changed"), "{err}");
