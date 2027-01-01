@@ -234,6 +234,8 @@ pub enum TransportRequest {
     /// into view.
     ReturnToZero,
     PlaySelection,
+    /// Audition captured bounds once without moving the edit selection on stop.
+    AuditionRange(soundcraft_time::Range),
     /// Play this range the way `Play` plays the selection ([`playback_range`]), also while playing: a running transport
     /// starts over with the range's end or loop.
     PlayRange(soundcraft_time::Range),

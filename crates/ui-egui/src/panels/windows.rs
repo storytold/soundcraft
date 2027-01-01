@@ -523,7 +523,7 @@ fn keyboard_key_rect(r: egui::Rect, note: u8) -> egui::Rect {
 fn plays_after_queue(e: &soundcraft_engine::Engine) -> bool {
     use soundcraft_engine::TransportRequest as R;
     e.transport_requests.iter().fold(e.transport.playing, |playing, r| match r {
-        R::Play | R::PlayFrom(_) | R::PlaySelection | R::PlayRange(_) | R::HalfSpeed | R::Record | R::RecordInto(_) => true,
+        R::Play | R::PlayFrom(_) | R::PlaySelection | R::PlayRange(_) | R::AuditionRange(_) | R::HalfSpeed | R::Record | R::RecordInto(_) => true,
         R::Stop | R::CancelTake | R::Pause | R::ResetSession => false,
         R::TogglePlay => !playing,
         _ => playing,

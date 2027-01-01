@@ -308,6 +308,7 @@ const STARTS_TRANSPORT: &[&str] = &[
     "transport.record_ready",
     "transport.half_speed",
     "transport.play_selection",
+    "transport.audition",
     "edit.play_timeline",
 ];
 
