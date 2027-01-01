@@ -1172,6 +1172,11 @@ fn a_switched_off_instrument_is_not_committed_unasked_nor_written_over() {
     assert!(release("CLAP", "Fixture Synth"));
     h.state_mut().run("edit.select", json!({"tracks": [id], "start": 0, "end": 48_000})).unwrap();
     commit(&mut h);
+    let started = std::time::Instant::now();
+    while h.state().work.busy() {
+        h.step();
+        assert!(started.elapsed() < std::time::Duration::from_secs(60), "{}", h.state().ui.status);
+    }
     assert_eq!(tracks(&h), 2, "nothing to ask with the instrument loaded");
     drop(h);
     let _ = std::fs::remove_dir_all(&dir);
@@ -1261,6 +1266,91 @@ fn a_bounce_names_only_the_switched_off_plugins_it_is_without() {
         std::thread::sleep(std::time::Duration::from_millis(5));
     }
     assert!(app.ui.status.starts_with("Rendered without Fixture Mono In"), "{}", app.ui.status);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// A plugin let go again while a bounce runs stays out of that file, as its message says: not in only the second pass
+/// of a normalized one, whose level the first pass measured without it.
+#[test]
+fn a_plugin_let_go_during_a_bounce_stays_out_of_all_of_it() {
+    use soundcraft_dsp::plugin_activity::{Action, Note, hold, release};
+    use soundcraft_model::{AutoParam, Clip, Insert, SourceAudio, SourceId};
+    let _one = one_at_a_time();
+    clap_fixture::fixture_dir();
+    let dir = folder("recovery-let-go");
+    let mut e = soundcraft_engine::Engine::default();
+    e.execute("track.new", &json!({"name": "Vocal"})).unwrap();
+    let s = e.session_mut();
+    let audio = craft_audio::AudioBuffer { sample_rate: 48_000, channels: vec![vec![0.25; 48_000]] };
+    s.pool.insert(SourceId(77), std::sync::Arc::new(SourceAudio::new(audio)));
+    let clip = s.new_clip_id();
+    s.tracks[0].playlist_mut().unwrap().clips.push(Clip::audio(clip, "dc", SourceId(77), 0, 0, 48_000));
+    let bounce = |e: &soundcraft_engine::Engine, normalize: bool, passes_first: f32| {
+        hold(&[Note { plugin: "Fixture Mono In".into(), format: "CLAP".into(), action: Action::Load }]);
+        let params = json!({"path": dir.join("Mix.wav"), "end": 48_000, "bit_depth": "32f", "normalize": normalize, "replace": true});
+        let mut job = soundcraft_engine::cmd::bounce_job(e, &params).unwrap();
+        while job.progress() < passes_first {
+            assert!(job.step(|| false).unwrap().is_none());
+        }
+        assert!(release("CLAP", "Fixture Mono In"));
+        loop {
+            if let Some(done) = job.step(|| true).unwrap() {
+                break done;
+            }
+        }
+    };
+    let without = [false, true].map(|normalize| bounce(&e, normalize, 0.0).peak_db);
+    // Four times louder through the plugin.
+    let s = e.session_mut();
+    s.tracks[0].mixer.inserts[0] = Some(Insert::new("clap:org.soundcraft.test.mono_in"));
+    s.tracks[0].lane_mut(&AutoParam::Plugin { slot: 0, param: "7".into() }).set_point(0, 4.0);
+    for (normalize, passes_first) in [(false, 0.0), (true, 0.0), (true, 0.5)] {
+        let done = bounce(&e, normalize, passes_first);
+        assert!(done.left_out.contains("Fixture Mono In"), "normalize {normalize}, let go at {passes_first}");
+        let louder = done.peak_db - without[usize::from(normalize)];
+        assert!(louder.abs() < 0.1, "normalize {normalize}, let go at {passes_first}: {louder} dB louder");
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// Stems render one after another, over many frames: a plugin let go again between two of them is in none, so they still
+/// fit together, and the answer names it.
+#[test]
+fn a_plugin_let_go_between_two_stems_stays_out_of_all_of_them() {
+    use soundcraft_dsp::plugin_activity::{Action, Note, hold, release};
+    use soundcraft_model::{AutoParam, Clip, Insert, SourceAudio, SourceId};
+    let _one = one_at_a_time();
+    clap_fixture::fixture_dir();
+    let dir = folder("recovery-stems-let-go");
+    let mut e = soundcraft_engine::Engine::default();
+    let s = e.session_mut();
+    let audio = craft_audio::AudioBuffer { sample_rate: 48_000, channels: vec![vec![0.1; 4_800]] };
+    s.pool.insert(SourceId(77), std::sync::Arc::new(SourceAudio::new(audio)));
+    for name in ["One", "Two"] {
+        let id = s.add_track(soundcraft_model::TrackKind::Audio, soundcraft_model::ChannelFormat::Mono, Some(name));
+        let clip = Clip::audio(s.new_clip_id(), "dc", SourceId(77), 0, 0, 4_800);
+        let t = s.track_mut(id).unwrap();
+        t.playlist_mut().unwrap().clips.push(clip);
+        // Four times louder through the plugin.
+        t.mixer.inserts[0] = Some(Insert::new("clap:org.soundcraft.test.mono_in"));
+        t.lane_mut(&AutoParam::Plugin { slot: 0, param: "7".into() }).set_point(0, 4.0);
+    }
+    hold(&[Note { plugin: "Fixture Mono In".into(), format: "CLAP".into(), action: Action::Load }]);
+    let mut stems = soundcraft_engine::cmd::stems_job(&e, &json!({"dir": dir, "end": 4_800, "bit_depth": "32f"})).unwrap();
+    let mut peaks = Vec::new();
+    while let Some(job) = stems.next_stem().unwrap() {
+        let path = job.path().to_path_buf();
+        let done = job.run().unwrap();
+        peaks.push(done.peak_db);
+        assert!(done.left_out.contains("Fixture Mono In"), "{}", path.display());
+        stems.finish_stem(path, done);
+        if peaks.len() == 1 {
+            assert!(release("CLAP", "Fixture Mono In"));
+        }
+    }
+    assert_eq!(peaks.len(), 2);
+    assert!((peaks[0] - peaks[1]).abs() < 0.1, "{peaks:?}");
+    assert_eq!(stems.reply()["left_out"], json!(["Fixture Mono In"]));
     let _ = std::fs::remove_dir_all(&dir);
 }
 

@@ -1642,7 +1642,10 @@ impl Bounce {
         })()
         .map_err(|err| EngineError::Io(format!("{}: {err}", path.display())))?;
         let render = soundcraft_mix::RangeRender::new(&s, bus, r, 1024);
+        // Plugins load with the first block of each pass, and one may be let go again before that: it stays out of the
+        // whole file, as the bounce says.
         let switched_off = crate::cmd::clap::held_by_track(&s);
+        let s = crate::cmd::clap::without_held(s);
         let reads = soundcraft_mix::read_failures_by_source(&s);
         let mut meter = soundcraft_dsp::meter::LoudnessMeter::new(sample_rate.as_f64() as f32, channels);
         // The BS.1770 weights of the bounced format's speakers, the same rule the live meter uses. The
@@ -1707,6 +1710,12 @@ impl Bounce {
     fn with_alignment(mut self, a: soundcraft_mix::Alignment) -> Self {
         self.alignment = a.clone();
         self.render.set_alignment(a);
+        self
+    }
+
+    /// Names these plugins, by track, as the ones the file is without, for a session they were already taken out of.
+    fn with_switched_off(mut self, plugins: Vec<(TrackId, String)>) -> Self {
+        self.switched_off = plugins;
         self
     }
 
@@ -2681,7 +2690,14 @@ fn may_send_while_muted(s: &Session, t: &soundcraft_model::Track, start: Samples
 /// sound. A part that can't be read plays as silence, so silence with a failed read is an error, which names `stem`.
 /// Silence for want of a missing file or of a plugin that could not be loaded or dropped out is noted in `out`, as there is no stem to name
 /// them with.
-fn plays_sound(s: &Session, r: Range, alignment: soundcraft_mix::Alignment, stem: &str, out: &mut Stems) -> Result<bool> {
+fn plays_sound(
+    s: &Session,
+    r: Range,
+    alignment: soundcraft_mix::Alignment,
+    stem: &str,
+    switched_off: &[(TrackId, String)],
+    out: &mut Stems,
+) -> Result<bool> {
     let before = soundcraft_mix::read_failures_by_source(s);
     let mut render = soundcraft_mix::RangeRender::new(s, None, r, 1024);
     render.set_alignment(alignment);
@@ -2697,7 +2713,7 @@ fn plays_sound(s: &Session, r: Range, alignment: soundcraft_mix::Alignment, stem
     note_missing_plugins(&mut out.missing_plugins, s, &render.missing_plugins(s));
     let heard = render.tracks_heard(s);
     out.note_missing_audio(missing_audio(s, &heard, r));
-    out.left_out.extend(crate::cmd::clap::held_by_track(s).into_iter().filter(|(track, _)| heard.contains(track)).map(|(_, name)| name));
+    out.left_out.extend(switched_off.iter().filter(|(track, _)| heard.contains(track)).map(|(_, name)| name.clone()));
     Ok(false)
 }
 
@@ -2824,6 +2840,9 @@ pub struct StemBounce {
     /// The timing of the whole session, measured for the first stem.
     alignment: Option<soundcraft_mix::Alignment>,
     written: Vec<PathBuf>,
+    /// The plugins that were switched off when it began, by track. `session` is without them: one let go again
+    /// between two stems is in none of them.
+    switched_off: Vec<(TrackId, String)>,
     out: Stems,
 }
 
@@ -2845,7 +2864,7 @@ impl StemBounce {
             .map(|t| (t.id, t.name.clone(), t.mixer.mute))
             .collect();
         Ok(Self {
-            session: e.session_arc(),
+            session: crate::cmd::clap::without_held(e.session_arc()),
             document: e.path.as_deref().map(PathBuf::from),
             dir: PathBuf::from(dir),
             range: r,
@@ -2855,6 +2874,7 @@ impl StemBounce {
             started: 0,
             alignment: None,
             written: Vec::new(),
+            switched_off: crate::cmd::clap::held_by_track(s),
             out: Stems::default(),
         })
     }
@@ -2872,7 +2892,7 @@ impl StemBounce {
             let solo = stem_session(&self.session, *id, self.range);
             if *muted {
                 let alignment = self.alignment.get_or_insert_with(|| soundcraft_mix::Alignment::of(&self.session, self.range)).clone();
-                if !plays_sound(&solo, self.range, alignment, name, &mut self.out)? {
+                if !plays_sound(&solo, self.range, alignment, name, &self.switched_off, &mut self.out)? {
                     continue;
                 }
             }
@@ -2888,7 +2908,7 @@ impl StemBounce {
         // it. Measuring that makes every plugin of the session, so it waits until there is a file to write.
         let alignment = self.alignment.get_or_insert_with(|| soundcraft_mix::Alignment::of(&self.session, self.range)).clone();
         let job = Bounce::new(Arc::new(solo), &path, self.range, &self.opts, None, false, self.fold_stereo)?;
-        Ok(Some(job.with_alignment(alignment).with_replace(replace)))
+        Ok(Some(job.with_alignment(alignment).with_switched_off(self.switched_off.clone()).with_replace(replace)))
     }
 
     /// Where the stem of the track called `track` goes.
