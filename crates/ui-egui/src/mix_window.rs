@@ -1681,10 +1681,10 @@ fn move_back_to_stored(lead: &Track, stored: f32, shown: f32, db: f32) -> f32 {
 
 /// Sample the displayed level before grabbing the fader switches it to its stored value. The members of its group whose
 /// automation is written along move from the level they show too, also before Play: the fader may still be held then.
+/// Until the move is made, a fader that the ride of another one carries counts as held with it: assistive technology can
+/// move both in one frame, before the automation has the level of the first.
 pub(crate) fn move_track_fader(app: &mut SoundApp, id: TrackId, start_db: f32, db: f32) {
-    if !matches!(app.gesture, Some(crate::Gesture::Fader { track, .. }) if track == id) {
-        app.carried.clear();
-    }
+    let another = !matches!(app.gesture, Some(crate::Gesture::Fader { track, .. }) if track == id);
     let lead = app.engine.session().track(id);
     let back = lead.map_or(0.0, |t| move_back_to_stored(t, t.mixer.volume_db, mixer_display_volume_db(app, t, id), db));
     let (members, levels): (Vec<_>, Vec<_>) = ridden_members(app, id, None)
@@ -1705,6 +1705,8 @@ pub(crate) fn move_track_fader(app: &mut SoundApp, id: TrackId, start_db: f32, d
                 app.stopped_volume_overrides.hold(t, step);
             }
         }
+    } else if another {
+        app.carried.clear();
     }
     app.gesture = Some(crate::Gesture::Fader { track: id, start_db });
     app.fader_gesture_in_mix = pass_is_separate(app);

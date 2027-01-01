@@ -1567,6 +1567,12 @@ fn volume_fader(app: &mut SoundApp, ui: &mut Ui, track: &Track, interactive: boo
     }
     ui.add_space(4.0);
     let (slot, _) = ui.allocate_exact_size(vec2(56.0, 170.0), Sense::hover());
+    if !interactive {
+        // The press on the readout moves it: it takes no keys or requests of its own, and says so. It looks the same.
+        let opacity = ui.opacity();
+        ui.disable();
+        ui.set_opacity(opacity);
+    }
     let (moved, pass) = crate::widgets::fader(ui, slot, db, ui.scope_id().with(("io-fader", id.0)), &format!("{} level", track.name));
     if interactive {
         crate::mix_window::track_fader_edit(app, ui, id, db, moved, &pass);

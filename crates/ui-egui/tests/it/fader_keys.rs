@@ -213,6 +213,25 @@ fn the_arrow_keys_move_each_fader_and_pan_knob_in_every_window() {
     }
 }
 
+/// The fader that shows while the volume readout is held follows that press alone: it tells assistive technology that it is
+/// off, where the one in the popup can be moved.
+#[test]
+fn the_fader_of_a_held_volume_readout_is_off() {
+    let mut h = volume_popup();
+    assert!(!h.get_by_role_and_label(Role::Slider, KICK).accesskit_node().is_disabled());
+    press(&mut h, Key::Escape);
+    h.run_steps(3);
+    assert!(h.query_by_role_and_label(Role::Slider, KICK).is_none(), "the popup is closed");
+    let at = h.get_by_label_contains("Kick volume").rect().center();
+    h.event(Event::PointerMoved(at));
+    h.event(Event::PointerButton { pos: at, button: PointerButton::Primary, pressed: true, modifiers: Modifiers::NONE });
+    h.run_steps(3);
+    assert!(h.get_by_role_and_label(Role::Slider, KICK).accesskit_node().is_disabled());
+    let start = kick_level(&h);
+    request(&mut h, KICK, Action::Increment, None);
+    assert!(near(kick_level(&h), start), "and a request leaves it");
+}
+
 /// An arrow key in the pass right after the focus came is the control's, not a move of the focus.
 #[test]
 fn an_arrow_right_after_the_focus_came_moves_the_fader() {
@@ -635,6 +654,34 @@ fn a_reset_to_the_stored_level_takes_linked_tracks_along_in_a_ride_only() {
             alt_click(&mut h, KICK);
             let levels = [kick_level(&h), track(&h, "Snare").mixer.volume_db];
             assert!(near(levels[0], 0.0) && near(levels[1], 0.0), "{mode}, playing {play}, reset {reset}: {levels:?}");
+        }
+    }
+}
+
+/// Assistive technology can ask for a move of two linked faders in one frame, before the automation has the level of the
+/// first: the second move starts from the level on screen and takes the first fader along by as much.
+#[test]
+fn requests_to_two_linked_faders_in_one_frame_keep_their_distance() {
+    for mode in ["touch", "latch"] {
+        // The second fader already shows -5 dB when it is set to that, and goes on to -4 dB when it is stepped.
+        for (action, value, end) in [(Action::SetValue, Some(-5.0), -5.0), (Action::Increment, None, -4.0)] {
+            let mut h = open(|app| {
+                for t in ["Kick", "Snare"] {
+                    app.run("mix.volume", json!({"tracks": [t], "db": -6.0})).unwrap();
+                    app.run("automation.set_point", json!({"track": t, "param": "volume", "at": 0, "value": -6.0})).unwrap();
+                }
+                app.run("track.group", json!({"tracks": ["Kick", "Snare"], "attributes": ["volume"]})).unwrap();
+                app.run("mix.automation_mode", json!({"tracks": ["Kick", "Snare"], "mode": mode})).unwrap();
+                app.run("transport.play", json!({})).unwrap();
+            });
+            for (name, action, value) in [(KICK, Action::Increment, None), (SNARE, action, value)] {
+                let (target_node, target_tree) = h.get_by_role_and_label(Role::Slider, name).accesskit_node().locate();
+                let data = value.map(ActionData::NumericValue);
+                h.input_mut().events.push(Event::AccessKitActionRequest(ActionRequest { action, target_node, target_tree, data }));
+            }
+            h.run_steps(2);
+            let levels = [kick_level(&h), track(&h, "Snare").mixer.volume_db];
+            assert!(near(levels[0], end) && near(levels[1], end), "{mode}, {action:?}: {levels:?}");
         }
     }
 }
