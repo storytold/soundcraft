@@ -370,6 +370,11 @@ pub fn definitions(system_fonts: bool) -> FontDefinitions {
     if let Some(symbols) = load(SYMBOLS, "", None, system_fonts) {
         add_fallback(&mut fonts, "system-symbols", symbols);
     }
+    // Some Linux defaults lack the sort arrows used in the plug-in list.
+    #[cfg(any(target_os = "linux", target_os = "freebsd"))]
+    if system_fonts && let Some(symbols) = load_from_fontconfig(":charset=25b2 25bc", None, Some(0x25b2)) {
+        add_fallback(&mut fonts, "system-symbols", symbols);
+    }
     lead_with_app_faces(&mut fonts, MONO_FACE);
     fonts
 }
@@ -388,13 +393,13 @@ pub fn install(ctx: &egui::Context, system_fonts: bool) {
     craft_ui::fonts::load(ctx, fonts);
 }
 
-/// Adds real Han glyphs to an initialized headless fixture without depending on system fonts.
+/// Adds real Han glyphs to an initialized headless fixture without depending on system fonts. They come from a font
+/// provider, so a later [`install`] (a language switch) keeps them.
 #[cfg(test)]
 pub(crate) fn add_bundled_han_for_test(ctx: &egui::Context) {
-    let families = ctx.fonts(|fonts| {
-        fonts.definitions().families.keys().cloned().map(|family| egui::InsertFontFamily { family, priority: egui::FontPriority::Lowest }).collect()
-    });
-    ctx.add_font(egui::FontInsert::new("test-bundled-han", FontData::from_static(BUNDLED_HAN), families));
+    ctx.add_font_provider(Arc::new(|_: &egui::FallbackRequest<'_>| {
+        Some(egui::FontInsert::new("test-bundled-han", FontData::from_static(BUNDLED_HAN), Vec::new()))
+    }));
 }
 
 #[cfg(test)]

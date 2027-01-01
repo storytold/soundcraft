@@ -76,8 +76,11 @@ pub fn specs() -> Vec<CommandSpec> {
             e.session_mut().comments = comments;
             Ok(json!({}))
         }),
-        cmd!(noundo "session.revert", "Revert Session to Saved...", ["File"], None, "{}", |e| if e.path.is_some() { Ok(()) } else { Err("the session has not been saved".into()) }, |e, _| {
+        cmd!(noundo "session.revert", "Revert Session to Saved...", ["File"], None, "{replace?: false}", |e| if e.path.is_some() { Ok(()) } else { Err("the session has not been saved".into()) }, |e, p| {
             let path = e.path.clone().ok_or_else(|| bad("session.revert", "the session has not been saved"))?;
+            if e.is_dirty() && !cmd::flag_param(p, "session.revert", "replace")? {
+                return Err(bad("session.revert", "the open session has unsaved changes: pass `replace: true` to discard them"));
+            }
             // Reloading the saved file keeps the same session's track IDs, so copied track markers whose track
             // ID is still the saved file's track stay. Not when the file was written over with something else,
             // nor for an ID that Undo made free for another track since the save.
@@ -177,8 +180,8 @@ pub fn specs() -> Vec<CommandSpec> {
                 }
             }
         ),
-        cmd!(noundo "file.bounce_mix", "Bounce Mix...", ["File"], Some("Cmd+Alt+B"), "{path, format?: wav|aiff|flac, bit_depth?: 16|24|32f, sample_rate?: integer Hz (8000..768000; default session rate), start?, end?, source?: main|bus name, normalize?: false (peak to -0.1 dBFS), target_lufs?: integrated loudness to normalize to (-70..0), true_peak_ceiling_db?: -1 (with target_lufs, -30..0; the gain is lowered to keep the true peak under it), dither?: true, fold_down?: stereo, replace?: false} → lufs and true_peak_db as written; with target_lufs also gain_db and a warning when the ceiling or silence kept it from the target; a warning and failed_plugins: [{plugin, track}] when plugins put out invalid audio and the rest was rendered without them; a warning and missing_audio: [{audio, track}] when audio files are missing and the mix was rendered without them; a warning and missing_plugins: [{plugin, track, reason}] when plugins could not be loaded", always, bounce),
-        cmd!(noundo "file.bounce_stems", "Bounce Stems...", [], None, "{dir, format?: wav|aiff|flac, bit_depth?: 16|24|32f, start?, end?, dither?: true, fold_down?: stereo} → files; a warning, failed_plugins (each with the files it is missing from), missing_audio and missing_plugins as file.bounce_mix gives them", has_tracks, |e, p| {
+        cmd!(noundo "file.bounce_mix", "Bounce Mix...", ["File"], Some("Cmd+Alt+B"), "{path, format?: wav|aiff|flac, bit_depth?: 16|24|32f, sample_rate?: integer Hz (8000..768000; default session rate), start?, end?, source?: main|bus name, normalize?: false (peak to -0.1 dBFS), target_lufs?: integrated loudness to normalize to (-70..0), true_peak_ceiling_db?: -1 (with target_lufs, -30..0; the gain is lowered to keep the true peak under it), dither?: true, fold_down?: stereo, replace?: false} → lufs and true_peak_db as written; with target_lufs also gain_db and a warning when the ceiling or silence kept it from the target; a warning and failed_plugins: [{plugin, track}] when plugins put out invalid audio and the rest was rendered without them; a warning and missing_audio: [{audio, track}] when audio files are missing and the mix was rendered without them; a warning and missing_plugins: [{plugin, track, reason}] when plugins could not be loaded; a warning and left_out: [name] when plugins that would be heard in the file are switched off after a crash (plugins.load_again loads them), so it is without them", always, bounce),
+        cmd!(noundo "file.bounce_stems", "Bounce Stems...", [], None, "{dir, format?: wav|aiff|flac, bit_depth?: 16|24|32f, start?, end?, dither?: true, fold_down?: stereo} → files; a warning, failed_plugins (each with the files it is missing from), missing_audio and missing_plugins as file.bounce_mix gives them; left_out as file.bounce_mix gives it", has_tracks, |e, p| {
             let mut stems = stems_job(e, p)?;
             while let Some(job) = stems.next_stem()? {
                 let path = job.path().to_path_buf();
@@ -234,6 +237,7 @@ pub fn specs() -> Vec<CommandSpec> {
             let keep = tracks_required(e, "file.export_selected_tracks_as_session", p)?;
             let mut s = e.session().clone();
             s.tracks.retain(|t| keep.contains(&t.id) || t.kind == soundcraft_model::TrackKind::Master);
+            super::more_util::drop_settings_without_a_track(&mut s);
             s.markers.retain(|m| m.track.is_none_or(|t| s.tracks.iter().any(|kept| kept.id == t)));
             keep_used_media(&mut s);
             let mut tmp = crate::Engine::new(s);
@@ -338,6 +342,10 @@ pub(super) fn refuse_replacing(e: &Engine, id: &str, file: &std::path::Path, p: 
     crate::file_access::check_write(file).map_err(EngineError::Io)?;
     if crate::io::replaces(e, id, file) && !bool_or(p, "replace", false) {
         return Err(bad(id, format!("{} already exists: pass `replace: true` to replace it", file.display())));
+    }
+    if !bool_or(p, "replace", false) && crate::io::changed_on_disk(e, id, file) {
+        let why = "was changed outside this session since it was last opened or saved";
+        return Err(bad(id, format!("{} {why}: pass `replace: true` to replace it, or save under another name", file.display())));
     }
     Ok(())
 }
@@ -554,7 +562,7 @@ fn strip_to_template(s: &mut Session) {
     }
     s.sources.clear();
     s.videos.clear();
-    s.room_tone = None;
+    crate::clip_effects::clear_room_tone(s);
     s.midi_originals.clear();
     s.auto_names.clear();
     s.edit.selected_clips.clear();
@@ -580,8 +588,8 @@ fn keep_used_media(s: &mut Session) {
     s.midi_originals.retain(|clip, _| clips.contains(&soundcraft_model::ClipId(*clip)));
     s.auto_names.retain(|id, _| schemes.contains(id));
     // As when a file is cleared from the Clip List: nothing is left for the room tone to play.
-    if s.room_tone.is_some_and(|t| !audio.contains(&t.source)) {
-        s.room_tone = None;
+    if s.room_tone.is_none_or(|t| !audio.contains(&t.source)) {
+        crate::clip_effects::clear_room_tone(s);
     }
     s.edit.selected_clips.retain(|c| clips.contains(c));
     s.edit.selected_sources.retain(|f| audio.contains(f));
@@ -637,7 +645,7 @@ fn source_locations(e: &mut Engine, _: &Value) -> Result<Value> {
     let s = e.session();
     let row = |src: &soundcraft_model::Source| {
         let location = src.reference.location.as_ref();
-        json!({
+        let mut v = json!({
             "source": src.id,
             "name": src.name,
             "identity": src.media_identity,
@@ -646,7 +654,9 @@ fn source_locations(e: &mut Engine, _: &Value) -> Result<Value> {
             "active_path": location.and_then(|r| r.as_ref().ok()),
             "offline_reason": location.and_then(|r| r.as_ref().err()),
             "loaded": s.pool.contains(src.id),
-        })
+        });
+        crate::inspect::add_playback(&mut v, s, src);
+        v
     };
     Ok(Value::Array(s.sources.iter().map(row).collect()))
 }
@@ -852,7 +862,7 @@ fn bounce_range(e: &Engine, id: &str, p: &Value) -> Result<soundcraft_time::Rang
         return Ok(r);
     }
     let given = |key: &str| p.get(key).is_some_and(|v| !v.is_null());
-    let end = e.session().content_end().max(1);
+    let end = crate::io::sounding_end(e.session()).max(1);
     if !given("start") || given("end") || given("length") {
         return Ok(soundcraft_time::Range::new(0, end));
     }
@@ -915,6 +925,7 @@ fn bounce(e: &mut Engine, p: &Value) -> Result<Value> {
     crate::io::report_missing_audio(&mut out, &done.missing_audio);
     crate::io::report_failed_plugins(&mut out, &done.failed_plugins);
     crate::io::report_missing_plugins(&mut out, &done.missing_plugins);
+    crate::io::name_left_out(&mut out, &done.left_out);
     Ok(out)
 }
 

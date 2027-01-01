@@ -320,7 +320,10 @@ impl SoundApp {
             return;
         }
         let mut claimed = false;
-        for (file, pos) in std::mem::take(&mut self.pending_drops) {
+        let mut drops = std::mem::take(&mut self.pending_drops).into_iter();
+        while let Some((file, pos)) = drops.next() {
+            // (false again with the last one)
+            self.imports.more_dropped = drops.as_slice().iter().any(|(next, _)| crate::edit_window::file_drop::placeable(next.path()));
             // As before, one dropped audio file goes to the window or track under the pointer;
             // the rest are left to the shell.
             // While a session is being opened, all of them are: they wait for it.
@@ -359,6 +362,8 @@ impl SoundApp {
                 self.sample_reads.push(sampler_window::SampleRead { track, file });
             }
         }
+        // The files placed at once were the whole batch, unless some wait in the queue or for the shell.
+        crate::import::end_batch(self);
     }
 
     /// Makes the dropped file at `path` the response of the IR Reverb in `slot` of `track`, as one
