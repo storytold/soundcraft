@@ -1,8 +1,9 @@
 //! SoundCraft's VST3 plugin host.
 //!
-//! Scans the standard VST3 folders (plus `VST3_PATH`), loads `.vst3` bundles in-process and
-//! exposes each "Audio Module Class" as a [`soundcraft_dsp::Plugin`], so the mix engine treats
-//! third-party plugins exactly like the built-in ones. Plugin ids are `vst3:<class id hex>` (32
+//! Scans the standard VST3 folders (plus `VST3_PATH`), in helper processes when the app turns that
+//! on (`isolated`), loads the `.vst3` bundles of inserted plugins in-process and exposes each
+//! "Audio Module Class" as a [`soundcraft_dsp::Plugin`], so the mix engine treats third-party
+//! plugins exactly like the built-in ones. Plugin ids are `vst3:<class id hex>` (32
 //! upper-case hex digits of the component's class id); parameter ids are VST3 `ParamID`s as
 //! decimal strings, with titles, units and plain ranges from the edit controller in
 //! [`PluginInfo::params`]. Values are plain (display) values; the host converts to and from the
@@ -10,8 +11,9 @@
 //!
 //! Like `soundcraft-clap-host`, this is an isolated `unsafe` crate:
 //! `unsafe` is denied crate-wide and allowed only in the private `ffi` module. The public API is
-//! safe, returns `Result`/`Option` and never panics. Limits of in-process hosting: a plugin that
-//! itself crashes (segfault) takes the process down with it; we cannot sandbox native code.
+//! safe, returns `Result`/`Option` and never panics. Limits of in-process hosting: an inserted plugin
+//! that itself crashes (segfault) takes the process down with it, and without helper processes so
+//! does a plugin that crashes while it is scanned; we cannot sandbox native code.
 //!
 //! `PluginInfo` must be `&'static`: the registry leaks exactly one `PluginInfo` (with its param
 //! table) per plugin *type* the first time that type is instantiated, and caches it. The leak is
@@ -133,6 +135,8 @@ pub enum Vst3Error {
     NotFound(String),
     #[error("cannot create VST3 plugin `{0}`: {1}")]
     Instantiate(String, String),
+    #[error("VST3 plugin `{0}` is still being tried in a separate process, before its first use")]
+    Trying(String),
     #[error("VST3 processing: {0}")]
     Process(String),
     #[error("VST3 plugins are not supported on this platform")]
@@ -218,8 +222,23 @@ mod api {
     pub fn plugin_info(id: &str) -> Option<&'static PluginInfo> {
         registry::plugin_info(id)
     }
+    pub fn held_name(id: &str) -> Option<String> {
+        registry::held_name(id)
+    }
     pub fn mono_to_stereo(id: &str) -> bool {
         registry::mono_to_stereo(id)
+    }
+    pub fn failure_reason(id: &str) -> Option<String> {
+        registry::failure_reason(id)
+    }
+    pub fn trying(id: &str) -> bool {
+        crate::isolated::trying(id)
+    }
+    pub fn tries() -> (usize, u64) {
+        crate::isolated::tries()
+    }
+    pub fn set_waiting(on: bool) -> bool {
+        crate::isolated::set_waiting(on)
     }
     pub fn release_dropped() {
         ffi::release_dropped(ffi::Release::Frame);
@@ -316,8 +335,23 @@ mod api {
     pub fn plugin_info(_id: &str) -> Option<&'static PluginInfo> {
         None
     }
+    pub fn held_name(_id: &str) -> Option<String> {
+        None
+    }
     pub fn mono_to_stereo(_id: &str) -> bool {
         false
+    }
+    pub fn failure_reason(_id: &str) -> Option<String> {
+        None
+    }
+    pub fn trying(_id: &str) -> bool {
+        false
+    }
+    pub fn tries() -> (usize, u64) {
+        (0, 0)
+    }
+    pub fn set_waiting(_on: bool) -> bool {
+        true
     }
     pub fn release_dropped() {}
     pub fn shutdown() {}
@@ -557,6 +591,7 @@ pub fn create(id: &str) -> Option<Box<dyn Plugin>> {
     parse_id(id)?;
     match api::instantiate(id) {
         Ok(p) => Some(p),
+        Err(Vst3Error::Trying(_)) => None,
         Err(e) => {
             log::warn!("{e}");
             None
@@ -570,10 +605,38 @@ pub fn plugin_info(id: &str) -> Option<&'static PluginInfo> {
     api::plugin_info(id)
 }
 
+/// The name of this plugin while it is kept switched off because an earlier run ended inside it
+/// (`soundcraft_dsp::plugin_activity::hold`).
+pub fn held_name(id: &str) -> Option<String> {
+    api::held_name(id)
+}
+
 /// Whether a `vst3:<class id>` plugin turns a mono input into a stereo output. Learned with its
 /// [`plugin_info`]; false for one that can't be loaded.
 pub fn mono_to_stereo(id: &str) -> bool {
     api::mono_to_stereo(id)
+}
+
+/// Why [`plugin_info`] has nothing for `id`, a listed plugin that was tried and failed to start (or that crashed the
+/// helper process it was tried in). `None` when it wasn't tried or isn't known.
+pub fn failure_reason(id: &str) -> Option<String> {
+    api::failure_reason(id)
+}
+
+/// Whether plugin `id` is being tried in a separate process now, before its first use here.
+pub fn trying(id: &str) -> bool {
+    api::trying(id)
+}
+
+/// How many plugins are being tried now, and how many tries ended since the program started.
+pub fn tries() -> (usize, u64) {
+    api::tries()
+}
+
+/// Whether this thread waits for a plugin that is being tried (`true` until told otherwise); returns what it was. With
+/// `false`, [`plugin_info`] and [`create`] start the try and have nothing for that plugin until it ends.
+pub fn set_waiting(on: bool) -> bool {
+    api::set_waiting(on)
 }
 
 /// Whether this thread may ask a VST3 plugin to turn text into a value. The plugin's parser is
