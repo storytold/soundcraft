@@ -341,7 +341,9 @@ fn read_audio(
         if stopped() {
             return Err(stop());
         }
-        let limit = crate::io::limit_within(room - held, crate::io::MAX_IMPORT_SAMPLES, "");
+        // The decoder counts at the file's own rate: a higher one than the session's gives fewer samples to hold.
+        let left = u128::from(room - held) * u128::from(f.rate.max(rate)) / u128::from(rate);
+        let limit = crate::io::limit_within(u64::try_from(left).unwrap_or(u64::MAX), crate::io::MAX_IMPORT_SAMPLES, "");
         let decoded = project
             .bytes(&file)
             .and_then(|bytes| crate::io::decode_import_bytes(&file.path, &bytes, rate, quality, limit).map_err(|e| e.to_string()));
@@ -507,16 +509,17 @@ impl Adding<'_> {
             sounding.retain(|i| clips.get(*i).is_some_and(|before| before.end() > clip.start));
             let mut rests = Vec::new();
             for i in &sounding {
-                let Some(before) = clips.get_mut(*i) else { continue };
+                // What is left of a clip after another one can start later than this clip ends.
+                let Some(before) = clips.get_mut(*i).filter(|before| before.start < clip.end()) else { continue };
                 let over = before.end() - clip.start;
                 // Two clips that overlap play together here, which is right only for a crossfade.
-                if clip.fade_in.len + 1 < over {
+                if before.start > clip.start || clip.fade_in.len + 1 < over {
                     self.notes.add("Clips that lie under another one are cut where it plays", &*before.name);
                     bend_fades(before, clip.start, clip.end(), rate);
                     if before.end() > clip.end() {
                         rests.push(rest(before, clip.end(), ClipId(self.session.alloc())));
                     }
-                    before.length -= over;
+                    before.length = (before.length - over).max(0);
                     before.fade_out.len = 0;
                     let length = before.length;
                     cut_line(&mut before.gain_env, length);

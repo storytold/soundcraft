@@ -250,6 +250,30 @@ fn clips_that_overlap_without_a_fade_are_cut_at_the_next_one() {
     assert!(warnings(&report)[0].starts_with("Clips that lie under another one"), "{report}");
 }
 
+/// What goes on of a clip after the one over it stays where it is under a shorter third clip.
+#[test]
+fn the_rest_of_a_cut_clip_stays_until_a_clip_reaches_it() {
+    let places = |third: &str| {
+        let clips = clip(0.0, 20.0, "a.wav", "") + &clip(4.0, 12.0, "a.wav", "") + third;
+        let f = Fixture::new(&xml(VOX, &lane("v", &clips), ""), &[("a.wav", &wav(48_000, 1, 10.0, 0.5))]);
+        let mut e = empty();
+        f.import(&mut e);
+        e.session().tracks[0].clips().iter().map(|c| (c.start / 48_000, c.end() / 48_000, c.source_offset() / 48_000)).collect::<Vec<_>>()
+    };
+    assert_eq!(places(&clip(6.0, 2.0, "a.wav", "")), [(0, 2, 0), (2, 3, 0), (3, 4, 0), (4, 8, 2), (8, 10, 8)]);
+    assert_eq!(places(&clip(6.0, 12.0, "a.wav", "")), [(0, 2, 0), (2, 3, 0), (3, 9, 0), (9, 10, 9)]);
+}
+
+/// The room a session has left counts at its own sample rate.
+#[test]
+fn a_file_at_a_higher_rate_needs_the_room_it_takes_here() {
+    let f = Fixture::new(&xml(VOX, &lane("v", &clip(0.0, 2.0, "a.wav", "")), ""), &[("a.wav", &wav(96_000, 1, 1.0, 0.5))]);
+    let read = |room: u64| DawprojectRead::new(Target { room, ..Target::of(&existing()) }, &f.params(), &|| false);
+    let whole = read(60_000).unwrap();
+    assert_eq!((whole.audio.len(), whole.audio[0].2.buffer.frames()), (1, 48_000));
+    assert!(read(40_000).is_err());
+}
+
 #[test]
 fn a_gain_line_starts_and_ends_with_its_clip() {
     assert_eq!(gain_line(&[(-1.0, -10.0), (1.0, 0.0), (1.0, 6.0)], 10), [(0, -5.0), (10, 0.0), (11, 6.0)]);

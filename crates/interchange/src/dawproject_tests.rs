@@ -51,6 +51,17 @@ fn a_clip_without_a_length_takes_play_stop_or_the_file() {
     let clip = |attributes: &str| song(&format!(r#"<Clips><Clip time="2" contentTimeUnit="seconds" {attributes}>{}</Clip></Clips>"#, audio(3.0)));
     places(&clip(r#"playStart="0.5" playStop="2""#), &[(1.0, 1.5, 0.5)]);
     places(&clip(""), &[(1.0, 3.0, 0.0)]);
+    // Its fade-out ends with the file, also when the clip around it ends later.
+    let faded = clip(r#"playStart="0.5" fadeTimeUnit="seconds" fadeOutTime="1""#);
+    places(&faded, &[(1.0, 2.5, 0.5)]);
+    assert!(near(faded.tracks[0].clips[0].fade_out, 1.0) && faded.tracks[0].clips[0].gain.is_empty());
+    let inner = format!(r#"<Clip time="0" contentTimeUnit="seconds" fadeTimeUnit="seconds" fadeOutTime="1">{}</Clip>"#, audio(3.0));
+    let nested = song(&format!(r#"<Clips><Clip time="0" duration="10"><Clips>{inner}</Clips></Clip></Clips>"#));
+    places(&nested, &[(0.0, 3.0, 0.0)]);
+    assert!(near(nested.tracks[0].clips[0].fade_out, 1.0) && nested.left_out.is_empty(), "{:?}", nested.left_out);
+    // A clip that holds others and says no end: named.
+    let outer = song(&format!(r#"<Clips><Clip time="0" fadeOutTime="1"><Clips>{inner}</Clips></Clip></Clips>"#));
+    assert!(outer.left_out.iter().any(|l| l.contains("Fade-outs of clips that hold")), "{:?}", outer.left_out);
 }
 
 #[test]
@@ -375,6 +386,8 @@ fn a_track_goes_where_its_channel_does() {
     use SongOutput::{Folder, Main, Track};
     assert_eq!(outputs("cm", "ca", "cm"), (vec![Main, Track(0), Main], vec![]));
     assert_eq!(outputs("cm", "cm", "ca"), (vec![Main, Main, Track(0)], vec![]));
+    // Into a folder inside it, which goes on to the main fader: not a way round.
+    assert_eq!(outputs("cb", "cm", "cm"), (vec![Track(1), Main, Main], vec![]));
     let named = |name: &str| vec![format!("Left out: Outputs to a channel that isn't a folder's or the main fader's: {name}")];
-    assert_eq!(outputs("cb", "ca", "ce"), (vec![Folder, Track(0), Folder], named("Outer, Inner")));
+    assert_eq!(outputs("cb", "ca", "ce"), (vec![Folder, Track(0), Folder], named("Inner, Outer")));
 }

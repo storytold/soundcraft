@@ -357,6 +357,8 @@ struct Window {
     /// The fades of the clips around it that reach into it, each from its start to its end.
     fades_in: Vec<(f64, f64)>,
     fades_out: Vec<(f64, f64)>,
+    /// The fade-out, in its own unit, of a clip that says no end: it ends where its file does.
+    late_fade: Option<(Scope, f64)>,
     gain: Rc<Vec<(f64, f32)>>,
     muted: bool,
     color: Option<[u8; 3]>,
@@ -466,16 +468,30 @@ impl<'a> Reader<'a> {
 
     /// Sends each track where its channel goes, once all channels are known.
     fn outputs(&mut self) -> Result<()> {
-        for (track, to) in std::mem::take(&mut self.destinations) {
-            let output = match self.channels.get(to).copied().flatten() {
-                Some(SongOutput::Track(folder)) if self.goes_to(folder, track)? => None,
-                output => output,
-            };
-            if let (Some(output), Some(t)) = (output, self.tracks.get_mut(track)) {
+        let refused = "Outputs to a channel that isn't a folder's or the main fader's";
+        let destinations = std::mem::take(&mut self.destinations);
+        for &(track, to) in &destinations {
+            if let (Some(output), Some(t)) = (self.channels.get(to).copied().flatten(), self.tracks.get_mut(track)) {
                 t.output = output;
             } else {
-                self.left_out.note("Outputs to a channel that isn't a folder's or the main fader's", self.name_of(Some(track)));
+                self.left_out.note(refused, self.name_of(Some(track)));
             }
+        }
+        // A way that leads back to its track, once all are known, is not taken.
+        for (track, _) in destinations {
+            let Some(t) = self.tracks.get(track) else { continue };
+            let (SongOutput::Track(to), folder) = (t.output, t.folder) else { continue };
+            if !self.goes_to(to, track)? {
+                continue;
+            }
+            let output = match folder {
+                Some(folder) if self.goes_to(folder, track)? => SongOutput::Main,
+                _ => SongOutput::Folder,
+            };
+            if let Some(t) = self.tracks.get_mut(track) {
+                t.output = output;
+            }
+            self.left_out.note(refused, self.name_of(Some(track)));
         }
         Ok(())
     }
@@ -483,7 +499,9 @@ impl<'a> Reader<'a> {
     /// Whether what `from` plays comes to `to`.
     fn goes_to(&mut self, from: usize, to: usize) -> Result<bool> {
         let mut at = Some(from);
-        while let Some(t) = at.and_then(|i| self.tracks.get(i)) {
+        // No way is longer than this, unless it goes round without `to`.
+        for _ in 0..self.tracks.len() {
+            let Some(t) = at.and_then(|i| self.tracks.get(i)) else { break };
             if at == Some(to) {
                 return Ok(true);
             }
@@ -549,6 +567,7 @@ impl<'a> Reader<'a> {
                     to: f64::INFINITY,
                     fades_in: Vec::new(),
                     fades_out: Vec::new(),
+                    late_fade: None,
                     gain: Rc::default(),
                     muted: false,
                     color: None,
@@ -589,12 +608,12 @@ impl<'a> Reader<'a> {
             (None, None) => f64::INFINITY,
         };
         let fades = |what: &str| -> Result<f64> { Ok(time(el, what)?.unwrap_or(0.0)) };
-        let (fade_in, fade_out) = (fades("fadeInTime")?, fades("fadeOutTime")?);
+        let (fade_in, fade_length) = (fades("fadeInTime")?, fades("fadeOutTime")?);
         let fade = Scope { unit: self::unit(el, "fadeTimeUnit").unwrap_or(outer.unit), shift: 0.0 };
         // A negative fade-in starts that much before the clip, over the end of the one before it.
         let early = if fade_in < 0.0 { start - self.clock.seconds(fade, self.clock.within(fade, start) + fade_in) } else { 0.0 };
         let fade_in = if fade_in < 0.0 { early } else { self.clock.seconds(fade, self.clock.within(fade, start) + fade_in) - start };
-        let fade_out = if end.is_finite() { end - self.clock.seconds(fade, self.clock.within(fade, end) - fade_out.abs()) } else { 0.0 };
+        let fade_out = if end.is_finite() { end - self.clock.seconds(fade, self.clock.within(fade, end) - fade_length.abs()) } else { 0.0 };
         let (from, to) = (start - early, end);
         // The part of it the clips around it let through.
         let mut inner = Window {
@@ -603,6 +622,7 @@ impl<'a> Reader<'a> {
             to: to.min(window.to),
             fades_in: window.fades_in.clone(),
             fades_out: window.fades_out.clone(),
+            late_fade: (fade_length != 0.0 && !end.is_finite()).then_some((fade, fade_length.abs())),
             gain: Rc::clone(&window.gain),
             muted: window.muted || el.attr_bool("enable") == Some(false),
             color: color(el).or(window.color),
@@ -619,6 +639,10 @@ impl<'a> Reader<'a> {
         inner.fades_in.retain(|fade| fade.1 > inner.from);
         inner.fades_out.retain(|fade| fade.0 < inner.to);
         let loops = time(el, "loopStart")?.zip(time(el, "loopEnd")?).filter(|(a, b)| b > a && *b > play);
+        // Where it ends is not known when it plays more than one file.
+        if window.late_fade.is_some() || loops.is_some() && inner.late_fade.take().is_some() {
+            self.left_out.note("Fade-outs of clips that hold other clips or a loop and say no end", &*inner.name);
+        }
         // Each pass: where in the song it starts, and what of the content it plays.
         let (mut pass_at, mut pass_from) = (origin(&self.clock, start), play);
         loop {
@@ -803,7 +827,12 @@ impl<'a> Reader<'a> {
                 bent.push(fade_line(fade.0, fade.1));
             }
         }
-        for &fade in window.fades_out.iter().filter(|fade| fade.0 < end - SAME_TIME) {
+        // The end of the file, for a clip that says none.
+        let late = window.late_fade.filter(|_| whole > 0.0).map(|(unit, length)| {
+            let at = start + whole - offset;
+            (self.clock.seconds(unit, self.clock.within(unit, at) - length), at)
+        });
+        for &fade in window.fades_out.iter().chain(&late).filter(|fade| fade.0 < end - SAME_TIME) {
             if fade_out == 0.0 && whole_fades(fade, fade.1, end, fade_in) {
                 fade_out = fade.1 - fade.0;
             } else {

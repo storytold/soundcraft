@@ -286,9 +286,10 @@ When you close a gap, delete its entry (or shrink it) in the same PR, and bump t
   long to convert in memory (about 93 minutes in a 48 kHz song) or at a rate SoundCraft doesn't support,
   and an MXF recording at another rate.
 - **Done (2026-12-31):** DAWproject import (File > Import > Session Data (DAWproject)..., `file.import_dawproject`,
-  #3673), read in the background: tracks, folders, audio clips (nested and looped ones laid out flat), clip gain, fades,
-  crossfades, volume, pan, mute, solo, markers, tempo and time signatures. A tempo ramp becomes a
-  step per beat. It names what it leaves out: MIDI, plugins, sends, automation, effect channels and
+  #3673), which the app reads in the background: tracks, folders, audio clips (nested and looped ones laid out flat), clip gain, fades,
+  crossfades, volume, pan, mute and markers, and into a session with nothing in it also solo, the main
+  fader, tempo and time signatures. A tempo ramp written in beats becomes a step per beat, and one
+  written in seconds a single step. It names what it leaves out: MIDI, plugins, sends, automation, effect channels and
   time stretching. Tested with files made by the tests, not yet with one exported by another DAW.
 - **Missing:** for AAFs with external media, clip gain, fades, transitions, markers and split channels
   (one channel of a stereo file); for embedded media, compressed essence, nested compositions with

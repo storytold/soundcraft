@@ -651,8 +651,8 @@ fn finish(app: &mut SoundApp) {
     if app.work.busy() {
         return;
     }
-    // Its tracks are added once playback has stopped and a drag has ended, which holds the session for Undo.
-    let held = app.engine.transport.playing || app.engine.transport.recording || app.gesture.is_some();
+    // Its tracks are added once playback has stopped, the take is written, and a drag has ended, which holds the session for Undo.
+    let held = app.engine.transport.playing || app.engine.transport.recording || app.finishing.is_some() || app.gesture.is_some();
     let Some(r) = &mut app.imports.running else { return };
     let held = held && r.job.kind == Kind::Dawproject;
     if held && r.ready.is_some() {
