@@ -1025,8 +1025,8 @@ pub fn locators(edit: &EditState) -> (Samples, Samples) {
     (at(LEFT_LOCATOR), at(RIGHT_LOCATOR))
 }
 
-/// The stored locator values as they are (absent until set), for carrying them across Undo and Redo.
-pub(crate) fn locator_values(edit: &EditState) -> [Option<f64>; 2] {
+/// The stored values of L and R as they are, absent until set (which [`locators`] reads as 0).
+pub fn locator_values(edit: &EditState) -> [Option<f64>; 2] {
     [LEFT_LOCATOR, RIGHT_LOCATOR].map(|id| edit.values.get(id).copied())
 }
 

@@ -1176,11 +1176,10 @@ fn fixed_more(app: &mut SoundApp, key: Key, m: Modifiers, mac: bool) -> bool {
             let _ = app.run(id, json!({}));
             true
         }
-        // Left/Right centre the Edit window on the left/right locator (#1969).
-        // Over the piano roll the arrows move its notes instead.
+        // Left/Right centre the Edit window on the left/right locator (#1969), or on the edit selection's
+        // start/end while that locator was never set. Over the piano roll the arrows move its notes instead.
         Key::ArrowLeft | Key::ArrowRight if plain && edit_has_keys(app) && !piano_roll_has_pointer(app) => {
-            centre_on_locator(app, key == Key::ArrowRight);
-            true
+            centre_on_locator(app, key == Key::ArrowRight)
         }
         // Previous and next pattern are the MIDI Editor's: with it out of sight the keys do nothing, rather than
         // move the edit selection to another clip.
@@ -1436,17 +1435,28 @@ pub(crate) fn tab_clip(app: &mut SoundApp, back: bool) {
     }
 }
 
-/// Scroll the Edit window so the left locator (or the `right` one) is in its middle.
-fn centre_on_locator(app: &mut SoundApp, right: bool) {
+/// Scroll the Edit window so the left locator (or the `right` one) is in its middle. While that locator was never set,
+/// the edit selection's start (or end) goes there instead; returns false then, leaving the key unhandled, when there
+/// is only an insertion point.
+fn centre_on_locator(app: &mut SoundApp, right: bool) -> bool {
     let s = app.engine.session();
-    let (l, r) = soundcraft_engine::cmd::locators(&s.edit);
-    let half = timeline_half_width(app) * s.edit.zoom.samples_per_px.max(0.01);
-    let at = if right { r } else { l };
     let selection = s.edit.selection;
+    let [l_value, r_value] = soundcraft_engine::cmd::locator_values(&s.edit);
+    let set = if right { r_value } else { l_value }.is_some();
+    let at = if set {
+        let (l, r) = soundcraft_engine::cmd::locators(&s.edit);
+        if right { r } else { l }
+    } else if selection.start < selection.end {
+        if right { selection.end } else { selection.start }
+    } else {
+        return false;
+    };
+    let half = timeline_half_width(app) * s.edit.zoom.samples_per_px.max(0.01);
     if app.run("view.scroll", json!({"to": at.saturating_sub(soundcraft_time::to_samples(half)).max(0)})).is_ok() {
-        // Zoom keeps this locator in the middle, as long as the edit selection stays what it is now.
-        app.edit_layout.centred_locator = Some((at, selection.start, selection.end));
+        // Zoom keeps a locator brought here in the middle, as long as the edit selection stays what it is now.
+        app.edit_layout.centred_locator = set.then_some((at, selection.start, selection.end));
     }
+    true
 }
 
 fn timeline_half_width(app: &SoundApp) -> f64 {
@@ -2310,6 +2320,36 @@ mod tests {
         let mods = Modifiers { alt: true, shift: true, ..Modifiers::NONE };
         assert_eq!(command_for(Key::R, mods, true), Some("track.batch_rename"));
         assert_eq!(command_for(Key::R, mods, false), Some("track.batch_rename"));
+    }
+
+    /// A locator never set leaves its arrow on the edit selection's edge, and unhandled with only an insertion point.
+    /// Each arrow goes by its own locator, and one set at 0 counts as set.
+    #[test]
+    fn arrows_of_unset_locators_centre_the_edit_selection() {
+        let mut app = crate::SoundApp::new(soundcraft_engine::demo::demo_engine(), None, crate::Services::default());
+        app.ui.window = crate::MainWindow::Edit;
+        app.edit_layout.timeline = [0.0, 0.0, 100.0, 100.0];
+        app.run("view.zoom_set", serde_json::json!({"samples_per_px": 10.0})).unwrap();
+        // The view is 100 px wide at 10 samples/px: centring on a point scrolls to 500 before it.
+        app.run("edit.select", serde_json::json!({"start": 2000, "end": 4000})).unwrap();
+        for (key, scroll) in [(Key::ArrowLeft, 1500), (Key::ArrowRight, 3500)] {
+            assert!(super::fixed_more(&mut app, key, Modifiers::NONE, false));
+            assert_eq!(app.engine.session().edit.zoom.scroll, scroll, "{key:?}");
+        }
+        app.run("edit.select", serde_json::json!({"start": 2000})).unwrap();
+        app.run("view.scroll", serde_json::json!({"to": 123})).unwrap();
+        for key in [Key::ArrowLeft, Key::ArrowRight] {
+            assert!(!super::fixed_more(&mut app, key, Modifiers::NONE, false));
+            assert_eq!(app.engine.session().edit.zoom.scroll, 123, "{key:?}");
+        }
+
+        app.run("edit.select", serde_json::json!({"start": 0})).unwrap();
+        app.run("edit.left_locator_at_playhead", serde_json::json!({})).unwrap();
+        app.run("edit.select", serde_json::json!({"start": 2000, "end": 4000})).unwrap();
+        for (key, scroll) in [(Key::ArrowLeft, 0), (Key::ArrowRight, 3500)] {
+            assert!(super::fixed_more(&mut app, key, Modifiers::NONE, false));
+            assert_eq!(app.engine.session().edit.zoom.scroll, scroll, "only L set: {key:?}");
+        }
     }
 
     #[test]
