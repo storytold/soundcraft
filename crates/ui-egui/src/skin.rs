@@ -8,7 +8,7 @@ use craft_theme::Mode;
 use craft_ui::primitives::textures::{
     CachedTexture, LoadFailure, LoaderOptions, Priority, Revision, TextureBudget, TextureLoader, TextureState, TextureStoreOptions,
 };
-use egui::{Align2, Color32, ColorImage, CornerRadius, FontId, Mesh, Painter, Pos2, Rangef, Rect, Shape, Stroke, Ui, Vec2, pos2, vec2};
+use egui::{Align2, Color32, ColorImage, CornerRadius, FontId, Mesh, Painter, Pos2, Rangef, Rect, Shape, Stroke, StrokeKind, Ui, Vec2, pos2, vec2};
 use image::imageops::FilterType;
 use image::{DynamicImage, ImageFormat, RgbImage};
 
@@ -17,14 +17,17 @@ use crate::widgets::rounded_vgradient;
 
 mod choice;
 pub use choice::{Display, Look, PluginSkins};
-pub(crate) use choice::{command, display_command, display_menu, menu};
+pub(crate) use choice::{command, display_command, display_menu, entries};
 
 /// The window a look's wear was drawn for: it leaves the words and boxes there free.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub(crate) enum Window {
     Dynamics,
     Equalizer,
+    Gate,
     SingleBand,
+    DeEsser,
+    ModDelay,
 }
 
 impl Window {
@@ -32,7 +35,9 @@ impl Window {
     fn meter(self) -> Option<&'static Scale> {
         match self {
             Self::Dynamics => Some(&COMPRESSOR),
-            Self::Equalizer | Self::SingleBand => None,
+            Self::Gate => Some(&GATE),
+            Self::DeEsser => Some(&DE_ESSER),
+            Self::Equalizer | Self::SingleBand | Self::ModDelay => None,
         }
     }
 
@@ -40,8 +45,11 @@ impl Window {
     fn knobs(self) -> &'static [(f32, bool)] {
         match self {
             Self::Dynamics => &[(14.0, false), (20.0, false), (25.0, false), (25.0, true)],
+            Self::Gate => &[(14.0, false), (25.0, false), (25.0, true)],
+            Self::DeEsser => &[(25.0, false), (25.0, true)],
             Self::Equalizer => &[(18.0, false), (20.0, false), (22.0, true), (12.0, true), (22.0, false), (12.0, false)],
             Self::SingleBand => &[(25.0, true), (25.0, false), (13.0, true), (18.0, false)],
+            Self::ModDelay => &[(14.0, false), (17.0, false), (31.0, true)],
         }
     }
 }
@@ -73,9 +81,13 @@ enum Art {
     /// The worn outer edge of a faceplate: its top, bottom, left and right in rows, each with the window's edge on top.
     Edge,
     Wear(Window),
-    /// The needle meter's face, and the glass over it.
-    Meter,
-    Glass,
+    /// The needle meter's face, and the glass over it. The wide ones are for a meter that takes the side-chain's place too.
+    Meter {
+        wide: bool,
+    },
+    Glass {
+        wide: bool,
+    },
     Parts,
     /// A knob's positions, each `side` pixels wide; with `cap`, the grey that takes the cap's colour stands below them.
     Knob {
@@ -103,8 +115,8 @@ impl Picture {
     /// The pictures that `window` is drawn with in one look and theme, at `scale` pixels a point.
     fn all(window: Window, hardware: bool, light: bool, scale: f32) -> Vec<Self> {
         let mut arts = vec![Art::Plate, Art::Wear(window)];
-        if window.meter().is_some() {
-            arts.extend([Art::Meter, Art::Glass]);
+        if let Some(Scale { wide, .. }) = window.meter().copied() {
+            arts.extend([Art::Meter { wide }, Art::Glass { wide }]);
         }
         if hardware {
             arts.extend([Art::Parts, Art::Edge]);
@@ -130,16 +142,34 @@ impl Picture {
             (Art::Wear(Window::Equalizer), false, true) => art!("wear-eq-metal-light"),
             (Art::Wear(Window::Equalizer), true, false) => art!("wear-eq-hardware-dark"),
             (Art::Wear(Window::Equalizer), true, true) => art!("wear-eq-hardware-light"),
-            (Art::Meter, false, false) => art!("meter-metal-dark"),
-            (Art::Meter, false, true) => art!("meter-metal-light"),
-            (Art::Meter, true, false) => art!("meter-hardware-dark"),
-            (Art::Meter, true, true) => art!("meter-hardware-light"),
-            (Art::Glass, false, _) => art!("glass-metal"),
-            (Art::Glass, true, _) => art!("glass-hardware"),
+            (Art::Wear(Window::Gate), false, false) => art!("wear-gate-metal-dark"),
+            (Art::Wear(Window::Gate), false, true) => art!("wear-gate-metal-light"),
+            (Art::Wear(Window::Gate), true, false) => art!("wear-gate-hardware-dark"),
+            (Art::Wear(Window::Gate), true, true) => art!("wear-gate-hardware-light"),
+            (Art::Wear(Window::ModDelay), false, false) => art!("wear-mod-delay-metal-dark"),
+            (Art::Wear(Window::ModDelay), false, true) => art!("wear-mod-delay-metal-light"),
+            (Art::Wear(Window::ModDelay), true, false) => art!("wear-mod-delay-hardware-dark"),
+            (Art::Wear(Window::ModDelay), true, true) => art!("wear-mod-delay-hardware-light"),
             (Art::Wear(Window::SingleBand), false, false) => art!("wear-eq1-metal-dark"),
             (Art::Wear(Window::SingleBand), false, true) => art!("wear-eq1-metal-light"),
             (Art::Wear(Window::SingleBand), true, false) => art!("wear-eq1-hardware-dark"),
             (Art::Wear(Window::SingleBand), true, true) => art!("wear-eq1-hardware-light"),
+            (Art::Wear(Window::DeEsser), false, false) => art!("wear-de-esser-metal-dark"),
+            (Art::Wear(Window::DeEsser), false, true) => art!("wear-de-esser-metal-light"),
+            (Art::Wear(Window::DeEsser), true, false) => art!("wear-de-esser-hardware-dark"),
+            (Art::Wear(Window::DeEsser), true, true) => art!("wear-de-esser-hardware-light"),
+            (Art::Meter { wide: false }, false, false) => art!("meter-metal-dark"),
+            (Art::Meter { wide: false }, false, true) => art!("meter-metal-light"),
+            (Art::Meter { wide: false }, true, false) => art!("meter-hardware-dark"),
+            (Art::Meter { wide: false }, true, true) => art!("meter-hardware-light"),
+            (Art::Meter { wide: true }, false, false) => art!("meter-wide-metal-dark"),
+            (Art::Meter { wide: true }, false, true) => art!("meter-wide-metal-light"),
+            (Art::Meter { wide: true }, true, false) => art!("meter-wide-hardware-dark"),
+            (Art::Meter { wide: true }, true, true) => art!("meter-wide-hardware-light"),
+            (Art::Glass { wide: false }, false, _) => art!("glass-metal"),
+            (Art::Glass { wide: false }, true, _) => art!("glass-hardware"),
+            (Art::Glass { wide: true }, false, _) => art!("glass-wide-metal"),
+            (Art::Glass { wide: true }, true, _) => art!("glass-wide-hardware"),
             (Art::Parts, _, false) => art!("parts-dark"),
             (Art::Parts, _, true) => art!("parts-light"),
             (Art::Knob { cap: true, .. }, false, false) => art!("metal-dark-knob-capped"),
@@ -272,7 +302,7 @@ const AMBER: u32 = 0xffc876ff;
 const READING: u32 = 0xeef3f5ff;
 
 /// `color` for the large shapes of the Flat look, where white would glare on the dark panels.
-fn soft(color: Color32) -> Color32 {
+pub(crate) fn soft(color: Color32) -> Color32 {
     if color == Tokens::current().text && !is_light() { hex(0xe2e2e2ff) } else { color }
 }
 
@@ -478,6 +508,78 @@ impl Skin {
         p.rect_filled(rect, 4.0, Tokens::current().panel_bg.lerp_to_gamma(color, if self.light { 0.26 } else { 0.32 }));
     }
 
+    /// The slot of a fader, and the part of it between its start and its cap, lit in `color`.
+    pub fn slot(&self, p: &Painter, slot: Rect, lit: Rect, color: Color32) {
+        p.rect_filled(slot.translate(vec2(0.0, 1.0)), 4.0, self.pick(0xffffff30, 0xffffffd0));
+        rounded_vgradient(p, slot, 3.5, hex(0x020202ff), hex(0x101112ff));
+        if !self.hardware && lit.width().max(lit.height()) > 3.5 {
+            p.rect_filled(lit.expand(1.5), 3.0, color.gamma_multiply(0.3));
+            p.rect_filled(lit, 1.5, color);
+        }
+    }
+
+    /// The cap of a fader in `cap`: metal, or ribbed plastic, with a mark across it. An `upright` fader's is lit from above,
+    /// one that lies down from the left. `raised` while the pointer is on it.
+    pub fn cap(&self, p: &Painter, cap: Rect, upright: bool, raised: bool, color: Color32) {
+        const STOPS: [f32; 7] = [0.0, 0.14, 0.42, 0.5, 0.58, 0.86, 1.0];
+        let tones: [u32; 7] = match (self.hardware, self.light) {
+            (false, false) => [0x8d9094ff, 0xd3d5d8ff, 0xa4a7abff, 0x5e6165ff, 0x8a8d91ff, 0xa9acb0ff, 0x4a4c4fff],
+            (false, true) => [0xc9ccd0ff, 0xffffffff, 0xe0e2e5ff, 0xa0a3a8ff, 0xcfd2d6ff, 0xeceef0ff, 0x8d9095ff],
+            (true, false) => [0x3a3b3dff, 0x55575aff, 0x37383aff, 0x0d0d0eff, 0x2b2c2eff, 0x3c3d40ff, 0x0c0c0dff],
+            (true, true) => [0xe9e6deff, 0xfffdf6ff, 0xe8e4daff, 0xa9a598ff, 0xd7d3c8ff, 0xece8deff, 0x9b978bff],
+        };
+        for (down, blur, alpha) in [(5, 7, if self.light { 112 } else { 176 }), (1, 1, 160)] {
+            p.add(egui::Shadow { offset: [0, down], blur, spread: 0, color: Color32::from_black_alpha(alpha) }.as_shape(cap, 3.0));
+        }
+        p.rect_filled(cap, 3.0, self.pick(0x050505ff, 0x6b6d71ff));
+        let face = cap.shrink(1.0);
+        // A line across the cap, `along` its travel.
+        let across = |along: f32, inset: f32| {
+            if upright {
+                [pos2(face.left() + inset, along), pos2(face.right() - inset, along)]
+            } else {
+                [pos2(along, face.top() + inset), pos2(along, face.bottom() - inset)]
+            }
+        };
+        let travel = if upright { face.y_range() } else { face.x_range() };
+        let mut metal = Mesh::default();
+        for (i, (stop, tone)) in (0u32..).zip(STOPS.into_iter().zip(tones)) {
+            for at in across(egui::lerp(travel.min..=travel.max, stop), 0.0) {
+                metal.colored_vertex(at, crate::widgets::shade(hex(tone), if raised { 0.08 } else { 0.0 }));
+            }
+            if let Some(before) = (2 * i).checked_sub(2) {
+                metal.add_triangle(before, before + 1, before + 2);
+                metal.add_triangle(before + 1, before + 2, before + 3);
+            }
+        }
+        p.add(metal);
+        p.rect_stroke(face, 2.0, Stroke::new(1.0, self.pick(0xffffff1c, 0xffffff66)), StrokeKind::Inside);
+        let line = if self.hardware { self.pick(0x00000090, 0x00000040) } else { hex(0x00000038) };
+        let middle = travel.center();
+        for aside in [-6.0, -4.0, 5.0, 7.0] {
+            p.line_segment(across(middle + aside, 2.0), Stroke::new(1.0, line));
+        }
+        let mark = match (self.hardware, self.light) {
+            (true, false) => Color32::WHITE,
+            (true, true) => hex(0x1a1a1aff),
+            (false, false) => color.lerp_to_gamma(Color32::WHITE, 0.15),
+            (false, true) => color,
+        };
+        p.line_segment(across(middle, 3.0), Stroke::new(2.0, mark));
+    }
+
+    /// The colours of a wedge that shows how much there is of something, in `color`: all of it, and the part up to the value.
+    pub fn wedge(&self, color: Color32) -> [Color32; 2] {
+        let t = Tokens::current();
+        if self.flat {
+            [t.knob_ring, color]
+        } else if self.hardware {
+            [t.text.gamma_multiply(0.35), self.pick(0xff9a3cff, 0xb85a00ff)]
+        } else {
+            [self.pick(0x0c0c0de6, 0x8b8f97e6), color]
+        }
+    }
+
     /// A value in the Flat look, which has no box: on the panel. With `left` it stands under its
     /// name, else in the middle.
     pub fn words(&self, p: &Painter, rect: Rect, value: &str, left: bool) {
@@ -631,20 +733,20 @@ impl Skin {
     }
 }
 
-/// The needle meter of `window` in `rect`, 190 points high and 262 wide: `db` taken off, and its number. In a look without
-/// pictures it is drawn in the theme's colours.
+/// The needle meter of `window` in `rect`, 190 points high and 262 wide, or 468 for a wide one: `db` taken off, and
+/// its number. In a look without pictures it is drawn in the theme's colours.
 pub(crate) fn needle(p: &Painter, skin: Option<&Skin>, window: Window, rect: Rect, db: f32, [caption, number]: [&str; 2]) {
     let pictured = skin.filter(|skin| !skin.flat);
     let hardware = pictured.is_some_and(|skin| skin.hardware);
     let t = Tokens::current();
     let Some(scale) = window.meter() else { return };
-    let Scale { full, power, hot: from, .. } = *scale;
+    let Scale { wide, full, power, hot: from, .. } = *scale;
     if hardware {
         let shadow = egui::Shadow { offset: [0, 4], blur: 10, spread: 0, color: Color32::from_black_alpha(110) };
         p.add(shadow.as_shape(rect.shrink(1.0), 10.0));
     }
     if let Some(skin) = pictured {
-        let Some(face) = skin.picture(Art::Meter) else { return };
+        let Some(face) = skin.picture(Art::Meter { wide }) else { return };
         p.image(face.id, rect, face.uv(), Color32::WHITE);
     } else {
         let edge = if skin.is_some() { Stroke::NONE } else { Stroke::new(1.0, t.border) };
@@ -668,14 +770,16 @@ pub(crate) fn needle(p: &Painter, skin: Option<&Skin>, window: Window, rect: Rec
         (0..=40).map(|i| axle + r * Vec2::angled(egui::lerp(a..=b, i as f32 / 40.0))).collect()
     };
     p.add(Shape::line(arc(radius, 0.0), Stroke::new(1.8, ink)));
-    p.add(Shape::line(arc(radius + 3.0, from), Stroke::new(5.0, band)));
+    if from < full {
+        p.add(Shape::line(arc(radius + 3.0, from), Stroke::new(5.0, band)));
+    }
     for (marks, length, thick) in [(scale.short, 5.0, 1.2), (scale.long, 9.0, 2.0)] {
         for db in marks {
             p.line_segment([at(radius, *db), at(radius + length, *db)], Stroke::new(thick, ink));
         }
     }
     for db in scale.numbers.iter().copied() {
-        let color = if db >= from { hot } else { ink };
+        let color = if from < full && db >= from { hot } else { ink };
         let words = if db == 0.0 { "0".to_owned() } else { format!("−{db}") };
         p.text(at(radius + 18.0, db) + vec2(0.0, 1.0), Align2::CENTER_CENTER, words, bold(11.0), color);
     }
@@ -731,17 +835,20 @@ pub(crate) fn needle(p: &Painter, skin: Option<&Skin>, window: Window, rect: Rec
     p.add(Shape::line(dome(24.0, 0.0), Stroke::new(1.0, Color32::BLACK)));
     let shine = (0..=12).map(|i| pos2(axle.x, base) + vec2(20.0, 18.4) * Vec2::angled(egui::lerp(3.78..=5.0, i as f32 / 12.0)));
     p.add(Shape::line(shine.collect(), Stroke::new(1.4, Color32::from_white_alpha(110))));
-    if let Some(glass) = skin.picture(Art::Glass) {
+    if let Some(glass) = skin.picture(Art::Glass { wide }) {
         p.image(glass.id, rect, glass.uv(), Color32::WHITE);
     }
 }
 
 /// What a needle meter shows, in dB taken off.
+#[derive(Clone, Copy)]
 struct Scale {
+    /// Whether its face also fills the place of the side-chain.
+    wide: bool,
     /// The far end, and how the way there is shared out: the smaller the power, the more room the first dB get.
     full: f32,
     power: f32,
-    /// Where the red band starts.
+    /// Where the red band starts. At the end there is none.
     hot: f32,
     long: &'static [f32],
     short: &'static [f32],
@@ -749,12 +856,32 @@ struct Scale {
 }
 
 static COMPRESSOR: Scale = Scale {
+    wide: false,
     full: 20.0,
     power: 0.62,
     hot: 10.0,
     long: &[0.0, 1.0, 2.0, 3.0, 5.0, 7.0, 10.0, 15.0, 20.0],
     short: &[0.5, 1.5, 4.0, 6.0, 8.0, 9.0, 12.0, 14.0, 16.0, 18.0],
     numbers: &[0.0, 1.0, 3.0, 5.0, 7.0, 10.0, 15.0, 20.0],
+};
+/// Without a red band: taking everything off is what a gate is for.
+static GATE: Scale = Scale {
+    wide: false,
+    full: 80.0,
+    power: 0.5,
+    hot: 80.0,
+    long: &[0.0, 3.0, 10.0, 20.0, 40.0, 60.0, 80.0],
+    short: &[1.0, 2.0, 4.0, 6.0, 8.0, 15.0, 25.0, 30.0, 35.0, 50.0, 70.0],
+    numbers: &[0.0, 3.0, 10.0, 20.0, 40.0, 60.0, 80.0],
+};
+static DE_ESSER: Scale = Scale {
+    wide: true,
+    full: 40.0,
+    power: 0.62,
+    hot: 20.0,
+    long: &[0.0, 2.0, 5.0, 10.0, 20.0, 30.0, 40.0],
+    short: &[1.0, 3.0, 4.0, 6.0, 8.0, 12.0, 14.0, 16.0, 18.0, 25.0, 35.0],
+    numbers: &[0.0, 2.0, 5.0, 10.0, 20.0, 30.0, 40.0],
 };
 
 /// The side in pixels of a knob's picture on a display of `scale`; past the file's own size the display enlarges it.
@@ -855,9 +982,14 @@ mod tests {
                 Art::Edge,
                 Art::Wear(Window::Dynamics),
                 Art::Wear(Window::Equalizer),
-                Art::Meter,
-                Art::Glass,
+                Art::Wear(Window::Gate),
+                Art::Wear(Window::ModDelay),
                 Art::Wear(Window::SingleBand),
+                Art::Wear(Window::DeEsser),
+                Art::Meter { wide: false },
+                Art::Meter { wide: true },
+                Art::Glass { wide: false },
+                Art::Glass { wide: true },
                 Art::Parts,
                 Art::Knob { side: 48, cap: false },
                 Art::Knob { side: 48, cap: true },

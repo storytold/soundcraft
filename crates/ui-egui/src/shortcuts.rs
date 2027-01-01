@@ -946,6 +946,17 @@ fn space_command(m: Modifiers, mac: bool) -> Option<&'static str> {
     (!released(Key::Space, keys, mac)).then_some(id)
 }
 
+/// The transport command Space, with Shift or Ctrl (Cmd) or alone, runs from a plugin's editor: by the keys the person set,
+/// else by the defaults. Like a plugin window ([`transport_key`]), an editor passes on nothing but transport commands.
+pub(crate) fn editor_space_command(shift: bool, command: bool) -> Option<&'static str> {
+    let mac = cfg!(target_os = "macos");
+    let mods = Modifiers { shift, command, ctrl: command && !mac, mac_cmd: command && mac, alt: false };
+    match rebound_for(Key::Space, mods, mac) {
+        Some(id) => TRANSPORT.contains(&id).then_some(id),
+        None => space_command(mods, mac),
+    }
+}
+
 /// Whether a press of Space with these modifiers runs a command: the same match [`handle`] dispatches it by
 /// ([`fixed`], then the registry and UI shortcuts).
 fn space_runs_a_command(mods: Modifiers, mac: bool) -> bool {
@@ -1100,8 +1111,12 @@ fn fixed(app: &mut SoundApp, key: Key, m: Modifiers, mac: bool) -> bool {
             cycle_edit_mode(app);
             true
         }
+        Key::F5 if plain => {
+            zoom_tool_key(app);
+            true
+        }
         // F10 is not a tool key: it is the menu bar's key on Windows and Linux (#2164). Pencil is Cmd+6.
-        Key::F5 | Key::F6 | Key::F7 | Key::F8 | Key::F9 if plain => {
+        Key::F6 | Key::F7 | Key::F8 | Key::F9 if plain => {
             let _ = app.run("edit.tool", json!({"tool": tool_key(app, key)}));
             true
         }
@@ -1194,6 +1209,21 @@ fn fixed_more(app: &mut SoundApp, key: Key, m: Modifiers, mac: bool) -> bool {
             }
             None => false,
         },
+    }
+}
+
+/// Select Zoom, or cycle its mode when the shortcut is pressed again. The keyboard lock keeps the
+/// current mode but does not prevent selecting Zoom from another tool.
+fn zoom_tool_key(app: &mut SoundApp) {
+    let edit = &app.engine.session().edit;
+    if edit.tool != soundcraft_model::Tool::Zoom {
+        let _ = app.run("edit.tool", json!({"tool": "zoom"}));
+    } else if !edit.flag("options.edit_tool_mode_keyboard_lock") {
+        let mode = match app.engine.zoom_mode() {
+            soundcraft_engine::ZoomMode::Normal => "single",
+            soundcraft_engine::ZoomMode::Single => "normal",
+        };
+        let _ = app.run("edit.zoom_mode", json!({"mode": mode}));
     }
 }
 
@@ -1294,14 +1324,13 @@ fn edit_mode_key(app: &mut SoundApp, pressed: Key) {
     let _ = app.run("edit.mode", json!({"mode": mode, "snap_to_grid": snap}));
 }
 
-/// F5–F9 choose the Edit tools; F7 with F6 or F8 held, in either order, chooses the Smart Tool.
+/// F6–F9 choose the Edit tools; F7 with F6 or F8 held, in either order, chooses the Smart Tool.
 fn tool_key(app: &SoundApp, pressed: Key) -> &'static str {
     let ctx = app.docking_context.as_ref();
     let held = |k: Key| ctx.is_some_and(|c| c.input(|i| i.key_down(k)));
     match pressed {
         Key::F6 | Key::F8 if held(Key::F7) => "smart",
         Key::F7 if held(Key::F6) || held(Key::F8) => "smart",
-        Key::F5 => "zoom",
         Key::F6 => "trim",
         Key::F7 => "selector",
         Key::F8 => "grabber",

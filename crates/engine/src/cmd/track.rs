@@ -13,6 +13,9 @@ use soundcraft_model::{
     AutoParam, AutomationLane, ChannelFormat, ClipContent, ClipId, Group, GroupId, Playlist, Route, Session, Track, TrackHeight, TrackId, TrackKind,
 };
 
+/// The instrument a new instrument track gets when none is named.
+pub(crate) const DEFAULT_INSTRUMENT: &str = "subtractive_synth";
+
 /// Returns the track command specifications exposed to UI and automation clients.
 pub fn specs() -> Vec<CommandSpec> {
     vec![
@@ -507,7 +510,7 @@ pub(super) fn new_track_row(e: &mut Engine, p: &Value, inputs: &mut NewTrackInpu
                 t.ticks_timebase = tb;
             }
             if kind == TrackKind::Instrument {
-                t.instrument = Some(soundcraft_model::Insert::new(instrument.clone().unwrap_or_else(|| "subtractive_synth".into())));
+                t.instrument = Some(soundcraft_model::Insert::new(instrument.clone().unwrap_or_else(|| DEFAULT_INSTRUMENT.into())));
             }
             // A new Aux is usually an effect return or a submix: a solo elsewhere keeps it audible.
             t.mixer.solo_safe = kind == TrackKind::Aux;

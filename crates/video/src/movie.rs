@@ -688,6 +688,8 @@ impl Movie {
     /// Most samples one frame request feeds without a picture coming out: the reorder depth is
     /// at most 16, so a stream that produces nothing for this long will produce nothing.
     const MAX_SAMPLES_WITHOUT_PICTURE: usize = 256;
+    /// The deepest reordering H.264 allows (`max_dec_frame_buffering`).
+    const MAX_REORDER: usize = 16;
 
     /// The request budget: [`Self::MAX_REQUEST_BYTES`], or a smaller one a unit test sets.
     pub(crate) fn max_request_bytes(&self) -> usize {
@@ -781,6 +783,11 @@ impl Movie {
             // Pictures waiting for a later request (bounded by the reorder depth in practice).
             while st.ready.len() > 32 {
                 st.ready.pop_last();
+            }
+            // Pictures come out in presentation order. Once more later ones than the reorder depth are out, this one
+            // was damaged and won't come: decoding on would only stop at the end of the movie.
+            if !st.ready.contains_key(&index) && st.ready.len() > Self::MAX_REORDER {
+                break;
             }
         }
         Err(VideoError::Decode(last_err.unwrap_or_else(|| format!("frame {index} was not produced"))))

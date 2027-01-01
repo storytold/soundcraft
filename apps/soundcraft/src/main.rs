@@ -60,14 +60,49 @@ struct App(
     #[cfg(windows)] Option<overdue::Overdue>,
 );
 
-/// eframe's hook for the Mix window's input, where macOS has its own, in its menu code.
+/// The windows eframe has open, and what it can't do itself for those of immediate viewports. Such as the Mix window's
+/// say about a finger that the system takes back (Wayland), and the plugin windows' handles.
 #[cfg(not(target_os = "macos"))]
-struct MixWindowInput;
+#[derive(Default)]
+struct OpenWindows(std::sync::Mutex<Vec<(eframe::ViewportWindowKey, std::sync::Weak<winit::window::Window>)>>);
 
 #[cfg(not(target_os = "macos"))]
-impl eframe::ViewportHooks for MixWindowInput {
+impl OpenWindows {
+    fn list(&self) -> std::sync::MutexGuard<'_, Vec<(eframe::ViewportWindowKey, std::sync::Weak<winit::window::Window>)>> {
+        self.0.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
+    fn native(&self, viewport: egui::ViewportId) -> Option<usize> {
+        let window = self.list().iter().find(|(key, _)| key.viewport_id() == viewport)?.1.upgrade()?;
+        native_window(&*window)
+    }
+}
+
+/// The system's name for `window`: an `HWND` or an X11 window id. `None` on Wayland, where no other window can go
+/// inside it.
+#[cfg(not(target_os = "macos"))]
+fn native_window(window: &impl winit::raw_window_handle::HasWindowHandle) -> Option<usize> {
+    use winit::raw_window_handle::RawWindowHandle;
+    match window.window_handle().ok()?.as_raw() {
+        RawWindowHandle::Win32(handle) => usize::try_from(handle.hwnd.get()).ok(),
+        RawWindowHandle::Xlib(handle) => usize::try_from(handle.window).ok(),
+        RawWindowHandle::Xcb(handle) => usize::try_from(handle.window.get()).ok(),
+        _ => None,
+    }
+}
+
+#[cfg(not(target_os = "macos"))]
+impl eframe::ViewportHooks for OpenWindows {
     fn raw_input(&self, ctx: &egui::Context, raw: &mut egui::RawInput) {
         soundcraft_ui_egui::mix_window::separate_raw_input(ctx, raw);
+    }
+
+    fn window_attached(&self, key: eframe::ViewportWindowKey, window: std::sync::Weak<winit::window::Window>) {
+        self.list().push((key, window));
+    }
+
+    fn window_detached(&self, key: eframe::ViewportWindowKey) {
+        self.list().retain(|(open, _)| *open != key);
     }
 }
 
@@ -697,8 +732,10 @@ fn main() -> eframe::Result {
     }
     // Elsewhere the Mix window's input has the app's say about a finger that the system takes back (Wayland).
     #[cfg(not(target_os = "macos"))]
+    let open_windows = std::sync::Arc::new(OpenWindows::default());
+    #[cfg(not(target_os = "macos"))]
     {
-        options.viewport_hooks = Some(std::sync::Arc::new(MixWindowInput));
+        options.viewport_hooks = Some(open_windows.clone());
     }
     // Before eframe creates the wgpu instance: on Windows DirectX 12 with FXC, or wgpu's OpenGL
     // backend when no DirectX 12 adapter but Windows' software renderer exists (see graphics.rs).
@@ -758,7 +795,9 @@ fn main() -> eframe::Result {
         x11_errors::ignore_other_connections(cc);
         // Before anything loads a plugin, and only once there is a window to say it in.
         if let Some(dir) = &plugin_activity_dir {
-            engine.plugin_crashes = plugin_activity::take_previous(dir);
+            let previous = plugin_activity::take_previous(dir);
+            engine.plugin_crashes = previous.notes;
+            engine.crashed_playing = previous.playing;
             if let Err(e) = plugin_activity::start(dir) {
                 log::warn!("a plugin that crashes SoundCraft won't be named at the next launch: {e}");
             }
@@ -766,6 +805,13 @@ fn main() -> eframe::Result {
         plugin_activity::hold(&engine.plugin_crashes);
         for n in &engine.plugin_crashes {
             log::warn!("the last run ended inside plugin {} ({}): {:?}", n.plugin, n.format, n.action);
+        }
+        // Which plugin it was isn't known: all of them stay off until the person has chosen. When one can be named, only
+        // that one is held.
+        let playback_crash = engine.crashed_playing.clone().filter(|_| engine.plugin_crashes.is_empty());
+        if let Some(session) = &playback_crash {
+            log::warn!("the last run ended while \"{session}\" played through installed plugins");
+            plugin_activity::hold_all();
         }
         let plugin_crash_notices = engine.plugin_crashes.clone();
         let player = if no_audio {
@@ -775,6 +821,12 @@ fn main() -> eframe::Result {
         };
         let mut app = SoundApp::new(engine, player, services());
         app.plugin_crash_notices = plugin_crash_notices;
+        app.playback_crash = playback_crash;
+        // A hosted plugin's editor goes inside its window where the system can put one window in another.
+        #[cfg(not(target_os = "macos"))]
+        if native_window(cc).is_some() {
+            app.services.native_window = Some(Box::new(move |viewport| open_windows.native(viewport)));
+        }
         // Nightly is updated by ArtCraft Launcher only, never from inside the app.
         app.set_startup_update_check(!no_update_check && !launch_profile::current().is_nightly());
         app.set_system_fonts(env.system_fonts());
@@ -801,7 +853,10 @@ fn main() -> eframe::Result {
             app = app.with_agents(agents(&cc.egui_ctx, env.config_dir.clone(), control_port));
         }
         if previous_nightly_unclean || session_health_warning {
-            app.ui.status = if previous_nightly_unclean {
+            app.ui.status = if previous_nightly_unclean && app.playback_crash.is_some() {
+                // The question already says so.
+                String::new()
+            } else if previous_nightly_unclean {
                 "The previous SoundCraft Nightly session did not finish normally. You can report a problem from About. No diagnostics have been sent."
                     .to_owned()
             } else {

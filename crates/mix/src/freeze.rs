@@ -10,7 +10,9 @@ use super::clips::Key;
 use super::offline::{RangeRender, Tap};
 use super::send_automation::SignalAge;
 use super::strip::{PluginSlot, Strip, strip_channels};
-use super::{AutoParam, BusId, MAX_RENDER_SAMPLES, Range, Route, Samples, Session, SourceAudio, Track, TrackId, TrackKind, main_channels, reads_bus};
+use super::{
+    AutoParam, BusId, MAX_RENDER_SAMPLES, MixEngine, Range, Route, Samples, Session, SourceAudio, Track, TrackId, TrackKind, main_channels, reads_bus,
+};
 use soundcraft_model::{AutomationLane, Clip, SourceId};
 use std::collections::HashSet;
 use std::sync::Arc;
@@ -21,12 +23,12 @@ const BLOCK: usize = 1024;
 /// delay's tail is kept.
 const QUIET_SECS: f64 = 3.0;
 /// Below this (-120 dBFS) a tail counts as quiet.
-const QUIET: f32 = 1e-6;
+pub(crate) const QUIET: f32 = 1e-6;
 /// Below this (-180 dBFS) the end of a render is left out.
-const SILENT: f32 = 1e-9;
+pub(crate) const SILENT: f32 = 1e-9;
 /// What still sounds this long after the session's last clip (a signal generator, say) goes on for
 /// good: the render stops there.
-const MAX_TAIL_SECS: f64 = 30.0;
+pub const MAX_TAIL_SECS: f64 = 30.0;
 
 fn source_key(track: TrackId) -> Option<Key> {
     Key::new(format_args!("freeze.{}.source", track.0))
@@ -256,6 +258,26 @@ pub enum FreezeError {
     TooLong,
 }
 
+/// Whether the sound of the tracks that `eng` renders is over after `quiet` samples without any. It takes longer with a
+/// plugin that says it can go on after a pause, like a long echo. Some say that they never end.
+pub(crate) fn is_over(s: &Session, eng: &MixEngine, quiet: usize) -> bool {
+    let samples = |secs: f64| usize::try_from(s.sample_rate.samples(secs)).unwrap_or(usize::MAX);
+    let least = samples(QUIET_SECS);
+    if quiet < least {
+        return false;
+    }
+    // An inactive track has its plugins too, but none of them is run.
+    let active = s.tracks.iter().filter(|t| !t.inactive);
+    let played = active.filter_map(|t| Some((t, eng.strips.get(&t.id).filter(|strip| !strip.plays_frozen)?)));
+    let plugins = played.flat_map(|(t, strip)| {
+        // A bypassed or inactive insert is not run, so nothing of it rings.
+        let inserts = t.mixer.inserts.iter().zip(&strip.plugins).filter(|(i, _)| i.as_ref().is_some_and(|i| i.active && !i.bypass));
+        strip.instrument.iter().chain(inserts.filter_map(|(_, slot)| slot.as_ref()))
+    });
+    let tail = plugins.map(|p| p.plugin.tail_samples()).fold(0, usize::saturating_add);
+    quiet >= least.saturating_add(tail.min(samples(MAX_TAIL_SECS)))
+}
+
 /// Renders one track for freezing, some blocks at a time ([`FreezeRender::step`]). Only the track
 /// and, for an aux or a folder, the tracks that feed it are rendered.
 pub struct FreezeRender {
@@ -265,8 +287,6 @@ pub struct FreezeRender {
     out: Vec<Vec<f32>>,
     /// The last clip or plugin automation of what is rendered: nothing ends the render before it.
     end: usize,
-    quiet: usize,
-    longest_tail: usize,
     /// Longest render, and what it holds when it is the memory limit that ends it.
     cap: usize,
     limit: usize,
@@ -329,8 +349,6 @@ impl FreezeRender {
             render,
             out: vec![Vec::new(); ch],
             end: frames(end),
-            quiet: frames(s.sample_rate.samples(QUIET_SECS)),
-            longest_tail: frames(tail),
             cap,
             limit,
             heard: 0,
@@ -359,19 +377,6 @@ impl FreezeRender {
     pub fn progress(&self) -> f32 {
         let done = self.out.first().map_or(0, Vec::len);
         (done as f32 / self.end.max(1) as f32).min(1.0)
-    }
-
-    /// How long it must have been quiet for the sound to be over: longer with a plugin that says it
-    /// can go on after a pause, like a long echo. Some say that they never end.
-    fn quiet(&self) -> usize {
-        let played = self.session.tracks.iter().filter_map(|t| Some((t, self.render.eng.strips.get(&t.id).filter(|s| !s.plays_frozen)?)));
-        let plugins = played.flat_map(|(t, s)| {
-            // A bypassed or inactive insert is not run, so nothing of it rings.
-            let inserts = t.mixer.inserts.iter().zip(&s.plugins).filter(|(i, _)| i.as_ref().is_some_and(|i| i.active && !i.bypass));
-            s.instrument.iter().chain(inserts.filter_map(|(_, slot)| slot.as_ref()))
-        });
-        let tail = plugins.map(|p| p.plugin.tail_samples()).fold(0, usize::saturating_add);
-        self.quiet.saturating_add(tail.min(self.longest_tail))
     }
 
     /// Whether some of the audio read so far could not be read from its file, and so was silent.
@@ -403,7 +408,7 @@ impl FreezeRender {
             let Some((chunk, n)) = self.render.next_block(&self.session) else {
                 // Still sounding where the memory limit is, short of the place a sound that never
                 // ends is cut: part of the track would be missing.
-                return if self.limit < self.cap && self.heard.saturating_add(self.quiet()) > self.limit {
+                return if self.limit < self.cap && !is_over(&self.session, &self.render.eng, self.limit.saturating_sub(self.heard)) {
                     Err(FreezeError::TooLong)
                 } else {
                     Ok(Some(self.finish()))
@@ -423,8 +428,7 @@ impl FreezeRender {
             if silent && self.heard > 0 {
                 self.age = self.render.left_in(self.track);
             }
-            let over = self.heard.max(self.end).saturating_add(self.quiet);
-            if at + n >= over && at + n >= self.heard.max(self.end).saturating_add(self.quiet()) {
+            if is_over(&self.session, &self.render.eng, (at + n).saturating_sub(self.heard.max(self.end))) {
                 return Ok(Some(self.finish()));
             }
             if !more() {

@@ -1096,7 +1096,9 @@ fn commit_without_message(e: &Engine, tracks: &[TrackId]) -> Option<String> {
     }
     let quoted = |names: Vec<&str>| names.iter().map(|n| format!("“{n}”")).collect::<Vec<_>>().join(", ");
     let plugins = quoted(names.iter().map(String::as_str).collect());
-    let mut text = if names.len() == 1 {
+    let mut text = if soundcraft_dsp::plugin_activity::all_held() {
+        crate::localized_format!("Installed plugins are off because SoundCraft closed unexpectedly during playback: {plugins}.", plugins = plugins)
+    } else if names.len() == 1 {
         crate::localized_format!("{plugin} is switched off because SoundCraft closed unexpectedly while using it.", plugin = plugins)
     } else {
         crate::localized_format!("{plugins} are switched off because SoundCraft closed unexpectedly while using them.", plugins = plugins)
@@ -1496,7 +1498,7 @@ fn report(app: &mut SoundApp, cmd: &str, v: &Value) {
         && let Some(warning) = v["warning"].as_str()
     {
         // A track preset saved or loaded without audio one of its plugins plays (the Sampler's
-        // sample, an IR Reverb's impulse response) says which, rather than look complete.
+        // sample, a Convolution Reverb's impulse response) says which, rather than look complete.
         app.ui.say(crate::localization::error_text(warning));
     } else if cmd == "clip.loop" {
         // Fit to Grid left some clips alone: say so, instead of showing a partial result as success.
@@ -3996,7 +3998,7 @@ mod tests {
         e.session_mut().track_mut(keys).unwrap().instrument = playing("sampler");
         assert_eq!(ask(&e), "Remove 3 clips and 1 file from the session? This plugin loses the audio it plays: Sampler on Keys.");
         e.session_mut().track_mut(verb).unwrap().mixer.inserts[4] = playing("ir_reverb");
-        assert!(ask(&e).ends_with(" These plugins lose the audio they play: Sampler on Keys, IR Reverb on Verb."), "{}", ask(&e));
+        assert!(ask(&e).ends_with(" These plugins lose the audio they play: Sampler on Keys, Convolution Reverb on Verb."), "{}", ask(&e));
     }
 
     #[test]
