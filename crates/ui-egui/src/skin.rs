@@ -12,7 +12,7 @@ use egui::{Align2, Color32, ColorImage, CornerRadius, FontId, Mesh, Painter, Pos
 use image::imageops::FilterType;
 use image::{DynamicImage, ImageFormat, RgbImage};
 
-use crate::theme::{Tokens, bold, is_light, mono};
+use crate::theme::{Tokens, bold, is_light, legible, mono};
 use crate::widgets::rounded_vgradient;
 
 mod choice;
@@ -651,12 +651,13 @@ pub(crate) fn needle(p: &Painter, skin: Option<&Skin>, window: Window, rect: Rec
         p.rect(rect, 4.0, t.slot_bg, edge, egui::StrokeKind::Inside);
     }
     let (radius, top, frame) = if hardware { (124.0, 58.0, 11.0) } else { (134.0, 50.0, 3.0) };
+    // The theme's red and amber are for shapes: on a light theme, small words need them darker to read.
+    let reads = |ink: Color32| legible(ink, &[t.slot_bg], 4.5);
     // The scale, its red numbers and band, and the needle.
     let [ink, hot, band, needle] = match pictured {
         Some(skin) if skin.hardware => [0x221a10ff, 0xa0180aff, 0xa0180aff, 0x17110aff].map(hex),
         Some(_) => [hex(0xe6e9eaff), hex(0xffa08aff), Tokens::DARK.eq_bands[5], hex(0xffb938ff)],
-        // In the theme's colours the red and the amber are for shapes: small words in them don't read on a light theme.
-        None => [t.text, t.text, t.eq_bands[5], t.eq_bands[4]],
+        None => [t.text, reads(t.eq_bands[5]), t.eq_bands[5], t.eq_bands[4]],
     };
     let base = rect.bottom() - frame;
     let axle = pos2(rect.center().x, rect.top() + top + radius);
@@ -691,7 +692,7 @@ pub(crate) fn needle(p: &Painter, skin: Option<&Skin>, window: Window, rect: Rec
             Align2::RIGHT_CENTER,
             number,
             mono(13.0),
-            if pictured.is_some() { Tokens::DARK.eq_bands[4] } else { ink },
+            if pictured.is_some() { Tokens::DARK.eq_bands[4] } else { reads(needle) },
         );
     }
     // The needle comes up from under the lower edge.
