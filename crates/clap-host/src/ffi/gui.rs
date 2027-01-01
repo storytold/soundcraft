@@ -28,6 +28,9 @@ pub(crate) fn on_main_thread() -> bool {
     std::thread::current().name() == Some("main")
 }
 
+/// A window size negotiation with the plugin, held back until the editor lock is released.
+pub(super) type Deferred = Box<dyn FnOnce()>;
+
 /// The windowing API of this platform.
 fn window_api() -> Option<&'static CStr> {
     if cfg!(target_os = "macos") {
@@ -160,7 +163,7 @@ struct Built {
 }
 
 impl GuiLink {
-    fn lock(&self) -> std::sync::MutexGuard<'_, GuiInner> {
+    pub(super) fn lock(&self) -> std::sync::MutexGuard<'_, GuiInner> {
         self.inner.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
@@ -219,6 +222,9 @@ impl GuiLink {
             return Err("plugin editors must be opened on the main thread".into());
         }
         let mut g = self.lock();
+        if !g.alive {
+            return Err("the plugin instance is gone".into());
+        }
         if g.opening {
             return Err("the editor is still opening".into());
         }
@@ -242,7 +248,17 @@ impl GuiLink {
         g.calls += 1;
         drop(g);
         let result = if created { self.show_again(plugin, vt, title) } else { self.create(plugin, vt, title) };
+        let (result, settle) = match result {
+            Ok(settle) => (Ok(()), settle),
+            Err(e) => (Err(e), None),
+        };
         let mut g = self.lock();
+        // Whatever the window needs from the plugin goes through with the editor published and the
+        // lock released (`opening` and the count in `calls` keep the rest out meanwhile). A plugin that
+        // pumps a nested event loop there may close the editor or drop its instance: seen below.
+        if let Some(settle) = settle.filter(|_| result.is_ok() && g.created && g.alive && !g.closing) {
+            g = self.settle_unlocked(g, settle).unwrap_or_else(|| self.lock());
+        }
         g.opening = false;
         // Closed or dropped meanwhile: destroyed now, the plugin's calls having returned.
         if g.created && !g.alive {
@@ -259,11 +275,11 @@ impl GuiLink {
 
     /// Shows a GUI that is there already, or brings it to the front. Part of `open`, which counts it in
     /// `calls`. The plugin may decline: then it gets a fresh editor.
-    fn show_again(&self, plugin: *const clap_plugin, vt: clap_plugin_gui, title: &str) -> Result<(), String> {
+    fn show_again(&self, plugin: *const clap_plugin, vt: clap_plugin_gui, title: &str) -> Result<Option<Deferred>, String> {
         if self.bring_forward(plugin, vt) {
             let g = self.lock();
             // (`open` tells of one closed meanwhile)
-            return if g.visible || g.closing { Ok(()) } else { Err("the plugin could not show its editor".into()) };
+            return if g.visible || g.closing { Ok(None) } else { Err("the plugin could not show its editor".into()) };
         }
         // The plugin declined to be hidden, so it can't be raised, and it can't be told whether it is on
         // screen: a fresh editor is in front either way, and `show` is still called once on each.
@@ -347,9 +363,38 @@ impl GuiLink {
         true
     }
 
+    /// What a host window has to negotiate with the plugin about its size (see `open`): `None`
+    /// where the window system never changes a size the host applied.
+    #[cfg(target_os = "macos")]
+    fn settle_later(win: &hostwin::HostWindow, sizer: &Arc<GuiSizer>) -> Option<Deferred> {
+        win.settle_later(sizer)
+    }
+
+    #[cfg(not(target_os = "macos"))]
+    fn settle_later(_win: &hostwin::HostWindow, _sizer: &Arc<GuiSizer>) -> Option<Deferred> {
+        None
+    }
+
+    /// Runs `settle` (a negotiation with the plugin about the window's size, which can pump a
+    /// nested event loop that closes the editor or drops its instance) with the editor lock
+    /// released, and takes the lock again. `None` when the editor is no longer there to go on with
+    /// (the instance is gone, the editor was closed or is closing): the rest is for the next
+    /// `idle`.
+    pub(super) fn settle_unlocked<'a>(
+        &'a self,
+        g: std::sync::MutexGuard<'a, GuiInner>,
+        settle: Deferred,
+    ) -> Option<std::sync::MutexGuard<'a, GuiInner>> {
+        drop(g);
+        settle();
+        let g = self.lock();
+        (g.alive && g.created && !g.closing).then_some(g)
+    }
+
     /// Builds a GUI and hands it to the link, for `open`, which counts it in `calls`. One that
-    /// failed on the way, or was closed meanwhile, is `closing`.
-    fn create(&self, plugin: *const clap_plugin, vt: clap_plugin_gui, title: &str) -> Result<(), String> {
+    /// failed on the way, or was closed meanwhile, is `closing`. Returns the window's size
+    /// negotiation that is left to do, which `open` runs without the lock held.
+    fn create(&self, plugin: *const clap_plugin, vt: clap_plugin_gui, title: &str) -> Result<Option<Deferred>, String> {
         let mut built = Built::default();
         let result = self.build(plugin, vt, title, &mut built);
         let mut g = self.lock();
@@ -368,7 +413,7 @@ impl GuiLink {
 
     /// Creates and shows the plugin's floating editor, or an embedded one in a host window of ours
     /// for plugins that offer no floating editor.
-    fn build(&self, plugin: *const clap_plugin, vt: clap_plugin_gui, title: &str, built: &mut Built) -> Result<(), String> {
+    fn build(&self, plugin: *const clap_plugin, vt: clap_plugin_gui, title: &str, built: &mut Built) -> Result<Option<Deferred>, String> {
         let api = window_api().ok_or_else(|| "plugin editors are not supported on this platform".to_string())?;
         let (Some(supported), Some(create)) = (vt.is_api_supported, vt.create) else { return Err("incomplete clap.gui extension".into()) };
         // Only an embedded editor goes inside SoundCraft's window: where one is asked for, it comes first.
@@ -383,7 +428,7 @@ impl GuiLink {
             if hostwin::SUPPORTED && unsafe { supported(plugin, api.as_ptr(), false) } {
                 return self.build_embedded(plugin, vt, api, title, built);
             }
-            return Err("this plugin offers only an embedded editor, which SoundCraft hosts on Windows and X11 (Linux, BSDs) only".into());
+            return Err("this plugin offers only an embedded editor, which SoundCraft hosts on macOS, Windows and X11 (Linux, BSDs) only".into());
         }
         self.host.gui_closed.store(0, Ordering::Relaxed);
         self.host.gui_hide.store(false, Ordering::Relaxed);
@@ -411,11 +456,19 @@ impl GuiLink {
             return Err("the plugin could not show its editor".into());
         }
         self.host.gui_show.store(false, Ordering::Relaxed); // asked for from inside `show`
-        Ok(())
+        Ok(None)
     }
 
-    /// Embeds the editor in a host window of ours.
-    fn build_embedded(&self, plugin: *const clap_plugin, vt: clap_plugin_gui, api: &CStr, title: &str, built: &mut Built) -> Result<(), String> {
+    /// Embeds the editor in a host window of ours. Returns the window's size negotiation that is
+    /// left to do.
+    fn build_embedded(
+        &self,
+        plugin: *const clap_plugin,
+        vt: clap_plugin_gui,
+        api: &CStr,
+        title: &str,
+        built: &mut Built,
+    ) -> Result<Option<Deferred>, String> {
         let (Some(create), Some(set_parent)) = (vt.create, vt.set_parent) else { return Err("incomplete clap.gui extension".into()) };
         self.host.gui_closed.store(0, Ordering::Relaxed);
         self.host.gui_hide.store(false, Ordering::Relaxed);
@@ -425,8 +478,10 @@ impl GuiLink {
             return Err("the plugin could not create its editor".into());
         }
         built.created = true;
-        if let Some(f) = vt.set_scale {
-            // SAFETY: live plugin with a created GUI.
+        if !cfg!(target_os = "macos")
+            && let Some(f) = vt.set_scale
+        {
+            // SAFETY: live plugin with a created GUI. (Cocoa uses logical pixels: not called.)
             unsafe { f(plugin, 1.0) };
         }
         let (mut w, mut h) = (640u32, 480u32);
@@ -461,26 +516,40 @@ impl GuiLink {
         // SAFETY: live plugin with a created, parented GUI; main thread.
         let resizable = vt.can_resize.is_some_and(|f| unsafe { f(plugin) });
         let sizer = built.sizer.insert(Arc::new(GuiSizer::new(w, h)));
+        #[cfg(not(target_os = "macos"))]
         let target = SizeTarget {
             #[cfg(any(windows, test))]
             plugin,
             #[cfg(any(windows, test))]
             adjust_size: vt.adjust_size,
-            #[cfg(any(windows, test))]
+            #[cfg(any(windows, target_os = "macos", test))]
+            set_size: vt.set_size,
+        };
+        // macOS negotiates user resizes like Windows.
+        #[cfg(target_os = "macos")]
+        let target = SizeTarget {
+            #[cfg(any(windows, target_os = "macos", test))]
+            plugin,
+            #[cfg(any(windows, target_os = "macos", test))]
+            adjust_size: vt.adjust_size,
+            #[cfg(any(windows, target_os = "macos", test))]
             set_size: vt.set_size,
         };
         sizer.set_target(Some(target), resizable);
-        #[cfg(any(windows, test))]
+        #[cfg(any(windows, target_os = "macos", test))]
         sizer.set_host(Arc::clone(&self.host));
         win.set_sizer(sizer);
         // The frame change of the new sizing border is not a user resize: the window gives
         // the client area back to the plugin's size, with nothing negotiated meanwhile.
-        let _applying = sizer.applying();
+        let applying = sizer.applying();
         win.set_resizable(resizable);
         if !self.lock().closing {
             win.raise();
         }
-        Ok(())
+        drop(applying);
+        // macOS shortens a resizable window that is taller than its screen as it shows it: the
+        // plugin has to hear of that size, once `open` has published the editor and let go of the lock.
+        Ok(GuiLink::settle_later(win, sizer))
     }
 
     /// Closes the editor: destroys its GUI, or, when this thread is inside a call into the plugin (a
@@ -604,7 +673,10 @@ impl GuiLink {
         }
         let mut g = self.lock();
         g.close_asked = true;
-        drop(self.close_gui(g));
+        // Once the instance is gone its GUI is the teardown's to destroy (see `kill`).
+        if g.alive {
+            drop(self.close_gui(g));
+        }
     }
 
     /// The open editor's pixels (RGBA, top row first). Main thread only. A floating editor
@@ -834,7 +906,17 @@ impl GuiLink {
             let hidden = unsafe { f(plugin) };
             // One that declines leaves the editor as it was: a hide never puts an editor on screen, so
             // an already hidden one stays hidden.
-            self.lock().visible &= !hidden;
+            let mut g = self.lock();
+            g.visible &= !hidden;
+            // An embedded editor's host window goes off screen with it (the editor stays created: a
+            // later show raises the window again). One closed meanwhile has no window left here.
+            if hidden
+                && !g.closing
+                && let Some(w) = &g.window
+            {
+                w.hide();
+            }
+            drop(g);
             // Asked for again from inside `hide`: kept, it would hide the editor the next click opens.
             self.host.gui_hide.store(false, Ordering::Relaxed);
         }
@@ -860,7 +942,7 @@ impl GuiLink {
         };
         let (w, h) = ((resize >> 32) as u32, resize as u32);
         // The window notifications this resize causes are not user resizes.
-        let _applying = sizer.as_ref().map(|s| s.applying());
+        let applying = sizer.as_ref().map(|s| s.applying());
         hostwin::resize(raw, f64::from(w), f64::from(h));
         if let Some(s) = &sizer {
             s.requested(w, h);
@@ -877,6 +959,17 @@ impl GuiLink {
             // The size is the plugin's own request, which it may already have applied and so
             // decline here: its answer changes nothing.
             self.host.tell_size(w, h, false, || unsafe { f(plugin, w, h) });
+        }
+        drop(applying);
+        // macOS may have given the window less than the plugin asked for (it is kept on its screen):
+        // the plugin follows the window, as after a user resize. Without the lock, like the calls
+        // above; what it made of the editor is looked at once it is back (see `serve`).
+        let settle = {
+            let g = self.lock();
+            if shown(&g) { g.window.as_ref().zip(g.sizer.as_ref()).and_then(|(w, s)| GuiLink::settle_later(w, s)) } else { None }
+        };
+        if let Some(settle) = settle {
+            settle();
         }
     }
 
@@ -945,6 +1038,10 @@ impl GuiLink {
             g.closing = open;
             if let Some(s) = &g.sizer {
                 s.revoke();
+                if s.negotiating_here() {
+                    // The resize this thread is in tells the plugin nothing more.
+                    s.set_target(None, false);
+                }
             }
         }
         wait
@@ -1397,6 +1494,46 @@ mod tests {
                 assert_eq!(told.load(Ordering::Relaxed), usize::from(open), "set_size calls with the window open: {open}");
                 link.kill();
             }
+        })
+        .unwrap();
+    }
+
+    /// `hide` and `show` calls of the fake plugin of the hide-and-show test.
+    static HIDES: AtomicUsize = AtomicUsize::new(0);
+    static SHOWS: AtomicUsize = AtomicUsize::new(0);
+    unsafe extern "C" fn counted_hide(_p: *const clap_plugin) -> bool {
+        HIDES.fetch_add(1, Ordering::Relaxed);
+        true
+    }
+    unsafe extern "C" fn counted_show(_p: *const clap_plugin) -> bool {
+        SHOWS.fetch_add(1, Ordering::Relaxed);
+        true
+    }
+
+    /// A plugin that accepts a hide request and reports no close: its embedded editor stays created
+    /// and open (the user didn't close it), and a later show brings it back.
+    #[test]
+    fn a_hidden_embedded_editor_is_shown_again_without_a_close() {
+        static GUI: clap_plugin_gui = clap_plugin_gui { show: Some(counted_show), hide: Some(counted_hide), ..counting_gui(nest_in_destroy) };
+        on_main_within(|| {
+            // SAFETY: plain data and nullable function pointers; all-zero is a valid value.
+            let plugin: clap_plugin = unsafe { std::mem::zeroed() };
+            NESTED_DESTROYS.set(0);
+            let link = open_link(&GUI, hostwin::HostWindow::stand_in(true));
+            link.lock().plugin = &plugin;
+            link.host.gui_hide.store(true, Ordering::Relaxed);
+            let _ = link.idle("Fake");
+            assert_eq!(HIDES.load(Ordering::Relaxed), 1, "the plugin wasn't asked to hide");
+            assert!(link.lock().window.is_some() && link.lock().created, "the editor went with the hide");
+            assert!(!link.is_open(), "a hidden editor counts as on screen");
+            assert_eq!(link.host.gui_closed.load(Ordering::Relaxed), 0);
+
+            link.host.gui_show.store(true, Ordering::Relaxed);
+            let _ = link.idle("Fake");
+            assert_eq!(SHOWS.load(Ordering::Relaxed), 1, "the plugin wasn't asked to show");
+            assert!(link.is_open(), "the editor isn't back");
+            assert_eq!(NESTED_DESTROYS.get(), 0, "the GUI was destroyed");
+            link.kill();
         })
         .unwrap();
     }

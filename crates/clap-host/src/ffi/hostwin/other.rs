@@ -18,6 +18,7 @@ impl HostWindow {
     pub fn set_sizer(&mut self, _sizer: &std::sync::Arc<super::sizer::GuiSizer>) {}
     pub fn set_resizable(&self, _resizable: bool) {}
     pub fn raise(&self) {}
+    pub fn hide(&self) {}
     pub fn set_title(&self, _title: &str) {}
     pub fn set_aside(&self, _aside: bool) {}
 
