@@ -1,4 +1,4 @@
-//! The looks of the EQ 7-Band window and the Skin menu that picks them: they change how the window looks, not what is in
+//! The looks of the plugin windows and the Skin menu that picks them: they change how the window looks, not what is in
 //! it, where it is or what it does.
 
 use egui::accesskit::Role;
@@ -7,16 +7,21 @@ use egui_kittest::Harness;
 use egui_kittest::kittest::{NodeT, Queryable};
 use serde_json::json;
 use soundcraft_model::TrackId;
-use soundcraft_ui_egui::skin::Look;
+use soundcraft_ui_egui::skin::{Display, Look};
 use soundcraft_ui_egui::{Services, SoundApp, UiState};
 
 const SLOT: usize = 4;
 
 /// An EQ 7-Band's window in `look`, its pictures ready.
 fn harness(look: Look) -> (Harness<'static, SoundApp>, TrackId) {
+    harness_of("eq_7band", look)
+}
+
+/// The window of a `plugin` in `look`, its pictures ready.
+fn harness_of(plugin: &str, look: Look) -> (Harness<'static, SoundApp>, TrackId) {
     let mut app = SoundApp::new(soundcraft_engine::demo::demo_engine(), None, Services::default());
     let track = app.engine.session().tracks[0].id;
-    app.engine.execute("mix.insert", &json!({"track": track.0, "slot": SLOT, "plugin": "eq_7band"})).unwrap();
+    app.engine.execute("mix.insert", &json!({"track": track.0, "slot": SLOT, "plugin": plugin})).unwrap();
     app.ui.plugin_windows = vec![(track, SLOT)];
     let mut h =
         Harness::builder().with_context_setup(soundcraft_ui_egui::framework::install_headless).with_size(vec2(1600.0, 1000.0)).build_ui_state(
@@ -26,7 +31,7 @@ fn harness(look: Look) -> (Harness<'static, SoundApp>, TrackId) {
             },
             app,
         );
-    h.state_mut().run("ui.plugin_skin", json!({"plugin": "eq_7band", "skin": look.id()})).unwrap();
+    h.state_mut().run("ui.plugin_skin", json!({"plugin": plugin, "skin": look.id()})).unwrap();
     // Enough for the window to settle.
     h.run_steps(12);
     // The window is in the stock look until all the pictures are there.
@@ -41,7 +46,7 @@ fn harness(look: Look) -> (Harness<'static, SoundApp>, TrackId) {
 }
 
 fn knobs(h: &Harness<'_, SoundApp>) -> Vec<(String, Rect)> {
-    let title = h.get_by(|n| n.role() == Role::Window && n.label().is_some_and(|l| l.contains("EQ 7-Band")));
+    let title = h.get_by(|n| n.role() == Role::Window && n.label().is_some_and(|l| l.contains("EQ 7-Band") || l.contains("Compressor")));
     title.get_all_by_role(Role::Slider).map(|n| (n.accesskit_node().label().unwrap_or_default(), n.rect())).collect()
 }
 
@@ -60,6 +65,37 @@ fn a_look_keeps_every_control_and_its_work() {
         h.run_steps(2);
         let insert = h.state().engine.session().track(track).unwrap().mixer.inserts[SLOT].clone().unwrap();
         assert_eq!(insert.params.get("low_shelf_type"), Some(&1.0), "{look:?}");
+    }
+}
+
+/// The looks with pictures show the compressor's gain reduction on a needle meter in the curve's place. Everything else
+/// stays where it is and does what it did.
+#[test]
+fn a_look_keeps_the_compressors_controls_and_shows_its_reduction() {
+    let (stock, _) = harness_of("compressor", Look::Stock);
+    let before = knobs(&stock);
+    let curve = stock.get_by_label("Output level by input level").rect();
+    for look in [Look::Flat, Look::Metal, Look::Hardware] {
+        let (mut h, track) = harness_of("compressor", look);
+        assert_eq!(knobs(&h), before, "{look:?}");
+        let limits = |h: &Harness<'_, SoundApp>| {
+            h.state().engine.session().track(track).unwrap().mixer.inserts[SLOT].as_ref().unwrap().params.get("limiter").is_some_and(|on| *on >= 0.5)
+        };
+        for (name, on) in [("On, Limit", true), ("Off, Limit", false)] {
+            h.get_by_label(name).focus();
+            h.run_steps(2);
+            h.key_press(Key::Enter);
+            h.run_steps(2);
+            assert_eq!(limits(&h), on, "{look:?}: {name}");
+        }
+        let needle = h.query_by_role_and_label(Role::Image, "Gain reduction").map(|n| n.rect());
+        assert_eq!(needle, (look != Look::Flat).then_some(curve), "{look:?}");
+        if needle.is_some() {
+            h.state_mut().meters.entry(track).or_default().insert_gr[SLOT] = 9.0;
+            h.step();
+            let says = h.get_by_role_and_label(Role::Image, "Gain reduction").accesskit_node().value().unwrap();
+            assert!(says.starts_with('-') && says != "0.0 dB", "{look:?}: {says}");
+        }
     }
 }
 
@@ -82,6 +118,91 @@ fn a_click_on_the_lever_flips_it_from_either_end() {
         bells.push(insert.params.get("low_shelf_type").is_some_and(|bell| *bell >= 0.5));
     }
     assert_eq!(bells, [true, false, true, false]);
+}
+
+/// The display of a compressor's window says what it shows: the meter its reduction, the graph the output by the input.
+fn shown(h: &Harness<'_, SoundApp>) -> Vec<Display> {
+    let of = |label| h.query_by_role_and_label(Role::Image, label).is_some();
+    [(Display::Meter, "Gain reduction"), (Display::Graph, "Output level by input level")].into_iter().filter(|(_, l)| of(l)).map(|(d, _)| d).collect()
+}
+
+#[test]
+fn every_look_can_show_the_meter_and_the_graph_in_the_same_place() {
+    let mut places = Vec::new();
+    for look in Look::ALL {
+        let (mut h, _) = harness_of("compressor", look);
+        assert_eq!(shown(&h), [look.display()], "{look:?} by itself");
+        for display in Display::ALL {
+            h.state_mut().run("ui.plugin_display", json!({"plugin": "compressor", "display": display.id()})).unwrap();
+            h.run_steps(3);
+            assert_eq!(shown(&h), [display], "{look:?}");
+            let label = if display == Display::Meter { "Gain reduction" } else { "Output level by input level" };
+            places.push((h.get_by_role_and_label(Role::Image, label).rect(), knobs(&h)));
+        }
+    }
+    assert!(places.windows(2).all(|two| two[0] == two[1]), "something moved");
+}
+
+#[test]
+fn the_displays_menu_opens_by_pointer_and_keyboard_and_its_pick_stays() {
+    let (mut h, track) = harness_of("compressor", Look::Metal);
+    let before = h.state().engine.session().tracks[0].mixer.inserts.clone();
+    h.get_by_role_and_label(Role::Image, "Gain reduction").click_secondary();
+    h.run_steps(3);
+    h.get_by_role_and_label(Role::RadioButton, "Graph").click();
+    h.run_steps(3);
+    assert_eq!(shown(&h), [Display::Graph]);
+    // The pick is the kind's: it holds in another look and in the settings, and the sound knows nothing of it.
+    h.state_mut().run("ui.plugin_skin", json!({"plugin": "compressor", "skin": "stock"})).unwrap();
+    h.run_steps(3);
+    assert_eq!(shown(&h), [Display::Graph]);
+    let back: UiState = serde_json::from_value(serde_json::to_value(&h.state().ui).unwrap()).unwrap();
+    assert_eq!(back.plugin_skins.display("compressor"), Display::Graph);
+    assert_eq!(h.state().engine.session().track(track).unwrap().mixer.inserts, before);
+
+    // With the keyboard, which is back on the display afterwards.
+    h.get_by_role_and_label(Role::Image, "Output level by input level").focus();
+    h.run_steps(2);
+    h.key_press_modifiers(egui::Modifiers::SHIFT, Key::F10);
+    h.run_steps(4);
+    // The first entry, Meter, has the focus.
+    h.key_press(Key::Enter);
+    h.run_steps(4);
+    assert_eq!(shown(&h), [Display::Meter]);
+    assert!(h.get_by_role_and_label(Role::Image, "Gain reduction").is_focused());
+}
+
+/// A display says that it has a menu, so a press opens it.
+#[test]
+fn enter_and_a_screen_readers_press_open_the_displays_menu() {
+    let (mut h, _) = harness_of("compressor", Look::Stock);
+    for by_enter in [true, false] {
+        let display = h.get_by_role_and_label(Role::Image, "Output level by input level");
+        if by_enter {
+            display.focus();
+            h.run_steps(2);
+            h.key_press(Key::Enter);
+        } else {
+            display.click_accesskit();
+        }
+        h.run_steps(4);
+        assert!(h.get_by_role_and_label(Role::RadioButton, "Meter").is_focused(), "by Enter: {by_enter}");
+        h.key_press(Key::Escape);
+        h.run_steps(4);
+        assert!(h.query_by_role_and_label(Role::RadioButton, "Meter").is_none());
+        assert!(h.get_by_role_and_label(Role::Image, "Output level by input level").is_focused());
+    }
+    assert_eq!(shown(&h), [Display::Graph]);
+}
+
+#[test]
+fn a_display_is_refused_where_there_is_none_to_pick() {
+    let mut app = SoundApp::new(soundcraft_engine::demo::demo_engine(), None, Services::default());
+    for wrong in [json!({"plugin": "eq_7band", "display": "graph"}), json!({"plugin": "compressor", "display": "dial"}), json!({"display": "meter"})]
+    {
+        assert!(app.run("ui.plugin_display", wrong.clone()).is_err(), "{wrong}");
+    }
+    assert_eq!(app.ui.plugin_skins, Default::default());
 }
 
 /// Picks `entry` in the open Skin menu, with the keyboard.
@@ -255,7 +376,7 @@ fn preferences_save_the_look_they_already_show() {
     h.run_steps(6);
     h.get_by_role_and_label(Role::ComboBox, "Plugin Skin").click();
     h.run_steps(4);
-    h.get_by_role_and_label(Role::Button, "Metal").click();
+    h.get_by_role_and_label(Role::ListBoxOption, "Metal").click();
     h.run_steps(4);
     h.get_by_label("OK").click();
     h.run_steps(4);

@@ -1207,6 +1207,9 @@ automation	trim	微调
 	Bounced {} (peak {:.1} dBFS, {:.1} LUFS, true peak {:.1} dBTP)	已导出 {}（峰值 {:.1} dBFS，{:.1} LUFS，真峰值 {:.1} dBTP）
 	Bouncing {name}	正在导出 {name}
 	Commands Keyboard Focus (single-key editing)	命令键盘焦点（单键编辑）
+	Tap	敲击
+	Tap Tempo	敲击速度
+	Click on the beat to set the tempo	跟着节拍点击以设置速度
 	Fill window with session (Alt+A)	让会话填满窗口 (Alt+A)
 	Finish or cancel the bounce first	请先完成或取消当前导出
 	Go to End (End)	到结尾 (End)
@@ -1447,6 +1450,7 @@ automation	trim	微调
 	German	德语
 	Spanish	西班牙语
 	Finnish	芬兰语
+	Russian	俄语
 	Report a problem	报告问题
 	Updated by ArtCraft Launcher.	由 ArtCraft Launcher 更新。
 	The device allows {}–{} samples; it runs at its default buffer, {} samples.	设备允许 {}–{} 个采样；它以默认缓冲区运行，{} 个采样。

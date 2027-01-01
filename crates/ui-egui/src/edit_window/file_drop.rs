@@ -13,7 +13,7 @@ use egui::{Align2, Pos2, Rect, Stroke, StrokeKind, pos2};
 use serde_json::json;
 use soundcraft_engine::io::DecodedImport;
 use soundcraft_model::{Track, TrackId, TrackKind};
-use soundcraft_time::Samples;
+use soundcraft_time::{MAX_POSITION, Range, Samples};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -227,12 +227,12 @@ pub(crate) fn take(app: &mut SoundApp, ctx: &egui::Context, path: &Path, pos: Op
     let Ok(text) = crate::dialogs::unicode(path) else { return false };
     let mut params = json!({"path": text, "at": land.at});
     // Several files dropped on a lane: the first goes on that track, the others beside it.
-    if let Some((track, _)) = land.track.filter(|_| !app.file_drops.lane_used)
+    let lane = land.track.filter(|_| !app.file_drops.lane_used).map(|(track, _)| track);
+    if let Some(track) = lane
         && let Some(o) = params.as_object_mut()
     {
         o.insert("track".into(), json!(track.0));
         o.insert("new_tracks".into(), json!(false));
-        app.file_drops.lane_used = true;
     }
     let rate = app.engine.session().sample_rate.hz();
     // What hovering already has of this file: its audio, or the decode under way, which the import waits for.
@@ -249,20 +249,35 @@ pub(crate) fn take(app: &mut SoundApp, ctx: &egui::Context, path: &Path, pos: Op
         }
         _ => Prepared::No,
     };
+    // On a lane the file goes over what lies there, as far as it is long: to the end of the timeline while that
+    // isn't known.
+    if let Some(track) = lane {
+        let end = match &prepared {
+            Prepared::Ready(decoded) => land.at.saturating_add(Samples::try_from(decoded.frames()).unwrap_or(Samples::MAX)),
+            _ => MAX_POSITION,
+        };
+        if app.would_cover_unshown_take(&[(track, Range::new(land.at, end))]) {
+            super::drag::refuse_changed_drop(app);
+            return true;
+        }
+        app.file_drops.lane_used = true;
+    }
     crate::import::place(app, params, prepared);
     true
 }
 
 impl Hover {
     #[cfg(not(target_arch = "wasm32"))]
-    /// Starts decoding `path` on a worker that holds `running` until it is done (converting at `quality`).
-    /// A `saved` session gets its own copy of a file long enough to play from disk, made when it is dropped:
-    /// until then only its header is read. A file kept online is left alone: reading it would download it,
-    /// and it may never be released here.
+    /// Starts decoding `path` on a worker that holds `running` until it is done (converting at `quality`), holding
+    /// at most `room` samples in memory ([`soundcraft_engine::io::remaining_beside_disk`]): a longer file fails
+    /// here, and is read again in its turn once dropped, which can convert it to disk. A `saved` session gets its
+    /// own copy of a file long enough to play from disk, made when it is dropped: until then only its header is read.
+    /// A file kept online is left alone: reading it would download it, and it may never be released here.
     fn start(
         path: &Path,
         rate: u32,
         quality: soundcraft_engine::SrcQuality,
+        room: u64,
         saved: bool,
         ctx: &egui::Context,
         running: std::sync::Arc<()>,
@@ -284,7 +299,7 @@ impl Hover {
                     known.store(frames, Ordering::Relaxed);
                     Err("read when it is dropped".to_owned())
                 }
-                None => soundcraft_engine::io::decode_import(&text, rate, quality).map_err(|e| e.to_string()),
+                None => soundcraft_engine::io::decode_import(&text, rate, quality, room).map_err(|e| e.to_string()),
             });
             drop(running);
             ctx.request_repaint();
@@ -294,7 +309,7 @@ impl Hover {
     }
 
     #[cfg(target_arch = "wasm32")]
-    fn start(_: &Path, _: u32, _: soundcraft_engine::SrcQuality, _: bool, _: &egui::Context, _: std::sync::Arc<()>) -> Option<Hover> {
+    fn start(_: &Path, _: u32, _: soundcraft_engine::SrcQuality, _: u64, _: bool, _: &egui::Context, _: std::sync::Arc<()>) -> Option<Hover> {
         None
     }
 
@@ -355,7 +370,9 @@ pub(crate) fn show(app: &mut SoundApp, ctx: &egui::Context) {
     };
     // Decoded only over a place that would take it, and one file at a time.
     if land.is_some() && app.file_drops.hover.is_none() && std::sync::Arc::strong_count(&app.file_drops.decoding) == 1 {
-        app.file_drops.hover = Hover::start(&path, rate, app.engine.src_quality(), app.engine.path.is_some(), ctx, app.file_drops.decoding.clone());
+        let room = soundcraft_engine::io::remaining_beside_disk(app.engine.session());
+        app.file_drops.hover =
+            Hover::start(&path, rate, app.engine.src_quality(), room, app.engine.path.is_some(), ctx, app.file_drops.decoding.clone());
         #[cfg(test)]
         if app.file_drops.hover.as_ref().is_some_and(|h| h.rx.is_some()) {
             app.file_drops.hover_starts += 1;
@@ -414,7 +431,8 @@ mod tests {
         std::fs::write(&wav, craft_audio::encode(&buf, &craft_audio::EncodeOptions::default()).unwrap()).unwrap();
         for saved in [false, true] {
             let mut h =
-                Hover::start(&wav, 48_000, soundcraft_engine::SrcQuality::Better, saved, &egui::Context::default(), Default::default()).unwrap();
+                Hover::start(&wav, 48_000, soundcraft_engine::SrcQuality::Better, u64::MAX, saved, &egui::Context::default(), Default::default())
+                    .unwrap();
             while h.rx.is_some() {
                 std::thread::sleep(std::time::Duration::from_millis(5));
                 h.poll();

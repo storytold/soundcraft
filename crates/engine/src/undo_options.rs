@@ -22,6 +22,9 @@ const FLAGS: [&str; 12] = [
     "options.low_latency_monitoring",
 ];
 
+/// The `values` of the AFL and PFL listen levels: monitoring levels, kept as the Options are.
+const LEVELS: [&str; 2] = [soundcraft_mix::AFL_LEVEL_KEY, soundcraft_mix::PFL_LEVEL_KEY];
+
 /// `to` when the step changed the setting (`from` → `to`) and it is still as the step left it,
 /// otherwise `now`.
 fn pick<'a, T: PartialEq>(to: &'a T, from: &T, now: &'a T) -> &'a T {
@@ -42,7 +45,7 @@ fn fold_change<T: Clone + PartialEq>(start: &mut T, end: &mut T, before: &T, aft
 /// Names of tracks' MIDI settings, as in the edit values.
 pub(crate) type MidiNames = BTreeSet<String>;
 
-/// The MIDI Track Offset (`midi.offset.<track>`) and MIDI Real-Time Properties (`rtp.<track>.<name>`)
+/// The global MIDI playback offset, and the MIDI Track Offset (`midi.offset.<track>`) and MIDI Real-Time Properties (`rtp.<track>.<name>`)
 /// of every track, by their names in the edit values. One that plays the same as none is left out, so
 /// storing it or taking it off is not a change.
 #[derive(Debug, Clone, PartialEq)]
@@ -78,13 +81,13 @@ impl TrackMidi {
     /// twice. What it changed is added to `moved`, which knows it from then on. A track that is not
     /// in both `left`, the session the step leaves, and `doc`, the one it restores, gets what `doc`
     /// holds for it: Undo frees the track's number for a new track, which must not take over these
-    /// settings, and a track that comes back has its own.
+    /// settings, and a track that comes back has its own. The global offset (`midi.offset.global`) belongs to no track.
     fn across(&self, from: &Self, now: &Self, moved: &mut MidiNames, left: &Session, doc: &Session) -> Self {
         moved.extend(self.0.keys().chain(from.0.keys()).filter(|name| self.0.get(*name) != from.0.get(*name)).cloned());
         let held = Self::of(&doc.edit);
         let names: BTreeSet<&String> = [self, from, now, &held].into_iter().flat_map(|m| m.0.keys()).collect();
         let value = |name: &String| {
-            if Self::track(name).is_some_and(|t| left.track(t).is_some() && doc.track(t).is_some()) {
+            if Self::track(name).is_none_or(|t| left.track(t).is_some() && doc.track(t).is_some()) {
                 if moved.contains(name) { self.0.get(name) } else { now.0.get(name) }
             } else {
                 held.0.get(name)
@@ -212,19 +215,32 @@ macro_rules! options {
         pub(crate) struct Options {
             $($field: $ty,)*
             flags: [bool; FLAGS.len()],
+            levels: [Option<f64>; LEVELS.len()],
             setup: Setup,
             track_midi: TrackMidi,
         }
 
         impl Options {
             pub(crate) fn of(ed: &EditState) -> Self {
-                Options { $($field: ed.$field.clone(),)* flags: FLAGS.map(|f| ed.flag(f)), setup: Setup::of(ed), track_midi: TrackMidi::of(ed) }
+                Options {
+                    $($field: ed.$field.clone(),)*
+                    flags: FLAGS.map(|f| ed.flag(f)),
+                    levels: LEVELS.map(|k| ed.values.get(k).copied()),
+                    setup: Setup::of(ed),
+                    track_midi: TrackMidi::of(ed),
+                }
             }
 
             pub(crate) fn apply(&self, ed: &mut EditState) {
                 $(ed.$field.clone_from(&self.$field);)*
                 for (f, on) in FLAGS.iter().zip(self.flags) {
                     ed.set_flag(f, on);
+                }
+                for (k, v) in LEVELS.iter().zip(self.levels) {
+                    match v {
+                        Some(v) => ed.values.insert((*k).to_string(), v),
+                        None => ed.values.remove(*k),
+                    };
                 }
                 self.setup.apply(ed);
                 self.track_midi.apply(ed);
@@ -238,6 +254,7 @@ macro_rules! options {
                 Options {
                     $($field: pick(&self.$field, &from.$field, &now.$field).clone(),)*
                     flags: std::array::from_fn(|i| *pick(&self.flags[i], &from.flags[i], &now.flags[i])),
+                    levels: std::array::from_fn(|i| *pick(&self.levels[i], &from.levels[i], &now.levels[i])),
                     setup: self.setup.across(&from.setup, &now.setup, left, doc),
                     track_midi: self.track_midi.across(&from.track_midi, &now.track_midi, midi_moved, left, doc),
                 }
@@ -248,6 +265,9 @@ macro_rules! options {
                 $(fold_change(&mut start.$field, &mut self.$field, &before.$field, &after.$field);)*
                 for (i, end) in self.flags.iter_mut().enumerate() {
                     fold_change(&mut start.flags[i], end, &before.flags[i], &after.flags[i]);
+                }
+                for (i, end) in self.levels.iter_mut().enumerate() {
+                    fold_change(&mut start.levels[i], end, &before.levels[i], &after.levels[i]);
                 }
                 fold_changes(&mut start.setup.0, &mut self.setup.0, &before.setup.0, &after.setup.0);
                 fold_changes(&mut start.track_midi.0, &mut self.track_midi.0, &before.track_midi.0, &after.track_midi.0);
