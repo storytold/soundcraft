@@ -925,6 +925,45 @@ fn split_at_points(s: &mut Session, track: TrackId, points: &[Samples], skip: im
     n_split
 }
 
+thread_local! {
+    static PREVIEW_VISITS: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+}
+
+/// How many clips [`separate_preview`] has looked at on this thread, for tests that bound its work.
+#[doc(hidden)]
+pub fn separate_preview_visits() -> u64 {
+    PREVIEW_VISITS.with(std::cell::Cell::get)
+}
+
+/// What [`separate_at_each`], or [`separate_at`] at each point, would do on `track` at `points`,
+/// without changing anything: the time- or edit-locked clips it leaves whole although a point falls
+/// strictly inside them, and whether it cuts any clip. Like [`split_at_points`], it sorts the points
+/// once (not at all when they are already in order, as grid lines are) and visits each clip once.
+pub fn separate_preview(s: &Session, track: TrackId, points: &[Samples]) -> (Vec<ClipId>, bool) {
+    let clips = s.track(track).map_or(&[][..], |t| t.clips());
+    let pts: std::borrow::Cow<[Samples]> = if points.is_sorted_by(|a, b| a < b) {
+        points.into()
+    } else {
+        let mut v = points.to_vec();
+        v.sort_unstable();
+        v.dedup();
+        v.into()
+    };
+    let (mut left, mut cuts) = (Vec::new(), false);
+    for c in clips {
+        PREVIEW_VISITS.with(|v| v.set(v.get() + 1));
+        let (lo, hi) = (pts.partition_point(|p| *p <= c.start), pts.partition_point(|p| *p < c.end()));
+        if hi > lo {
+            if locked(c) {
+                left.push(c.id);
+            } else {
+                cuts = true;
+            }
+        }
+    }
+    (left, cuts)
+}
+
 /// Gives `c` the next name of its Auto Rename scheme, when it has one, and counts the scheme up.
 fn take_auto_name(schemes: &mut std::collections::BTreeMap<u64, soundcraft_model::AutoName>, c: &mut Clip) {
     if let Some(scheme) = c.auto_name.and_then(|k| schemes.get_mut(&k)) {
