@@ -122,6 +122,10 @@ impl BatchRename {
         }
     }
 
+    pub(crate) fn is_clips(&self) -> bool {
+        self.target == Target::Clips
+    }
+
     pub(crate) fn id(&self) -> &'static str {
         match self.target {
             Target::Tracks => "batch_rename_tracks",
@@ -395,7 +399,7 @@ pub fn open_for_track(app: &mut SoundApp, id: TrackId, selected: &[TrackId]) -> 
         return false;
     }
     let opened = app.dialogs.open_for_command(&app.engine, "track.batch_rename");
-    if opened && let Some(Dialog::BatchRename(dialog)) = &mut app.dialogs.open {
+    if opened && let Some(Dialog::BatchRenameTracks(dialog)) = &mut app.dialogs.open {
         dialog.ids.retain(|&t| t == id.0 || selected.contains(&TrackId(t)));
     }
     opened
@@ -444,10 +448,10 @@ mod tests {
         let mut app = app();
         let ids: Vec<_> = app.engine.session().tracks.iter().map(|t| t.id).collect();
         assert!(open_for_track(&mut app, ids[1], &ids[..2]));
-        let Some(Dialog::BatchRename(d)) = &app.dialogs.open else { panic!("missing dialog") };
+        let Some(Dialog::BatchRenameTracks(d)) = &app.dialogs.open else { panic!("missing dialog") };
         assert_eq!(d.ids, vec![ids[0].0, ids[1].0]);
         assert!(open_for_track(&mut app, ids[2], &ids[..2]));
-        let Some(Dialog::BatchRename(d)) = &app.dialogs.open else { panic!("missing dialog") };
+        let Some(Dialog::BatchRenameTracks(d)) = &app.dialogs.open else { panic!("missing dialog") };
         assert_eq!(d.ids, vec![ids[2].0]);
     }
 
@@ -561,7 +565,7 @@ mod tests {
             h.run_steps(3);
             if key == Key::Enter {
                 assert!(h.get_by_label("1. Replace").is_focused());
-                let Some(Dialog::BatchRename(d)) = &h.state().dialogs.open else { panic!("missing dialog") };
+                let Some(Dialog::BatchRenameTracks(d)) = &h.state().dialogs.open else { panic!("missing dialog") };
                 assert_eq!(d.ids.len(), 2);
                 h.key_press(Key::Escape);
                 h.run_steps(3);
@@ -604,7 +608,7 @@ mod tests {
         h.run_steps(2);
         h.get_by_role_and_label(egui::accesskit::Role::TextInput, "Prefix").type_text("Drums_");
         h.run_steps(3);
-        let Some(Dialog::BatchRename(d)) = &h.state().dialogs.open else { panic!("missing dialog") };
+        let Some(Dialog::BatchRenameTracks(d)) = &h.state().dialogs.open else { panic!("missing dialog") };
         assert_eq!(d.preview["changed"], 2);
         assert_eq!(d.preview["rows"][0]["name"], "Drums_Kick");
         h.get_by_label("Apply").click();
@@ -616,7 +620,7 @@ mod tests {
         assert!(h.state().engine.undo_label().is_none());
 
         let mut h = harness(app());
-        let Some(Dialog::BatchRename(d)) = &mut h.state_mut().dialogs.open else { panic!("missing dialog") };
+        let Some(Dialog::BatchRenameTracks(d)) = &mut h.state_mut().dialogs.open else { panic!("missing dialog") };
         d.replace = true;
         d.clear = true;
         d.add = true;
@@ -639,7 +643,7 @@ mod tests {
         for (size, invalid) in [(egui::vec2(320.0, 480.0), false), (egui::vec2(640.0, 400.0), true)] {
             let mut h = harness(app());
             if invalid {
-                let Some(Dialog::BatchRename(d)) = &mut h.state_mut().dialogs.open else { panic!("missing dialog") };
+                let Some(Dialog::BatchRenameTracks(d)) = &mut h.state_mut().dialogs.open else { panic!("missing dialog") };
                 d.replace = true;
                 d.clear = true;
             }
