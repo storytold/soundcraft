@@ -25,6 +25,11 @@ takes, including later parts of split recordings. If it cannot list the folder
 completely, it names the track and folder and refuses the pass. Restore access
 and try again. SoundCraft can create a missing session-relative folder.
 
+The recording command without a window uses the same destinations and
+checks them again when the audio devices are ready. Save the session
+before recording from the command line or through MCP. An agent needs
+read and write access to each recording folder.
+
 A missing file used by the session, its last save, Undo or Redo keeps its name
 in its own folder. A session that has never been saved needs no temporary
 take folder when every armed audio track uses an absolute destination.

@@ -4,9 +4,8 @@
 //! The file is JSON: clips per lane with starts relative to the group, plus the audio they play
 //! as 32-bit float WAVs in a `<name> Audio/` folder next to it.
 
-use crate::clip_effects::step_swing_key;
+use crate::clip_effects::{ClipEffects, step_row_prefix, step_swing_key};
 use crate::{Engine, EngineError, Result};
-use craft_audio::EncodeOptions;
 use serde::{Deserialize, Serialize};
 use soundcraft_model::FileFormat;
 use soundcraft_model::{Clip, ClipContent, ClipId, Session, SourceId, TrackId, TrackKind};
@@ -42,9 +41,16 @@ struct Beside {
     effects: BTreeMap<String, f64>,
     #[serde(default)]
     effects_bypassed: bool,
+    /// The tempo that Conform to Tempo recorded for the clip's audio. A warped clip has none here: its audio in the file was
+    /// rendered at another speed.
+    #[serde(default)]
+    tempo: Option<f64>,
     /// The Step Sequencer's swing, in percent.
     #[serde(default)]
     step_swing: Option<f64>,
+    /// The Step Sequencer's rows with their own length and step width, as `<pitch>.<setting>`.
+    #[serde(default)]
+    step_rows: BTreeMap<String, f64>,
     /// Per-note and aftertouch provenance for Step Swing.
     #[serde(default)]
     step_swing_state: Option<String>,
@@ -97,10 +103,13 @@ impl Beside {
     fn of(s: &Session, c: &Clip, origin: Samples) -> Beside {
         let prefix = format!("clip_fx.{}.", c.id.0);
         let effects = s.edit.values.range(prefix.clone()..).map_while(|(key, value)| Some((key.strip_prefix(&prefix)?.to_string(), *value)));
+        let warped = s.edit.values.contains_key(&format!("elastic.{}.src", c.id.0));
         Beside {
             effects: effects.collect(),
             effects_bypassed: s.edit.flag(&format!("clip_fx.bypass.{}", c.id.0)),
+            tempo: s.edit.values.get(&format!("clip.bpm.{}", c.id.0)).copied().filter(|_| !warped),
             step_swing: s.edit.values.get(&step_swing_key(c.id)).copied(),
+            step_rows: ClipEffects::of(s, c.id).step_rows.into_iter().collect(),
             step_swing_state: crate::clip_effects::raw_swing_state(s, c.id),
             gain_bypassed: soundcraft_mix::clip_gain_bypassed(s, c.id),
             performance: s.midi_originals.get(&c.id.0).cloned(),
@@ -123,9 +132,20 @@ impl Beside {
         if self.effects_bypassed {
             s.edit.set_flag(&format!("clip_fx.bypass.{}", clip.0), true);
         }
+        if let Some(bpm) = self.tempo.filter(|bpm| c.is_audio() && bpm.is_normal() && *bpm > 0.0) {
+            s.edit.values.insert(format!("clip.bpm.{}", clip.0), bpm);
+        }
         if let Some(swing) = self.step_swing.filter(|v| (0.0..=100.0).contains(v)) {
             s.edit.values.insert(step_swing_key(clip), swing);
         }
+        // Only names of row settings; their values are checked where the rows are read.
+        let of_a_row = |setting: &str| {
+            setting.split_once('.').is_some_and(|(pitch, name)| {
+                pitch.parse().is_ok_and(|p: u8| p < 128 && p.to_string() == pitch) && matches!(name, "length" | "size" | "filled")
+            })
+        };
+        let rows = self.step_rows.into_iter().filter(|(setting, _)| of_a_row(setting));
+        s.edit.values.extend(rows.map(|(setting, value)| (format!("{}{setting}", step_row_prefix(clip)), value)));
         if let Some(state) = self.step_swing_state.and_then(|raw| crate::clip_effects::SwingState::decode(&raw)) {
             crate::clip_effects::set_swing_state(s, clip, &state);
         }
@@ -264,12 +284,10 @@ pub fn export(e: &Engine, ids: &[ClipId], path: &str) -> Result<usize> {
             {
                 let stem = format!("{}_{}", crate::io::sanitize_name(&src.name), source.0);
                 crate::io::make_dir(&audio_dir)?;
-                let opts = EncodeOptions::new(craft_audio::EncodeFormat::Wav).with_bit_depth(craft_audio::BitDepth::Float32);
                 let buf = soundcraft_mix::whole(buf).map_err(EngineError::Io)?;
-                let bytes = craft_audio::encode(&buf.buffer, &opts).map_err(|err| EngineError::Io(err.to_string()))?;
                 // As a session's audio is saved, never over other audio: another group's can be here, from a session
                 // whose source has the same name and id.
-                let (name, _) = crate::io::store_wav(&audio_dir, &stem, &bytes, &|_| false, &mut |_, _| ())?;
+                let (name, _) = crate::io::store_wav(&audio_dir, &stem, &buf.buffer, &|_| false, &mut |_, _| ())?;
                 slot.insert(format!("{audio_dir_name}/{name}"));
             }
             lane.push(c);

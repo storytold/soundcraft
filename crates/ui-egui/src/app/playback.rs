@@ -11,14 +11,22 @@ const WAITING_TAKE_SAVE_LIMIT: std::time::Duration = std::time::Duration::from_s
 /// How long reading the files for a record pass may take with what is played meanwhile still in the pass.
 const SHORT_READ: std::time::Duration = std::time::Duration::from_millis(100);
 
-/// What Stop's notice about a take it couldn't read back starts with.
-pub(super) fn take_unread() -> &'static str {
-    crate::localization::text("A take couldn't be read from its Media Folder.")
+/// What Stop's notice about a take it couldn't read back starts with, by where the take was recorded.
+pub(super) fn take_unread(in_media: bool) -> &'static str {
+    crate::localization::text(if in_media {
+        "A take couldn't be read from its Media Folder."
+    } else {
+        "A take couldn't be read from the session's folder."
+    })
 }
 
 /// What the notice says next, once the plan of the take is on disk.
-pub(super) fn take_waits() -> &'static str {
-    crate::localization::text("It is waiting to be placed: reconnect the folder, then quit SoundCraft and open it again to recover the take.")
+pub(super) fn take_waits(in_media: bool) -> &'static str {
+    crate::localization::text(if in_media {
+        "It is waiting to be placed: reconnect the folder, then quit SoundCraft and open it again to recover the take."
+    } else {
+        "It is waiting to be placed: reconnect the drive it is on, then quit SoundCraft and open it again to recover the take."
+    })
 }
 
 /// Whether another automation-write pass is due: the transport moved at least
@@ -600,17 +608,22 @@ impl SoundApp {
         // A take Stop couldn't read keeps its plan for recovery (`finish_recording`): a new pass
         // would replace that plan, and with it where the take goes. Refused before anything
         // starts: the recorder, MIDI, the transport, the autosave and the session stay as they are.
-        if self.take_plan.is_some() {
+        if let Some(in_media) = self.take_plan.as_ref().map(|plan| plan.in_media_folder()) {
             // The refusal replaces the stop message in every case, so don't repeat it inside the retry's error.
             self.stopped_take = None;
-            let why =
-                crate::localization::text("Cannot record: the last take couldn't be read from its Media Folder and is still waiting to be placed.");
+            let why = crate::localization::text(if in_media {
+                "Cannot record: the last take couldn't be read from its Media Folder and is still waiting to be placed."
+            } else {
+                "Cannot record: the last take couldn't be read from the session's folder and is still waiting to be placed."
+            });
             // Quitting only helps once the plan is on disk: a save that failed at Stop is tried again here.
             let how = match self.take_unsaved.then(|| self.save_waiting_take_plan()) {
                 Some(Err(fix)) => fix,
-                _ => crate::localization::text(
-                    "Reconnect the folder, then quit SoundCraft and open it again to recover that take before recording another.",
-                )
+                _ => crate::localization::text(if in_media {
+                    "Reconnect the folder, then quit SoundCraft and open it again to recover that take before recording another."
+                } else {
+                    "Reconnect the drive it is on, then quit SoundCraft and open it again to recover that take before recording another."
+                })
                 .into(),
             };
             self.ui.status = format!("{why} {how}");
@@ -827,6 +840,7 @@ impl SoundApp {
             rate,
             takes,
             new_playlists,
+            placed: Vec::new(),
         });
         self.take_plan_stopped = false;
         if let Some(root) = self.autosave_dir.clone() {
@@ -922,16 +936,14 @@ impl SoundApp {
         // The takes are unsaved work: on Unix the folder they go into is owner-only, like the
         // autosaves, before the recorder makes anything in it (other systems get the folder's
         // inherited access: no ACLs are set, so the temporary folder's own per-user access applies).
-        if let Some(folder) = &media_folder {
+        let create_parent = if let Some(folder) = &media_folder {
             for (_, _, path) in &mut plan {
                 *path = soundcraft_engine::io::take_into(folder, path);
             }
+            false
         } else {
-            for (track, _, path) in &plan {
-                soundcraft_engine::io::prepare_take_folder(&self.engine, *track, path).map_err(|e| e.to_string())?;
-            }
-        }
-        let create_parent = media_folder.is_none() && plan.iter().all(|(id, _, _)| soundcraft_engine::io::may_create_take_folder(&self.engine, *id));
+            soundcraft_engine::io::prepare_take_folders(&self.engine, &plan).map_err(|e| e.to_string())?
+        };
         let takes: Vec<_> = plan
             .iter()
             .map(|(track, from, path)| soundcraft_engine::io::Take {
@@ -962,6 +974,7 @@ impl SoundApp {
             }
         }
         if let Some(r) = self.recorder.as_mut().filter(|_| !inputs.is_empty()) {
+            r.follow(self.player.as_ref().and_then(|p| p.output_clock(r)));
             r.arm(inputs, files(r.take_rate()))?;
             self.signal.new_take();
         }
@@ -1371,6 +1384,7 @@ impl SoundApp {
             rate: 0,
             takes: Vec::new(),
             new_playlists: self.ui.loop_record_new_playlists,
+            placed: Vec::new(),
         });
         // A punch on the fly during loop playback starts mid-loop; a loop recording starts at the
         // record start, which is stamped exactly.
@@ -1573,8 +1587,8 @@ impl SoundApp {
         // A loop take stopped before the middle of its first pass is discarded; one a stop nobody
         // asked for ended keeps every partial pass.
         let loop_audio = plan.pass.is_some() && !takes.is_empty();
-        // A take in a Media Folder that couldn't be read keeps its plan, for recovery to place it
-        // once the folder is back: the autosaves after this Stop still hold it.
+        // A take that couldn't be read (its drive went away, say) keeps its plan, for recovery to
+        // place it once it can be: the autosaves after this Stop still hold it.
         let placing = match cut_punch {
             Some(punch) => soundcraft_engine::io::Recording { punch: Some(punch), ..plan.clone() },
             None => plan.clone(),
@@ -1592,6 +1606,7 @@ impl SoundApp {
         self.take_plan = kept.filter(|_| !before_range);
         self.take_plan_stopped = !unasked;
         let waiting = self.take_plan.is_some();
+        let in_media = self.take_plan.as_ref().is_some_and(|plan| plan.in_media_folder());
         self.take_unread = waiting;
         self.take_just_ended = waiting;
         // With no autosave folder the plan can't be kept past this Stop either.
@@ -1672,9 +1687,9 @@ impl SoundApp {
         }
         if waiting {
             let recorded = std::mem::take(&mut self.ui.status);
-            let unread = take_unread();
+            let unread = take_unread(in_media);
             let next = unkept.unwrap_or_else(|| match self.save_waiting_take_plan() {
-                Ok(()) => take_waits().into(),
+                Ok(()) => take_waits(in_media).into(),
                 Err(fix) => {
                     // The next frame's autosave tries it again.
                     self.autosaved_rev = 0;
@@ -3339,6 +3354,7 @@ mod tests {
             rate: 48_000,
             takes: vec![Take { track, path: take.clone(), channels: 1, bus: false }],
             new_playlists: false,
+            placed: Vec::new(),
         };
         app.record_start = 120;
         app.take_plan = Some(plan.clone());
@@ -3424,6 +3440,7 @@ mod tests {
             rate: 48_000,
             takes: vec![Take { track, path: std::path::PathBuf::from("Vox_01.wav"), channels: 1, bus: false }],
             new_playlists: false,
+            placed: Vec::new(),
         });
         app.run("session.new", json!({"replace": true})).unwrap();
         assert!(app.take_plan.is_none());
@@ -3474,6 +3491,7 @@ mod tests {
                 rate: 48_000,
                 takes: vec![Take { track, path: take.clone(), channels: 1, bus: false }],
                 new_playlists: false,
+                placed: Vec::new(),
             };
             app.take_plan = Some(plan.clone());
             app.start_play(120, None, None);
@@ -3577,6 +3595,7 @@ mod tests {
                 rate: 48_000,
                 takes: vec![Take { track, path: take, channels: 1, bus: false }],
                 new_playlists: false,
+                placed: Vec::new(),
             });
             app.start_play(0, None, None);
             app.engine.transport.recording = true;
@@ -3627,6 +3646,7 @@ mod tests {
             rate: 48_000,
             takes: vec![Take { track, path: take, channels: 1, bus: false }],
             new_playlists: false,
+            placed: Vec::new(),
         });
         app.start_play(0, None, None);
         app.engine.transport.recording = true;
@@ -3680,6 +3700,7 @@ mod tests {
                 placement_offset: 0,
                 record_offset: 0,
                 new_playlists: false,
+                placed: Vec::new(),
             });
             app.start_play(0, None, None);
             app.engine.transport.recording = true;
@@ -3772,8 +3793,17 @@ mod tests {
                 let header = soundcraft_engine::io::take_header(&take.path, 48_000, 1, 1_000).unwrap();
                 std::fs::write(&take.path, [header, vec![0; 4_000]].concat()).unwrap();
             }
-            app.take_plan =
-                Some(Recording { start: 0, pass, punch, placement_offset: 0, record_offset: 0, rate: 48_000, takes, new_playlists: false });
+            app.take_plan = Some(Recording {
+                start: 0,
+                pass,
+                punch,
+                placement_offset: 0,
+                record_offset: 0,
+                rate: 48_000,
+                takes,
+                new_playlists: false,
+                placed: Vec::new(),
+            });
             app.start_play(0, None, None);
             app.engine.transport.recording = true;
             app.stop_play();
@@ -3831,6 +3861,7 @@ mod tests {
                 rate: 48_000,
                 takes,
                 new_playlists: false,
+                placed: Vec::new(),
             });
             app.start_play(0, None, None);
             app.engine.transport.recording = true;
@@ -3873,6 +3904,7 @@ mod tests {
                 rate: 48_000,
                 takes: vec![take],
                 new_playlists: false,
+                placed: Vec::new(),
             });
             app.punch = Some(range);
             app.start_play(0, None, pass.map(|_| range));
@@ -3922,6 +3954,7 @@ mod tests {
                 rate: 48_000,
                 takes: vec![take],
                 new_playlists: false,
+                placed: Vec::new(),
             });
             let before = app.ui.announcements;
             match how {
@@ -3957,6 +3990,7 @@ mod tests {
             rate: 48_000,
             takes: vec![take],
             new_playlists: false,
+            placed: Vec::new(),
         });
         let waiting = app.take_plan.clone();
 
@@ -4011,6 +4045,7 @@ mod tests {
                 rate: 48_000,
                 takes: vec![take],
                 new_playlists: false,
+                placed: Vec::new(),
             });
             app.recover(leftover);
             assert!(app.ui.status.starts_with(own) && app.ui.status.contains("won't be placed"), "{what}: {}", app.ui.status);
@@ -4033,6 +4068,7 @@ mod tests {
             rate: 48_000,
             takes: vec![take],
             new_playlists: false,
+            placed: Vec::new(),
         });
         app.recover(&gone);
         assert!(app.ui.status.starts_with("Couldn't recover ") && !app.ui.status.contains("won't be placed"), "{}", app.ui.status);
@@ -4077,6 +4113,7 @@ mod tests {
                 rate: 48_000,
                 takes: vec![Take { track, path, channels: 1, bus: false }],
                 new_playlists: false,
+                placed: Vec::new(),
             });
             app.start_play(0, None, None);
             app.engine.transport.recording = true;
@@ -4131,6 +4168,7 @@ mod tests {
                 rate: 48_000,
                 takes: vec![Take { track, path, channels: 1, bus: false }],
                 new_playlists: false,
+                placed: Vec::new(),
             });
             app.start_play(0, None, None);
             app.engine.transport.recording = true;
@@ -4174,6 +4212,7 @@ mod tests {
             rate: 48_000,
             takes: vec![Take { track, path, channels: 1, bus: false }],
             new_playlists: false,
+            placed: Vec::new(),
         });
         app.start_play(0, None, None);
         app.engine.transport.recording = true;
@@ -4215,6 +4254,7 @@ mod tests {
             rate: 48_000,
             takes: vec![Take { track, path, channels: 1, bus: false }],
             new_playlists: false,
+            placed: Vec::new(),
         });
         app.start_play(0, None, None);
         app.engine.transport.recording = true;
@@ -4338,7 +4378,7 @@ mod tests {
         app.close_autosave();
         let _ = std::fs::remove_dir_all(&dir);
         assert!(before.contains("before you quit") && before.contains("Autosave failed"), "{before}");
-        assert!(after.contains(take_unread()) && after.contains("open it again to recover the take."), "{after}");
+        assert!(after.contains(take_unread(true)) && after.contains("open it again to recover the take."), "{after}");
         assert!(!after.contains("before you quit") && !after.contains("Autosave failed"), "{after}");
         assert!(after.ends_with(" Audio output: gone."), "{after}");
         assert_eq!(announced, after);
@@ -4370,11 +4410,12 @@ mod tests {
             rate: 48_000,
             takes: vec![Take { track, path, channels: 1, bus: false }],
             new_playlists: false,
+            placed: Vec::new(),
         });
         app.start_play(0, None, None);
         app.engine.transport.recording = true;
         app.input_failed(Trouble::Disk("The disk is full.".into()));
-        assert!(app.ui.status.starts_with("Recording stopped") && app.ui.status.contains(take_unread()), "{}", app.ui.status);
+        assert!(app.ui.status.starts_with("Recording stopped") && app.ui.status.contains(take_unread(true)), "{}", app.ui.status);
         (app, dir)
     }
 
@@ -4506,6 +4547,7 @@ mod tests {
             rate: 48_000,
             takes: vec![Take { track, path, channels: 1, bus: false }],
             new_playlists: false,
+            placed: Vec::new(),
         });
         app.start_play(0, None, None);
         app.engine.transport.recording = true;
@@ -4558,6 +4600,7 @@ mod tests {
             rate: 48_000,
             takes: vec![Take { track, path: take.clone(), channels: 1, bus: false }],
             new_playlists: false,
+            placed: Vec::new(),
         });
         app.start_play(120, None, None);
         app.engine.transport.recording = true;
@@ -4605,6 +4648,7 @@ mod tests {
             rate: 48_000,
             takes: vec![Take { track, path: take.clone(), channels: 1, bus: false }],
             new_playlists: false,
+            placed: Vec::new(),
         };
         app.record_start = 120;
         app.take_plan = Some(plan.clone());
@@ -4698,6 +4742,7 @@ mod tests {
             rate: 48_000,
             takes: vec![take],
             new_playlists: false,
+            placed: Vec::new(),
         });
         app
     }
@@ -4758,6 +4803,7 @@ mod tests {
                 rate: 48_000,
                 takes: vec![soundcraft_engine::io::Take { track, path: take.clone(), channels: 1, bus: false }],
                 new_playlists: false,
+                placed: Vec::new(),
             });
             let end = app.take_end(None, false);
             app.complete_take(end);
@@ -4795,6 +4841,7 @@ mod tests {
             rate: 48_000,
             takes: vec![soundcraft_engine::io::Take { track, path: take.clone(), channels: 1, bus: false }],
             new_playlists: false,
+            placed: Vec::new(),
         });
         let end = TakeEnd { record_offset: 96_000, ..app.take_end(None, false) };
         app.complete_take(end);
@@ -4830,6 +4877,7 @@ mod tests {
             rate: 48_000,
             takes: vec![soundcraft_engine::io::Take { track: vox, path: take.clone(), channels: 1, bus: false }],
             new_playlists: false,
+            placed: Vec::new(),
         });
         let points = |app: &SoundApp| {
             app.engine
@@ -4886,6 +4934,7 @@ mod tests {
                 rate: 48_000,
                 takes: vec![soundcraft_engine::io::Take { track, path: take.clone(), channels: 1, bus: false }],
                 new_playlists: false,
+                placed: Vec::new(),
             });
             app.advance_test_clock(std::time::Duration::ZERO);
             app.engine.transport.playing = true;
@@ -4937,6 +4986,8 @@ mod tests {
         for _ in 0..3 {
             frame(&mut app);
         }
+        // The clock stands still, so a frame longer than the tail doesn't end it.
+        app.advance_test_clock(std::time::Duration::ZERO);
         app.engine.transport_requests.push(TransportRequest::Stop);
         let delay = frame(&mut app);
         assert!(app.take_tail.is_some(), "the Stop started the tail");
@@ -5520,6 +5571,7 @@ mod tests {
                 rate,
                 takes: vec![soundcraft_engine::io::Take { track, path: take.clone(), channels: 1, bus: false }],
                 new_playlists: false,
+                placed: Vec::new(),
             });
             if half_speed {
                 app.player = Some(soundcraft_playback::Player::new(app.engine.session_arc()));
@@ -5611,6 +5663,7 @@ mod tests {
                 rate: 48_000,
                 takes: vec![soundcraft_engine::io::Take { track, path: take.clone(), channels: 1, bus: false }],
                 new_playlists: false,
+                placed: Vec::new(),
             });
             app.start_play(96_000, None, None);
             app.engine.transport.recording = true;
@@ -5721,6 +5774,7 @@ mod tests {
             placement_offset: 0,
             record_offset: 0,
             new_playlists: false,
+            placed: Vec::new(),
         });
         app.engine.transport.recording = true;
         let midi_pass = app.end_capture();
@@ -5931,6 +5985,7 @@ mod tests {
                 rate: 48_000,
                 takes: vec![soundcraft_engine::io::Take { track, path: take.clone(), channels: 1, bus: false }],
                 new_playlists: false,
+                placed: Vec::new(),
             });
             app.start_play(looped.start, None, Some(looped));
             app.engine.transport.recording = true;
@@ -6332,6 +6387,7 @@ mod tests {
                 rate: 48_000,
                 takes: vec![soundcraft_engine::io::Take { track, path: path.clone(), channels: 1, bus: false }],
                 new_playlists: false,
+                placed: Vec::new(),
             });
             (app.engine.transport.playing, app.engine.transport.recording, app.engine.transport.position) = (true, true, 91_200);
             app.engine.transport_requests.push(request.clone());
@@ -6370,6 +6426,7 @@ mod tests {
                 rate: 48_000,
                 takes: vec![soundcraft_engine::io::Take { track, path: path.clone(), channels: 1, bus: false }],
                 new_playlists: false,
+                placed: Vec::new(),
             });
             (app.engine.transport.playing, app.engine.transport.recording, app.engine.transport.position) = (true, true, 91_200);
             app.watch_output();
@@ -6410,6 +6467,7 @@ mod tests {
                 rate: 48_000,
                 takes: vec![take],
                 new_playlists: false,
+                placed: Vec::new(),
             });
             (app.engine.transport.playing, app.engine.transport.recording, app.engine.transport.position) = (true, true, 91_200);
             app.watch_output();
@@ -6475,6 +6533,7 @@ mod tests {
                 rate: 48_000,
                 takes: vec![soundcraft_engine::io::Take { track: vox, path: take.clone(), channels: 1, bus: false }],
                 new_playlists: false,
+                placed: Vec::new(),
             });
             let clips = |app: &SoundApp| app.engine.session().track(vox).unwrap().clips().len();
             let lane = |app: &SoundApp| app.engine.session().track(ride).unwrap().lane(&AutoParam::Volume).map(|l| l.points.clone());
@@ -6584,6 +6643,7 @@ mod tests {
             rate: 48_000,
             takes: vec![soundcraft_engine::io::Take { track, path: take.clone(), channels: 1, bus: false }],
             new_playlists: false,
+            placed: Vec::new(),
         });
         // Punch out two seconds in: the playhead must keep its place, not restart from the top.
         app.start_play(96_000, None, None);
@@ -6829,6 +6889,7 @@ mod tests {
             rate: 48_000,
             takes: vec![soundcraft_engine::io::Take { track, path: take.clone(), channels: 1, bus: false }],
             new_playlists: false,
+            placed: Vec::new(),
         });
         app.start_play(60_000, None, None);
         app.engine.transport.recording = true;
@@ -7138,6 +7199,7 @@ mod tests {
             rate: 48_000,
             takes: vec![take],
             new_playlists: false,
+            placed: Vec::new(),
         });
         app.engine.transport.playing = true;
         app.engine.transport.recording = true;
@@ -7358,6 +7420,7 @@ mod tests {
             rate: 48_000,
             takes: vec![soundcraft_engine::io::Take { track, path: take.to_path_buf(), channels: 1, bus: false }],
             new_playlists: false,
+            placed: Vec::new(),
         });
         app.start_play(0, None, pass.map(|len| Range::new(0, len)));
         app.engine.transport.recording = true;
@@ -7744,6 +7807,7 @@ mod tests {
             rate: 48_000,
             takes: vec![soundcraft_engine::io::Take { track, path: clip.clone(), channels: 1, bus: false }],
             new_playlists: false,
+            placed: Vec::new(),
         });
         app.engine.transport.recording = true;
         app.finish_recording(None);
@@ -8091,6 +8155,7 @@ mod tests {
                 rate: 48_000,
                 takes: vec![soundcraft_engine::io::Take { track, path, channels: 1, bus: false }],
                 new_playlists: false,
+                placed: Vec::new(),
             });
             app.engine.transport.recording = true;
             app.engine.transport.position = stopped_at;
@@ -8152,6 +8217,7 @@ mod tests {
             rate: 48_000,
             takes: vec![Take { track: a, path: read, channels: 1, bus: false }, Take { track: b, path: lost.clone(), channels: 1, bus: false }],
             new_playlists: false,
+            placed: Vec::new(),
         });
         app.start_play(0, None, None);
         app.engine.transport.recording = true;
@@ -8185,6 +8251,7 @@ mod tests {
             rate: 48_000,
             takes: vec![soundcraft_engine::io::Take { track, path: dir.join("Vox_01.wav"), channels: 1, bus: false }],
             new_playlists: false,
+            placed: Vec::new(),
         });
         app.last_autosave = std::time::Instant::now().checked_sub(std::time::Duration::from_secs(121));
         app.autosave();
@@ -8223,6 +8290,7 @@ mod tests {
             rate: 48_000,
             takes: vec![soundcraft_engine::io::Take { track, path: take.clone(), channels: 1, bus: false }],
             new_playlists: false,
+            placed: Vec::new(),
         });
         app.engine.transport.recording = true;
         app.engine.transport.playing = true;
@@ -8277,6 +8345,7 @@ mod tests {
                 rate: 48_000,
                 takes: vec![soundcraft_engine::io::Take { track, path, channels: 1, bus: false }],
                 new_playlists: false,
+                placed: Vec::new(),
             });
             app.engine.transport.recording = true;
             app.engine.transport.playing = true;
@@ -8323,6 +8392,7 @@ mod tests {
                 rate: 48_000,
                 takes: vec![soundcraft_engine::io::Take { track, path: path.to_path_buf(), channels: 1, bus: false }],
                 new_playlists: false,
+                placed: Vec::new(),
             });
             app.engine.transport.recording = true;
             app.engine.transport.playing = true;
@@ -8380,6 +8450,7 @@ mod tests {
                 rate: 48_000,
                 takes: vec![soundcraft_engine::io::Take { track, path: path.clone(), channels: 1, bus: false }],
                 new_playlists: false,
+                placed: Vec::new(),
             });
             app.engine.transport.recording = true;
             app.engine.transport.position = 91_200;
@@ -8419,6 +8490,7 @@ mod tests {
                 rate: 48_000,
                 takes: if audio { vec![take] } else { Vec::new() },
                 new_playlists: false,
+                placed: Vec::new(),
             });
             app.engine.transport.recording = true;
             app.input_failed(crate::app::Trouble::Device("“USB mic” is unavailable".into()));
@@ -8464,6 +8536,7 @@ mod tests {
                 rate: 48_000,
                 takes: vec![soundcraft_engine::io::Take { track, path: take.clone(), channels: 1, bus: false }],
                 new_playlists: false,
+                placed: Vec::new(),
             });
             app.start_play(0, None, None);
             app.engine.transport.recording = true;
@@ -8750,6 +8823,7 @@ mod tests {
                 rate: 48_000,
                 takes: vec![soundcraft_engine::io::Take { track, path: take.clone(), channels: 1, bus: false }],
                 new_playlists: false,
+                placed: Vec::new(),
             });
             app.start_play(0, None, None);
             app.engine.transport.recording = true;
@@ -8797,6 +8871,7 @@ mod tests {
             rate: 48_000,
             takes: vec![soundcraft_engine::io::Take { track, path: take.clone(), channels: 1, bus: false }],
             new_playlists: false,
+            placed: Vec::new(),
         });
         app.advance_test_clock(std::time::Duration::ZERO);
         app.start_play(0, None, None);
@@ -8852,6 +8927,7 @@ mod tests {
             rate: 48_000,
             takes: vec![soundcraft_engine::io::Take { track, path: take.clone(), channels: 1, bus: false }],
             new_playlists: false,
+            placed: Vec::new(),
         });
         app.start_play(0, None, None);
         app.engine.transport.recording = true;
@@ -8937,6 +9013,7 @@ mod tests {
             rate: 48_000,
             takes: vec![soundcraft_engine::io::Take { track, path: take.clone(), channels: 1, bus: false }],
             new_playlists: false,
+            placed: Vec::new(),
         });
         app.start_play(0, None, None);
         app.engine.transport.recording = true;
@@ -8975,6 +9052,7 @@ mod tests {
             rate: 48_000,
             takes: vec![soundcraft_engine::io::Take { track, path: take.clone(), channels: 1, bus: false }],
             new_playlists: false,
+            placed: Vec::new(),
         });
         app.start_play(0, None, None);
         app.engine.transport.recording = true;

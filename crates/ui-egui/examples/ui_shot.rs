@@ -57,6 +57,7 @@ fn main() {
                     return;
                 }
                 let ctx = ui.ctx().clone();
+                app.close_path(&ctx);
                 app.logic(&ctx);
                 app.ui(ui);
             },
@@ -121,7 +122,7 @@ fn main() {
                 step(&mut harness);
                 if let Ok(r) = reply.try_recv() {
                     let s = r.to_string();
-                    println!("{}", if s.len() > 300 { &s[..300] } else { &s });
+                    println!("{}", s.chars().take(300).collect::<String>());
                     break;
                 }
             }

@@ -641,7 +641,7 @@ impl SoundApp {
 
     /// Whether the status still shows what Stop said about the take it couldn't read back.
     pub(super) fn take_notice_shown(&self) -> bool {
-        self.take_unread && self.ui.status.contains(super::playback::take_unread())
+        self.take_unread && [true, false].into_iter().any(|in_media| self.ui.status.contains(super::playback::take_unread(in_media)))
     }
 
     /// `said`, after that notice while it still shows. The notice is the one Stop left, not the

@@ -8,7 +8,7 @@ use super::{
 };
 
 mod audio;
-mod commands;
+pub(crate) mod commands;
 mod control;
 mod files;
 mod input;
@@ -63,6 +63,7 @@ impl SoundApp {
             recorder: None,
             bus_recorders: Vec::new(),
             tuner: Default::default(),
+            loopback: Default::default(),
             tuner_opened_input: false,
             tuner_only_input: false,
             window_hidden: false,
@@ -249,6 +250,7 @@ impl SoundApp {
             held_auditions: Vec::new(),
             shown_plugin_windows: Vec::new(),
             last_gen_count: 0,
+            last_releases: soundcraft_dsp::plugin_activity::releases(),
             fonts_ready: false,
             fonts_installed: false,
             font_language: crate::localization::Language::default(),
@@ -382,6 +384,15 @@ impl SoundApp {
             // The new player's MIDI output starts with no ports.
             self.applied_midi_output = None;
         }
+    }
+
+    /// Stops a bounce, a freeze or a command running in the background, and removes what it had written: the
+    /// session stays as it was. For when the app ends without SoundCraft's own Quit (macOS ends it on
+    /// log out), before the plugin hosts shut down: a running render holds plugins of its own.
+    pub fn stop_background_work(&mut self) {
+        self.work = Default::default();
+        self.bounce = None;
+        self.freeze = None;
     }
 
     pub fn with_control(mut self, rx: Receiver<ControlRequest>) -> Self {
@@ -571,6 +582,7 @@ impl SoundApp {
         }
         self.watch_output();
         self.watch_input();
+        crate::panels::loopback::tick(self, ctx);
         self.watch_signal();
         // Stop the old playback before sending a replacement session to the audio thread.
         self.handle_transport(dt);
@@ -580,10 +592,13 @@ impl SoundApp {
             ctx.request_repaint_after(left);
         }
         // A state given again unchanged moves only the generations, which the player must have too.
+        let releases = soundcraft_dsp::plugin_activity::releases();
         if std::mem::take(&mut self.player_due)
             || self.engine.revision != self.last_rev
             || self.engine.state_generation_count() != self.last_gen_count
+            || releases != self.last_releases
         {
+            self.last_releases = releases;
             self.update_player_session();
         }
         self.note_loading_plugins(ctx);

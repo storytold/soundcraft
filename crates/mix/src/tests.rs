@@ -782,6 +782,26 @@ fn short_fades_and_close_gain_points_play_as_drawn() {
 }
 
 #[test]
+fn bent_fades_play_as_drawn_at_every_length() {
+    use soundcraft_model::{Fade, FadeShape};
+    let (mut s, t) = session_with_dc(1.0, 48_000);
+    for shape in FadeShape::ALL {
+        for (len, curvature) in [(600, 0.3), (2400, 1.0), (2400, -1.0), (2400, 0.6), (9000, 1.0), (9000, -1.0), (24_000, 1.0)] {
+            let fade = Fade { len, shape, curvature };
+            let c = &mut s.track_mut(t).unwrap().playlist_mut().unwrap().clips[0];
+            (c.fade_in, c.fade_out) = (fade, fade);
+            let clip = c.clone();
+            for block in [512, 100] {
+                let out = render_range(&s, Range::new(0, 48_000), block);
+                let off =
+                    out[0].iter().enumerate().map(|(k, v)| (v - clip.gain_at(k as i64) * std::f32::consts::FRAC_1_SQRT_2).abs()).fold(0.0, f32::max);
+                assert!(off < 7e-3, "{fade:?}, block {block}: up to {off} off the curve");
+            }
+        }
+    }
+}
+
+#[test]
 fn sends_feed_aux_via_bus() {
     let (mut s, t) = session_with_dc(0.5, 4800);
     let bus = s.add_bus("Verb", ChannelFormat::Stereo);
@@ -1223,6 +1243,40 @@ fn a_program_change_in_an_overlapping_clip_reaches_the_instrument_before_the_not
     assert!(index_of(&heard, "midi C0 24") < index_of(&heard, "on 60"), "{heard:?}");
 }
 
+#[test]
+fn a_note_ringing_past_its_clip_ends_before_the_controllers_and_notes_of_the_same_sample() {
+    use soundcraft_midi::{CtrlEvent, CtrlKind, Note, Sequence};
+    let note = |pitch, start, length| Note { pitch, velocity: 100, release_velocity: 64, channel: 0, start, length };
+    // The first clip is over at sample 12 000. Its note ends at tick 960, or a note of its pitch ends it there.
+    for length in [960, 1920] {
+        let mut s = Session::default();
+        let t = s.add_track(TrackKind::Instrument, ChannelFormat::Stereo, None);
+        s.track_mut(t).unwrap().instrument = Some(Insert::new("clap:test.order"));
+        let ringing = Sequence { notes: vec![note(60, 0, length)], ..Sequence::default() };
+        let mut next = Sequence { notes: vec![note(60, 480, 240), note(64, 480, 240)], ..Sequence::default() };
+        for (kind, value) in [(CtrlKind::Program, 24), (CtrlKind::Cc(64), 127)] {
+            next.ctrls.push(CtrlEvent { tick: 480, channel: 0, kind, value });
+        }
+        for (start, len, seq) in [(0, 12_000, ringing), (12_000, 48_000, next)] {
+            let cid = s.new_clip_id();
+            s.track_mut(t).unwrap().playlist_mut().unwrap().clips.push(Clip::midi(cid, "m", start, len, seq));
+        }
+        let seen = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let order = Order { inner: soundcraft_dsp::create("gain").unwrap(), seen: Arc::clone(&seen) };
+        let mut eng = MixEngine::new(48_000.0, 512);
+        eng.set_external_instances(true);
+        eng.adopt(vec![PreparedInstance { track: t, slot: INSTRUMENT_SLOT, id: "clap:test.order".into(), ch: 2, plugin: Box::new(order) }]);
+        // Tick 960 of the session is sample 24 000, 192 samples into this block.
+        render_block(&mut eng, &s, 23_808);
+        let heard: Vec<String> = seen.lock().unwrap().iter().filter(|(offset, _)| *offset == 192).map(|(_, what)| what.clone()).collect();
+        let off = index_of(&heard, "off 60");
+        for ctrl in ["midi C0 24", "midi B0 64"] {
+            let ctrl = index_of(&heard, ctrl);
+            assert!(off < ctrl && ctrl < index_of(&heard, "on 60") && ctrl < index_of(&heard, "on 64"), "{length}: {heard:?}");
+        }
+    }
+}
+
 /// An instrument replaced while a clip note sounds (moved or copied in, say) is struck with it.
 #[test]
 fn a_replaced_instrument_takes_up_the_notes_held() {
@@ -1390,6 +1444,44 @@ fn midi_channels_reach_notes_controllers_and_seek_chase() {
     assert!(chased.contains(&(0, [0xB0, 7, 100])), "channel-1 chase was overwritten: {chased:?}");
     assert!(chased.contains(&(0, [0xB9, 7, 20])));
     assert!(chased.contains(&(0, [0xE9, 127, 127])));
+}
+
+/// A note that rings past its clip on a hosted instrument is taken over by the next note of its pitch on its own
+/// channel only, also when playback starts while it rings.
+#[test]
+fn a_ringing_note_goes_on_while_another_channel_plays_its_pitch() {
+    use soundcraft_midi::{Note, Sequence};
+    let note = |channel, length| Note { channel, pitch: 60, velocity: 90, release_velocity: 64, start: 0, length };
+    let clip = |id, start, note| Clip::midi(soundcraft_model::ClipId(id), "c", start, 512, Sequence { notes: vec![note], ..Sequence::default() });
+    // The first note is 2,000 samples long and its clip 512. The second plays its pitch at 1,025.
+    for (channel, expected) in [(9, vec![(1025, 0x99), (1225, 0x89), (2000, 0x80)]), (0, vec![(1025, 0x80), (1025, 0x90), (1225, 0x80)])] {
+        let mut s = Session::default();
+        let t = s.add_track(TrackKind::Instrument, ChannelFormat::Stereo, None);
+        s.track_mut(t).unwrap().instrument = Some(Insert::new("clap:test.channels"));
+        s.track_mut(t).unwrap().playlist_mut().unwrap().clips = vec![clip(900, 0, note(0, 80)), clip(901, 1025, note(channel, 8))];
+        for start in [0, 512] {
+            let heard = Arc::new(std::sync::Mutex::new(Vec::new()));
+            let mut eng = MixEngine::new(48_000.0, 512);
+            eng.set_external_instances(true);
+            eng.adopt(vec![PreparedInstance {
+                track: t,
+                slot: INSTRUMENT_SLOT,
+                id: "clap:test.channels".into(),
+                ch: 2,
+                plugin: Box::new(ChannelEars(Arc::clone(&heard))),
+            }]);
+            let mut notes = Vec::new();
+            for block in 0..5 {
+                render_block(&mut eng, &s, start + block * 512);
+                let sent = std::mem::take(&mut *heard.lock().unwrap());
+                notes.extend(sent.iter().filter(|(_, m)| m[0] & 0xE0 == 0x80).map(|(at, m)| (start + block * 512 + *at as i64, m[0])));
+            }
+            // Within a block an instrument puts them in order of time itself.
+            notes.sort_by_key(|(at, _)| *at);
+            assert_eq!(notes.remove(0), (start, 0x90));
+            assert_eq!(notes, expected, "channel {}, from {start}", channel + 1);
+        }
+    }
 }
 
 #[test]
@@ -4079,7 +4171,7 @@ fn playback_keeps_its_render_buffers_where_they_are() {
             assert_eq!(places(&eng), before, "a reset clears in place");
         }
         eng.render(&s, b * 512, 512, &mut out);
-        most_held = most_held.max(eng.strips[&inst].held.iter().map(|notes| notes.count_ones() as usize).sum());
+        most_held = most_held.max(eng.strips[&inst].held.held().iter().map(|notes| notes.count_ones() as usize).sum());
         assert_eq!(places(&eng), before, "block {b}");
     }
     assert_eq!(most_held, 12, "the notes sounded after the first blocks");
@@ -5781,7 +5873,7 @@ fn session_that_reloads() -> (Session, TrackId) {
     s.track_mut(inst).unwrap().instrument = Some(Insert::new("clap:test.reloads"));
     let cid = s.new_clip_id();
     let mut notes = soundcraft_midi::Sequence::default();
-    notes.notes.push(soundcraft_midi::Note { pitch: 60, velocity: 100, release_velocity: 64, channel: 0, start: 0, length: 9600 });
+    notes.notes.push(soundcraft_midi::Note { pitch: 60, velocity: 100, release_velocity: 64, channel: 0, start: 0, length: 3840 });
     s.track_mut(inst).unwrap().playlist_mut().unwrap().clips.push(Clip::midi(cid, "note", 100, 96_000, notes));
     (s, inst)
 }

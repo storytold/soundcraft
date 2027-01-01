@@ -397,6 +397,7 @@ pub(crate) fn spike_session(spike_at: usize) -> (Arc<Shared>, AudioState, Sender
         speed: AtomicU32::new(1000),
         meters: Mutex::new(MeterSnapshot::default()),
         output_latency: Default::default(),
+        probe: Default::default(),
         one_device: AtomicBool::new(true),
         heard: Default::default(),
         audition: Default::default(),
@@ -680,6 +681,7 @@ fn tone_session() -> (Arc<Shared>, AudioState, Sender<Cmd>) {
         speed: AtomicU32::new(1000),
         meters: Mutex::new(MeterSnapshot::default()),
         output_latency: Default::default(),
+        probe: Default::default(),
         one_device: AtomicBool::new(true),
         heard: Default::default(),
         audition: Default::default(),
@@ -919,6 +921,7 @@ fn a_block_that_panics_goes_silent_and_is_reported_once() {
         speed: AtomicU32::new(1000),
         meters: Mutex::new(MeterSnapshot::default()),
         output_latency: Default::default(),
+        probe: Default::default(),
         one_device: AtomicBool::new(true),
         heard: Default::default(),
         audition: Default::default(),
@@ -1218,6 +1221,7 @@ fn audio_state_plays_and_stops_at_end() {
         speed: AtomicU32::new(1000),
         meters: Mutex::new(MeterSnapshot::default()),
         output_latency: Default::default(),
+        probe: Default::default(),
         one_device: AtomicBool::new(true),
         heard: Default::default(),
         audition: Default::default(),
@@ -1242,6 +1246,7 @@ fn short_device_callbacks_render_short_mix_blocks() {
         speed: AtomicU32::new(1000),
         meters: Mutex::new(MeterSnapshot::default()),
         output_latency: Default::default(),
+        probe: Default::default(),
         one_device: AtomicBool::new(true),
         heard: Default::default(),
         audition: Default::default(),
@@ -1287,6 +1292,7 @@ fn audio_output_state_with(
         speed: AtomicU32::new(1000),
         meters: Mutex::new(MeterSnapshot::default()),
         output_latency: Default::default(),
+        probe: Default::default(),
         one_device: AtomicBool::new(true),
         heard: Default::default(),
         audition: Default::default(),
@@ -2037,6 +2043,7 @@ fn surround_main_maps_to_device_channels_or_folds_down() {
         speed: AtomicU32::new(1000),
         meters: Mutex::new(MeterSnapshot::default()),
         output_latency: Default::default(),
+        probe: Default::default(),
         one_device: AtomicBool::new(true),
         heard: Default::default(),
         audition: Default::default(),
@@ -2076,6 +2083,7 @@ fn instances_arrive_with_the_session_and_leave_through_the_return_channel() {
         speed: AtomicU32::new(1000),
         meters: Mutex::new(MeterSnapshot::default()),
         output_latency: Default::default(),
+        probe: Default::default(),
         one_device: AtomicBool::new(true),
         heard: Default::default(),
         audition: Default::default(),
@@ -2394,6 +2402,7 @@ fn the_audio_state_comes_back_even_when_the_callback_is_released_late_on_another
         speed: AtomicU32::new(1000),
         meters: Mutex::new(MeterSnapshot::default()),
         output_latency: Default::default(),
+        probe: Default::default(),
         one_device: AtomicBool::new(true),
         heard: Default::default(),
         audition: Default::default(),
@@ -2424,6 +2433,7 @@ fn sessions_stop_going_out_once_the_audio_state_has_come_back_but_removed_editor
             speed: AtomicU32::new(1000),
             meters: Mutex::new(MeterSnapshot::default()),
             output_latency: Default::default(),
+            probe: Default::default(),
             one_device: AtomicBool::new(true),
             heard: Default::default(),
             audition: Default::default(),
@@ -2503,6 +2513,7 @@ fn dropping_the_player_closes_its_editors_on_the_dropping_thread() {
         speed: AtomicU32::new(1000),
         meters: Mutex::new(MeterSnapshot::default()),
         output_latency: Default::default(),
+        probe: Default::default(),
         one_device: AtomicBool::new(true),
         heard: Default::default(),
         audition: Default::default(),
@@ -3299,6 +3310,7 @@ fn the_silent_clock_hands_its_audio_state_back_when_stopped() {
         speed: AtomicU32::new(1000),
         meters: Mutex::new(MeterSnapshot::default()),
         output_latency: Default::default(),
+        probe: Default::default(),
         one_device: AtomicBool::new(true),
         heard: Default::default(),
         audition: Default::default(),
@@ -3471,6 +3483,26 @@ fn a_state_given_on_purpose_replaces_the_live_instance_even_when_it_held_those_b
     let mut copy = side.prepare(&s, &gens).pop().expect("the copy gets its own instance").plugin;
     assert!((gain_of(copy.as_mut()) - at_a).abs() < 1e-6, "the slot plays the copied settings");
     assert_eq!(side.capture_states(), vec![(t, 0, a)], "the next read stores the copy's state, not B");
+}
+
+/// A plugin kept switched off after a crash gets no instance, and gets one with its settings once it is let go.
+#[test]
+fn a_held_plugin_is_made_with_its_state_once_it_is_released() {
+    use soundcraft_dsp::plugin_activity::{Action, Note, hold, release};
+    use soundcraft_model::{ChannelFormat, Insert, TrackKind};
+    clap_fixture::fixture_dir();
+    // Holds are for the whole process: a plugin no other test here loads.
+    let name = "Fixture Synth";
+    hold(&[Note { plugin: name.into(), format: "CLAP".into(), action: Action::SetUp }]);
+    let mut side = Side::new(48_000.0, channel().1);
+    let mut s = soundcraft_model::Session::default();
+    let t = s.add_track(TrackKind::Instrument, ChannelFormat::Stereo, None);
+    s.track_mut(t).unwrap().instrument = Some(Insert::new("clap:org.soundcraft.test.synth"));
+    s.track_mut(t).unwrap().mixer.inserts[0] = Some(Insert::new("clap:does.not.exist"));
+    assert!(side.prepare(&s, &Default::default()).is_empty() && side.prepare(&s, &Default::default()).is_empty());
+    assert!(release("CLAP", name));
+    assert_eq!(side.prepare(&s, &Default::default()).len(), 1, "though nothing in the session changed");
+    assert!(side.prepare(&s, &Default::default()).is_empty(), "once");
 }
 
 /// A plugin that was still being tried in a helper process when the session was sent is made the next time it is.
@@ -3680,6 +3712,7 @@ fn replaced_sessions_are_freed_on_the_ui_thread() {
         speed: AtomicU32::new(1000),
         meters: Mutex::new(MeterSnapshot::default()),
         output_latency: Default::default(),
+        probe: Default::default(),
         one_device: AtomicBool::new(true),
         heard: Default::default(),
         audition: Default::default(),
@@ -3715,6 +3748,7 @@ fn looping_wraps() {
         speed: AtomicU32::new(1000),
         meters: Mutex::new(MeterSnapshot::default()),
         output_latency: Default::default(),
+        probe: Default::default(),
         one_device: AtomicBool::new(true),
         heard: Default::default(),
         audition: Default::default(),
@@ -3742,6 +3776,7 @@ fn playing_from_before_a_loop_reaches_its_end_then_stays_inside_it() {
         speed: AtomicU32::new(1000),
         meters: Mutex::new(MeterSnapshot::default()),
         output_latency: Default::default(),
+        probe: Default::default(),
         one_device: AtomicBool::new(true),
         heard: Default::default(),
         audition: Default::default(),
@@ -3788,6 +3823,7 @@ fn locate_while_playing_drops_the_old_position_audio() {
             speed: AtomicU32::new(1000),
             meters: Mutex::new(MeterSnapshot::default()),
             output_latency: Default::default(),
+            probe: Default::default(),
             one_device: AtomicBool::new(true),
             heard: Default::default(),
             audition: Default::default(),
@@ -3836,6 +3872,7 @@ fn play_again_from_the_start_hears_nothing_of_the_last_pass() {
             speed: AtomicU32::new(1000),
             meters: Mutex::new(MeterSnapshot::default()),
             output_latency: Default::default(),
+            probe: Default::default(),
             one_device: AtomicBool::new(true),
             heard: Default::default(),
             audition: Default::default(),
@@ -4123,6 +4160,7 @@ fn only_input_monitored_tracks_are_heard_and_metered_after_playback_stops() {
         speed: AtomicU32::new(1000),
         meters: Mutex::new(MeterSnapshot::default()),
         output_latency: Default::default(),
+        probe: Default::default(),
         one_device: AtomicBool::new(true),
         heard: Default::default(),
         audition: Default::default(),
@@ -4169,6 +4207,7 @@ fn the_armed_input_option_keeps_a_stopped_armed_track_heard() {
         speed: AtomicU32::new(1000),
         meters: Mutex::new(MeterSnapshot::default()),
         output_latency: Default::default(),
+        probe: Default::default(),
         one_device: AtomicBool::new(true),
         heard: Default::default(),
         audition: Default::default(),
@@ -4214,6 +4253,7 @@ fn monitoring_turned_off_while_stopped_does_not_replay_rendered_input() {
         speed: AtomicU32::new(1000),
         meters: Mutex::new(MeterSnapshot::default()),
         output_latency: Default::default(),
+        probe: Default::default(),
         one_device: AtomicBool::new(true),
         heard: Default::default(),
         audition: Default::default(),
@@ -4252,6 +4292,7 @@ fn monitoring_turned_on_while_stopped_starts_with_the_newest_input() {
         speed: AtomicU32::new(1000),
         meters: Mutex::new(MeterSnapshot::default()),
         output_latency: Default::default(),
+        probe: Default::default(),
         one_device: AtomicBool::new(true),
         heard: Default::default(),
         audition: Default::default(),
@@ -4289,6 +4330,7 @@ fn monitor_session(session_rate: u32, device_rate: u32) -> (AudioState, Sender<C
         speed: AtomicU32::new(1000),
         meters: Mutex::new(MeterSnapshot::default()),
         output_latency: Default::default(),
+        probe: Default::default(),
         one_device: AtomicBool::new(true),
         heard: Default::default(),
         audition: Default::default(),
@@ -4621,6 +4663,7 @@ fn keyboard_session() -> (AudioState, Sender<Cmd>, Arc<midi::MidiFeed>, soundcra
         speed: AtomicU32::new(1000),
         meters: Mutex::new(MeterSnapshot::default()),
         output_latency: Default::default(),
+        probe: Default::default(),
         one_device: AtomicBool::new(true),
         heard: Default::default(),
         audition: Default::default(),
@@ -4657,6 +4700,7 @@ fn a_punch_reaches_the_mix_and_ends_with_its_pass() {
         speed: AtomicU32::new(1000),
         meters: Mutex::new(MeterSnapshot::default()),
         output_latency: Default::default(),
+        probe: Default::default(),
         one_device: AtomicBool::new(true),
         heard: Default::default(),
         audition: Default::default(),
@@ -5511,6 +5555,7 @@ fn live_midi_keeps_its_order_and_its_time_at_another_device_rate() {
         speed: AtomicU32::new(1000),
         meters: Mutex::new(MeterSnapshot::default()),
         output_latency: Default::default(),
+        probe: Default::default(),
         one_device: AtomicBool::new(true),
         heard: Default::default(),
         audition: Default::default(),
@@ -5679,6 +5724,7 @@ fn the_age_of_a_midi_event_is_counted_at_the_transport_speed() {
         speed: AtomicU32::new(500),
         meters: Mutex::new(MeterSnapshot::default()),
         output_latency: Default::default(),
+        probe: Default::default(),
         one_device: AtomicBool::new(true),
         heard: Default::default(),
         audition: Default::default(),
@@ -7634,6 +7680,7 @@ fn a_disarmed_frozen_track_is_read_once_the_audio_thread_has_it() {
         speed: AtomicU32::new(1000),
         meters: Mutex::new(MeterSnapshot::default()),
         output_latency: Default::default(),
+        probe: Default::default(),
         one_device: AtomicBool::new(true),
         heard: Default::default(),
         audition: Default::default(),
@@ -8487,6 +8534,7 @@ pub(super) fn test_shared() -> Arc<Shared> {
         speed: AtomicU32::new(1000),
         meters: Mutex::new(MeterSnapshot::with_room()),
         output_latency: Default::default(),
+        probe: Default::default(),
         one_device: AtomicBool::new(true),
         heard: Default::default(),
         audition: Default::default(),
@@ -10182,4 +10230,116 @@ fn the_unplayable_outputs_reach_the_mix_with_the_next_block() {
     st.shared.unplayable[0].store(0, Ordering::Relaxed);
     st.fill_part(&mut out, 2, 512);
     assert_eq!(st.mix.unplayable_outputs()[0], 0);
+}
+
+/// A click on a track, played out through a cable into the input and recorded, lands within 1 ms of
+/// itself, from the smallest device buffers to the largest.
+#[test]
+fn a_click_recorded_through_a_cable_lands_on_itself() {
+    use std::time::{Duration, Instant};
+    const RATE: f64 = 48_000.0;
+    const CLICK: usize = 12_000;
+    let frames = |n: usize| Duration::from_secs_f64(n as f64 / RATE);
+    for buffer in [32, 64, 256, 1_024, 4_096] {
+        for start in [0, 9_600] {
+            let mut click = vec![0.0; 48_000];
+            click[CLICK] = 1.0;
+            let (mut st, tx) = audio_output_state_and_commands(soundcraft_model::ChannelFormat::Stereo, vec![click; 2]);
+            // The device's own delays, in frames: a double buffer out, one buffer and its converter in.
+            let (out_delay, in_delay) = (2 * buffer + 41, buffer + 23);
+            st.shared.output_latency.observe(Some(frames(out_delay)), buffer, 48_000);
+            // `start_recording` from stop.
+            st.shared.heard.begin_record();
+            tx.send(Cmd::Recording(true, 0)).unwrap();
+            tx.send(Cmd::Play { id: 1, from: start, end: None, looped: None }).unwrap();
+            let t0 = Instant::now() + Duration::from_secs(1);
+            // What the cable carries: the output's frames, each as long after its callback as the device says.
+            let mut cable = vec![0.0f32; out_delay];
+            for k in 0..24_000usize.div_ceil(buffer) {
+                st.callback_at = Some(t0 + frames(k * buffer));
+                let mut out = vec![0.0; buffer * 2];
+                st.fill(&mut out, 2);
+                cable.extend(out.as_chunks::<2>().0.iter().map(|f| f[0]));
+            }
+            // The input was already running: its first block of the take came in with the first output callback.
+            let captured = latency::Moment { at: t0 - frames(in_delay), clock: None };
+            let take: Vec<f32> = std::iter::repeat_n(0.0, in_delay).chain(cable).collect();
+
+            let (heard, output) = st.shared.heard.take_start_heard(start as f64, RATE, None, Some(captured), Some(frames(in_delay))).unwrap();
+            let round_trip = output.map(|o| o + frames(in_delay));
+            let offset = latency::placement_offset(heard, captured, RATE, round_trip);
+            let at = take.iter().position(|x| x.abs() > 0.1).expect("the click is in the take");
+            let off = start - offset + at as i64 - CLICK as i64;
+            assert!(off.abs() < 48, "buffers of {buffer} from {start}: the click lands {off} samples off");
+        }
+    }
+}
+
+/// The same cable into another device, whose clock runs apart from the output's: a click near the end
+/// of the song still lands within 1 ms of itself.
+#[test]
+fn a_late_click_recorded_by_another_device_lands_on_itself() {
+    use std::time::{Duration, Instant};
+    const RATE: f64 = 48_000.0;
+    const SECONDS: usize = 40;
+    const CLICK: usize = (SECONDS - 2) * 48_000;
+    for (buffer, ppm) in [(256usize, 300.0), (1_024, -300.0)] {
+        let frames = |n: f64| Duration::from_secs_f64(n / RATE);
+        let mut click = vec![0.0; SECONDS * 48_000];
+        click[CLICK] = 1.0;
+        let (mut st, tx) = audio_output_state_and_commands(soundcraft_model::ChannelFormat::Stereo, vec![click; 2]);
+        let (out_delay, in_delay) = (2 * buffer + 41, buffer + 23);
+        st.shared.output_latency.observe(Some(frames(out_delay as f64)), buffer, 48_000);
+        st.shared.heard.begin_record();
+        tx.send(Cmd::Recording(true, 0)).unwrap();
+        tx.send(Cmd::Play { id: 1, from: 0, end: None, looped: None }).unwrap();
+        let t0 = Instant::now() + Duration::from_secs(1);
+        let path = std::env::temp_dir().join(format!("soundcraft-late-click-{buffer}-{}.wav", std::process::id()));
+        let files = record::TakeFiles {
+            create_parent: true,
+            samples: u64::MAX,
+            part: |first, _| first.to_path_buf(),
+            header: |_, rate, channels, frames| craft_audio::wav_float_header(rate, channels, frames).map_err(std::io::Error::other),
+        };
+        let mut recorder = record::Recorder::without_device(48_000, 1);
+        recorder.follow(Some((Arc::clone(&st.shared.output_latency.clock), 48_000)));
+        recorder.arm(vec![(TrackId(1), vec![0], path.clone())], files).unwrap();
+        let input = recorder.test_input();
+        // The input takes a frame of the cable every `step` frames of the output.
+        let step = 1.0 / (1.0 + ppm * 1e-6);
+        let mut cable = vec![0.0f32; out_delay];
+        let (mut captured_frames, mut block) = (0usize, Vec::new());
+        for k in 0..(SECONDS * 48_000).div_ceil(buffer) {
+            let begins = t0 + frames((k * buffer) as f64);
+            st.callback_at = Some(begins);
+            let mut out = vec![0.0; buffer * 2];
+            st.fill(&mut out, 2);
+            cable.extend(out.as_chunks::<2>().0.iter().map(|f| f[0]));
+            // What the input has captured of it by now, a block at a time.
+            while (captured_frames + buffer) as f64 * step <= (k * buffer) as f64 {
+                let delivered = t0 + frames((captured_frames + buffer) as f64 * step);
+                block.clear();
+                block.extend((captured_frames..captured_frames + buffer).map(|n| {
+                    let at = n as f64 * step - in_delay as f64;
+                    let (i, part) = (at.floor(), at.fract() as f32);
+                    let frame = |i: f64| if i < 0.0 { 0.0 } else { cable.get(i as usize).copied().unwrap_or(0.0) };
+                    frame(i) * (1.0 - part) + frame(i + 1.0) * part
+                }));
+                input.call(&block, delivered);
+                captured_frames += buffer;
+            }
+        }
+        let told = st.shared.output_latency.clock.read().and_then(|t| t.latency);
+        assert_eq!(told, st.shared.output_latency.last_report(), "a change of the latency is told from a gap by it");
+        let (_, problem) = recorder.finish();
+        assert_eq!(problem, None);
+        let take = craft_audio::decode(&std::fs::read(&path).unwrap(), None).unwrap().1.channels.remove(0);
+        let _ = std::fs::remove_file(&path);
+        let captured = latency::Moment { at: t0 - frames(in_delay as f64), clock: None };
+        let (heard, output) = st.shared.heard.take_start_heard(0.0, RATE, None, Some(captured), Some(frames(in_delay as f64))).unwrap();
+        let offset = latency::placement_offset(heard, captured, RATE, output.map(|o| o + frames(in_delay as f64)));
+        let at = (0..take.len()).max_by(|a, b| take[*a].total_cmp(&take[*b])).unwrap();
+        let off = at as i64 - offset - CLICK as i64;
+        assert!(take[at] > 0.3 && off.abs() < 48, "buffers of {buffer}, {ppm} ppm: the click lands {off} samples off");
+    }
 }

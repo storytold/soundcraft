@@ -336,13 +336,23 @@ fn slope_box(app: &mut SoundApp, ui: &mut Ui, cx: &Cx, slot: usize, slope: i32, 
     let mut chosen = None;
     let resp = ui
         .scope_builder(UiBuilder::new().max_rect(vr), |ui| {
-            egui::ComboBox::from_id_salt(("cleanq-slope", slot)).width(vr.width()).selected_text(text(slope)).show_ui(ui, |ui| {
-                for i in 0..q::NUM_SLOPES {
-                    if ui.selectable_label(i == slope, text(i)).clicked() {
-                        chosen = Some(i);
+            // Leave Space for playback while this plugin control has focus.
+            // Keep the value and its arrow on one line inside the narrow band card.
+            ui.spacing_mut().button_padding.x = 2.0;
+            ui.spacing_mut().item_spacing.x = 3.0;
+            ui.spacing_mut().icon_width = 14.0;
+            ui.spacing_mut().interact_size.y = vr.height();
+            egui::ComboBox::from_id_salt(("cleanq-slope", slot))
+                .width(vr.width())
+                .selected_text(egui::RichText::new(text(slope)).font(regular(10.5)))
+                .truncate()
+                .show_ui(ui, |ui| {
+                    for i in 0..q::NUM_SLOPES {
+                        if ui.selectable_label(i == slope, text(i)).clicked() {
+                            chosen = Some(i);
+                        }
                     }
-                }
-            })
+                })
         })
         .inner
         .response;

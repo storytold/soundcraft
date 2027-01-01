@@ -176,7 +176,8 @@ pub fn draw(painter: &Painter, r: Rect, name: &str, c: Color32) {
         }
         "pencil" => {
             // On a slant: the point, the shaft, and the end cap apart from it.
-            solid(painter, &[p(r, PENCIL_TIP.x, PENCIL_TIP.y), p(r, 0.18, 0.64), p(r, 0.36, 0.82)], r.width() * 0.04, c);
+            // This point is also the automation cursor's hotspot. Rounding it cuts the tip off at the sample being drawn.
+            painter.add(Shape::convex_polygon(vec![p(r, PENCIL_TIP.x, PENCIL_TIP.y), p(r, 0.18, 0.64), p(r, 0.36, 0.82)], c, Stroke::NONE));
             solid(painter, &[p(r, 0.22, 0.6), p(r, 0.58, 0.24), p(r, 0.76, 0.42), p(r, 0.4, 0.78)], r.width() * 0.02, c);
             solid(painter, &[p(r, 0.64, 0.18), p(r, 0.71, 0.11), p(r, 0.89, 0.29), p(r, 0.82, 0.36)], r.width() * 0.04, c);
         }

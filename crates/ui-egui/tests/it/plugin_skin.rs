@@ -291,7 +291,7 @@ fn preferences_save_the_look_they_already_show() {
     h.run_steps(6);
     h.get_by_role_and_label(Role::ComboBox, "Plugin Skin").click();
     h.run_steps(4);
-    h.get_by_role_and_label(Role::Button, "Metal").click();
+    h.get_by_role_and_label(Role::ListBoxOption, "Metal").click();
     h.run_steps(4);
     h.get_by_label("OK").click();
     h.run_steps(4);

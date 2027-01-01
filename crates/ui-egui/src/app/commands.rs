@@ -5,7 +5,7 @@ use soundcraft_model::Session;
 
 /// Whether command `id` saves or renders what the hosted plugins are set to.
 /// Track Bounce only renders built-ins. Capturing hosted state would edit the session even on refusal.
-fn stores_plugin_settings(id: &str) -> bool {
+pub(crate) fn stores_plugin_settings(id: &str) -> bool {
     id.starts_with("session.save")
         || id.starts_with("file.bounce")
         || matches!(id, "file.export_selected_tracks_as_session" | "track.save_preset" | "track.commit")
@@ -858,7 +858,7 @@ impl SoundApp {
                     self.edit_scroll_into_view = self.edit_scroll_into_view.filter(|t| s.track(*t).is_some());
                     self.mix_scroll_into_view = self.mix_scroll_into_view.filter(|t| s.track(*t).is_some());
                 }
-                bounce::explain_what_is_missing(self, &v);
+                bounce::explain_what_is_missing(self, id, &v);
                 // Any other edit (or a replaced document) makes the next Undo something else.
                 self.expire_song_start_warning();
                 self.report_settings_not_saved(id, &unread, &mut v);

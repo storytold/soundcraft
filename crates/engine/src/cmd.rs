@@ -20,7 +20,7 @@ mod clip_list;
 mod clip_more;
 mod edit;
 mod edit_more;
-mod event;
+pub(crate) mod event;
 pub(crate) mod event_more;
 mod file;
 pub mod folder_block;
@@ -346,6 +346,14 @@ pub(crate) fn not_automatable<'a>(track: &soundcraft_model::Track, param: &'a so
     let ins = soundcraft_model::TrackPlugins::plugin_at(track, *slot)?;
     let info = clap::plugin_info(&ins.plugin)?;
     (!info.param(param)?.automatable).then_some((info.name, param.as_str()))
+}
+
+/// Whether automation of `param` that comes from another track can't go on `track`: the plug-in there marks the
+/// parameter as not automatable, or it is kept switched off and nothing is automated there yet. A lane holds its first
+/// and last value, so the new one would need the value the parameter stands at, which isn't known then.
+pub(crate) fn takes_no_automation(track: &soundcraft_model::Track, param: &soundcraft_model::AutoParam) -> bool {
+    let empty = || track.lane(param).is_none_or(|l| l.points.is_empty());
+    not_automatable(track, param).is_some() || (empty() && clap::held_lane(track, param).is_some())
 }
 
 pub fn f64_or(p: &Value, key: &str, d: f64) -> f64 {
