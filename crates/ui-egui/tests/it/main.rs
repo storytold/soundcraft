@@ -97,6 +97,7 @@ mod midi_scale;
 mod midi_scale_snap;
 mod midi_select_split;
 mod midi_studio;
+mod midi_thru_menu;
 mod midi_toolbar;
 mod midi_tools;
 mod midi_track_offsets;

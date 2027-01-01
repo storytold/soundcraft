@@ -125,7 +125,7 @@ pub use listen::{
 };
 pub use live_midi::{
     AUDITION_QUIET_SECS, AUDITION_RING_CAP_SECS, AUDITION_SILENT, AUDITION_TAIL_SECS, Audition, AuditionEvent, LiveMidi, MAX_MIDI_PORTS, MAX_OWNERS,
-    MONITOR_ARMED_INPUT, MidiPorts, midi_port_bit, midi_thru, monitors_armed_input,
+    MONITOR_ARMED_INPUT, MidiPorts, NO_MIDI_THRU, midi_port_bit, midi_thru, midi_thru_enabled, monitors_armed_input, own_echo,
 };
 pub use meter::{InsertLevels, Late, Loudness, StripMeter};
 pub use midi::{
@@ -148,7 +148,8 @@ use parts::{Offered, bus_channels, new_bus, structure_key};
 pub use priority::{PriorityRefused, lower_audio_priority, raise_audio_priority};
 use routing::{FolderSolo, active_vca, any_solo, processing_order, solo_muted_tracks};
 pub use routing::{
-    can_play_bus, feeds_itself, hears_audio_input, midi_output_muted, plays_its_bus, plays_live_input, reads_bus, returns_behind, solo_mutes,
+    can_play_bus, feeds_itself, hears_audio_input, midi_output_muted, midi_output_muted_fixed, plays_its_bus, plays_live_input, reads_bus,
+    returns_behind, solo_mutes,
 };
 pub use settled::{LiveValues, SETTLED_FLAG, note_settled, settled_flag, settled_flags, settled_values};
 pub use stream::disk_trouble;
