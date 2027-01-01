@@ -143,7 +143,8 @@ fn tab_passes_what_only_the_pointer_works() {
     for (role, name) in [
         (Role::Label, "Bars|Beats"),
         (Role::Label, "Min:Secs"),
-        (Role::Label, "Key"),
+        // Its keys are Tab stops of their own, in a group with the ruler's name.
+        (Role::Group, "Key"),
         (Role::ScrollBar, "Scroll the timeline"),
         (Role::ScrollBar, "Scroll the tracks"),
     ] {
@@ -154,8 +155,8 @@ fn tab_passes_what_only_the_pointer_works() {
 
     soundcraft_ui_egui::menus::invoke_menu(h.state_mut(), "setup.preferences", "Setup > Preferences...");
     h.run_steps(4);
-    assert!(h.query_by_role_and_label(Role::Window, "SoundCraft Preferences").is_some());
-    assert!(!silent_stop_at(&h, pos2(2.0, 998.0)), "behind Preferences");
+    assert!(h.query_by_role_and_label(Role::Window, "Settings").is_some());
+    assert!(!silent_stop_at(&h, pos2(2.0, 998.0)), "behind Settings");
 
     let mut h = harness();
     h.state_mut().run("window.mix", json!({"value": true})).unwrap();
@@ -216,9 +217,9 @@ fn a_plugin_window_says_whether_the_plugin_is_bypassed() {
 #[test]
 fn the_presets_button_says_it_opens_a_menu() {
     let (mut h, ..) = with_plugin_window("compressor");
-    let open = |h: &Harness<'_, SoundApp>| h.get_by_role_and_label(Role::Button, "Presets v").accesskit_node().data().is_expanded();
+    let open = |h: &Harness<'_, SoundApp>| h.get_by_role_and_label(Role::Button, "Presets").accesskit_node().data().is_expanded();
     assert_eq!(open(&h), Some(false));
-    press(&mut h, Role::Button, "Presets v");
+    press(&mut h, Role::Button, "Presets");
     assert_eq!(open(&h), Some(true));
 }
 
@@ -271,5 +272,61 @@ fn a_clip_effect_says_its_value_with_its_unit() {
         h.run_steps(2);
         let focused = h.get_all(by().predicate(|n| n.is_focused())).next().expect("the number box");
         assert_eq!(focused.accesskit_node().value().as_deref(), Some(typed));
+    }
+}
+
+#[test]
+fn the_keys_beside_the_ruler_names_work_from_the_keyboard() {
+    let mut h = harness();
+    let editor = |h: &Harness<'_, SoundApp>| h.state().engine.session().edit.flag("view.ruler.tempo_editor");
+    assert!(!editor(&h));
+    press(&mut h, Role::Button, "Tempo Editor");
+    assert!(editor(&h), "Enter opens the tempo editor");
+    assert!(on(&h, Role::Button, "Tempo Editor"), "the key says it is open");
+    press(&mut h, Role::Button, "Tempo Editor");
+    assert!(!editor(&h));
+    for add in ["Add Tempo Change", "Add Marker"] {
+        assert!(h.state().dialogs.open_name().is_none(), "{add}");
+        press(&mut h, Role::Button, add);
+        assert!(h.state().dialogs.open_name().is_some(), "{add} opens its dialog");
+        h.key_press(Key::Escape);
+        h.run_steps(3);
+    }
+    press(&mut h, Role::Button, "Add Meter Change");
+    assert!(h.state().ui.show_time_ops);
+}
+
+#[test]
+fn a_ruler_is_made_the_main_one_from_the_keyboard() {
+    let mut h = harness();
+    for (name, other, id) in [("Min:Secs", "Bars|Beats", "min_secs"), ("Bars|Beats", "Min:Secs", "bars_beats")] {
+        press(&mut h, Role::RadioButton, name);
+        assert_eq!(h.state().engine.session().edit.main_counter.id(), id);
+        assert!(on(&h, Role::RadioButton, name) && !on(&h, Role::RadioButton, other), "{name} says it is the main one");
+        assert!(h.get_by_role_and_label(Role::RadioButton, name).is_focused(), "{name} keeps the keyboard");
+    }
+    h.key_press_modifiers(egui::Modifiers::SHIFT, Key::Tab);
+    h.run_steps(3);
+    assert!(h.get_by_role_and_label(Role::ComboBox, "Rulers").is_focused(), "the rulers menu comes right before the main ruler's name");
+}
+
+#[test]
+fn the_ruler_and_column_menus_work_from_the_keyboard() {
+    let mut h = harness();
+    let open = |h: &Harness<'_, SoundApp>, menu: &str| h.get_by_role_and_label(Role::ComboBox, menu).accesskit_node().data().is_expanded();
+    // The first item: the main ruler's is disabled, so the one after it.
+    for (menu, first) in [("Rulers", "Min:Secs"), ("Views", "Instruments")] {
+        assert_eq!(open(&h, menu), Some(false), "{menu}");
+        press(&mut h, Role::ComboBox, menu);
+        assert_eq!(open(&h, menu), Some(true), "{menu} says it is open");
+        assert!(h.get_by_role_and_label(Role::CheckBox, first).is_focused(), "{menu} gives {first} the keyboard");
+        let before = on(&h, Role::CheckBox, first);
+        h.key_press(Key::Space);
+        h.run_steps(3);
+        assert_ne!(on(&h, Role::CheckBox, first), before, "{first}");
+        h.key_press(Key::Escape);
+        h.run_steps(3);
+        assert_eq!(open(&h, menu), Some(false), "Escape closes {menu}");
+        assert!(h.get_by_role_and_label(Role::ComboBox, menu).is_focused(), "{menu} has the keyboard back");
     }
 }

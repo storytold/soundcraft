@@ -142,10 +142,10 @@ fn refusal(s: &Session, t: &Track, chosen: &[&Track], target: &Route) -> Option<
     there.find(|o| !gives_way(o)).or(innermost).map(|o| format!("it carries {}, which has a send of its own", o.name))
 }
 
-/// The tracks that play into `t`, straight or through other aux and folder tracks.
+/// The tracks that play into `t`, directly or through other returns.
 fn feeders<'a>(s: &'a Session, t: &Track) -> Vec<&'a Track> {
     let reads = |x: &Track| match x.mixer.input {
-        Route::Bus(bus) if matches!(x.kind, TrackKind::Aux | TrackKind::Folder) && !x.inactive => Some(bus),
+        Route::Bus(bus) if soundcraft_mix::plays_its_bus(x) && !x.inactive => Some(bus),
         _ => None,
     };
     let (mut found, mut busses, mut next) = (Vec::new(), Vec::from_iter(reads(t)), 0);
@@ -159,14 +159,14 @@ fn feeders<'a>(s: &'a Session, t: &Track) -> Vec<&'a Track> {
     found
 }
 
-/// The aux and folder tracks that `t`'s output plays into.
+/// The returns that `t`'s output plays into.
 fn readers<'a>(s: &'a Session, t: &Track) -> impl Iterator<Item = &'a Track> {
     let bus = match t.mixer.output {
         Route::Bus(bus) => Some(bus),
         _ => None,
     };
     let reads = move |x: &&Track| bus.is_some_and(|bus| x.mixer.input == Route::Bus(bus));
-    s.tracks.iter().filter(|x| matches!(x.kind, TrackKind::Aux | TrackKind::Folder) && !x.inactive).filter(reads)
+    s.tracks.iter().filter(|x| soundcraft_mix::plays_its_bus(x) && !x.inactive).filter(reads)
 }
 
 /// The aux and folder tracks `t`'s output runs through on its way out.
@@ -335,6 +335,27 @@ mod tests {
 
     fn close(a: [f32; 2], b: [f32; 2]) -> bool {
         a.iter().zip(b).all(|(a, b)| (a - b).abs() < 1e-4)
+    }
+
+    #[test]
+    fn headphones_include_the_monitored_bus_fader_once() {
+        for tracks in [json!(["Vox"]), json!(["Vox", "Print"])] {
+            let mut e = song();
+            let vox = id(&e, "Vox");
+            let bass = id(&e, "Bass");
+            let s = e.session_mut();
+            s.track_mut(bass).unwrap().mixer.mute = true;
+            let bus = s.add_bus("A", soundcraft_model::ChannelFormat::Stereo);
+            s.track_mut(vox).unwrap().mixer.output = Route::Bus(bus);
+            let print = s.add_track(TrackKind::Audio, soundcraft_model::ChannelFormat::Stereo, Some("Print"));
+            let mixer = &mut s.track_mut(print).unwrap().mixer;
+            mixer.input = Route::Bus(bus);
+            mixer.input_monitor = true;
+            mixer.volume_db = -6.0;
+            e.execute("mix.headphone_mix", &json!({"tracks": tracks, "output": "Singer"})).unwrap();
+            let (main, phones) = heard(&e);
+            assert!(main[0] > 0.05 && close(main, phones), "{tracks}: {main:?} {phones:?}");
+        }
     }
 
     /// The headphones start with the main mix, through faders, pans, a VCA master and a submix, and then the main

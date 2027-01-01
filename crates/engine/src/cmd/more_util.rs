@@ -9,6 +9,7 @@ use serde_json::{Value, json};
 use soundcraft_model::FileFormat;
 use soundcraft_model::{Clip, ClipContent, EditState, Session, SourceId, Track, TrackId};
 use soundcraft_time::{Range, Samples};
+use std::collections::BTreeSet;
 
 /// Toggle (or set from `value`) a flag in `edit.flags`; returns the new state. Toggles only when
 /// `value` is left out: any other non-boolean (`"false"`, `0`, `null`) is an error that changes nothing.
@@ -103,6 +104,29 @@ pub fn midi_settings_of_copy(edit: &EditState, t: TrackId, copy: TrackId, rate: 
     offset.into_iter().chain(properties).collect()
 }
 
+/// Drops the settings kept by the number of a track that isn't in the session. Those of Restore Previously Shown Tracks
+/// stay: it needs the number of the newest track it knew, also when that track is gone. Those of Freeze stay for
+/// `freeze::settle`, which drops the frozen audio by them.
+pub fn drop_settings_without_a_track(s: &mut Session) {
+    let settings = [
+        "disk.track.",
+        "midi.key_name.",
+        "midi.offset.",
+        "midi.out.",
+        "midi_editor.reference.",
+        "object.",
+        "playlist.recent.",
+        "playlist.target.",
+        "rtp.",
+        "track.record_safe.",
+    ];
+    let tracks: BTreeSet<u64> = s.tracks.iter().map(|t| t.id.0).collect();
+    let track_of = |key: &str| settings.iter().find_map(|setting| key.strip_prefix(setting))?.split(['.', '=']).next()?.parse::<u64>().ok();
+    let stays = |key: &str| track_of(key).is_none_or(|track| tracks.contains(&track));
+    s.edit.flags.retain(|key| stays(key));
+    s.edit.values.retain(|key, _| stays(key));
+}
+
 /// The track's designated target playlist index, if valid.
 pub fn target_playlist(s: &Session, t: TrackId) -> Option<usize> {
     let v = s.edit.values.get(&format!("playlist.target.{}", t.0)).copied()?;
@@ -193,7 +217,7 @@ fn max_render(s: &Session) -> Samples {
 }
 
 /// Render the audio a clip plays, time-stretched (pitch preserved) to `out_len` samples, into a new
-/// source, played from `folder` when it is long ([`crate::io::add_rendered`]). Returns `Ok(None)`
+/// source, played from `folder` when it is long ([`crate::io::add_whole`]). Returns `Ok(None)`
 /// for MIDI clips or missing audio.
 pub(crate) fn render_stretched(
     s: &mut Session,
@@ -234,7 +258,36 @@ pub(crate) fn render_stretched(
         o.resize(want, 0.0);
     }
     let buf = AudioBuffer { sample_rate: sr.hz(), channels: out };
-    Ok(Some(crate::io::add_rendered(s, folder, &format!("{}-TCE", c.name), buf)))
+    Ok(Some(crate::io::add_whole(s, folder, &format!("{}-TCE", c.name), buf)))
+}
+
+/// The recorded tempos that are kept after a render. Wider than the 5..1000 that Conform to Tempo takes, because a valid
+/// time stretch can carry a tempo past those; a damaged session's value (NaN, infinite, zero, negative, tiny or huge) is outside.
+const PLAUSIBLE_BPM: std::ops::RangeInclusive<f64> = 0.1..=100_000.0;
+
+/// Keeps what Conform to Tempo knows about a clip true after a render gave it new audio, `new_len` long. `old` is the clip
+/// before that. The new audio has the speed the clip had, so conforming it again must not stretch it a second time. When
+/// the render changed the speed, `new_len` is what the clip's length would be at the new speed: a process that changes the
+/// length without changing the tempo passes the old length.
+///
+/// A recorded tempo that ends up outside `PLAUSIBLE_BPM` is dropped instead of saved.
+///
+/// A warped clip is left alone: Remove Warp brings back its original audio, which still has the tempo recorded for it.
+pub fn audio_rendered(s: &mut Session, old: &Clip, new_len: Samples) {
+    let values = &mut s.edit.values;
+    if values.contains_key(&format!("elastic.{}.src", old.id.0)) {
+        return;
+    }
+    let stretch = if old.stretch.is_finite() && old.stretch > 0.0 { old.stretch } else { 1.0 };
+    let longer = stretch * new_len as f64 / old.length.max(1) as f64;
+    let key = format!("clip.bpm.{}", old.id.0);
+    if let Some(bpm) = values.remove(&key).map(|bpm| bpm / longer).filter(|bpm| PLAUSIBLE_BPM.contains(bpm)) {
+        values.insert(key, bpm);
+    }
+    // These are lengths of audio the clip no longer has.
+    for key in ["len0", "conformed_len"] {
+        values.remove(&format!("clip.{key}.{}", old.id.0));
+    }
 }
 
 /// Whether a clip at `c` is the other half of a crossfade with one at `was`, and stays so when that one goes to `to`: it
