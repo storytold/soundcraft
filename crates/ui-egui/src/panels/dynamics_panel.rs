@@ -239,7 +239,7 @@ pub(super) fn dynamics_panel(
             skin.wear(p, layout.skin, all);
             skin.screws(p, all);
         }
-        let mut panel = Panel { app, at, info, params, rect: levels, color: Tokens::current().text, lit: true, skin, left: true };
+        let mut panel = Panel { app, at, info, params, rect: levels, color: Tokens::current().text, lit: true, skin, left: true, instead: None };
         panel.meters(ui, layout);
         panel.rect = options;
         panel.options(ui, layout);

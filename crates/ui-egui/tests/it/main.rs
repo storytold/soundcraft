@@ -122,6 +122,7 @@ mod plugin_browser;
 mod plugin_compressor_view;
 mod plugin_de_esser_view;
 mod plugin_default_reset;
+mod plugin_delay_view;
 mod plugin_drag;
 mod plugin_eq_strip;
 mod plugin_eq_view;
