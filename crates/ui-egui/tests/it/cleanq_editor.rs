@@ -2,8 +2,9 @@
 //! else, through the insert's commands, as one undo step per gesture, and every control can be
 //! reached and read by its name.
 
+use super::midi_panel::finger;
 use egui::accesskit::Role;
-use egui::{Event, Key, Modifiers, PointerButton, Pos2, Rect, Shape, vec2};
+use egui::{Event, Key, Modifiers, PointerButton, Pos2, Rect, Shape, TouchPhase, vec2};
 use egui_kittest::{Harness, kittest::Queryable};
 use serde_json::json;
 use soundcraft_dsp::plugins::cleanq::dsp as q;
@@ -294,6 +295,22 @@ fn a_corner_shortcut_adds_its_band_by_click_or_drag() {
     let p = params(&h, track);
     assert_eq!((p["b03_on"], p["b03_type"]), (2.0, 2.0), "a high shelf where it was let go");
     assert!(p["b03_freq"] > 200.0 && p["b03_freq"] < 5000.0, "{}", p["b03_freq"]);
+}
+
+#[test]
+fn a_corner_shortcut_whose_finger_the_system_takes_back_adds_no_band_then_or_later() {
+    let (mut h, track) = harness();
+    let before = params(&h, track);
+    let [from, other] = ["Add a Low Cut", "Add a High Shelf"].map(|name| h.get_by_label(name).rect().center());
+    let to = graph(&h).center();
+    for (phase, pos) in [(TouchPhase::Start, from), (TouchPhase::Move, to), (TouchPhase::Cancel, to)] {
+        finger(&mut h, phase, pos);
+    }
+    // Held long enough to be a drag, which goes nowhere.
+    button(&mut h, other, PointerButton::Primary, true, Modifiers::NONE);
+    h.run_steps(60);
+    button(&mut h, other, PointerButton::Primary, false, Modifiers::NONE);
+    assert_eq!(changed(&before, &params(&h, track)), [""; 0]);
 }
 
 #[test]
@@ -1051,4 +1068,55 @@ fn the_window_shows_only_the_editor() {
     };
     assert_eq!(rows_in(&h, "CleanQ"), 0, "no generic rows under CleanQ's editor");
     assert!(rows_in(&h, "Auto Pan") > 0, "another plugin's window keeps its parameter list");
+}
+
+/// Space with the CleanQ band card's Slope list focused plays without opening the slope list.
+#[test]
+fn space_with_slope_focused_plays_without_opening_the_slope_list() {
+    let (mut h, track) = harness();
+    let at = node(&h, 1).center();
+    click_at(&mut h, at, PointerButton::Primary);
+    h.get_by_role_and_label(Role::RadioButton, "High Cut").click();
+    h.run_steps(3);
+    let before = params(&h, track);
+    let slope = h.get_by_role_and_label(Role::ComboBox, "Slope");
+    assert_eq!(slope.rect().height(), h.get_by_label("Freq").rect().height());
+    assert!(
+        h.output()
+            .shapes
+            .iter()
+            .any(|s| { matches!(&s.shape, Shape::Text(t) if t.galley.text() == "12 dB/oct" && !t.galley.elided && t.galley.rows.len() == 1) }),
+        "the cut slope fits in a single line"
+    );
+    slope.focus();
+    h.run_steps(2);
+    h.key_press(Key::Space);
+    h.run_steps(3);
+    assert!(h.state().is_playing(), "Space starts playback from the focused Slope list");
+    assert!(!egui::Popup::is_any_open(&h.ctx), "Space must not open the Slope list");
+    assert_eq!(params(&h, track), before);
+    h.get_by_label("Slope").click();
+    h.run_steps(2);
+    assert!(h.ctx.any_popup_open());
+    let trigger = h.get_by_label("Slope").rect();
+    let choices = soundcraft_dsp::plugin_info("cleanq").unwrap().param("b01_slope").unwrap().choices;
+    let left: Vec<_> = choices
+        .iter()
+        .map(|&label| {
+            h.output()
+                .shapes
+                .iter()
+                .find_map(|s| match &s.shape {
+                    Shape::Text(t) if t.galley.text() == label && !trigger.contains(t.visual_bounding_rect().center()) => {
+                        Some(t.pos.x + t.galley.rect.left())
+                    }
+                    _ => None,
+                })
+                .unwrap_or_else(|| panic!("missing slope row {label}"))
+        })
+        .collect();
+    assert!(left.iter().all(|x| (x - left[0]).abs() < 0.5), "slope rows share their left edge: {left:?}");
+    h.get_by_label("24 dB/oct").click();
+    h.run_steps(2);
+    assert_eq!(params(&h, track)["b01_slope"], 3.0);
 }

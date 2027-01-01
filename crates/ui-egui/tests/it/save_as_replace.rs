@@ -2,7 +2,7 @@
 use egui::vec2;
 use egui_kittest::{Harness, kittest::Queryable};
 use serde_json::json;
-use soundcraft_ui_egui::{Services, SoundApp, dialogs::Dialog};
+use soundcraft_ui_egui::{Services, SoundApp, dialogs::Dialog, menus};
 
 #[test]
 fn saving_over_another_session_takes_the_replace_button() {
@@ -90,5 +90,124 @@ fn exporting_over_a_file_takes_the_replace_button() {
             std::fs::remove_file(&file).unwrap();
         }
     }
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// The menu item asks where to save the text and writes it there. A command without a path still answers with the text.
+#[test]
+fn session_info_as_text_from_the_menu_asks_where_to_save() {
+    let dir = std::env::temp_dir().join(format!("soundcraft-ui-session-info-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let mut app = SoundApp::new(soundcraft_engine::demo::demo_engine(), None, Services::default());
+    let answer = app.run("file.export_session_text", json!({})).unwrap();
+    assert!(app.dialogs.open.is_none(), "a command opens no prompt");
+    menus::invoke_menu(&mut app, "file.export_session_text", "File > Export > Session Info as Text...");
+    let Some(Dialog::PathPrompt { path, .. }) = &mut app.dialogs.open else { panic!("no save prompt: {:?}", app.dialogs.open) };
+    let file = dir.join(std::path::Path::new(path.as_str()).file_name().unwrap());
+    assert_eq!(file.extension().unwrap(), "txt");
+    *path = file.to_string_lossy().into();
+    let mut h =
+        Harness::builder().with_context_setup(soundcraft_ui_egui::framework::install_headless).with_size(vec2(1600.0, 1000.0)).build_ui_state(
+            |ui, app: &mut SoundApp| {
+                app.logic(&ui.ctx().clone());
+                app.ui(ui);
+            },
+            app,
+        );
+    h.run_steps(3);
+    h.key_press(egui::Key::Enter);
+    h.run_steps(3);
+    assert!(h.state().dialogs.open.is_none(), "{}", h.state().ui.status);
+    assert_eq!(std::fs::read_to_string(&file).unwrap(), answer["text"].as_str().unwrap());
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// The path has the keyboard as its prompt opens, and Enter in it saves (no file is there to replace).
+#[test]
+fn a_path_prompt_takes_the_typing_as_it_opens() {
+    let dir = std::env::temp_dir().join(format!("soundcraft-ui-prompt-typing-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let path = dir.join("Song.scraft");
+    let mut app = SoundApp::new(soundcraft_engine::Engine::default(), None, Services::default());
+    app.dialogs.open =
+        Some(Dialog::PathPrompt { cmd: "session.save_as".into(), title: "Save Session As".into(), path: String::new(), key: "path".into() });
+    let mut h =
+        Harness::builder().with_context_setup(soundcraft_ui_egui::framework::install_headless).with_size(vec2(1600.0, 1000.0)).build_ui_state(
+            |ui, app: &mut SoundApp| {
+                app.logic(&ui.ctx().clone());
+                app.ui(ui);
+            },
+            app,
+        );
+    h.run_steps(3);
+    h.event(egui::Event::Text(path.to_string_lossy().into_owned()));
+    h.run_steps(2);
+    let field = h.get_by_role_and_label(egui::accesskit::Role::TextInput, "File path");
+    assert!(field.is_focused(), "the path has the keyboard");
+    assert_eq!(field.value().as_deref(), Some(&*path.to_string_lossy()), "the typing is in the path");
+    h.key_press(egui::Key::Enter);
+    h.run_steps(3);
+    assert!(path.exists(), "Enter in the typed path saves: {:?}", h.state().dialogs.open);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// Choosing a row in Save As's File path right-click menu by keyboard (Down + Enter) runs the edit command
+/// and leaves Save As open without saving the old path.
+#[test]
+fn enter_in_the_save_as_fields_menu_runs_select_all_and_keeps_the_prompt_open() {
+    use egui::{Event, Key, Modifiers, PointerButton, accesskit::Role};
+    let dir = std::env::temp_dir().join(format!("soundcraft-ui-prompt-menu-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let old_path = dir.join("OldSong.scraft");
+    let new_path = dir.join("NewSong.scraft");
+    let mut app = SoundApp::new(soundcraft_engine::Engine::default(), None, Services::default());
+    app.dialogs.open = Some(Dialog::PathPrompt {
+        cmd: "session.save_as".into(),
+        title: "Save Session As".into(),
+        path: old_path.to_string_lossy().into(),
+        key: "path".into(),
+    });
+    let mut h =
+        Harness::builder().with_context_setup(soundcraft_ui_egui::framework::install_headless).with_size(vec2(1600.0, 1000.0)).build_ui_state(
+            |ui, app: &mut SoundApp| {
+                app.logic(&ui.ctx().clone());
+                app.ui(ui);
+            },
+            app,
+        );
+    h.run_steps(3);
+    let pos = h.get_by_role_and_label(Role::TextInput, "File path").rect().center();
+    h.event(Event::PointerMoved(pos));
+    for pressed in [true, false] {
+        h.event(Event::PointerButton { pos, button: PointerButton::Secondary, pressed, modifiers: Modifiers::NONE });
+        h.run_steps(2);
+    }
+    assert!(h.query_by_role_and_label(Role::MenuItem, "Select All").is_some(), "right-click opens the File path menu");
+    for _ in 0..8 {
+        if h.get_by_role_and_label(Role::MenuItem, "Select All").is_focused() {
+            break;
+        }
+        h.key_press(Key::ArrowDown);
+        h.run_steps(2);
+    }
+    assert!(h.get_by_role_and_label(Role::MenuItem, "Select All").is_focused(), "Down moves into Save As's field menu");
+    h.key_press(Key::Enter);
+    h.run_steps(3);
+    assert!(h.state().dialogs.open.is_some(), "Enter in the field menu keeps Save As open");
+    assert!(!old_path.exists(), "Enter in the field menu must not save the old path");
+    assert!(h.query_by_role_and_label(Role::MenuItem, "Select All").is_none(), "the field menu closed");
+    h.event(Event::Text(new_path.to_string_lossy().into_owned()));
+    h.run_steps(3);
+    assert_eq!(
+        h.get_by_role_and_label(Role::TextInput, "File path").value().as_deref(),
+        Some(&*new_path.to_string_lossy()),
+        "Select All selected the old path so typing replaced it"
+    );
+    h.key_press(Key::Enter);
+    h.run_steps(3);
+    assert!(new_path.exists(), "Enter after the menu closes saves the new path");
     let _ = std::fs::remove_dir_all(&dir);
 }

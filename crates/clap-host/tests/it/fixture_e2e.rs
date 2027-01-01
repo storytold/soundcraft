@@ -1,7 +1,7 @@
 //! End to end: build the test CLAP plugin in `tests/fixture` (a cdylib outside the workspace),
 //! install it as a `.clap` in a temp folder, then scan → instantiate → process → params → notes.
 
-use soundcraft_dsp::{Category, Unit};
+use soundcraft_dsp::{Category, ParamAdmission, Unit};
 
 use crate::common::fixture_dir;
 
@@ -12,7 +12,7 @@ const SYNTH: &str = "clap:org.soundcraft.test.synth";
 fn scan_lists_both_fixture_plugins() {
     let dir = fixture_dir();
     let found = soundcraft_clap_host::scan_paths(&[dir.to_path_buf()]);
-    assert_eq!(found.len(), 8);
+    assert_eq!(found.len(), 12);
     let g = found.iter().find(|d| d.id == GAIN).unwrap();
     assert_eq!(g.name, "Fixture Gain");
     assert_eq!(g.vendor, "SoundCraft tests");
@@ -79,7 +79,8 @@ fn gain_processes_audio_and_follows_params() {
     let mut io = vec![vec![0.5f32; 256], vec![-0.25f32; 256]];
     p.process(&mut io, 256);
     assert!(io[0].iter().all(|&x| (x - 0.5).abs() < 1e-6));
-    assert!(p.set_param("7", 2.0));
+    assert_eq!(p.admit_param("not-a-param", 1.0), ParamAdmission::Rejected);
+    assert_eq!(p.admit_param("7", 2.0), ParamAdmission::Accepted);
     assert!(!p.set_param("9", 1.0), "hidden params are not exposed");
     assert!(!p.set_param("Gain", 1.0), "ids are CLAP numbers");
     assert!(p.set_param("7", 5.0), "clamped");
@@ -106,6 +107,22 @@ fn gain_processes_audio_and_follows_params() {
     p.process(&mut io, 8);
 }
 
+/// A value counts as the plugin's once a block took it there, not while it waits for one, also when
+/// playback starts elsewhere meanwhile.
+#[test]
+fn a_value_is_set_once_a_block_took_it_to_the_plugin() {
+    fixture_dir();
+    let mut p = soundcraft_clap_host::create(GAIN).unwrap();
+    assert!(p.has_params_set(), "none was given");
+    p.prepare(44_100.0, 256, 2);
+    let mut io = vec![vec![0.5f32; 64], vec![0.5f32; 64]];
+    p.set_param("7", 2.0);
+    p.reset();
+    assert!(!p.has_params_set());
+    p.process(&mut io, 64);
+    assert!(p.has_params_set() && io[0][63] == 1.0, "{}", io[0][63]);
+}
+
 #[test]
 fn a_new_latency_counts_after_the_restart_the_plugin_asks_for() {
     fixture_dir();
@@ -118,7 +135,7 @@ fn a_new_latency_counts_after_the_restart_the_plugin_asks_for() {
     assert_eq!(p.latency(), 3, "so far the plugin only asked for on_main_thread");
     // One idle runs both callbacks the plugin asks for (the second one asks for the restart).
     p.idle();
-    assert_eq!(p.latency(), 16, "restarted with its new latency");
+    assert_eq!((p.latency(), p.restarts()), (16, 1), "restarted with its new latency");
     assert_eq!(p.param("3"), Some(2.0));
     let mut io = vec![vec![0.5f32; 64]; 2];
     p.process(&mut io, 64);
@@ -154,6 +171,25 @@ fn synth_plays_notes_at_their_offsets() {
     p.midi(20, [0xB0, 7, 64]);
     p.process(&mut io, 64);
     assert!(io[0][19].abs() < 1e-6 && (io[0][20] - 64.0 / 127.0).abs() < 1e-6, "controllers arrive as MIDI at their offset");
+}
+
+/// The plugin gets controllers and program changes itself, and either can move its volume. What
+/// every start and stop sends moves nothing by itself.
+#[test]
+fn a_controller_or_program_change_can_move_any_parameter() {
+    fixture_dir();
+    let mut p = soundcraft_clap_host::create(SYNTH).unwrap();
+    p.prepare(48_000.0, 64, 2);
+    let volume = p.info().params.iter().position(|i| i.id == "12").unwrap();
+    p.midi(0, [0xB0, 121, 0]);
+    p.midi(0, [0xB0, 64, 0]);
+    assert!(!p.moved_by_midi(volume));
+    for msg in [[0xB0, 7, 64], [0xC0, 5, 0]] {
+        p.midi(0, msg);
+        assert!(p.moved_by_midi(volume), "{msg:?}");
+        assert!(p.set_param("12", 1.0));
+        assert!(!p.moved_by_midi(volume), "the host set it since");
+    }
 }
 
 /// Renders one 64-frame stereo block of `p` and returns its left channel.
@@ -198,18 +234,94 @@ fn reset_delivers_the_releases_of_held_notes() {
     assert!(silent(&render_block(p.as_mut())), "a note-on from before the reset sounded");
 }
 
+/// A plugin that couldn't be activated comes back with what was played since then, not with what it missed.
+#[test]
+fn a_synth_that_was_off_plays_only_the_notes_after_it_is_back() {
+    const REFUSED: f32 = 1_000_000.0;
+    fixture_dir();
+    let mut p = soundcraft_clap_host::create(SYNTH).unwrap();
+    p.prepare(REFUSED, 64, 2);
+    // No block runs between this note and the plugin coming back.
+    p.note_on(0, 60, 127);
+    p.prepare(48_000.0, 64, 2);
+    assert!(render_block(p.as_mut()).iter().all(|x| x.abs() < 1e-6), "a note played while the plugin was off sounded");
+
+    p.prepare(REFUSED, 64, 2);
+    p.note_off(50, 60);
+    render_block(p.as_mut());
+    p.prepare(48_000.0, 64, 2);
+    p.note_on(10, 61, 127);
+    let block = render_block(p.as_mut());
+    assert!(block[..10].iter().all(|x| x.abs() < 1e-6));
+    assert!(block[10..].iter().all(|x| (x - 1.0).abs() < 1e-6), "an old release cut the new note short: {block:?}");
+}
+
+#[test]
+fn out_of_order_clap_notes_release_the_sounding_channel_and_key() {
+    fixture_dir();
+    for arrival in [[200, 25, 75], [25, 75, 200]] {
+        let mut p = soundcraft_clap_host::create(SYNTH).unwrap();
+        p.prepare(48_000.0, 64, 2);
+        let mut io = vec![vec![0.0f32; 256]; 2];
+        for offset in arrival {
+            if offset == 75 {
+                p.note_off_channel(offset, 9, 60);
+            } else {
+                p.note_on_channel(offset, 9, 60, 127);
+            }
+        }
+        p.process(&mut io, 256);
+        assert_eq!(io[0][25], 1.0);
+        assert_eq!(io[0][75], 0.0);
+        assert_eq!(io[0][200], 1.0);
+        p.note_off_channel(0, 0, 60);
+        p.note_off_channel(0, 9, 61);
+        assert!(render_block(p.as_mut()).iter().all(|&sample| sample == 1.0));
+        p.all_notes_off();
+        assert!(render_block(p.as_mut()).iter().all(|&sample| sample == 0.0), "arrival {arrival:?}");
+    }
+}
+
+#[test]
+fn all_notes_off_recovers_a_note_started_before_a_clap_process_error() {
+    fixture_dir();
+    let mut p = soundcraft_clap_host::create(SYNTH).unwrap();
+    p.prepare(48_000.0, 64, 2);
+    p.note_on_channel(0, 9, 60, 127);
+    p.midi(1, [0xB0, 119, 1]);
+    p.note_off_channel(2, 9, 60);
+    render_block(p.as_mut());
+    assert!(render_block(p.as_mut()).iter().all(|&sample| sample == 1.0), "fixture aborted before the release");
+    p.all_notes_off();
+    assert!(render_block(p.as_mut()).iter().all(|&sample| sample == 0.0));
+}
+
+#[test]
+fn all_notes_off_retries_a_release_unconfirmed_after_a_clap_process_error() {
+    fixture_dir();
+    let mut p = soundcraft_clap_host::create(SYNTH).unwrap();
+    p.prepare(48_000.0, 64, 2);
+    p.note_on_channel(0, 9, 60, 127);
+    assert!(render_block(p.as_mut()).iter().all(|&sample| sample == 1.0));
+    p.midi(0, [0xB0, 119, 1]);
+    p.note_off_channel(1, 9, 60);
+    render_block(p.as_mut());
+    p.all_notes_off();
+    assert!(render_block(p.as_mut()).iter().all(|&sample| sample == 0.0));
+}
+
 #[test]
 fn layouts_beyond_the_host_limits_are_rejected_not_truncated() {
     fixture_dir();
-    // Control: exactly at the limits (16 ports of 64 channels) activates and gets its full layout.
+    // Control: 16 ports of 64 channels, the most a port may have, activates and gets its full layout.
     let mut p = soundcraft_clap_host::create("clap:org.soundcraft.test.wide16").unwrap();
     p.prepare(44_100.0, 64, 2);
     assert_eq!(p.latency(), 3);
     let mut io = vec![vec![0.5f32; 64]; 2];
     p.process(&mut io, 64);
     assert!(io.iter().flatten().all(|&x| x == 1.0), "16x64 layout delivered as advertised: {:?}", &io[0][..4]);
-    // 17 ports, or a 65-channel port: never activated, never processed with a cut-down layout.
-    for id in ["clap:org.soundcraft.test.wide17ports", "clap:org.soundcraft.test.wide65ch"] {
+    // 65 ports, or a 65-channel port: never activated, never processed with a cut-down layout.
+    for id in ["clap:org.soundcraft.test.wide65ports", "clap:org.soundcraft.test.wide65ch"] {
         let mut p = soundcraft_clap_host::create(id).unwrap();
         p.prepare(44_100.0, 64, 2);
         assert_eq!(p.latency(), 0, "{id}: not activated");
@@ -217,6 +329,17 @@ fn layouts_beyond_the_host_limits_are_rejected_not_truncated() {
         p.process(&mut io, 64);
         assert!(io.iter().flatten().all(|&x| x == 0.5), "{id}: the plugin never ran: {:?}", &io[0][..4]);
     }
+}
+
+/// Big mixers and samplers have dozens of ports. Only the main one is heard, but the plugin must load and play.
+#[test]
+fn a_plugin_with_dozens_of_ports_plays() {
+    fixture_dir();
+    let mut p = soundcraft_clap_host::create("clap:org.soundcraft.test.wide49ports").unwrap();
+    p.prepare(44_100.0, 64, 2);
+    let mut io = vec![vec![0.5f32; 64]; 2];
+    p.process(&mut io, 64);
+    assert!(io.iter().flatten().all(|&x| x == 1.0), "it ran, with a buffer for every port: {:?}", &io[0][..4]);
 }
 
 #[test]
@@ -268,12 +391,19 @@ fn state_saves_and_restores_into_a_new_instance() {
     assert!(!q.load_state(&[0xff; 16]), "NaN gain rejected by the plugin");
     assert!(!q.load_state(&[0u8; 4096]));
     assert_eq!(q.param("7"), Some(1.5));
+    // A value read before a load says nothing about the loaded state.
+    let mut unreadable = blob.clone();
+    unreadable[8..].copy_from_slice(&0.5f64.to_le_bytes());
+    assert!(q.load_state(&unreadable));
+    assert_eq!((q.param("7"), q.param("3")), (Some(1.5), None), "the plugin reports no mode");
+    assert!(q.set_param("3", 1.0));
+    assert_eq!(q.param("3"), Some(1.0), "a value the session sets is known again");
     // Plugins without clap.state.
     let mut s = soundcraft_clap_host::create(SYNTH).unwrap();
     assert!(s.save_state().is_none());
     assert!(s.state_reader().is_none());
     assert!(!s.load_state(&blob));
-    assert!(s.editor().is_none(), "the synth has no GUI");
+    assert!(s.editor().is_some_and(|e| !e.has_window()), "the synth has no GUI");
     assert!(s.open_editor().is_err());
 }
 
@@ -360,4 +490,101 @@ impl Drop for PrivateDir {
     fn drop(&mut self) {
         let _ = std::fs::remove_dir_all(&self.0);
     }
+}
+
+mod invalid_id {
+    use std::cell::RefCell;
+
+    use super::fixture_dir;
+
+    const INVALID: &str = "clap:org.soundcraft.test.invalid_id";
+    /// A gain-like fixture with valid ids that no other test in this binary asks for, so its parameters
+    /// are first read inside `warnings_of` rather than served from the cache.
+    const VALID: &str = "clap:org.soundcraft.test.reporter";
+
+    thread_local! {
+        static WARNINGS: RefCell<Vec<String>> = const { RefCell::new(Vec::new()) };
+    }
+
+    struct Capture;
+
+    impl log::Log for Capture {
+        fn enabled(&self, m: &log::Metadata) -> bool {
+            m.level() <= log::Level::Warn
+        }
+        fn log(&self, r: &log::Record) {
+            if self.enabled(r.metadata()) {
+                WARNINGS.with(|w| w.borrow_mut().push(r.args().to_string()));
+            }
+        }
+        fn flush(&self) {}
+    }
+
+    fn warnings_of<T>(f: impl FnOnce() -> T) -> (T, Vec<String>) {
+        static CAPTURE: Capture = Capture;
+        let _ = log::set_logger(&CAPTURE);
+        log::set_max_level(log::LevelFilter::Warn);
+        WARNINGS.with(|w| w.borrow_mut().clear());
+        let out = f();
+        (out, WARNINGS.with(|w| w.borrow_mut().drain(..).collect()))
+    }
+
+    #[test]
+    fn a_plugin_reporting_the_invalid_id_is_warned_about_and_keeps_the_parameter() {
+        fixture_dir();
+        let (info, warned) = warnings_of(|| soundcraft_clap_host::plugin_info(INVALID).unwrap());
+        assert!(warned.len() == 1 && warned[0].contains("CLAP_INVALID_ID") && warned[0].contains("Gain"), "{warned:?}");
+        let ids: Vec<&str> = info.params.iter().map(|p| p.id).collect();
+        assert_eq!(ids, vec![u32::MAX.to_string().as_str(), "3"], "the parameter stays listed");
+    }
+
+    #[test]
+    fn a_plugin_with_valid_ids_is_not_warned_about() {
+        fixture_dir();
+        let (_, warned) = warnings_of(|| soundcraft_clap_host::plugin_info(VALID).unwrap());
+        assert!(warned.is_empty(), "{warned:?}");
+    }
+}
+
+/// A SysEx message plays at its place, after a note-off and before a note given at the same sample, and one that waits is
+/// gone after a reset.
+#[test]
+fn a_sysex_message_reaches_the_plugin_in_order() {
+    fixture_dir();
+    let mut p = soundcraft_clap_host::create(SYNTH).unwrap();
+    p.prepare(48_000.0, 64, 2);
+    let mut io = vec![vec![0.0f32; 64]; 2];
+    let half: [&[u8]; 2] = [&[0xF0], &[0x7D, 64, 0xF7]];
+    let long = vec![1; 40_000];
+    // The long messages do not fit at once, but each block makes room again.
+    for _ in 0..3 {
+        p.sysex(0, &mut [&[0xF0][..], &long, &[0xF7]].into_iter());
+        p.sysex(5, &mut half.into_iter());
+        p.sysex(20, &mut [&[0xF0, 0x7D, 0, 0xF7][..]].into_iter());
+        p.sysex(40, &mut half.into_iter());
+        p.note_on(40, 60, 127);
+        p.note_off(50, 60);
+        p.sysex(50, &mut half.into_iter());
+        p.process(&mut io, 64);
+        let level = |at: usize| io[0][at];
+        assert!((level(5) - 64.0 / 127.0).abs() < 1e-6 && level(20) == 0.0 && level(40) == 1.0, "{:?}", io[0]);
+        assert!((level(50) - 64.0 / 127.0).abs() < 1e-6, "{:?}", io[0]);
+    }
+    p.sysex(0, &mut [&[0xF0, 0x7D, 0, 0xF7][..]].into_iter());
+    p.reset();
+    p.process(&mut io, 64);
+    assert!((io[0][63] - 64.0 / 127.0).abs() < 1e-6, "a message from before the reset arrived");
+}
+
+/// A SysEx message can set any of the plugin's parameters: it may hold a whole patch.
+#[test]
+fn a_sysex_message_can_move_any_parameter() {
+    fixture_dir();
+    let mut p = soundcraft_clap_host::create(SYNTH).unwrap();
+    p.prepare(48_000.0, 64, 2);
+    let volume = p.info().params.iter().position(|i| i.id == "12").unwrap();
+    p.sysex(0, &mut [&[0xF0, 0x7D, 64, 0xF7][..]].into_iter());
+    assert!(p.moved_by_midi(volume));
+    assert!(p.set_param("12", 1.0));
+    assert!(!p.moved_by_midi(volume), "the host set it since");
 }

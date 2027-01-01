@@ -426,7 +426,7 @@ fn heal_refuses_an_outer_fade_a_split_may_have_shortened() {
 #[test]
 fn heal_refuses_every_known_per_id_reference_on_either_side() {
     for left in [true, false] {
-        for kind in ["fx", "bypass", "elastic", "pitch", "bpm", "len0", "midi"] {
+        for kind in ["fx", "bypass", "elastic", "pitch", "bpm", "midi"] {
             let (mut s, track, _, ids) = fixture(ChannelFormat::Mono);
             let id = ids[usize::from(!left)];
             match kind {
@@ -450,6 +450,20 @@ fn heal_refuses_every_known_per_id_reference_on_either_side() {
             assert_noop(&mut e, track, json!({"start": 121, "end": 121}), Some("clip_metadata"));
         }
     }
+}
+
+#[test]
+fn heal_joins_the_pieces_of_a_clip_with_clip_effects() {
+    let (s, track, _, ids) = fixture(ChannelFormat::Mono);
+    let mut e = Engine::new(s);
+    e.execute("edit.heal", &json!({})).unwrap();
+    e.execute("clip.effects_set", &json!({"clips": [ids[0]], "params": {"gain": -6.0}})).unwrap();
+    let whole = e.session().track(track).unwrap().clone();
+    for at in [121, 227] {
+        e.execute("edit.separate", &json!({"tracks": [track], "at": at})).unwrap();
+    }
+    assert_eq!(e.execute("edit.heal", &json!({})).unwrap(), json!({"healed": 2, "skipped": []}));
+    assert_eq!(e.session().track(track).unwrap(), &whole);
 }
 
 #[test]

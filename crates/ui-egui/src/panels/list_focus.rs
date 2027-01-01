@@ -48,9 +48,6 @@ pub(super) fn button(app: &mut SoundApp, ui: &mut Ui, r: Rect, list: List) {
         let bar = Rect::from_center_size(r.center_bottom() - vec2(0.0, 2.5), vec2(r.width() - 8.0, 2.0));
         ui.painter().rect_filled(bar, 0.0, t.text_dark);
     }
-    if resp.has_focus() {
-        ui.painter().rect_stroke(r, 2.0, egui::Stroke::new(1.0, t.text), egui::StrokeKind::Outside);
-    }
     if resp.clicked() {
         // A name typed before does not run on into the next one.
         ui.data_mut(|d| d.remove::<(String, f64)>(typed_key()));
@@ -79,14 +76,14 @@ pub(crate) fn focused_list(app: &SoundApp, ctx: &egui::Context) -> Option<List> 
     (free && here && shown.saturating_add(1) >= ctx.cumulative_pass_nr()).then_some(list)
 }
 
-/// The character `key` types into a list, if it is a letter or a digit pressed alone, or the hyphen (with Shift, the
-/// underscore). Shift with a letter or digit is left to the shortcuts (Shift+M is Mute): neither list tells capitals
-/// apart.
+/// The character `key` types into a list, if it is a letter or a digit pressed alone, or the hyphen, which stands for
+/// every separator that would nudge (with Shift: the underscore, and `+` on many layouts). Shift with a letter or digit
+/// is left to the shortcuts (Shift+M is Mute): neither list tells capitals apart.
 pub(crate) fn typed(key: Key, mods: Modifiers) -> Option<char> {
     if mods.command || mods.ctrl || mods.alt {
         return None;
     }
-    if key == Key::Minus {
+    if matches!(key, Key::Minus | Key::Plus | Key::Equals) {
         return Some('-');
     }
     if mods.shift {

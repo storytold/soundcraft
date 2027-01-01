@@ -1,30 +1,40 @@
 use super::services::Services;
 use super::state::MainWindow;
 use super::{
-    ControlRequest, Engine, Gesture, HashMap, HashSet, MeterDisplay, OutputTrouble, Player, Range, Receiver, Samples, SoundApp, TrackId,
+    ControlRequest, Engine, Gesture, HashMap, HashSet, METER_BARS, MeterDisplay, OutputTrouble, Player, Range, Receiver, Samples, SoundApp, TrackId,
     TransportRequest, Trouble, UiState, Value, VecDeque, aaf_import, bounce, dialogs, edit_window, extra_windows, fonts, import, json, menus,
-    midi_editor, mix_window, ops_windows, palette, panels, preferences, recovery, sampler_window, score_editor, shortcuts, theme, updates_ui,
-    video_track, video_window, windows,
+    midi_editor, mix_window, opening, ops_windows, palette, panels, plugin_crash, preferences, recovery, sampler_window, score_editor, shortcuts,
+    theme, updates_ui, video_track, video_window, windows,
 };
 
 mod audio;
-mod commands;
+pub(crate) mod commands;
 mod control;
 mod files;
 mod input;
 mod midi;
-mod playback;
+pub(crate) use midi::RetroBuffer;
+pub(crate) mod playback;
+pub(crate) mod plugin_watch;
 mod plugins;
 
+pub(crate) use audio::{InputWidth, LowLatency, PendingReopen, SignalWatch, Stall, save_left_audio_out};
+pub(crate) use commands::shown_section_text;
+pub(crate) use input::{HeldPress, mix_raw_input};
+pub(crate) use midi::MidiPreview;
+pub(crate) use midi::MidiTakeChanges;
 #[cfg(test)]
 pub(crate) use playback::automation_step_due;
-pub(crate) use plugins::LinkEchoes;
+#[cfg(test)]
+pub(crate) use plugins::is_current;
+pub(crate) use plugins::{HistoryMove, LinkEchoes, PluginTurn, trying_in, trying_note, unanswered_note};
 #[cfg(test)]
 pub(crate) use plugins::{editor_changes, editor_states_due, failed_plugin_status};
 
 impl SoundApp {
     /// Whether fonts installed from the system are used besides the bundled ones (on by default).
-    /// Takes effect only before the first frame installs the fonts.
+    /// Set it before the first frame installs the fonts: after that a change waits for a language switch, which installs
+    /// them again.
     pub fn set_system_fonts(&mut self, on: bool) {
         self.system_fonts = on;
     }
@@ -42,62 +52,162 @@ impl SoundApp {
             recent_seen: engine.path.clone(),
             recent_changed: false,
             recent_checked: None,
+            menu_model: None,
+            edit_states: None,
+            recent_checking: None,
+            recent_opened_since: Vec::new(),
+            recent_repaint: Default::default(),
+            start_hint_frame: None,
             engine,
             player: None,
             recorder: None,
+            bus_recorders: Vec::new(),
+            tuner: Default::default(),
+            loopback: Default::default(),
+            tuner_opened_input: false,
+            tuner_only_input: false,
+            window_hidden: false,
             record_start: 0,
+            drawing_separate_mix: false,
             record_heard_lag: 0,
+            take_plan_stopped: false,
+            last_take_kept: false,
             punch: None,
+            selection_cued: false,
+            record_selection: None,
+            midi_punch: None,
+            pass_moved: false,
+            pass_ended: false,
+            play_end: None,
+            punch_reached: false,
             recorder_failed: false,
+            auto_reopened: None,
+            reopen_pending: None,
+            clock_stop: None,
+            input_width: InputWidth::default(),
+            low_latency_said: None,
+            stop_note: Vec::new(),
+            stopped_take: None,
+            lost_refusal: None,
+            stall: None,
+            lost_output: false,
+            loss_said: None,
+            output_wait_said: false,
+            audio_problem: None,
+            presses_after_panels: Vec::new(),
+            before_first_frame: true,
+            signal: Default::default(),
             midi_inputs: None,
             midi_scan_at: 0.0,
+            midi_output_ports: None,
+            midi_output_scan_at: 0.0,
+            midi_output_menu_open: false,
+            midi_output_scanner: Default::default(),
+            applied_midi_output: None,
+            last_midi_sync_error: None,
             midi_take: Vec::new(),
+            midi_take_sysex: Default::default(),
             midi_take_lost: 0,
+            midi_preview: Default::default(),
+            retro: RetroBuffer::default(),
             midi_take_inputs: Vec::new(),
+            midi_take_changes: Default::default(),
             play_loop: None,
             lost_shown: 0,
             take_plan: None,
+            record_alignment_pending: false,
+            punch_tail_deadline: None,
+            pass_dropouts: 0,
+            take_skipped: false,
+            #[cfg(test)]
+            arm_in_test: None,
+            take_tail: None,
+            post_roll_take: None,
+            take_unread: false,
+            take_notice: None,
+            take_just_ended: false,
+            take_unsaved: false,
+            finishing: None,
+            before_unshown_take: None,
             ui: UiState::default(),
+            playback_engine_section: super::PlaybackEngineSection::default(),
+            playback_engine_section_request: None,
             document_command_status: None,
+            separate_status: None,
+            status_seen: (String::new(), 0),
+            copy_to_send_status: None,
+            save_note: None,
             audio_health_report: None,
             services,
             native_menu_bar: false,
             autosave_dir: None,
             fallback_take_dir: None,
             autosaver: None,
+            unanswering: None,
+            unasked: Vec::new(),
+            stayed_open_for: Default::default(),
+            bounce_unasked: None,
             autosaved_rev: 0,
+            late_copy: crate::LateCopy::None,
+            recovery_retention: crate::RecoveryRetention::Normal,
             leftovers: Vec::new(),
+            plugin_crash_notices: Vec::new(),
+            playback_crash: None,
+            playback_noted: (false, 0, 0),
+            open_after_crash_notice: Vec::new(),
             panic_rev: 0,
+            autosave_failure_heard: false,
             preset_dir: None,
             last_autosave: None,
             dialogs: dialogs::Dialogs::default(),
             plugin_manager: crate::plugin_manager::PluginManager::default(),
             plugin_browser: crate::plugin_browser::PluginBrowser::default(),
+            workspace: Default::default(),
             plugin_slot: crate::plugin_slot::SlotPanel::default(),
             aaf_import: aaf_import::ImportState::default(),
             updates_rt: updates_ui::Runtime::default(),
             meters: HashMap::new(),
             main_meter: MeterDisplay::default(),
+            listen_meter: MeterDisplay::default(),
+            listen_level_closed_by_press: false,
+            solo_seen: None,
+            solo_said_at: 0,
+            solo_frame_mark: 0,
+            solos_cleared: false,
+            solo_after_open: false,
+            focus_afl_pfl_path: false,
+            level_press: None,
+            listen_level_at: None,
+            focus_listen_level: false,
             meter_snapshot: soundcraft_playback::MeterSnapshot::default(),
             gesture: None,
-            stopped_volume_overrides: HashSet::new(),
+            zoom_drag: Default::default(),
+            fader_gesture_in_mix: false,
+            stopped_volume_overrides: Default::default(),
+            stopped_send_overrides: Default::default(),
+            carried: std::collections::HashMap::new(),
             edit_layout: edit_window::EditLayout::default(),
             midi: midi_editor::MidiEditorState::default(),
             ops: ops_windows::OpsState::default(),
             extra: extra_windows::ExtraState::default(),
             palette: palette::PaletteState::default(),
             preferences: preferences::PreferencesState::default(),
-            focus_mix: false,
+            forward: None,
+            text_focused_in_other_window: false,
             video_window: video_window::SeparateState::default(),
             pending_send_pre_fader: HashMap::new(),
+            song_start_warning_doc: None,
             edit_scroll_into_view: None,
+            marker_shown: None,
             mix_scroll_into_view: None,
+            mix_find: mix_window::MixFind::default(),
             synthetic: Vec::new(),
             synthetic_batch: None,
             synthetic_pointer_active: false,
             synthetic_modifiers: None,
             host_modifiers: egui::Modifiers::NONE,
             cancel_synthetic_pointer: false,
+            held_press: HeldPress::default(),
             injected_acks: VecDeque::new(),
             cancel_synthetic_keys: false,
             cancel_synthetic_scroll: false,
@@ -106,6 +216,7 @@ impl SoundApp {
             injected_at: 0,
             host_keys_down: None,
             pointer_down: false,
+            edit_volume_press: false,
             wants_keyboard: false,
             sample_drop_targets: Vec::new(),
             file_drops: Default::default(),
@@ -120,10 +231,14 @@ impl SoundApp {
             #[cfg(not(target_arch = "wasm32"))]
             agents: None,
             agent_input_roots: None,
+            agent_input_hold: false,
+            gesture_frame: None,
             remote_request: false,
             gesture_acks: VecDeque::new(),
             pending_shots: Vec::new(),
             doc_epoch: 0,
+            plugin_header: Default::default(),
+            plugin_docks: Default::default(),
             host_geometry: None,
             last_tick: None,
             clock_offset: std::time::Duration::ZERO,
@@ -131,6 +246,12 @@ impl SoundApp {
             uptime: 0.0,
             last_rendered_tick: None,
             pending_open: None,
+            waiting_picks: Vec::new(),
+            tries_ended: 0,
+            picks_due: false,
+            typing: false,
+            player_due: false,
+            loading_plugins: None,
             reopening: Vec::new(),
             pending_editors: Vec::new(),
             drag_origin: None,
@@ -139,8 +260,10 @@ impl SoundApp {
             held_auditions: Vec::new(),
             shown_plugin_windows: Vec::new(),
             last_gen_count: 0,
+            last_releases: soundcraft_dsp::plugin_activity::releases(),
             fonts_ready: false,
             fonts_installed: false,
+            font_language: crate::localization::Language::default(),
             system_fonts: true,
             theme_applied: None,
             look_applied: crate::look::CustomLook::default(),
@@ -152,24 +275,39 @@ impl SoundApp {
             sim: None,
             record_hint: None,
             quit_requested: false,
+            take_at_quit: false,
+            quit_keeps_work: false,
+            bounce_close_pending: false,
+            bounce_close_decided: false,
             arrange_request: false,
             write_start: 0,
-            touched: std::collections::HashSet::new(),
+            touched: HashSet::new(),
             keep_merge: false,
             touched_sends: std::collections::HashSet::new(),
             last_write_at: i64::MIN,
             write_pass: crate::WritePass::default(),
             editor_states: Vec::new(),
+            unstored_plugins: Vec::new(),
+            replaced_states: Default::default(),
             linked_echoes: LinkEchoes::default(),
+            history_moves: Vec::new(),
+            plugin_turn: None,
+            instrument_panel_step: None,
             panel_corrections: std::collections::HashSet::new(),
             editor_poll_due: true,
+            watched_plugins: std::collections::BTreeMap::new(),
+            export_edits: Vec::new(),
             #[cfg(test)]
             editor_poll_fixture: None,
+            #[cfg(test)]
+            resent_params: Vec::new(),
             #[cfg(test)]
             live_generation_fixture: None,
             editor_instrument_params: Vec::new(),
             #[cfg(test)]
             editor_corrections: None,
+            #[cfg(test)]
+            given_own: Vec::new(),
             frame_ms: 0.0,
             last_frame: None,
             menu_scans: Default::default(),
@@ -177,18 +315,36 @@ impl SoundApp {
             last_meter_block: f64::NEG_INFINITY,
             video: video_track::VideoPool::default(),
             bounce: None,
+            #[cfg(not(target_arch = "wasm32"))]
+            track_bounce: None,
+            freeze: None,
+            freeze_storing: false,
+            freeze_unasked: None,
+            stems: None,
             imports: import::Imports::default(),
+            #[cfg(not(target_arch = "wasm32"))]
+            clip_export: crate::clip_export::ClipExportState::default(),
+            work: crate::work::Works::default(),
+            opening: opening::Opening::default(),
             #[cfg(any(unix, windows))]
             media: Default::default(),
             #[cfg(test)]
             _palette_lock: theme::lock_test_palette(),
             #[cfg(test)]
+            captured_states_for_test: None,
+            #[cfg(test)]
+            captured_generation_for_test: None,
+            #[cfg(test)]
             synthetic_applied_batches: 0,
+            #[cfg(test)]
+            take_finished_at_speed: None,
         };
         // Loading a hosted plugin to read parameter text would stall the window: the app reads
         // text only through the running instance.
         app.engine.set_temporary_plugins(false);
         app.set_player(player);
+        // The solo mode it starts in is no news: what changes it is.
+        app.take_solo_mode();
         app
     }
 
@@ -228,13 +384,29 @@ impl SoundApp {
     /// in the session it is given.
     pub fn set_player(&mut self, player: Option<Player>) {
         self.retire_player();
+        self.audio_problem = None;
         self.player = None;
+        // The next player's input may be another device.
+        self.input_width.reset();
         if let Some(player) = player {
             audio::install_live_plugins(&mut self.engine, &player);
             player.set_auditions(self.engine.auditions());
+            watch_inserts(&player, &[], &self.shown_plugin_windows);
             self.last_audition_rev = self.engine.auditions_rev();
             self.player = Some(player);
+            self.ready_to_read_settings();
+            // The new player's MIDI output starts with no ports.
+            self.applied_midi_output = None;
         }
+    }
+
+    /// Stops a bounce, a freeze or a command running in the background, and removes what it had written: the
+    /// session stays as it was. For when the app ends without SoundCraft's own Quit (macOS ends it on
+    /// log out), before the plugin hosts shut down: a running render holds plugins of its own.
+    pub fn stop_background_work(&mut self) {
+        self.work = Default::default();
+        self.bounce = None;
+        self.freeze = None;
     }
 
     pub fn with_control(mut self, rx: Receiver<ControlRequest>) -> Self {
@@ -261,10 +433,37 @@ impl SoundApp {
         self.agents.as_mut()
     }
 
-    /// Agent input has all been applied: what runs next is the person's again.
+    /// The end of a UI pass: once an agent's input has all been applied, its folders are due for release. They stay
+    /// until the next frame has run the menu bar row that input may have picked (`end_agent_input`), however many
+    /// passes this frame takes.
     pub(crate) fn release_agent_input(&mut self) {
-        if self.agent_input_roots.is_some() && !crate::control::gesture_pending(self) {
+        if !crate::control::gesture_pending(self) {
+            self.agent_input_hold = false;
+        }
+    }
+
+    /// The start of a frame, after `menubar::take_fired` and before the frame's own input: an agent's input applied in
+    /// an earlier frame is over, so what runs next is the person's again. Input not yet through a UI pass keeps its
+    /// folders (`run_request` sets `agent_input_hold` with them).
+    pub(crate) fn end_agent_input(&mut self) {
+        if !self.agent_input_hold && !crate::control::gesture_pending(self) {
             self.agent_input_roots = None;
+        }
+    }
+
+    /// Takes the saved preferences (`ui.json`) at start, and gives the engine the ones it keeps
+    /// itself: the Sample Rate Conversion Quality.
+    pub fn set_ui_state(&mut self, ui: UiState) {
+        self.ui = ui;
+        self.sync_src_quality();
+    }
+
+    /// Gives the engine the saved Sample Rate Conversion Quality (the default for an unknown one),
+    /// when it differs. Called when the preference is loaded or changed, not every frame.
+    pub(crate) fn sync_src_quality(&mut self) {
+        let q = preferences::src_quality(&self.ui.src_quality);
+        if q != self.engine.src_quality() {
+            self.engine.set_src_quality(q);
         }
     }
 
@@ -277,35 +476,53 @@ impl SoundApp {
     /// empty queue on a discarded pass from ending a still-active plugin gesture.
     pub fn logic(&mut self, ctx: &egui::Context) {
         let _language = crate::localization::enter(self.ui.language);
+        let _no_wait = soundcraft_mix::TryWaiting::set(false);
+        soundcraft_dsp::load_turn::begin();
         self.ui.undo_levels = self.ui.undo_levels.clamp(1, 64);
         self.engine.set_history_limit(self.ui.undo_levels);
+        // Saved preferences are read as they are: a record offset out of range would place every
+        // take that far off, and a punch would wait that long for it.
+        self.ui.record_offset = self.ui.record_offset.clamp(-crate::RECORD_OFFSET_LIMIT, crate::RECORD_OFFSET_LIMIT);
+        self.follow_record_offset();
         // A saved state (a hand-edited `ui.json`) can hold more than the menu keeps: keep the newest
         // (the list is newest first) and have the host save the corrected list.
         if self.ui.recent_sessions.len() > crate::dialogs::recent::MAX_RECENT {
             self.ui.recent_sessions.truncate(crate::dialogs::recent::MAX_RECENT);
             self.recent_changed = true;
         }
-        // Fonts set now take effect next frame, so draw only from the frame after.
-        if !self.fonts_ready {
-            if self.fonts_installed {
-                self.fonts_ready = true;
-            } else {
-                fonts::install(ctx, self.system_fonts);
-                self.fonts_installed = true;
-                ctx.request_repaint();
-            }
+        // A language switch reorders the CJK fallbacks (Han before Hangul except under Korean),
+        // so the fonts are installed again for the new language.
+        if self.font_language != self.ui.language {
+            self.font_language = self.ui.language;
+            self.fonts_installed = false;
+        }
+        // Fonts set now take effect next frame, so the first frame draws only after them. A later install keeps drawing:
+        // the old fonts are still valid, and a pass under way is repeated with the new ones.
+        if !self.fonts_installed {
+            fonts::install(ctx, self.system_fonts);
+            self.fonts_installed = true;
+            ctx.request_repaint();
+        } else if !self.fonts_ready {
+            self.fonts_ready = true;
         }
         // A logic-only tick while hidden gets no fresh events: `ctx.input` still says what the last
         // completed pass saw. Do not let that stale pointer/keyboard state keep writing automation
         // or hold a transient fader gesture (loss of visibility cancels a Touch drag by design).
         // `ui` (the known UI phase) caches this pass's real state for the next `logic` call.
-        let hidden = !ctx.input(|i| i.viewport().visible()).unwrap_or(true);
+        // Behind a separate Mix window that can be seen, the main window still gets its UI passes: Mix is drawn in them.
+        let mix_seen = |i: &egui::InputState| {
+            self.ui.mix_separate && i.raw.viewports.get(&crate::mix_window::separate_viewport()).is_some_and(|mix| mix.visible() != Some(false))
+        };
+        let hidden = ctx.input(|i| i.viewport().visible() == Some(false) && !mix_seen(i));
+        self.window_hidden = hidden;
         if hidden {
             self.pointer_down = false;
             self.wants_keyboard = false;
             if matches!(self.gesture, Some(Gesture::Fader { .. } | Gesture::SendFader { .. })) {
                 self.gesture = None;
             }
+            // Nor hold a MIDI Keyboard window note: its release would only be seen by a UI pass.
+            crate::panels::windows::release_midi_keyboard(self, ctx);
         }
         // UI input time is stale on logic-only ticks and identical across passes of one frame.
         // Frame pacing and the transport simulation use a monotonic host clock instead.
@@ -316,7 +533,14 @@ impl SoundApp {
         crate::control::expire_gestures(self, ctx);
         // A control request may audition a note before `handle_transport` runs.
         self.sync_live_audio();
+        // Before the drain: a command would end the press's undo step, and what it selects would be replaced.
+        edit_window::scroll::undo_pinched_press(self, ctx);
+        edit_window::scroll::drain(self, ctx);
+        // A device with more or fewer outputs, or a session no command opened (a recovery).
+        self.follow_solo_frame();
         crate::control::drain(self, ctx);
+        #[cfg(target_os = "macos")]
+        crate::os_dialog::follow_control(self, ctx);
         // After the drain, so a `ui.theme` or `ui.theme.color` request it accepted paints SoundCraft's own painting and
         // egui's widgets this frame. craft-ui took its root theme when the pass began, so its widgets follow from the
         // next frame.
@@ -336,20 +560,32 @@ impl SoundApp {
             self.theme_applied = Some(want);
         }
         crate::menus::dynamic::follow_scans(self, ctx);
+        crate::plugin_browser::follow_scan(self, ctx);
+        self.follow_tries(ctx);
         self.note_recent_session();
+        self.apply_editor_keys();
         self.apply_editor_edits();
+        self.watch_plugin_windows();
         // A multi-pass frame runs this logic once per pass; bounce slices and background-import
         // polling are per host frame.
         if ctx.current_pass_index() == 0 {
             bounce::step(self, ctx);
+            opening::step(self);
+            crate::freeze::step(self, ctx);
             import::step(self, ctx);
+            #[cfg(not(target_arch = "wasm32"))]
+            crate::clip_export::step(self, ctx);
+            crate::work::step(self, ctx);
             #[cfg(any(unix, windows))]
             crate::media_catalog::step(self, ctx);
             updates_ui::tick(self, ctx);
         }
         let keep_merge = std::mem::take(&mut self.keep_merge);
         if !self.pointer_down {
-            if matches!(self.gesture, Some(Gesture::Fader { .. } | Gesture::SendFader { .. })) {
+            // The Edit window ends its own drags at the release, but it isn't drawn while the Mix window is shown: a
+            // drag let go there is over, and would otherwise hold back a take waiting to be placed.
+            let edit_shown = self.ui.mix_separate || self.ui.window == MainWindow::Edit;
+            if !edit_shown || matches!(self.gesture, Some(Gesture::Fader { .. } | Gesture::SendFader { .. })) {
                 self.gesture = None;
             }
             // The CleanQ editor's wheel or key gesture goes on: it stays one undo step.
@@ -357,38 +593,86 @@ impl SoundApp {
                 self.end_idle_merge();
             }
         }
+        // A punch's tail ends on a frame of its own: the input took in all the punch needs.
+        if let Some(left) = self.poll_take_tail() {
+            ctx.request_repaint_after(left);
+        }
         self.watch_output();
         self.watch_input();
+        crate::panels::loopback::tick(self, ctx);
+        self.watch_signal();
         // Stop the old playback before sending a replacement session to the audio thread.
         self.handle_transport(dt);
-        // A state given again unchanged moves only the generations, which the player must have too.
-        if self.engine.revision != self.last_rev || self.engine.state_generation_count() != self.last_gen_count {
-            self.last_rev = self.engine.revision;
-            self.last_gen_count = self.engine.state_generation_count();
-            // Auditions that changed with the session (an insert moved while auditioned) go in the
-            // same message, so playback never pairs the new session with the old slots.
-            let auditions = self.audition_changes();
-            if let Some(p) = &self.player {
-                p.update_session_with(self.engine.session_arc(), self.engine.state_generations(), auditions);
-            }
+        // A Stop just handled can have started a punch's tail: its frame is asked for now, or an
+        // idle or hidden window would finish the take only at the next idle tick, up to a second on.
+        if let Some(left) = self.poll_take_tail() {
+            ctx.request_repaint_after(left);
         }
+        self.note_playback(false);
+        // A state given again unchanged moves only the generations, which the player must have too.
+        let releases = soundcraft_dsp::plugin_activity::releases();
+        if std::mem::take(&mut self.player_due)
+            || self.engine.revision != self.last_rev
+            || self.engine.state_generation_count() != self.last_gen_count
+            || releases != self.last_releases
+        {
+            // Turned on over the control port: that answers the question after a crash during playback.
+            if releases != self.last_releases && !soundcraft_dsp::plugin_activity::all_held() {
+                self.playback_crash = None;
+            }
+            self.last_releases = releases;
+            self.update_player_session();
+        }
+        self.note_loading_plugins(ctx);
+        // After the player has the session as it is now: the plugin states a late output takes
+        // over are read from the player's instances and stored by track and slot, so they must
+        // be the instances of the plugins the session has there, not of ones just replaced.
+        self.await_output();
+        self.say_unasked_settings();
         // While hidden the pointer state is stale (see above): a held audition ends.
         self.follow_auditions(!hidden && ctx.input(|i| i.pointer.any_down()));
         // Auditions go after the session that has their track.
         self.forward_auditions_in_frame();
         self.open_inserted();
+        // Plugin windows stay above SoundCraft's, where its questions are drawn. After the session went to the
+        // player, so the window of a plugin the answer removed is gone and doesn't flash up again.
+        if let Some(p) = &self.player {
+            p.set_editors_aside(crate::framework::question_open(self, ctx));
+        }
         self.autosave_changes();
         self.write_automation();
         self.autosave();
         self.service_midi(self.uptime);
-        if self.recorder.is_none() && !self.recorder_failed && audio::wants_audio_input(self.engine.session()) {
+        self.service_midi_output(self.uptime);
+        self.update_midi_preview();
+        // Not while the output device's answer is outstanding: the input opens on this thread,
+        // through the audio system that has not answered, and would hold the window up as the
+        // output did (#2222). It opens on the first frame after the output is settled.
+        let output_pending = self.player.as_ref().is_some_and(Player::output_pending);
+        // Here too and not only where the window is drawn: a hidden SoundCraft draws nothing, and an agent can close it.
+        if !self.ui.show_tuner {
+            self.release_tuner_input();
+        }
+        // Tracks ask even with an input open or failed: one that only the tuner asked for may have to be opened anew.
+        if !output_pending && (audio::wants_audio_input(self.engine.session()) || (self.ui.show_tuner && self.recorder.is_none())) {
             self.ensure_input();
         }
+        self.tell_plugin_trouble();
+        self.say_low_latency_monitoring();
         // Autosave and the macOS menu bar only run on frames, and plugin editors are native windows egui never hears from.
         // egui 0.37 schedules the delay as given (it no longer subtracts the predicted frame time),
         // so ask for the real interval instead of adding that time back.
-        let editors = self.player.as_ref().is_some_and(Player::any_editor_open);
-        ctx.request_repaint_after_secs(if editors { 0.03 } else { 1.0 });
+        // The end of a pass being finished on another thread is also only seen on a frame.
+        let soon = self.finishing.is_some() || self.player.as_ref().is_some_and(Player::any_editor_open);
+        // A covered window gets no other frames, and a playing plugin may change its latency.
+        let plugins_play = self.is_playing() && self.player.as_ref().is_some_and(Player::has_hosted_plugins);
+        ctx.request_repaint_after_secs(if soon {
+            0.03
+        } else if plugins_play {
+            0.1
+        } else {
+            1.0
+        });
         crate::control::drain_screenshots(self, ctx);
         if crate::control::screenshots_need_paint(self) {
             // An admitted capture that has not reached a UI pass needs an explicit hidden paint;
@@ -418,6 +702,7 @@ impl SoundApp {
     /// (shortcuts, clicks on menus and dialogs) stay inside the agent's folders.
     pub fn ui(&mut self, ui: &mut egui::Ui) {
         let roots = self.agent_input_roots.clone();
+        let _no_wait = soundcraft_mix::TryWaiting::set(false);
         soundcraft_engine::file_access::confine(roots.as_ref(), || {
             self.ui_pass(ui);
             // After every insert slot is drawn: the mouse bypass gesture's path and release. A
@@ -429,6 +714,10 @@ impl SoundApp {
             }
         });
         self.release_agent_input();
+        // Drawing may have asked for a plugin that now waits for its turn.
+        if soundcraft_dsp::load_turn::next().is_some() {
+            ui.ctx().request_repaint();
+        }
     }
 
     fn ui_pass(&mut self, ui: &mut egui::Ui) {
@@ -497,22 +786,18 @@ impl SoundApp {
         }
         // Input preparation: remember this pass's real pointer/keyboard state, which `logic` (run
         // before `ui` in each pass and alone on hidden ticks) uses for gestures and automation.
-        self.pointer_down = ctx.input(|i| i.pointer.any_down());
-        self.wants_keyboard = crate::framework::widget_has_keyboard(&ctx);
-        // What is typed in a field is one undo step until the field is left, also when text in it is selected with a
-        // drag. A drag of anything else leaves the field open, but is a step of its own, from the press on.
-        let typed_in = ctx.memory(|m| m.focused()).filter(|_| ctx.text_edit_focused());
-        let over_it = typed_in.and_then(|id| ctx.read_response(id)).is_some_and(|field| field.contains_pointer());
-        let drag_over = ctx.drag_stopped_id().is_some_and(|id| Some(id) != typed_in);
-        // Keys and text that follow the release in the pass a drag ends in are applied by this pass's widgets: the drag's
-        // step ends before them, and theirs stays open for what is typed next.
-        let typed_after = drag_over && ctx.input(typed_after_release);
-        // A drag that ended in this pass is over, also when the press after it is in the field. A bypass gesture ends
-        // its own step at its release, after writing what the pointer crossed before it.
-        if (typed_after || (drag_over || !over_it) && ctx.input(starts_gesture)) && !crate::mix_window::gesture_holds_merge(&self.engine) {
-            self.end_idle_merge();
+        // A press held in a dialog's own window (Clip Effects on macOS) is a gesture too: each window has its own input.
+        // Only while that window has the focus: a window that lost it mid-press may never see the release.
+        let windows = ctx.input(|i| i.raw.viewports.keys().copied().collect::<Vec<_>>());
+        let was_down = self.pointer_down;
+        self.pointer_down =
+            ctx.input(|i| i.pointer.any_down()) || windows.into_iter().any(|window| ctx.input_for(window, |i| i.focused && i.pointer.any_down()));
+        if self.pointer_down && !was_down {
+            self.end_plugin_turn();
         }
-        if drag_over && !typed_after {
+        self.typing = ctx.memory(|m| m.focused()).is_some() && ctx.text_edit_focused();
+        self.wants_keyboard = crate::framework::widget_has_keyboard(&ctx);
+        if self.end_step_at_new_gesture(&ctx) {
             self.wants_keyboard = false;
         }
         // The integration creates this Ui before logic resolves the current frame's palette.
@@ -530,8 +815,12 @@ impl SoundApp {
         // `DragValue` and text completion), so checking afterwards would see them missing, leave
         // the batch pending, and inject the same edit/navigation/cut again next frame.
         let received_synthetic = self.pass_received_synthetic(&ctx);
+        let held = shortcuts::keys_from_tool_windows(self, &ctx);
         shortcuts::clipboard_keys(&ctx, &self.scripted_key_press_indices());
         shortcuts::handle(self, &ctx);
+        if let Some(keys) = held {
+            ctx.input_mut(|i| i.keys_down = keys);
+        }
         self.sample_drop_targets.clear();
         self.file_drops.begin_frame();
         self.impulse_drop_targets.clear();
@@ -540,33 +829,52 @@ impl SoundApp {
         if !self.native_menu_bar {
             menus::menu_bar(self, ui);
         }
+        plugin_crash::strip(self, ui);
         // Here and not in the Edit window, which isn't drawn while the Mix window is shown.
         crate::waveform::sweep(&ctx);
         // With the Mix window in its own native window, the main window keeps Edit.
         if !self.ui.mix_separate && self.ui.window != MainWindow::Edit {
+            ctx.input(|i| self.edit_layout.release_presses(i));
+            edit_window::show_stopped(self, ui);
             self.edit_layout.cancel_middle_pan();
+            // An Edit window drag let go here has nowhere to land. One still held goes on when that window is back.
+            let let_go = !self.pointer_down || ctx.input(starts_gesture);
+            if let_go && !matches!(self.gesture, Some(Gesture::Fader { .. } | Gesture::SendFader { .. })) {
+                self.gesture = None;
+            }
         }
+        // A take placed by now is drawn in this pass, when the Edit window is.
+        let draws_take = (self.ui.mix_separate || self.ui.window == MainWindow::Edit) && self.before_unshown_take.is_some();
         match if self.ui.mix_separate { MainWindow::Edit } else { self.ui.window } {
             MainWindow::Edit => edit_window::show(self, ui),
             MainWindow::Mix => mix_window::show(self, ui),
         }
-        status_live_region(ui, &self.ui, false);
+        // Here as well as after the last window: one that fails in every pass ends the pass before that.
+        status_live_region(ui, &mut self.ui, false);
         if self.ui.mix_separate {
             mix_window::show_separate(self, &ctx);
+        } else {
+            input::forget_mix_press(&ctx);
         }
+        let over_notice = self.dialogs.open.is_some() || self.ui.show_preferences || self.ui.show_search;
+        let window_open = self.dialogs.open.is_some() || self.ui.show_preferences || plugin_crash::asking(self);
         panels::floating(self, &ctx);
         windows::show(self, &ctx);
         preferences::show(self, &ctx);
         video_window::show(self, &ctx);
         ops_windows::show(self, &ctx);
         extra_windows::show(self, &ctx);
+        plugin_crash::show(self, &ctx, over_notice);
         recovery::show(self, &ctx);
         score_editor::show(self, &ctx);
         palette::show(self, ui);
         dialogs::show(self, ui);
         aaf_import::show(self, &ctx);
+        opening::show(self, &ctx, window_open);
         updates_ui::show(self, &ctx);
+        crate::scan_overlay::show(&ctx);
         self.run_framework_dialogs(ui);
+        crate::panels::midi_editor::patterns::keep_hidden_name(self);
         mix_window::announce_send_pre_fader_changes(self, &ctx);
         // Last of the windows: a text field focused anywhere in this pass keeps the next Escape.
         panels::floating_end(&ctx);
@@ -575,6 +883,13 @@ impl SoundApp {
         self.route_dropped_files(&ctx, ctx.input(|i| i.modifiers.command));
         // After the drop was routed: a file still hovering shows where it would land.
         edit_window::file_drop::show(self, &ctx);
+        // After every release of this pass: they were aimed at what the pass before drew.
+        if draws_take {
+            self.before_unshown_take = None;
+        }
+        shortcuts::run_after_panels(self, &ctx);
+        // After everything that can say something, dropped files too: the next message can't take its place unheard.
+        status_live_region(ui, &mut self.ui, false);
         // Every panel is drawn: a note the MIDI Editor sounds and nothing holds any more ends.
         crate::midi_editor::settle_audition(self, &ctx);
         // Scripted keys never become clipboard events (`shortcuts::clipboard_keys`), but a key the window host
@@ -613,6 +928,7 @@ impl SoundApp {
                 });
             });
             crate::control::synthetic_delivered(self, delivered);
+            self.gesture_frame = Some(ctx.cumulative_frame_nr());
             // The next control request queued behind this gesture (inspect, engine command or
             // screenshot) needs a logic tick to be drained now that the barrier is gone.
             ctx.request_repaint();
@@ -631,9 +947,10 @@ impl SoundApp {
         }
         // Here, not in logic(): a covered or minimized window runs only logic(), with no vsync to pace it.
         if self.meters_live() {
-            let hz = if self.ui.window == MainWindow::Mix { 60 } else { 30 };
+            let smooth_scroll = self.is_playing() && self.engine.session().edit.scrolling == "continuous";
+            let hz = if self.ui.window == MainWindow::Mix || smooth_scroll { 60 } else { 30 };
             ctx.request_repaint_after(std::time::Duration::from_millis(1000 / hz));
-        } else if self.main_meter.is_moving() || self.meters.values().any(MeterDisplay::is_moving) {
+        } else if self.main_meter.is_moving() || self.listen_meter.is_moving() || self.meters.values().any(MeterDisplay::is_moving) {
             ctx.request_repaint_after(std::time::Duration::from_millis(80));
         } else if !self.pending_shots.is_empty() || !self.synthetic.is_empty() {
             ctx.request_repaint();
@@ -683,6 +1000,9 @@ impl SoundApp {
                     let _ = self.engine.execute("mix.insert_audition", &serde_json::json!({"track": t.0, "insert": slot}));
                 }
             }
+            if let Some(p) = &self.player {
+                watch_inserts(p, &self.shown_plugin_windows, &self.ui.plugin_windows);
+            }
             self.shown_plugin_windows.clone_from(&self.ui.plugin_windows);
         }
         if self.engine.auditions_rev() != self.last_audition_rev {
@@ -692,18 +1012,49 @@ impl SoundApp {
             }
         }
     }
+
+    /// Ends the open undo step when this pass of a window (the main window, Mix or a tool, each with its own
+    /// pointer) starts another one, before its widgets run. Returns whether a drag ended in this pass and nothing was
+    /// typed after it.
+    pub(crate) fn end_step_at_new_gesture(&mut self, ctx: &egui::Context) -> bool {
+        // What is typed in a field is one undo step until the field is left, also when text in it is selected with a
+        // drag. A drag of anything else leaves the field open, but is a step of its own, from the press on.
+        let typed_in = ctx.memory(|m| m.focused()).filter(|_| ctx.text_edit_focused());
+        let over_it = typed_in.and_then(|id| ctx.read_response(id)).is_some_and(|field| field.contains_pointer());
+        let drag_over = ctx.drag_stopped_id().is_some_and(|id| Some(id) != typed_in);
+        // Keys and text that follow the release in the pass a drag ends in are applied by this pass's widgets: the drag's
+        // step ends before them, and theirs stays open for what is typed next.
+        let typed_after = drag_over && ctx.input(typed_after_release);
+        let volume_release_first = std::mem::take(&mut self.edit_volume_press) && ctx.input(release_then_press);
+        // A drag that ended in this pass is over, also when the press after it is in the field. A bypass gesture ends
+        // its own step at its release, after writing what the pointer crossed before it.
+        if (typed_after || (drag_over || !over_it) && ctx.input(starts_gesture))
+            && !volume_release_first
+            && !crate::mix_window::gesture_holds_merge(&self.engine)
+        {
+            self.end_idle_merge();
+        }
+        drag_over && !typed_after
+    }
 }
 
 /// Whether this pass presses a mouse button with no other one down, which starts a new gesture, also when the last one
 /// was let go in this same pass. The framework lets one press into a pass, as its last pointer event, so the buttons
 /// down now are those down at the press.
-fn starts_gesture(input: &egui::InputState) -> bool {
+pub(crate) fn starts_gesture(input: &egui::InputState) -> bool {
     use egui::PointerButton as Button;
     let alone = |pressed: Button| {
         let all = [Button::Primary, Button::Secondary, Button::Middle, Button::Extra1, Button::Extra2];
         all.into_iter().all(|other| other == pressed || !input.pointer.button_down(other))
     };
     input.events.iter().any(|e| matches!(*e, egui::Event::PointerButton { button, pressed: true, .. } if alone(button)))
+}
+
+/// Whether this pass lets go of the primary button and presses a button again after it.
+fn release_then_press(input: &egui::InputState) -> bool {
+    let mut after =
+        input.events.iter().skip_while(|e| !matches!(e, egui::Event::PointerButton { button: egui::PointerButton::Primary, pressed: false, .. }));
+    after.any(|e| matches!(e, egui::Event::PointerButton { pressed: true, .. }))
 }
 
 /// Whether this pass has input for a focused control after a mouse button is let go. Escape is not counted: it cancels a
@@ -718,29 +1069,60 @@ fn typed_after_release(input: &egui::InputState) -> bool {
     })
 }
 
+/// Have `player` measure the level before and after the inserts whose windows are open, now that the open windows went
+/// from `before` to `now`: closed windows cost playback nothing.
+fn watch_inserts(player: &Player, before: &[(TrackId, usize)], now: &[(TrackId, usize)]) {
+    for (track, slots) in watch_changes(before, now) {
+        player.watch_inserts(track, slots);
+    }
+}
+
+/// The tracks whose open plugin windows differ between `before` and `now`, with the slots open now, one bit each.
+/// Tracks with none left come first: playback watches only so many, and their places are free for the others then.
+pub(crate) fn watch_changes(before: &[(TrackId, usize)], now: &[(TrackId, usize)]) -> Vec<(TrackId, u32)> {
+    let slots_of = |windows: &[(TrackId, usize)], track| {
+        let bits = windows.iter().filter(|(t, _)| *t == track).filter_map(|(_, slot)| 1u32.checked_shl(u32::try_from(*slot).ok()?));
+        bits.fold(0, |slots, bit| slots | bit)
+    };
+    let tracks: std::collections::BTreeSet<TrackId> = before.iter().chain(now).map(|(track, _)| *track).collect();
+    let changed = tracks.into_iter().filter(|t| slots_of(now, *t) != slots_of(before, *t));
+    let mut changes: Vec<_> = changed.map(|t| (t, slots_of(now, t))).collect();
+    changes.sort_by_key(|(_, slots)| *slots != 0);
+    changes
+}
+
 /// The status line's message as a polite live region while it is one a feature asked screen
 /// readers to hear (`UiState::announcement`), in either window: the Mix window's status line
 /// (`edit_window::status_line`) isn't one. Shown again every pass it applies. Each announcement is a new node, which
 /// screen readers announce on arrival, so the same message made twice is heard twice. With Mix in
 /// its own window, only one window publishes it, the Mix window while it has focus and the main
 /// window otherwise, so it isn't heard once per window. `in_separate_mix` says which is asking.
-pub(crate) fn status_live_region(ui: &egui::Ui, state: &crate::UiState, in_separate_mix: bool) {
-    let announcement = &state.announcement;
-    if announcement.is_empty() || state.status != *announcement {
-        return;
-    }
+/// An announcement of `UiState::say_for_sure` is published the same way, for a while after the status line moved on.
+pub(crate) fn status_live_region(ui: &egui::Ui, state: &mut crate::UiState, in_separate_mix: bool) {
     if state.mix_separate {
         let mix_focused = ui.ctx().input_for(crate::mix_window::separate_viewport(), |i| i.viewport().focused) == Some(true);
         if in_separate_mix != mix_focused {
             return;
         }
     }
-    let id = ui.unique_id().with(("status_live_region", state.announcements));
     let ctx = ui.ctx();
-    ctx.register_accesskit_parent(id, ui.unique_id());
-    let _ = ctx.accesskit_node_builder(id, |node| {
-        node.set_role(egui::accesskit::Role::Status);
-        node.set_live(egui::accesskit::Live::Polite);
-        node.set_label(announcement.to_string());
-    });
+    let publish = |number: u64, message: &str| {
+        let id = ui.unique_id().with(("status_live_region", number));
+        ctx.register_accesskit_parent(id, ui.unique_id());
+        let _ = ctx.accesskit_node_builder(id, |node| {
+            node.set_role(egui::accesskit::Role::Status);
+            node.set_live(egui::accesskit::Live::Polite);
+            node.set_label(message.to_string());
+        });
+    };
+    let now = ctx.input(|i| i.time);
+    state.kept_announcements.retain(|kept| kept.until.is_none_or(|until| now < until));
+    for kept in &mut state.kept_announcements {
+        kept.until.get_or_insert(now + crate::plugin_windows::ANNOUNCEMENT_SECS);
+        publish(kept.number, &kept.message);
+    }
+    let shown = !state.announcement.is_empty() && state.status == state.announcement;
+    if shown && !state.kept_announcements.iter().any(|kept| kept.number == state.announcements) {
+        publish(state.announcements, &state.announcement);
+    }
 }

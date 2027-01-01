@@ -4,6 +4,7 @@
 //! so a screen reader says it; a click anywhere, or a few seconds, takes it away.
 
 use super::{Stroke, Tokens, Ui};
+use crate::controls::EditorUi as _;
 use egui::Rect;
 
 /// How long a notice stays up, unless a click dismisses it first.
@@ -20,11 +21,11 @@ fn notice_id() -> egui::Id {
     egui::Id::unique("drop_refusal")
 }
 
-/// What a refusal from the engine says, for the notice: the reason without the command's name,
-/// which means nothing to someone dragging, in the interface language. The engine's messages
+/// What a refusal from the engine says, for the notice or under a form's rows: the reason without the
+/// command's name, which means nothing to someone dragging or typing, in the interface language. The engine's messages
 /// are English, `bad parameters for `id`: reason`, so the split doesn't depend on the language.
 /// The refusals the interface makes itself are in the interface catalogue, not the error one.
-pub(super) fn reason(engine_error: &str) -> String {
+pub(crate) fn reason(engine_error: &str) -> String {
     let why = engine_error.split_once("`: ").map_or(engine_error, |(_, reason)| reason);
     let ui_text = crate::localization::text(why);
     if ui_text != why { ui_text.to_string() } else { crate::localization::error_text(why) }
@@ -51,7 +52,7 @@ pub(super) fn show(ui: &Ui, r: Rect, at: egui::Id) {
     egui::Area::new(notice_id()).order(egui::Order::Tooltip).fixed_pos(r.left_bottom() + egui::vec2(0.0, 2.0)).show(ctx, |ui| {
         egui::Frame::popup(ui.style()).stroke(Stroke::new(1.5, t.mute)).show(ui, |ui| {
             ui.set_max_width(260.0);
-            let label = ui.label(egui::RichText::new(&refusal.why).color(t.text));
+            let label = ui.caption(egui::RichText::new(&refusal.why).color(t.text));
             ctx.accesskit_node_builder(label.id, |node| {
                 node.set_role(egui::accesskit::Role::Alert);
                 node.set_label(refusal.why.clone());

@@ -1,4 +1,4 @@
-//! IR Reverb: the track convolved with an impulse response loaded from an audio file (the
+//! Convolution Reverb: the track convolved with an impulse response loaded from an audio file (the
 //! recorded sound of a room, a plate, a spring).
 //!
 //! The response's first [`BLOCK`] samples are convolved directly, sample by sample, so the reverb
@@ -16,11 +16,12 @@
 //!
 //! Loading a response and `prepare` allocate and transform; `process` allocates nothing.
 
-use crate::params::{Params, lin};
-use crate::util::{Smoother, frames_in, sane_channels, sane_sr};
+use crate::params::{Params, lin, log};
+use crate::util::{Smoother, Svf, frames_in, sane_channels, sane_sr};
 use crate::{Category, ParamInfo, Plugin, PluginInfo, SampleSource, Unit, db_to_gain};
 use rustfft::num_complex::Complex32;
 use rustfft::{Fft, FftPlanner};
+use std::f32::consts::SQRT_2;
 use std::sync::Arc;
 
 /// Samples convolved directly, and the length of the shortest partitions.
@@ -39,22 +40,33 @@ const RING: usize = 65_536;
 /// partitions are longer.
 const FADE: usize = 4096;
 const MAX_PREDELAY_MS: f32 = 250.0;
+/// Another pre-delay is reached with a crossfade of this many samples.
+const XFADE: usize = 256;
 /// A longer response is cut to this length.
 pub const MAX_IMPULSE_SECONDS: f32 = 30.0;
-/// The per-sample mix and gain of a stretch of a block are worked out for all channels at once.
+/// In a session at a higher rate a response plays as loud as it does at this one.
+const LEVEL_RATE: f32 = 48_000.0;
+/// What moves from sample to sample is worked out for a stretch of a block, for all channels at once.
 const RAMP: usize = 256;
+/// While a cut moves, its filter is made again after this many samples.
+const CUT_STEP: usize = 32;
+/// At these ends of their ranges Low Cut and High Cut are off.
+const NO_LOW_CUT: f32 = 20.0;
+const NO_HIGH_CUT: f32 = 20_000.0;
 
-static PARAMS: [ParamInfo; 4] = [
+static PARAMS: [ParamInfo; 6] = [
     lin("mix", "Mix", 0.0, 100.0, 25.0, Unit::Percent),
     lin("pre_delay", "Pre-Delay", 0.0, MAX_PREDELAY_MS, 0.0, Unit::Ms),
     lin("length", "Length", 1.0, 100.0, 100.0, Unit::Percent),
     lin("gain", "Reverb Gain", -24.0, 24.0, 0.0, Unit::Db),
+    log("low_cut", "Low Cut", NO_LOW_CUT, 1000.0, NO_LOW_CUT, Unit::Hz),
+    log("high_cut", "High Cut", 1000.0, NO_HIGH_CUT, NO_HIGH_CUT, Unit::Hz),
 ];
 
 pub static INFO: PluginInfo = PluginInfo {
     id: "ir_reverb",
-    name: "IR Reverb",
-    short_name: "IR",
+    name: "Convolution Reverb",
+    short_name: "Conv",
     category: Category::Reverb,
     params: &PARAMS,
     is_instrument: false,
@@ -203,6 +215,121 @@ fn steps_by(parts: usize, slots: usize, tick: usize) -> usize {
     if tick >= slots { parts + 1 } else { (parts * tick).div_ceil(slots.max(1)).min(parts) }
 }
 
+/// The pre-delay that sounds, in whole samples. It moves to another one with a crossfade: a jump
+/// would click, and a glide would bend the pitch of the reverb.
+#[derive(Default)]
+struct PreDelay {
+    /// `None` until something plays: a reverb starts at its pre-delay, whenever that was set.
+    now: Option<usize>,
+    /// Where the crossfade under way leads, and how many samples of it are left.
+    next: usize,
+    left: usize,
+}
+
+impl PreDelay {
+    /// Heads for `wanted`. A crossfade under way ends first: leading it elsewhere would click.
+    fn aim(&mut self, wanted: usize) {
+        let now = *self.now.get_or_insert(wanted);
+        if self.left == 0 && now != wanted {
+            (self.next, self.left) = (wanted, XFADE);
+        }
+    }
+
+    /// The longest pre-delay that sounds now.
+    fn longest(&self) -> usize {
+        self.now.unwrap_or(0).max(if self.left > 0 { self.next } else { 0 })
+    }
+
+    /// `n` samples have played, no more than were left of a crossfade under way.
+    fn advance(&mut self, n: usize) {
+        if self.left > 0 {
+            self.left = self.left.saturating_sub(n);
+            if self.left == 0 {
+                self.now = Some(self.next);
+            }
+        }
+    }
+}
+
+/// Low Cut and High Cut (12 dB per octave), which the reverb passes and the dry track doesn't.
+struct Cuts {
+    /// The logarithm of their corners in Hz, on the way to where they are set, in even steps of pitch.
+    corners: [Smoother; 2],
+    /// How much of each is heard: 0 when it is off, else 1. It comes in and goes out with a crossfade.
+    amounts: [Smoother; 2],
+    sr: f32,
+}
+
+impl Cuts {
+    fn new() -> Self {
+        Self { corners: [NO_LOW_CUT, NO_HIGH_CUT].map(|hz| Smoother::new(hz.ln())), amounts: [Smoother::new(0.0); 2], sr: 48_000.0 }
+    }
+
+    fn prepare(&mut self, sr: f32) {
+        self.sr = sr;
+        self.corners.iter_mut().chain(&mut self.amounts).for_each(|s| s.set_time(30.0, sr));
+    }
+
+    fn aim(&mut self, low: f32, high: f32) {
+        for (s, v) in self.corners.iter_mut().zip([low, high]) {
+            s.set(v.ln());
+        }
+        for (s, on) in self.amounts.iter_mut().zip([low > NO_LOW_CUT, high < NO_HIGH_CUT]) {
+            s.set(if on { 1.0 } else { 0.0 });
+        }
+    }
+
+    fn snap(&mut self) {
+        self.corners.iter_mut().chain(&mut self.amounts).for_each(Smoother::snap);
+    }
+
+    /// Ends each way whose next step, of `n` samples, would round to nothing, just short of where it leads: it would stay
+    /// there for good.
+    fn settle(&mut self, n: usize) {
+        self.corners.iter_mut().filter(|s| s.is_still_for(n)).for_each(Smoother::snap);
+        self.amounts.iter_mut().filter(|s| s.is_still()).for_each(Smoother::snap);
+    }
+
+    fn moving(&self) -> bool {
+        self.corners.iter().any(Smoother::settling)
+    }
+
+    /// Whether either is heard, or on its way in or out.
+    fn heard(&self) -> bool {
+        self.amounts.iter().any(|s| s.settling() || s.value() > 0.0)
+    }
+
+    /// The corners of the filters for the next `n` samples, as [`Svf`] takes them.
+    fn advance(&mut self, n: usize) -> [f32; 2] {
+        let sr = self.sr;
+        self.corners.each_mut().map(|corner| Self::coef(corner.advance(n), sr))
+    }
+
+    /// A corner, given as the logarithm of its frequency, as [`Svf`] takes it.
+    fn coef(corner: f32, sr: f32) -> f32 {
+        (std::f32::consts::PI * (corner.exp() / sr).min(0.49)).tan()
+    }
+
+    /// How many samples a cut goes on after the reverb has ended, until it is 80 dB down. It rings longest with its
+    /// corner near 0 Hz or near half the sample rate, so on the way from one corner to another at one of the two.
+    fn tail(&self) -> usize {
+        // The filter's poles are at `(1 + p) / (1 - p)`, where `p` is `g` at 135 degrees.
+        let ring = |g: f32| 10_000.0_f32.ln() / (SQRT_2 * g / (1.0 + g * g)).atanh();
+        let longest = |s: &Smoother| ring(Self::coef(s.value(), self.sr)).max(ring(Self::coef(s.target(), self.sr)));
+        let rings = self.corners.iter().zip(&self.amounts).filter(|(_, amount)| amount.settling() || amount.value() > 0.0);
+        rings.map(|(corner, _)| longest(corner).ceil() as usize).sum()
+    }
+}
+
+/// How the reverb is mixed at one sample.
+#[derive(Clone, Copy, Default)]
+struct Blend {
+    mix: f32,
+    gain: f32,
+    /// How much of Low Cut and of High Cut is heard.
+    cuts: [f32; 2],
+}
+
 /// One channel's convolution with one channel of the response.
 #[derive(Default)]
 struct Lane {
@@ -220,6 +347,8 @@ struct Lane {
     now: usize,
     pre: Vec<f32>,
     pre_at: usize,
+    /// Low Cut and High Cut.
+    cuts: [Svf; 2],
 }
 
 impl Lane {
@@ -228,7 +357,22 @@ impl Lane {
             buf.iter_mut().for_each(|v| *v = 0.0);
         }
         self.stages.iter_mut().for_each(Stage::clear);
+        self.cuts = Default::default();
         (self.at, self.pos, self.now, self.pre_at) = (0, 0, 0, 0);
+    }
+
+    /// Takes the reverb's next sample into the pre-delay.
+    fn push(&mut self, wet: f32) {
+        self.pre_at = (self.pre_at + 1) % self.pre.len().max(1);
+        if let Some(slot) = self.pre.get_mut(self.pre_at) {
+            *slot = wet;
+        }
+    }
+
+    /// The reverb as it was `delay` samples before the one taken last.
+    fn late(&self, delay: usize) -> f32 {
+        let len = self.pre.len().max(1);
+        self.pre.get((self.pre_at + len - delay.min(len - 1)) % len).copied().unwrap_or(0.0)
     }
 
     /// The short block is full: every stage takes it and does its share of work.
@@ -282,9 +426,11 @@ pub struct ConvolutionReverb {
     lanes: Vec<Lane>,
     /// One for each of [`STAGES`].
     transforms: Vec<Transform>,
+    pre: PreDelay,
     mix: Smoother,
     gain: Smoother,
-    ramp: [(f32, f32); RAMP],
+    cuts: Cuts,
+    ramp: [Blend; RAMP],
 }
 
 impl Default for ConvolutionReverb {
@@ -305,19 +451,23 @@ impl ConvolutionReverb {
             frames: 0,
             lanes: Vec::new(),
             transforms: STAGES.iter().map(|(size, ..)| Transform::new(&mut planner, *size)).collect(),
+            pre: PreDelay::default(),
             mix: Smoother::new(0.0),
             gain: Smoother::new(1.0),
-            ramp: [(0.0, 0.0); RAMP],
+            cuts: Cuts::new(),
+            ramp: [Blend::default(); RAMP],
         };
         r.update();
         r.mix.snap();
         r.gain.snap();
+        r.cuts.snap();
         r
     }
 
     fn update(&mut self) {
         self.mix.set(self.p.v(0) / 100.0);
         self.gain.set(db_to_gain(self.p.v(3)));
+        self.cuts.aim(self.p.v(4), self.p.v(5));
     }
 
     fn pre_delay(&self) -> usize {
@@ -338,21 +488,36 @@ impl ConvolutionReverb {
         self.frames.min(ends.max().unwrap_or(0).max(BLOCK))
     }
 
-    /// The response at the session's rate, at most [`MAX_IMPULSE_SECONDS`] long, scaled so that the
-    /// louder of its channels has an energy of 1: noise comes out as loud as it went in, whatever
-    /// level the file was recorded at.
+    /// The response at `rate`, at most [`MAX_IMPULSE_SECONDS`] long, as loud as its file has it.
+    fn at_rate(&self, rate: f32) -> Vec<Vec<f32>> {
+        let (from, to) = (self.impulse_sr.round() as u32, rate.round() as u32);
+        let mut taps =
+            if from == to || self.impulse.is_empty() { self.impulse.clone() } else { crate::offline::resample_response(&self.impulse, from, to) };
+        taps.iter_mut().for_each(|c| c.truncate((MAX_IMPULSE_SECONDS * rate) as usize));
+        taps
+    }
+
+    /// The response at the session's rate, scaled so that the louder of its channels has an energy
+    /// of 1: noise comes out as loud as it went in, whatever level the file was recorded at.
+    ///
+    /// At twice the rate the same response has twice the samples, so with an energy of 1 it would
+    /// play what people hear 3 dB louder. Above [`LEVEL_RATE`] it is scaled to the level it has
+    /// there instead, but never to an energy above 1: a response with hardly anything below 24 kHz
+    /// would be raised without limit.
     fn fitted(&self) -> Vec<Vec<f32>> {
-        let (from, to) = (self.impulse_sr.round() as u32, self.sr.round() as u32);
-        let mut taps = if from == to || self.impulse.is_empty() { self.impulse.clone() } else { crate::offline::resample(&self.impulse, from, to) };
-        let most = (MAX_IMPULSE_SECONDS * self.sr) as usize;
         let energy = |c: &Vec<f32>| c.iter().map(|v| f64::from(*v) * f64::from(*v)).sum::<f64>();
-        taps.iter_mut().for_each(|c| c.truncate(most));
-        let loudest = taps.iter().map(energy).fold(0.0, f64::max);
-        if loudest <= 0.0 || !loudest.is_finite() {
+        let loudest = |taps: &[Vec<f32>]| taps.iter().map(energy).fold(0.0, f64::max);
+        let mut taps = self.at_rate(self.sr);
+        let all = loudest(&taps);
+        if all <= 0.0 || !all.is_finite() {
             return Vec::new();
         }
         // In double precision: the scale of a very quiet response is beyond what a single holds.
-        let scale = 1.0 / loudest.sqrt();
+        let mut scale = 1.0 / all.sqrt();
+        if self.sr > LEVEL_RATE {
+            let audible = loudest(&self.at_rate(LEVEL_RATE));
+            scale = scale.min(f64::from(LEVEL_RATE) / f64::from(self.sr) / audible.sqrt());
+        }
         taps.iter_mut().flatten().for_each(|v| *v = (f64::from(*v) * scale) as f32);
         taps
     }
@@ -384,6 +549,7 @@ impl ConvolutionReverb {
             });
         }
         self.lanes = lanes;
+        self.pre = PreDelay::default();
     }
 }
 
@@ -460,6 +626,7 @@ impl Plugin for ConvolutionReverb {
         self.ch = sane_channels(channels);
         self.mix.set_time(30.0, self.sr);
         self.gain.set_time(30.0, self.sr);
+        self.cuts.prepare(self.sr);
         self.update();
         self.rebuild();
         self.reset();
@@ -467,8 +634,10 @@ impl Plugin for ConvolutionReverb {
 
     fn reset(&mut self) {
         self.lanes.iter_mut().for_each(Lane::clear);
+        self.pre = PreDelay::default();
         self.mix.snap();
         self.gain.snap();
+        self.cuts.snap();
     }
 
     fn load_impulse(&mut self, impulse: Option<&dyn SampleSource>) -> bool {
@@ -486,17 +655,27 @@ impl Plugin for ConvolutionReverb {
             return;
         }
         let frames = frames_in(io, frames, ch);
-        let delay = self.pre_delay();
+        let wanted = self.pre_delay();
         let heard = self.heard();
         let mut done = 0;
         while done < frames {
-            let n = (frames - done).min(RAMP);
+            self.pre.aim(wanted);
+            let PreDelay { now, next, left } = self.pre;
+            let delay = now.unwrap_or(wanted);
+            let step = if self.cuts.moving() { CUT_STEP } else { RAMP };
+            let n = (frames - done).min(step).min(if left > 0 { left } else { RAMP });
+            self.cuts.settle(n);
+            let cut = self.cuts.heard();
+            let corners = self.cuts.advance(n);
             for slot in self.ramp.iter_mut().take(n) {
-                *slot = (self.mix.next(), self.gain.next());
+                *slot = Blend { mix: self.mix.next(), gain: self.gain.next(), cuts: self.cuts.amounts.each_mut().map(Smoother::next) };
             }
             for (lane, buf) in self.lanes.iter_mut().zip(io.iter_mut()).take(ch) {
                 let Some(stretch) = buf.get_mut(done..done + n) else { continue };
-                for (x, (mix, gain)) in stretch.iter_mut().zip(self.ramp) {
+                if !cut {
+                    lane.cuts = Default::default();
+                }
+                for (i, (x, Blend { mix, gain, cuts })) in stretch.iter_mut().zip(self.ramp).enumerate() {
                     let dry = if x.is_finite() { *x } else { 0.0 };
                     // The newest BLOCK samples, oldest first, against the head, last tap first.
                     for at in [lane.at, lane.at + BLOCK] {
@@ -518,21 +697,28 @@ impl Plugin for ConvolutionReverb {
                     if lane.pos == BLOCK {
                         lane.tick(&mut self.transforms, heard);
                     }
-                    let len = lane.pre.len().max(1);
-                    if let Some(slot) = lane.pre.get_mut(lane.pre_at) {
-                        *slot = wet;
+                    lane.push(wet);
+                    let mut wet = lane.late(delay);
+                    if left > 0 {
+                        let t = 1.0 - (left - i) as f32 / XFADE as f32;
+                        wet = wet * (1.0 - t) + lane.late(next) * t;
                     }
-                    let wet = lane.pre.get((lane.pre_at + len - delay.min(len - 1)) % len).copied().unwrap_or(0.0);
-                    lane.pre_at = (lane.pre_at + 1) % len;
+                    if cut {
+                        let ([low, high], [low_corner, high_corner]) = (&mut lane.cuts, corners);
+                        wet += (low.highpass(wet, low_corner, SQRT_2) - wet) * cuts[0];
+                        wet += (high.lowpass(wet, high_corner, SQRT_2) - wet) * cuts[1];
+                    }
                     *x = dry * (1.0 - mix) + wet * gain * mix;
                 }
             }
+            self.pre.advance(n);
             done += n;
         }
     }
 
     fn tail_samples(&self) -> usize {
-        if self.lanes.is_empty() { 0 } else { self.pre_delay() + self.played() }
+        // While the pre-delay moves, the ones on the way still sound.
+        if self.lanes.is_empty() { 0 } else { self.pre_delay().max(self.pre.longest()) + self.played() + self.cuts.tail() }
     }
 }
 
@@ -665,6 +851,81 @@ mod tests {
     }
 
     #[test]
+    fn a_response_is_as_loud_in_a_session_at_a_higher_rate() {
+        // A tenth of a second of a room in stereo, the right side quieter, recorded at `rate`.
+        let side = |seed: u32, rate: f32, level: f32| -> Vec<f32> {
+            let (mut low, steps) = (0.0, noise(seed, (0.1 * rate) as usize));
+            let mut fall = |i: usize, v: &f32| {
+                low += 0.2 * (v - low);
+                level * low * (-(i as f32) / (0.02 * rate)).exp()
+            };
+            steps.iter().enumerate().map(|(i, v)| fall(i, v)).collect()
+        };
+        // How loud a tone comes out on each channel once the whole response sounds, in dB.
+        let level = |impulse: &[Vec<f32>], rate: f32, channels: usize, session: f32| -> Vec<f32> {
+            let mut r = reverb(impulse.to_vec(), rate, channels);
+            r.prepare(session, 512, channels);
+            let tone: Vec<f32> = (0..(0.15 * session) as usize).map(|i| (std::f32::consts::TAU * 1000.0 * i as f32 / session).sin()).collect();
+            let from = (0.11 * session) as usize;
+            let rms = |c: &Vec<f32>| (c[from..].iter().map(|v| v * v).sum::<f32>() / (c.len() - from) as f32).sqrt();
+            run(&mut r, &vec![tone; channels], 512).iter().map(|c| crate::gain_to_db(rms(c))).collect()
+        };
+        for rate in [48_000.0, 96_000.0] {
+            let stereo = [side(30, rate, 0.2), side(31, rate, 0.1)];
+            for (impulse, channels) in [(&stereo[..1], 1), (&stereo[..], 1), (&stereo[..], 2)] {
+                let want = level(impulse, rate, channels, 48_000.0);
+                for session in [88_200.0, 96_000.0, 192_000.0] {
+                    let got = level(impulse, rate, channels, session);
+                    let same = got.iter().zip(&want).all(|(a, b)| (a - b).abs() < 0.5);
+                    assert!(same, "a {rate} Hz response on {channels} channels: {got:?} dB at {session} Hz, {want:?} at 48 kHz");
+                }
+            }
+        }
+    }
+
+    /// Half of a sample's wave at another rate comes before it. A response that opens with its direct sound, as a trimmed
+    /// one does, keeps that half: its direct sound and its echo stay as loud against each other.
+    #[test]
+    fn a_response_that_opens_with_its_direct_sound_is_as_loud_at_every_rate() {
+        // An echo 10 ms after the direct sound: against each other at 1 kHz with this sign, and together with the other.
+        for echo in [-0.3, 0.3] {
+            for rate in [44_100.0, 48_000.0, 96_000.0] {
+                let mut impulse = vec![0.0; (0.1 * rate) as usize];
+                impulse[0] = 1.0;
+                impulse[(0.01 * rate) as usize] = echo;
+                let level = |session: f32, hz: f32| {
+                    let mut r = reverb(vec![impulse.clone()], rate, 1);
+                    r.prepare(session, 512, 1);
+                    let tone: Vec<f32> = (0..(0.2 * session) as usize).map(|i| (std::f32::consts::TAU * hz * i as f32 / session).sin()).collect();
+                    let y = run(&mut r, &[tone], 512).remove(0);
+                    let steady = &y[(0.1 * session) as usize..];
+                    crate::gain_to_db((2.0 * steady.iter().map(|v| v * v).sum::<f32>() / steady.len() as f32).sqrt())
+                };
+                for hz in [100.0, 1000.0, 5000.0] {
+                    let want = crate::gain_to_db((1.0 + echo) / (1.0 + echo * echo).sqrt());
+                    for session in [44_100.0, 48_000.0, 88_200.0, 96_000.0, 192_000.0] {
+                        let got = level(session, hz);
+                        assert!((got - want).abs() < 0.5, "echo {echo} at {rate} Hz in a session at {session} Hz: {got} dB at {hz} Hz, not {want}");
+                    }
+                }
+            }
+        }
+    }
+
+    /// Nearly all of it is above what a session at 48 kHz can hold: brought to the level it has
+    /// there, it would come out hundreds of times too loud.
+    #[test]
+    fn a_response_of_ultrasound_is_not_raised_above_the_track() {
+        let whistle = (0..9600).map(|i| (std::f32::consts::TAU * 40_000.0 * i as f32 / 96_000.0).sin()).collect();
+        let mut r = reverb(vec![whistle], 96_000.0, 1);
+        r.prepare(96_000.0, 512, 1);
+        let rms = |x: &[f32]| (x.iter().map(|v| v * v).sum::<f32>() / x.len() as f32).sqrt();
+        let x = noise(32, 48_000);
+        let y = run(&mut r, std::slice::from_ref(&x), 512).remove(0);
+        assert!(rms(&y) < 2.0 * rms(&x), "{} from {}", rms(&y), rms(&x));
+    }
+
+    #[test]
     fn mix_gain_pre_delay_and_length_shape_the_reverb() {
         let x = noise(10, 12_000);
         let mut click = vec![0.0; 1];
@@ -692,6 +953,191 @@ mod tests {
         assert!(rms(&y[..4096]) > 1e-3, "the part that is kept sounds");
         assert_eq!(rms(&y[2 * 4096 + 512..]), 0.0, "the part that is cut does not");
         assert!(r.tail_samples() <= 2 * 4096 + 512, "{}", r.tail_samples());
+    }
+
+    fn tone(hz: f32, len: usize) -> Vec<f32> {
+        (0..len).map(|i| 0.5 * (std::f32::consts::TAU * hz * i as f32 / 48_000.0).sin()).collect()
+    }
+
+    /// The level of `y` against that of `x`, in dB.
+    fn level(y: &[f32], x: &[f32]) -> f32 {
+        let power = |s: &[f32]| s.iter().map(|v| v * v).sum::<f32>();
+        10.0 * (power(y) / power(x)).log10()
+    }
+
+    #[test]
+    fn low_cut_and_high_cut_filter_the_reverb_and_leave_the_dry_track() {
+        // The response is one click, a tenth of a second late: what comes back is the tone itself.
+        let mut click = vec![0.0; 4801];
+        click[4800] = 1.0;
+        for (hz, low, high, want) in [
+            (100.0, 400.0, 20_000.0, -24.1),
+            (400.0, 400.0, 20_000.0, -3.0),
+            (4000.0, 400.0, 20_000.0, 0.0),
+            (8000.0, 20.0, 2000.0, -25.7),
+            (2000.0, 20.0, 2000.0, -3.0),
+            (200.0, 20.0, 2000.0, 0.0),
+            (1000.0, 1000.0, 1000.0, -6.0),
+        ] {
+            let x = tone(hz, 48_000);
+            let mut r = reverb(vec![click.clone(); 2], 48_000.0, 2);
+            r.set_param("low_cut", low);
+            r.set_param("high_cut", high);
+            r.reset();
+            for y in run(&mut r, &[x.clone(), x.clone()], 512) {
+                let got = level(&y[24_000..], &x[24_000..]);
+                assert!((got - want).abs() < 0.3, "{hz} Hz through {low} to {high} Hz: {got} dB, not {want}");
+            }
+            // At Mix 0 % there is only the dry track, which no cut touches.
+            r.set_param("mix", 0.0);
+            r.reset();
+            assert_eq!(run(&mut r, &[x.clone(), x.clone()], 512)[0], x);
+        }
+    }
+
+    /// A session from before there were cuts plays the same bits.
+    #[test]
+    fn cuts_at_the_ends_of_their_ranges_are_off() {
+        let (x, h) = (noise(30, 20_000), noise(31, 3000));
+        let mut plain = reverb(vec![h.clone()], 48_000.0, 1);
+        let want = run(&mut plain, std::slice::from_ref(&x), 512);
+        let mut r = reverb(vec![h], 48_000.0, 1);
+        // On and off again while it plays: once the crossfade is over nothing of them is left.
+        for (low, high) in [(500.0, 2000.0), (20.0, 20_000.0)] {
+            r.set_param("low_cut", low);
+            r.set_param("high_cut", high);
+            run(&mut r, &[noise(32, 48_000)], 512);
+        }
+        assert_eq!(r.tail_samples(), plain.tail_samples());
+        r.reset();
+        assert_eq!(run(&mut r, &[x], 512), want);
+    }
+
+    #[test]
+    fn a_cut_that_moves_does_not_click() {
+        let steepest = |x: &[f32]| x.windows(2).fold(0.0_f32, |m, w| m.max((w[1] - w[0]).abs()));
+        let x = tone(300.0, 96_000);
+        for (id, from, to) in [
+            ("low_cut", 20.0, 1000.0),
+            ("low_cut", 1000.0, 20.0),
+            ("low_cut", 100.0, 800.0),
+            ("high_cut", 20_000.0, 1000.0),
+            ("high_cut", 1000.0, 20_000.0),
+        ] {
+            // In one go, and a little at every block for a second.
+            for (steps, block) in [(1, 512), (94, 512), (750, 64)] {
+                let mut r = reverb(vec![vec![1.0]], 48_000.0, 1);
+                r.set_param(id, from);
+                r.reset();
+                let mut y = Vec::new();
+                for (i, x) in x.chunks(block).enumerate() {
+                    let moved = (i as f32 - 24_000.0 / block as f32).clamp(0.0, steps as f32) / steps as f32;
+                    r.set_param(id, from + (to - from) * moved);
+                    y.extend(run(&mut r, &[x.to_vec()], block).remove(0));
+                }
+                let (moves, still) = (steepest(&y), steepest(&x));
+                assert!(moves < 1.2 * still, "{id} from {from} to {to} in {steps} steps: {moves} in a tone that moves by {still}");
+            }
+        }
+    }
+
+    #[test]
+    fn a_cut_that_was_moved_ends_where_it_was_set() {
+        // Also when the host asks for a few samples at a time.
+        for (sr, block) in [(48_000.0, 512), (192_000.0, 512), (48_000.0, 1), (192_000.0, 16)] {
+            let second = sr as usize;
+            let mut r = reverb(vec![vec![1.0]], sr, 1);
+            r.prepare(sr, 512, 1);
+            for (id, value) in [("high_cut", 2000.0), ("low_cut", 500.0), ("high_cut", 20_000.0), ("low_cut", 20.0)] {
+                r.set_param(id, value);
+                run(&mut r, &[noise(39, second)], block);
+                run(&mut r, &[vec![0.0; second]], block);
+                assert!(!r.cuts.moving(), "{id} at {value} Hz, session at {sr} Hz in blocks of {block}");
+                let got = run(&mut r, &[noise(33, 9000)], 512).remove(0);
+                // The same settings from the start.
+                r.reset();
+                close(&got, &run(&mut r, &[noise(33, 9000)], 512).remove(0), 1e-6);
+            }
+        }
+    }
+
+    #[test]
+    fn the_tail_covers_the_ring_of_the_cuts() {
+        // Near half the sample rate a digital filter rings longer, and the last corner lies above it.
+        for (sr, low, high) in [
+            (48_000.0, 25.0, 20_000.0),
+            (48_000.0, 200.0, 1000.0),
+            (48_000.0, 20.0, 1000.0),
+            (48_000.0, 20.0, 19_000.0),
+            (44_100.0, 20.0, 19_900.0),
+            (22_050.0, 20.0, 19_000.0),
+        ] {
+            let mut r = reverb(vec![vec![1.0]], sr, 1);
+            r.prepare(sr, 512, 1);
+            r.set_param("low_cut", low);
+            r.set_param("high_cut", high);
+            r.reset();
+            run(&mut r, &[vec![1.0; 4800]], 512);
+            let tail = r.tail_samples();
+            let after = run(&mut r, &[vec![0.0; 24_000]], 512).remove(0);
+            let left = after[tail..].iter().fold(0.0_f32, |m, v| m.max(v.abs()));
+            assert!(left < 3e-4, "{low} to {high} Hz at {sr} Hz: {left} after a tail of {tail}");
+        }
+    }
+
+    #[test]
+    fn a_pre_delay_that_moves_does_not_click() {
+        let tone: Vec<f32> = (0..96_000).map(|i| 0.5 * (std::f32::consts::TAU * 220.0 * i as f32 / 48_000.0).sin()).collect();
+        let steepest = |x: &[f32]| x.windows(2).fold(0.0_f32, |m, w| m.max((w[1] - w[0]).abs()));
+        // In one go to where the tone is half a wave further on, and a little at every block for a second.
+        for (step, block) in [(102.27, 512), (0.14, 64), (1.1, 512), (2.2, 1024)] {
+            let mut r = reverb(vec![vec![1.0]], 48_000.0, 1);
+            let (mut y, mut ms) = (Vec::new(), 0.0_f32);
+            for (i, x) in tone.chunks(block).enumerate() {
+                if i * block >= 24_000 {
+                    ms = (ms + step).min(102.27);
+                }
+                r.set_param("pre_delay", ms);
+                y.extend(run(&mut r, &[x.to_vec()], block).remove(0));
+            }
+            assert!(steepest(&y) < 2.0 * steepest(&tone), "steps of {step} ms: {} in a tone that moves by {}", steepest(&y), steepest(&tone));
+            let late = (ms * 48.0) as usize;
+            close(&y[84_000..], &tone[84_000 - late..96_000 - late], 1e-4);
+        }
+    }
+
+    /// Whichever way the pre-delay moves, and wherever its crossfades are, nothing sounds after the tail.
+    #[test]
+    fn the_tail_covers_a_pre_delay_that_moves() {
+        for steps in [&[10.0, 0.0][..], &[0.0, 10.0], &[0.0, 10.0, 0.0]] {
+            for wait in [1, 100, 255, 256, 257] {
+                let mut r = reverb(vec![vec![1.0]], 48_000.0, 1);
+                r.set_param("pre_delay", steps[0]);
+                run(&mut r, &[vec![1.0; 1024]], 512);
+                for ms in &steps[1..] {
+                    r.set_param("pre_delay", *ms);
+                    run(&mut r, &[vec![1.0; wait]], 512);
+                }
+                let tail = r.tail_samples();
+                let after = run(&mut r, &[vec![0.0; 4096]], 512).remove(0);
+                let last = after.iter().rposition(|v| *v != 0.0).map_or(0, |at| at + 1);
+                assert!(last <= tail, "{steps:?} ms, {wait} samples each: heard for {last}, tail {tail}");
+            }
+        }
+    }
+
+    /// The mixer sends the settings after the reset: a bounce that starts with a sound has its reverb where it belongs.
+    #[test]
+    fn a_pre_delay_set_before_anything_plays_is_there_at_once() {
+        let mut r = reverb(vec![vec![1.0]], 48_000.0, 1);
+        let mut x = vec![0.0; 1000];
+        x[0] = 1.0;
+        run(&mut r, std::slice::from_ref(&x), 512);
+        r.reset();
+        r.set_param("pre_delay", 10.0);
+        let mut want = vec![0.0; 1000];
+        want[480] = 1.0;
+        close(&run(&mut r, &[x], 512).remove(0), &want, 1e-4);
     }
 
     #[test]

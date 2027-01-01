@@ -104,6 +104,29 @@ fn alt_dragging_an_insert_copies_it() {
 }
 
 #[test]
+fn alt_on_the_press_copies_even_after_it_is_released() {
+    let mut h = mix();
+    let original = insert(&h, "Vox", 0);
+    let (from, to) = (slot(&h, 'A', "Vox"), slot(&h, 'B', "Gtr"));
+    h.hover_at(from.center());
+    h.step();
+    h.event(Event::PointerButton { pos: from.center(), button: egui::PointerButton::Primary, pressed: true, modifiers: Modifiers::ALT });
+    h.step();
+    h.hover_at(to.center());
+    h.step();
+    assert!(DragAndDrop::has_payload_of_type::<InsertDrag>(&h.ctx));
+    drop(&mut h, to);
+    assert_eq!(insert(&h, "Vox", 0), original, "the original stays");
+    assert_eq!(insert(&h, "Gtr", 1), original);
+
+    let next = slot(&h, 'D', "Vox");
+    drag(&mut h, from, next);
+    drop(&mut h, next);
+    assert_eq!(insert(&h, "Vox", 0), None, "a later plain drag still moves the insert");
+    assert_eq!(insert(&h, "Vox", 3), original);
+}
+
+#[test]
 fn escape_cancels_a_drag() {
     let mut h = mix();
     let (a, b) = (insert(&h, "Vox", 0), insert(&h, "Gtr", 1));
@@ -281,6 +304,20 @@ fn a_refused_drop_says_why_under_the_slot() {
     let notice = notice_saying(&h, "instrument slot").expect("a notice says why");
     assert_eq!(notice.accesskit_node().role(), egui::accesskit::Role::Alert);
     assert!(notice.rect().top() >= to.bottom(), "the reason shows under the slot it was dropped on");
+}
+
+/// The notice is an alert, so the status line, which shows the reason too, isn't a second voice.
+#[test]
+fn a_refused_drop_is_heard_once() {
+    let mut h = mix();
+    put_synth(&mut h, "Gtr", 0);
+    h.run_steps(3);
+    let (from, to) = (slot(&h, 'A', "Gtr"), slot(&h, 'C', "Vox"));
+    drag(&mut h, from, to);
+    drop(&mut h, to);
+    assert!(h.state().ui.status.contains("instrument slot"), "{}", h.state().ui.status);
+    let live = |n: &egui_kittest::Node<'_>| n.accesskit_node().data().live().is_some_and(|live| live != egui::accesskit::Live::Off);
+    assert_eq!(h.query_all_by_label_contains("instrument slot").filter(live).count(), 1);
 }
 
 /// A move or copy that goes through is said to screen readers: the slots it changes may be away

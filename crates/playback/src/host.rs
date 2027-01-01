@@ -76,6 +76,12 @@ pub(crate) enum Direction {
     Input,
 }
 
+impl Direction {
+    pub(crate) fn of(output: bool) -> Direction {
+        if output { Direction::Output } else { Direction::Input }
+    }
+}
+
 /// A device as a host lists it, tidied (see [`tidy`]).
 #[derive(Debug, Clone, Default, PartialEq)]
 pub(crate) struct Listed {
@@ -311,7 +317,7 @@ pub(crate) fn input_elsewhere(host: &str, device: Option<&str>) -> Option<String
 }
 
 /// True for the ids of the stand-ins cpal's PipeWire host makes for "the system default".
-fn pipewire_alias(id: &str) -> bool {
+pub(crate) fn pipewire_alias(id: &str) -> bool {
     matches!(id.strip_prefix("pipewire:").unwrap_or(id), "output_default" | "input_default" | "sink_default")
 }
 
@@ -358,31 +364,53 @@ fn entries(host: &cpal::Host, direction: Direction) -> Vec<Listed> {
             listed.known_as.extend(ident);
             continue;
         }
-        let desc = d.description().ok();
-        let raw = Raw {
-            id: &id,
-            name: desc.as_ref().map_or("", |x| x.name()),
-            note: desc.as_ref().and_then(|x| x.extended().nth(1)),
-            interface: desc
-                .as_ref()
-                .map(|x| x.interface_type().to_string())
-                .filter(|_| desc.as_ref().is_some_and(|x| x.interface_type() != cpal::InterfaceType::Unknown)),
-            input_only: desc.as_ref().is_some_and(|x| x.direction() == cpal::DeviceDirection::Input),
-        };
-        let Some(((name, mut detail, monitor), offered)) = entry(&raw, direction, default.as_deref() == Some(id.as_str())) else { continue };
-        // Only now, for the entries that are kept: asking for the configs opens the device.
-        let ranges: Vec<cpal::SupportedStreamConfigRange> = match direction {
-            Direction::Output => d.supported_output_configs().map(Iterator::collect).unwrap_or_default(),
-            Direction::Input => d.supported_input_configs().map(Iterator::collect).unwrap_or_default(),
-        };
-        // 64 is what ALSA plugins and JACK answer for "anything".
-        if let Some(n) = ranges.iter().map(cpal::SupportedStreamConfigRange::channels).max().filter(|n| *n < 64) {
-            detail.insert(0, format!("{n} ch"));
-        }
-        out.push((monitor, Listed { id, name, detail: detail.join(" · "), ranges, offered, known_as: ident.into_iter().collect() }));
+        let Some(entry) = described(&d, id, ident, direction, default.as_deref()) else { continue };
+        out.push(entry);
     }
     out.sort_by_key(|(monitor, _)| *monitor);
     out.into_iter().map(|(_, entry)| entry).collect()
+}
+
+/// The entry of the device `d`, known as `id` and by `ident`, in the list of `direction`, and whether
+/// it is the monitor of an output. `default`: the id of the default device.
+fn described(
+    d: &cpal::Device,
+    id: String,
+    ident: Option<crate::devices::Ident>,
+    direction: Direction,
+    default: Option<&str>,
+) -> Option<(bool, Listed)> {
+    use cpal::traits::DeviceTrait;
+    let desc = d.description().ok();
+    let raw = Raw {
+        id: &id,
+        name: desc.as_ref().map_or("", |x| x.name()),
+        note: desc.as_ref().and_then(|x| x.extended().nth(1)),
+        interface: desc
+            .as_ref()
+            .map(|x| x.interface_type().to_string())
+            .filter(|_| desc.as_ref().is_some_and(|x| x.interface_type() != cpal::InterfaceType::Unknown)),
+        input_only: desc.as_ref().is_some_and(|x| x.direction() == cpal::DeviceDirection::Input),
+    };
+    let ((name, mut detail, monitor), offered) = entry(&raw, direction, default == Some(id.as_str()))?;
+    // Only now, for the entries that are kept: asking for the configs opens the device.
+    let ranges: Vec<cpal::SupportedStreamConfigRange> = match direction {
+        Direction::Output => d.supported_output_configs().map(Iterator::collect).unwrap_or_default(),
+        Direction::Input => d.supported_input_configs().map(Iterator::collect).unwrap_or_default(),
+    };
+    // 64 is what ALSA plugins and JACK answer for "anything".
+    if let Some(n) = ranges.iter().map(cpal::SupportedStreamConfigRange::channels).max().filter(|n| *n < 64) {
+        detail.insert(0, format!("{n} ch"));
+    }
+    Some((monitor, Listed { id, name, detail: detail.join(" · "), ranges, offered, known_as: ident.into_iter().collect() }))
+}
+
+/// The one device `d` as [`listed`] lists it for `direction`; `None` when it does not go that way.
+pub(crate) fn listed_device(d: &cpal::Device, direction: Direction) -> Option<Listed> {
+    use cpal::traits::DeviceTrait;
+    let fits = if direction == Direction::Output { d.supports_output() } else { d.supports_input() };
+    let id = crate::devices::device_id(d).filter(|_| fits)?;
+    described(d, id, crate::devices::ident(d), direction, None).map(|(_, entry)| entry)
 }
 
 /// What a host says about a device, for [`tidy`].
