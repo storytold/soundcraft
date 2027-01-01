@@ -2426,8 +2426,13 @@ fn run_dialog_action(app: &mut SoundApp, d: &mut Dialog, cmd: &str, mut params: 
             if !answered {
                 old_preset::ask(app, cmd, &path, &v);
             } else if v["warning"].is_null() {
-                // Replaces the first load's request to load the sound again.
-                app.ui.say(crate::localization::text("Track preset loaded with its sound").to_owned());
+                // Replaces the first load's request to load the sound again, and keeps what the recall did about its
+                // sends (a send left out, a bus made), which `run` has already said.
+                let loaded = crate::localization::text("Track preset loaded with its sound").to_owned();
+                app.ui.say(match crate::track_presets::result_note(&v) {
+                    Some(note) => format!("{loaded} · {note}"),
+                    None => loaded,
+                });
             }
             // As with a new bus, a new send opens its Send window, so its fader is on screen.
             if let Dialog::SendToNewTrack(d) = d
