@@ -1138,9 +1138,6 @@ fn duplicate(e: &mut Engine, p: &Value) -> Result<Value> {
     let (pl, auto, ins, snd) =
         (bool_or(p, "playlists", true), bool_or(p, "automation", true), bool_or(p, "inserts", true), bool_or(p, "sends", true));
     let groups = bool_or(p, "groups", false);
-    if pl {
-        crate::selection_repeat::check_duplicate_track_metadata(e.session(), &tracks)?;
-    }
     let s = e.session_mut();
     let folders = summing_folders(s, &tracks);
     let mut out = Vec::new();
@@ -3154,7 +3151,7 @@ mod tests {
         let gain_key = format!("clip_fx.{}.gain", old_id.0);
         let s = e.session_mut();
         s.edit.values.insert(gain_key, -6.0);
-        // The copy needs one entry for each setting of the clip: one more than the limit allows.
+        // More settings on the clip than Duplicate and Repeat copy: a track copy has no such limit.
         let own = |key: &String| key.ends_with(&format!(".{}", old_id.0)) || key.contains(&format!(".{}.", old_id.0));
         let held = s.edit.values.keys().chain(s.edit.flags.iter()).filter(|key| own(key)).count();
         let extra = 65_537 - held;
@@ -3166,26 +3163,22 @@ mod tests {
         assert_eq!(e.merge_key(), Some("fader"));
         let before = e.session_arc();
         let history = e.undo_history();
-        let params = json!({"tracks": ["Kick"], "playlists": true});
-        let error = e.execute("track.duplicate", &params).unwrap_err();
-        assert!(error.to_string().contains("65536 entries"));
+        // A refused duplicate changes nothing and leaves the gesture open.
+        e.execute("track.duplicate", &json!({"tracks": ["No such track"], "playlists": true})).unwrap_err();
         assert!(std::sync::Arc::ptr_eq(&before, &e.session_arc()));
         assert_eq!(e.undo_history(), history);
         assert_eq!(e.merge_key(), Some("fader"));
         assert!(e.cancel_merge("fader"));
         assert_eq!(e.session().track_by_name("Kick").unwrap().mixer.volume_db, original_volume);
 
-        // Exactly at the limit, the copy is accepted.
-        let held_before = {
-            let s = e.session_mut();
-            s.edit.values.remove(&format!("elastic.{}.0", old_id.0));
-            s.edit.values.len() + s.edit.flags.len()
-        };
-        e.execute("track.duplicate", &params).unwrap();
+        // The track with more settings than the limit is copied whole.
+        let held_before = e.session().edit.values.len() + e.session().edit.flags.len();
+        e.execute("track.duplicate", &json!({"tracks": ["Kick"], "playlists": true})).unwrap();
         let s = e.session();
         let new = s.track_by_name("Kick.dup").unwrap().clips()[0].id;
         assert_eq!(s.edit.values.get(&format!("clip_fx.{}.gain", new.0)), Some(&-6.0));
-        assert_eq!(s.edit.values.len() + s.edit.flags.len(), held_before + 65_536);
+        assert_eq!(s.edit.values.get(&format!("elastic.{}.0", new.0)), Some(&0.0));
+        assert_eq!(s.edit.values.len() + s.edit.flags.len(), held_before + 65_537);
     }
 
     #[test]

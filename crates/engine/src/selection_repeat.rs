@@ -869,46 +869,6 @@ fn metadata_targets<'key, 'copies, T>(
     Some((key, targets))
 }
 
-fn clip_metadata_count(s: &Session) -> usize {
-    s.edit.values.len().saturating_add(s.edit.flags.len())
-}
-
-fn duplicate_track_metadata_limit() -> EngineError {
-    cmd::bad("track.duplicate", "copied clip metadata exceeds 65536 entries")
-}
-
-/// Check the playlist metadata count before the command changes the document.
-pub(crate) fn check_duplicate_track_metadata(s: &Session, tracks: &[TrackId]) -> Result<()> {
-    let existing = clip_metadata_count(s);
-    if existing == 0 {
-        return Ok(());
-    }
-
-    let mut copies = BTreeMap::<u64, usize>::new();
-    let mut most_copies = 0;
-    for track in tracks.iter().filter_map(|id| s.track(*id)) {
-        for clip in track.playlists.iter().flat_map(|playlist| &playlist.clips) {
-            let count = copies.entry(clip.id.0).or_default();
-            *count += 1;
-            most_copies = most_copies.max(*count);
-        }
-    }
-
-    // As for Duplicate and Repeat, only what the copies add counts, not what the session holds.
-    let mut remaining = MAX_METADATA;
-    // Each metadata key belongs to at most one clip ID. Scan the keys only if
-    // the upper bound across all keys can't prove there is room.
-    if existing.saturating_mul(most_copies) <= remaining {
-        return Ok(());
-    }
-    for key in s.edit.values.keys().chain(s.edit.flags.iter()) {
-        if let Some((_, count)) = metadata_targets(key, ClipMetadataKey::parse_for_track_copy, &copies) {
-            remaining = remaining.checked_sub(*count).ok_or_else(duplicate_track_metadata_limit)?;
-        }
-    }
-    Ok(())
-}
-
 /// Settings stored by clip ID instead of in the clip record.
 #[derive(Default)]
 struct CopiedClipMetadata {
@@ -991,7 +951,8 @@ impl CopiedClipMetadata {
     }
 }
 
-/// Copy the settings of whole clips to IDs allocated by a track duplication.
+/// Copy the settings of whole clips to IDs allocated by a track duplication. As before the copies kept their settings,
+/// a track copy has no limit on them: the 65536-entry limit is for Duplicate and Repeat.
 pub(crate) fn duplicate_whole_clip_metadata(s: &mut Session, mappings: &[(ClipId, ClipId)]) -> Result<()> {
     let mappings: Vec<_> = mappings.iter().map(|&(old, new)| (old, new, true)).collect();
     let mut metadata = CopiedClipMetadata::default();
@@ -1000,8 +961,8 @@ pub(crate) fn duplicate_whole_clip_metadata(s: &mut Session, mappings: &[(ClipId
         &mappings,
         PieceIds { rebased_swing: &BTreeSet::new(), cut: &BTreeSet::new() },
         ClipMetadataKey::parse_for_track_copy,
-        MAX_METADATA,
-        duplicate_track_metadata_limit,
+        usize::MAX,
+        || cmd::bad("track.duplicate", "copied clip metadata is too large"),
     )?;
     metadata.install(s);
     Ok(())
