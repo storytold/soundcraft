@@ -135,13 +135,17 @@ can still sound a moment into it: at most 9 ticks (960 make a quarter note), at 
 Recording from an insertion point with pre-roll on starts at the
 insertion point: the pre-roll only plays, like a punch range with no end. Stopped inside the
 pre-roll, the pass records nothing and leaves no take file.
-One **Undo** removes the take. To throw a take away while it records, press **Cmd+.** (**Ctrl+.**
-on Windows and Linux): the transport stops and nothing is kept, in loop record every pass of it.
+One **Undo** removes the take. To throw a take away while it records, or in the post-roll after an
+automatic punch-out has ended it, press **Cmd+.** (**Ctrl+.** on Windows and Linux): the transport stops
+and nothing is kept, in loop record every pass of it. Once the punch-out has placed the take, the key takes
+it back out of the session and its undo step; it is refused, with a message on the status bar, when an edit
+made since changed what the take put in (clips on its playlists, the stored timing of a MIDI clip it cut or
+added, settings on a clip it added, or the room tone or a plugin that plays its audio).
 A finished part of a long take that the session uses (linked into it while the take went on)
 stays on disk, as after Stop, and a file that can't be deleted is named on the status bar. With
 **Options › Destructive Record** on, the key is refused: recording goes on, the status bar says
-why, and the take is kept when you stop. While only playing the key is Stop, and while stopped it
-does nothing.
+why, and the take is kept when you stop. While only playing, outside a post-roll with a take, the key is
+Stop, and while stopped it does nothing.
 
 Each event goes where the player heard the music when it arrived. The audio engine renders ahead of
 what comes out of the speakers by the output latency the audio driver reports with each buffer (the

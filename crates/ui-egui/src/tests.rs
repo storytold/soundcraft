@@ -61,6 +61,63 @@ fn video_only_consolidate_explains_the_zero_result_without_an_edit() {
     assert_eq!(app.engine.undo_history(), headless.undo_history());
 }
 
+/// Separate leaves time- and edit-locked clips whole; the status line and its live region say how many it
+/// left and how to cut them, also when it cut other clips, and say nothing when none was locked.
+#[test]
+fn separate_says_how_many_locked_clips_it_left_whole() {
+    use soundcraft_model::{ChannelFormat, Clip, SourceId, TrackKind};
+    let session = |locks: &[(bool, bool)]| {
+        let mut s = soundcraft_model::Session::default();
+        let mut tracks = Vec::new();
+        for &(time, edit) in locks {
+            let t = s.add_track(TrackKind::Audio, ChannelFormat::Mono, None);
+            let mut c = Clip::audio(s.new_clip_id(), "c", SourceId(1), 0, 0, 48_000);
+            (c.time_locked, c.edit_locked) = (time, edit);
+            s.track_mut(t).and_then(soundcraft_model::Track::playlist_mut).unwrap().clips.push(c);
+            tracks.push(t);
+        }
+        s.edit.selected_tracks = tracks;
+        s.edit.selection = soundcraft_time::Range::point(24_000);
+        SoundApp::new(soundcraft_engine::Engine::new(s), None, Services::default())
+    };
+    let one = "Separate left 1 locked clip whole: unlock it first to cut it.";
+    for (locks, want) in [
+        (&[(true, false)][..], one),
+        (&[(false, true)][..], one),
+        (&[(true, true)][..], one),
+        (&[(true, false), (false, true), (false, false)][..], "Separate left 2 locked clips whole: unlock them first to cut them."),
+    ] {
+        let mut app = session(locks);
+        let r = app.run("edit.separate", json!({})).unwrap();
+        assert_eq!(r["separated"], u64::from(locks.contains(&(false, false))), "{locks:?}");
+        assert_eq!(app.ui.status, want, "{locks:?}");
+        assert_eq!(app.ui.announcement, app.ui.status, "{locks:?}");
+    }
+    // Separate On Grid: grid lines every quarter second inside the locked clip, which counts once.
+    let mut app = session(&[(true, false)]);
+    app.engine.session_mut().edit.selection = soundcraft_time::Range::new(0, 48_000);
+    app.run("view.grid", json!({"value": {"samples": 12_000}, "follow_main": false})).unwrap();
+    app.run("edit.separate_on_grid", json!({})).unwrap();
+    assert_eq!(app.ui.status, one);
+    let mut app = session(&[(false, false)]);
+    app.run("edit.separate", json!({})).unwrap();
+    assert!(app.ui.status.is_empty(), "no locked clip, no message: {}", app.ui.status);
+    // Unlocked and separated again, the clip is cut and the old message goes.
+    let mut app = session(&[(true, false)]);
+    app.run("edit.separate", json!({})).unwrap();
+    assert_eq!(app.ui.status, one);
+    let clip = app.engine.session().tracks[0].clips()[0].id;
+    app.run("clip.time_lock", json!({"clips": [clip.0]})).unwrap();
+    assert_eq!(app.run("edit.separate", json!({})).unwrap()["separated"], 1);
+    assert!(app.ui.status.is_empty(), "the message no longer holds: {}", app.ui.status);
+    // A session switch clears it too.
+    let mut app = session(&[(false, true)]);
+    app.run("edit.separate", json!({})).unwrap();
+    assert_eq!(app.ui.status, one);
+    app.run("session.new", json!({"name": "Next", "sample_rate": 48_000})).unwrap();
+    assert_ne!(app.ui.status, one, "a new session drops the old session's message");
+}
+
 /// The status line says how many of the tracks have no send for the volume's curve, and screen readers hear it. When all
 /// have one, it says nothing, not even what an earlier copy left out, and leaves an unrelated message alone.
 #[test]
@@ -989,7 +1046,7 @@ fn plugin_states_read_during_a_drag_keep_it_one_undo_step() {
         // What a plugin editor reports each frame of a drag, and the state the plugin marked dirty.
         let gain = -10.0 + f32::from(frame) / 10.0;
         app.engine.execute_merged("mix.insert_param", &json!({"track": kick.0, "slot": 0, "param": "gain", "value": gain}), "param:drag").unwrap();
-        app.store_plugin_states(vec![(kick, 0, vec![frame, 1])]);
+        let _ = app.store_plugin_states(vec![(kick, 0, vec![frame, 1])]);
     }
     assert_eq!(app.engine.undo_history().len(), steps + 1);
     assert_eq!(app.engine.session().track(kick).unwrap().mixer.inserts[0].as_ref().unwrap().state_bytes(), Some(vec![59, 1]));
@@ -3421,6 +3478,46 @@ fn a_file_changed_while_it_hovered_is_read_again_when_dropped() {
     drop_settle(&mut app, &ctx);
     let clips = app.engine.session().track(audio).unwrap().clips();
     assert_eq!(clips.iter().map(|c| c.end() - c.start).collect::<Vec<_>>(), vec![4_800]);
+}
+
+/// Issue #550: the files of one drop are one batch, those the window leaves to the shell too. A movie, or a MIDI file
+/// that can't be read, does not replace the warning of a damaged audio file placed from the same drop.
+#[test]
+fn a_file_left_to_the_shell_does_not_hide_the_warning_of_a_damaged_one_dropped_with_it() {
+    let movie = soundcraft_video::synth::h264_mp4(30, 10).unwrap();
+    for (kind, bytes, told) in [("mp4", movie, "mixed-mp4.mp4"), ("mid", b"not MIDI".to_vec(), "Standard MIDI File")] {
+        let (ctx, mut app, audio) = drop_app();
+        let tone = drop_tone(&format!("mixed-{kind}.wav"));
+        let buf = craft_audio::decode(&std::fs::read(&tone).unwrap(), None).unwrap().1;
+        let mut flac = craft_audio::encode(&buf, &craft_audio::EncodeOptions::new(craft_audio::EncodeFormat::Flac)).unwrap();
+        let mid = flac.len() / 2;
+        flac[mid] ^= 0xFF;
+        let damaged = tone.with_extension("flac");
+        std::fs::write(&damaged, flac).unwrap();
+        let other = tone.with_extension(kind);
+        std::fs::write(&other, bytes).unwrap();
+        let p = drop_lane_point(&app, audio);
+        for _ in 0..2_000 {
+            drop_frame(&mut app, &ctx, Some(p), &[&damaged], &[]);
+            if app.file_drops.hover_frames().is_some() {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        drop_frame(&mut app, &ctx, Some(p), &[], &[&damaged, &other]);
+        assert!(!app.imports.busy() && app.ui.status.contains("damaged"), "{kind}: placed at once: {}", app.ui.status);
+        // The next frame's logic runs before the shell opens what was left to it.
+        drop_frame(&mut app, &ctx, None, &[], &[]);
+        crate::dialogs::open_dropped_files(&mut app);
+        drop_settle(&mut app, &ctx);
+        let name = damaged.file_name().unwrap().to_str().unwrap();
+        assert!(app.ui.status.contains(&format!("{name}: damaged")), "{kind}: {}", app.ui.status);
+        assert!(app.ui.status.contains(told), "{kind}: the other file is told of too: {}", app.ui.status);
+        // The drop is over: the next import starts clean.
+        crate::import::start(&mut app, serde_json::json!({"path": tone}));
+        drop_settle(&mut app, &ctx);
+        assert_eq!(app.ui.status, format!("Imported mixed-{kind}.wav"), "{kind}");
+    }
 }
 
 /// A point over the audio track's lane of [`drop_app`].

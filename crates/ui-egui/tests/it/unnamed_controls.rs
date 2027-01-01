@@ -315,7 +315,7 @@ fn the_ruler_and_column_menus_work_from_the_keyboard() {
     let mut h = harness();
     let open = |h: &Harness<'_, SoundApp>, menu: &str| h.get_by_role_and_label(Role::ComboBox, menu).accesskit_node().data().is_expanded();
     // The first item: the main ruler's is disabled, so the one after it.
-    for (menu, first) in [("Rulers", "Min:Secs"), ("Views", "Instruments")] {
+    for (menu, first) in [("Rulers", "Min:Secs"), ("Views", "Comments")] {
         assert_eq!(open(&h, menu), Some(false), "{menu}");
         press(&mut h, Role::ComboBox, menu);
         assert_eq!(open(&h, menu), Some(true), "{menu} says it is open");

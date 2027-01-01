@@ -49,7 +49,17 @@ fn the_prompt_says_a_clip_was_cut_off_and_32_bit_float_keeps_it() {
             h.run_steps(3);
         }
         h.get_by_role_and_label(Role::Button, "OK").click();
-        h.run_steps(5);
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        loop {
+            h.run_steps(1);
+            let busy = h.state().clip_export_busy();
+            if !busy {
+                break;
+            }
+            assert!(std::time::Instant::now() < deadline, "clip export never finished");
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        h.run_steps(2);
         let file = std::fs::read_dir(&dir).unwrap().next().unwrap().unwrap().path();
         let (_, audio) = craft_audio::decode(&std::fs::read(file).unwrap(), None).unwrap();
         let over = audio.channels.iter().flatten().any(|x| x.abs() > 1.0);
