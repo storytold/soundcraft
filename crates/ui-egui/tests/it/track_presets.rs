@@ -457,8 +457,9 @@ fn a_name_of_only_dots_is_refused_and_a_long_name_still_saves() {
     enter(&mut h);
     assert!(matches!(&h.state().dialogs.open, Some(Dialog::SaveTrackPreset { error: Some(_), .. })), "refused, with the reason in the dialog");
     assert_eq!(std::fs::read_dir(&folder).unwrap().count(), 1, "only Bass Chain");
-    // About 84 Chinese characters fill a file name before `.json` is added.
-    let long = "字".repeat(90);
+    // About 84 three-byte characters fill a file name before `.json` is added. The euro sign is one the test
+    // fonts can draw (they have no Han face), so the name field can show the name.
+    let long = "€".repeat(90);
     save_hats(h.state_mut(), &long, folder.clone());
     h.run_steps(2);
     enter(&mut h);
