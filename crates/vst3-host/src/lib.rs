@@ -254,12 +254,20 @@ mod api {
     pub fn register_ui_thread() {
         ffi::register_ui_thread();
     }
-    #[cfg(windows)]
+    #[cfg(any(windows, target_os = "macos"))]
     pub fn reads_of_process() -> Option<u64> {
         ffi::window::reads_of_process()
     }
-    #[cfg(not(windows))]
+    #[cfg(not(any(windows, target_os = "macos")))]
     pub fn reads_of_process() -> Option<u64> {
+        None
+    }
+    #[cfg(target_os = "macos")]
+    pub fn memory_of_process() -> Option<u64> {
+        ffi::window::memory_of_process()
+    }
+    #[cfg(not(target_os = "macos"))]
+    pub fn memory_of_process() -> Option<u64> {
         None
     }
 }
@@ -360,6 +368,9 @@ mod api {
     }
     pub fn register_ui_thread() {}
     pub fn reads_of_process() -> Option<u64> {
+        None
+    }
+    pub fn memory_of_process() -> Option<u64> {
         None
     }
 }
@@ -523,10 +534,17 @@ pub fn register_ui_thread() {
     api::register_ui_thread()
 }
 
-/// How many times this process has read from files and devices so far, plugins included (Windows; `None` elsewhere). No
-/// plugin says when it has loaded its sounds, but while one does, this goes up.
+/// How much this process has read from files so far, plugins included: how many times on Windows, how many bytes that
+/// came from a disk on macOS, `None` elsewhere. No plugin says when it has loaded its sounds, but while one does, this
+/// goes up.
 pub fn reads_of_process() -> Option<u64> {
     api::reads_of_process()
+}
+
+/// How many bytes of memory this process takes up now (macOS; `None` elsewhere). It grows while a plugin loads sounds
+/// that the system still had in memory, which [`reads_of_process`] doesn't show there.
+pub fn memory_of_process() -> Option<u64> {
+    api::memory_of_process()
 }
 
 /// Paints the app's window from a helper thread. Windows sends a paint only once no other message

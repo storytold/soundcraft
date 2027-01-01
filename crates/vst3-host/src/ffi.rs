@@ -179,7 +179,7 @@ pub(crate) const MIDI_CHANNELS: usize = 16;
 /// The platform host window for plugin views.
 #[cfg(target_os = "macos")]
 #[path = "ffi/window/macos.rs"]
-mod window;
+pub(crate) mod window;
 
 /// The Windows host window: a top-level window owned by the app's active window (so it stays
 /// above it and has no taskbar button) whose client area is the plugin view's `HWND` parent.
