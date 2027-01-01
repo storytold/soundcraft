@@ -4,21 +4,34 @@
 //! saved in `Audio Files/` with the session like any other audio, so a session reopens with its
 //! rooms. The reverb's own parameters (mix, pre-delay, length, gain) are set with
 //! `mix.insert_param`.
+//!
+//! A true-stereo response, which has the room's answer on both sides to a sound on the left (LL,
+//! LR) and to one on the right (RL, RR), is a file of four channels in that order, or a set of four
+//! mono files ([`SET`]), which becomes one source of four channels.
 use super::{CommandSpec, bad, has_selection, str_param};
 
 use crate::{Engine, EngineError, Result, cmd};
+use craft_audio::AudioBuffer;
 use serde_json::{Value, json};
 use soundcraft_dsp::plugins::convolution::MAX_IMPULSE_SECONDS;
-use soundcraft_model::{INSERT_SLOTS, Insert, TrackId};
-use std::path::Path;
+use soundcraft_model::{FileFormat, INSERT_SLOTS, Insert, TrackId};
+use std::path::{Path, PathBuf};
 
 const REVERB: &str = "ir_reverb";
 const LOAD: &str = "mix.impulse_load";
 const CLEAR: &str = "mix.impulse_clear";
 
 /// Largest file decoded for a response (frames × channels): the reverb plays at most its first
-/// thirty seconds, in mono or stereo, and a file is read whole before it is cut.
+/// thirty seconds, and a file is read whole before it is cut. Two minutes of 192 kHz stereo, one of
+/// true stereo.
 pub(super) const MAX_IMPULSE_VALUES: usize = 192_000 * 120 * 2;
+
+/// Why a longer one is refused.
+const TOO_LONG: &str = "too long for an impulse response (at 192 kHz, two minutes of stereo or one of true stereo at most)";
+
+/// What the names of the four mono files of a true-stereo set end in, before the extension, in the
+/// order of the response's channels: the side the sound was on, then the side it was heard on.
+const SET: [&str; 4] = [".L.L", ".L.R", ".R.L", ".R.R"];
 
 pub fn specs() -> Vec<CommandSpec> {
     vec![
@@ -27,7 +40,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Load Impulse Response",
             [],
             None,
-            "{track?, slot, path}: the Convolution Reverb in that insert slot plays the audio file as its impulse response (mono or stereo; its first 30 s) → {track, slot, source, name, frames, channels, sample_rate}",
+            "{track?, slot, path}: the Convolution Reverb in that insert slot plays the audio file as its impulse response (its first 30 s): mono, stereo, or true stereo, which is four channels in the order LL, LR, RL, RR, or any one of four mono files whose names end in .L.L, .L.R, .R.L and .R.R → {track, slot, source, name, frames, channels, sample_rate, files, warning?}",
             has_selection,
             load
         ),
@@ -58,54 +71,159 @@ fn reverb_mut<'a>(e: &'a mut Engine, cmd: &str, t: TrackId, slot: usize) -> Resu
     e.session_mut().track_mut(t).and_then(|tr| tr.mixer.inserts.get_mut(slot)).and_then(Option::as_mut).ok_or_else(|| bad(cmd, "empty slot"))
 }
 
+/// A response as its file or files have it.
+struct Response {
+    name: String,
+    format: FileFormat,
+    audio: AudioBuffer,
+}
+
+/// Reads the audio file at `path` into a session with `room` left for it.
+fn read(path: &Path, room: u64) -> Result<Response> {
+    let bytes = crate::io::read_file(path)?;
+    let name = path.file_name().and_then(std::ffi::OsStr::to_str).unwrap_or("Impulse Response").to_string();
+    let ext = Path::new(&name).extension().and_then(std::ffi::OsStr::to_str).map(str::to_ascii_lowercase);
+    let (file, audio) = crate::io::decode_whole(&bytes, ext.as_deref(), room).map_err(|err| EngineError::Io(format!("{name}: {err}")))?;
+    if audio.frames() == 0 || audio.num_channels() == 0 {
+        return Err(EngineError::Io(format!("{name}: no audio")));
+    }
+    Ok(Response { name, format: FileFormat::of(&file), audio })
+}
+
+/// A true-stereo set ([`SET`]): its name, and its four files.
+pub(super) type Set = (String, [PathBuf; 4]);
+
+/// The set that the file at `path` is one of. `None` for a file with none of the others beside it and
+/// for one that isn't mono, whatever its name: each is a response of its own.
+pub(super) fn set_of(path: &Path) -> Option<Set> {
+    let (stem, ext) = (path.file_stem()?.to_str()?, path.extension()?.to_str()?);
+    let room = SET.iter().find_map(|end| stem.strip_suffix(end)).filter(|room| !room.is_empty())?;
+    if crate::io::probe_file(path).is_ok_and(|info| info.channels != 1) {
+        return None;
+    }
+    // One of the others may be in another format; one in the format of `path` comes first.
+    let files = SET.map(|end| {
+        let named = |ext: &str| path.with_file_name(format!("{room}{end}.{ext}"));
+        let same = named(ext);
+        let other = || craft_audio::DECODE_EXTENSIONS.iter().map(|ext| named(ext)).find(|f| crate::io::file_found(f));
+        if same == path || crate::io::file_found(&same) { same } else { other().unwrap_or(same) }
+    });
+    let beside = files.iter().any(|f| f != path && crate::io::file_found(f));
+    beside.then(|| (format!("{room}.{ext}"), files))
+}
+
+/// The files `mix.impulse_load` reads when it is given `path`, whether it then takes or refuses them:
+/// the four of a true-stereo set, or the file itself.
+pub fn impulse_files(path: &Path) -> Vec<PathBuf> {
+    set_of(path).map_or_else(|| vec![path.to_path_buf()], |(_, files)| files.to_vec())
+}
+
+/// Why a set of which some files are missing is refused. `None` when all four are there.
+fn incomplete(files: &[PathBuf; 4]) -> Option<String> {
+    let missing: Vec<&str> = files.iter().filter(|f| !crate::io::file_found(f)).filter_map(|f| f.file_name()?.to_str()).collect();
+    (!missing.is_empty()).then(|| format!("a true-stereo set has four files, and its folder lacks {}", missing.join(", ")))
+}
+
+/// Why the headers of its files say that a set can't be loaded, if they do.
+pub(super) fn unfit(files: &[PathBuf; 4]) -> Option<String> {
+    let odd = |file: &PathBuf| {
+        let channels = crate::io::probe_file(file).ok().filter(|info| info.channels != 1)?.channels;
+        Some(format!("{}: {channels} channels; the four files of a true-stereo set are mono", file.file_name()?.to_str()?))
+    };
+    incomplete(files).or_else(|| files.iter().find_map(odd))
+}
+
+/// Reads the four files of a set as one response of four channels, as long as the longest of them, into a
+/// session with `room` left for it.
+fn read_set(name: String, files: &[PathBuf; 4], room: u64) -> Result<Response> {
+    if let Some(why) = incomplete(files) {
+        return Err(EngineError::Io(why));
+    }
+    let mut left = room;
+    let mut parts = Vec::with_capacity(files.len());
+    for f in files {
+        let part = read(f, left)?;
+        left = left.saturating_sub(part.audio.channels.iter().map(|c| c.len() as u64).sum());
+        parts.push(part);
+    }
+    let (format, rate) = parts.first().map_or((FileFormat::Wav, 0), |p| (p.format, p.audio.sample_rate));
+    if let Some(odd) = parts.iter().find(|p| p.audio.num_channels() != 1 || p.audio.sample_rate != rate) {
+        let (n, hz) = (odd.audio.num_channels(), odd.audio.sample_rate);
+        return Err(EngineError::Io(format!(
+            "{}: {n} channels at {hz} Hz; the four files of a true-stereo set are mono and at one sample rate",
+            odd.name
+        )));
+    }
+    let frames = parts.iter().map(|p| p.audio.frames()).max().unwrap_or(0);
+    // The shorter files are filled up, so a set can take far more room than what was read.
+    let (limit, why) = crate::io::limit_within(room, crate::io::MAX_IMPORT_SAMPLES, TOO_LONG);
+    if frames.saturating_mul(files.len()) > limit {
+        return Err(EngineError::Io(format!("{name}: {why}")));
+    }
+    let mut channels: Vec<Vec<f32>> = parts.into_iter().flat_map(|p| p.audio.channels).collect();
+    channels.iter_mut().for_each(|c| c.resize(frames, 0.0));
+    Ok(Response { name, format, audio: AudioBuffer { sample_rate: rate, channels } })
+}
+
 fn load(e: &mut Engine, p: &Value) -> Result<Value> {
     let path = str_param(p, "path").ok_or_else(|| bad(LOAD, "`path` required"))?.to_string();
     let at = reverb_slot(e, LOAD, p)?;
-    load_file(e, at, &path, None)
+    load_file(e, at, &path, set_of(Path::new(&path)).as_ref(), None)
 }
 
-/// Makes the audio file at `path` the response of the Convolution Reverb in this track and slot, called
-/// `called` in the session (the file's own name without one).
-pub(super) fn load_file(e: &mut Engine, (t, slot): (TrackId, usize), path: &str, called: Option<&str>) -> Result<Value> {
-    let bytes = crate::io::read_file(path)?;
-    let name = Path::new(path).file_name().and_then(std::ffi::OsStr::to_str).unwrap_or("Impulse Response").to_string();
+/// Makes the audio file at `path`, or the true-stereo `set` it is one of, the response of the Convolution Reverb
+/// in this track and slot, called `called` in the session (without one, the file's or the set's own name).
+pub(super) fn load_file(e: &mut Engine, (t, slot): (TrackId, usize), path: &str, set: Option<&Set>, called: Option<&str>) -> Result<Value> {
     // Everything that can fail comes before the session is touched.
-    let ext = Path::new(&name).extension().and_then(std::ffi::OsStr::to_str).map(str::to_ascii_lowercase);
     let room = crate::io::remaining_decoded_audio(e.session());
-    let (file, buf) = crate::io::decode_whole(&bytes, ext.as_deref(), room).map_err(|err| EngineError::Io(format!("{name}: {err}")))?;
-    if buf.frames() == 0 || buf.num_channels() == 0 {
-        return Err(EngineError::Io(format!("{name}: no audio")));
-    }
-    check_channels(&name, buf.num_channels())?;
+    let (Response { name, format, audio: buf }, files, origin) = match set {
+        // No one file holds this audio, so the source names none until the session is saved.
+        Some((name, files)) => (read_set(name.clone(), files, room)?, files.iter().map(|f| f.to_string_lossy().into_owned()).collect(), None),
+        None => (read(Path::new(path), room)?, vec![path.to_string()], Some(path)),
+    };
+    let channels = buf.num_channels();
+    check_channels(&name, channels)?;
     // Only what the reverb plays counts: it cuts a response at its longest.
     let played = (f64::from(MAX_IMPULSE_SECONDS) * f64::from(buf.sample_rate)) as usize;
     if buf.channels.iter().flat_map(|c| c.iter().take(played)).all(|v| *v == 0.0) {
         return Err(EngineError::Io(format!("{name}: the file is silent, so it is no impulse response")));
     }
-    // As for a sampler's sample: a track preset finds the same file by this in a session at another rate.
+    // As for a sampler's sample: a track preset finds the same response by this in a session at another
+    // rate. For a set, which no one file holds, it is that of the four files put together.
     let own = super::track_more::file_identity(&buf.channels, buf.sample_rate);
-    let (limit, why) = crate::io::limit_within(room, MAX_IMPULSE_VALUES, "too long for an impulse response (two minutes of 192 kHz stereo at most)");
+    let (limit, why) = crate::io::limit_within(room, MAX_IMPULSE_VALUES, TOO_LONG);
     let buf =
         crate::io::response_at_rate(buf, e.session().sample_rate.hz(), limit).map_err(|r| EngineError::Io(format!("{name}: {}", r.message(why))))?;
-    let channels = buf.num_channels();
     let s = e.session_mut();
-    let src = crate::io::add_source(s, &name, buf, Some(path), soundcraft_model::FileFormat::of(&file));
+    let src = crate::io::add_source(s, &name, buf, origin, format);
     if let (Some(called), Some(new)) = (called, s.sources.last_mut()) {
         new.name = called.to_string();
     }
     let (frames, rate, stem) = s.source(src).map_or((0, 0, String::new()), |x| (x.frames, x.sample_rate, x.name.clone()));
+    let main = soundcraft_mix::main_channels(s);
+    let stereo = s.track(t).is_some_and(|tr| soundcraft_mix::strip_processing_format(tr, main).channels() == 2);
     let had = reverb_mut(e, LOAD, t, slot)?.sample.replace(src);
     super::track_more::remember_file_audio(e, src, own);
     if let Some(had) = had {
         super::impulse_library::drop_tried(e, had);
     }
-    Ok(json!({"track": t, "slot": slot, "source": src, "name": stem, "frames": frames, "channels": channels, "sample_rate": rate}))
+    let mut reply =
+        json!({"track": t, "slot": slot, "source": src, "name": stem, "frames": frames, "channels": channels, "sample_rate": rate, "files": files});
+    if channels == 4
+        && !stereo
+        && let Some(o) = reply.as_object_mut()
+    {
+        o.insert("warning".into(), json!("only a stereo track plays a true-stereo response in full; on this one it is folded down"));
+    }
+    Ok(reply)
 }
 
-/// Refuses a file with more channels than the reverb plays.
+/// Refuses a file with a number of channels that the reverb has no use for.
 pub(super) fn check_channels(name: &str, channels: u16) -> Result<()> {
-    if channels > 2 {
-        return Err(EngineError::Io(format!("{name}: {channels} channels; the Convolution Reverb plays a mono or a stereo impulse response")));
+    if !matches!(channels, 1 | 2 | 4) {
+        return Err(EngineError::Io(format!(
+            "{name}: {channels} channels; the Convolution Reverb plays a mono, a stereo or a true-stereo (four-channel) impulse response"
+        )));
     }
     Ok(())
 }
@@ -302,16 +420,148 @@ mod tests {
         let late = d.join("late.wav");
         wav(&late, 8_000, vec![click(8_000 * 32, 8_000 * 31, 0.5)]);
         assert!(load(&mut e, json!({"track": t, "slot": 0, "path": late.to_string_lossy()})).contains("silent"));
-        // More than two channels: the reverb would play the first two only.
-        let quad = d.join("quad.wav");
-        wav(&quad, 48_000, vec![vec![0.0; 480], vec![0.0; 480], click(480, 10, 0.5), vec![0.0; 480]]);
-        assert!(load(&mut e, json!({"track": t, "slot": 0, "path": quad.to_string_lossy()})).contains("4 channels"));
+        // Neither stereo nor true stereo: the reverb would play the first two channels only.
+        let three = d.join("three.wav");
+        wav(&three, 48_000, vec![vec![0.0; 480], vec![0.0; 480], click(480, 10, 0.5)]);
+        assert!(load(&mut e, json!({"track": t, "slot": 0, "path": three.to_string_lossy()})).contains("3 channels"));
         assert!(load(&mut e, json!({"track": t, "slot": 0})).contains("`path` required"));
         assert!(load(&mut e, json!({"track": t, "slot": 1, "path": silent.to_string_lossy()})).contains("empty slot"));
         e.execute("mix.insert", &json!({"track": t, "plugin": "gain", "slot": 1})).unwrap();
         assert!(load(&mut e, json!({"track": t, "slot": 1, "path": silent.to_string_lossy()})).contains("not the Convolution Reverb"));
         assert!(e.execute("mix.impulse_clear", &json!({"track": t, "slot": 1})).is_err());
         assert_eq!(e.session().sources.len(), sources, "no source was added by a refused load");
+        std::fs::remove_dir_all(&d).unwrap();
+    }
+
+    /// Every sample of `out` that is not silent: where it is and its level.
+    fn clicks(out: &[f32]) -> Vec<(usize, f32)> {
+        out.iter().copied().enumerate().filter(|(_, v)| v.abs() > 1e-3).collect()
+    }
+
+    #[test]
+    fn a_four_channel_file_plays_each_side_on_both_and_is_saved_with_the_session() {
+        let d = dir("true-stereo");
+        // A click on the left, and later one on the right (Mix has come to 100 % by then).
+        let dry = d.join("dry.wav");
+        wav(&dry, 48_000, vec![click(48_000, 24_000, 0.5), click(48_000, 36_000, 0.5)]);
+        let mut e = Engine::default();
+        e.execute("file.import_audio", &json!({"path": dry.to_string_lossy()})).unwrap();
+        let t = e.session().tracks.last().unwrap().id.0;
+        let render = |e: &Engine| soundcraft_mix::render_range(e.session(), Range::new(0, 48_000), 512);
+        let level = render(&e)[0][24_000];
+        e.execute("mix.insert", &json!({"track": t, "plugin": "ir_reverb", "slot": 0})).unwrap();
+        e.execute("mix.insert_param", &json!({"track": t, "slot": 0, "param": "mix", "value": 100.0})).unwrap();
+        // LL, LR, RL, RR. The right side gets the most: 0.6 and 0.8, an energy of 1.
+        let room = d.join("room.wav");
+        wav(&room, 48_000, vec![click(9000, 100, 0.5), click(9000, 2000, 0.6), click(9000, 300, 0.25), click(9000, 8500, 0.8)]);
+        let r = e.execute("mix.impulse_load", &json!({"track": t, "slot": 0, "path": room.to_string_lossy()})).unwrap();
+        assert_eq!((r["channels"].as_u64(), r.get("warning")), (Some(4), None), "{r}");
+        let path = d.join("film.scraft");
+        e.execute("session.save_as", &json!({"path": path.to_string_lossy()})).unwrap();
+        std::fs::remove_file(&room).unwrap();
+        let mut again = Engine::default();
+        again.execute("session.open", &json!({"path": path.to_string_lossy()})).unwrap();
+        for e in [&e, &again] {
+            let out = render(e);
+            for (side, want) in [[(24_100, 0.5), (36_300, 0.25)], [(26_000, 0.6), (44_500, 0.8)]].iter().enumerate() {
+                let got = clicks(&out[side]);
+                assert_eq!(got.iter().map(|(at, _)| *at).collect::<Vec<_>>(), want.map(|(at, _)| at), "side {side}");
+                assert!(got.iter().zip(want).all(|((_, v), (_, share))| (v - share * level).abs() < 1e-3), "side {side}: {got:?} of {level}");
+            }
+        }
+        std::fs::remove_dir_all(&d).unwrap();
+    }
+
+    #[test]
+    fn four_mono_files_load_as_one_response_whichever_of_them_is_picked() {
+        let d = dir("set");
+        let (mut e, t) = clicked(&d);
+        // At another rate than the session's, and not all as long: the longest counts.
+        let ends = [("L.L", 1000), ("L.R", 2000), ("R.L", 3000), ("R.R", 4000)];
+        for (end, at) in ends {
+            wav(&d.join(format!("Hall.{end}.wav")), 96_000, vec![click(at + 5000, at, 0.5)]);
+        }
+        for (end, _) in ends {
+            let sources = e.session().sources.len();
+            let picked = d.join(format!("Hall.{end}.wav"));
+            let r = e.execute("mix.impulse_load", &json!({"track": t, "slot": 0, "path": picked.to_string_lossy()})).unwrap();
+            assert_eq!((r["name"].as_str(), r["channels"].as_u64(), r["frames"].as_u64()), (Some("Hall"), Some(4), Some(4500)), "{r}");
+            assert_eq!(r["files"].as_array().map(Vec::len), Some(4));
+            assert!(r["warning"].as_str().is_some_and(|w| w.contains("stereo track")), "the track is mono: {r}");
+            assert_eq!(e.session().sources.len(), sources + 1, "one source holds the set");
+            let held = e.session().tracks.last().unwrap().mixer.inserts[0].as_ref().unwrap().sample.unwrap();
+            let audio = e.session().pool.get(held).unwrap();
+            for (c, (_, at)) in ends.iter().enumerate() {
+                let peak = audio.channel(c).unwrap().iter().enumerate().max_by(|a, b| a.1.abs().total_cmp(&b.1.abs())).unwrap().0;
+                assert!(peak.abs_diff(at / 2) <= 1, "channel {c} peaks at {peak}");
+            }
+            assert!(e.undo());
+            assert_eq!(e.session().sources.len(), sources, "one undo step takes all of it back");
+        }
+        std::fs::remove_dir_all(&d).unwrap();
+    }
+
+    #[test]
+    fn the_files_of_a_set_may_be_in_two_formats() {
+        let d = dir("set-formats");
+        let (mut e, t) = clicked(&d);
+        let file = |end: &str, ext: &str| d.join(format!("Hall.{end}.{ext}"));
+        let one = || AudioBuffer { sample_rate: 48_000, channels: vec![click(4800, 480, 0.5)] };
+        wav(&file("L.L", "wav"), 48_000, one().channels);
+        let flac = EncodeOptions::new(craft_audio::EncodeFormat::Flac).with_bit_depth(BitDepth::Int24);
+        for end in ["L.R", "R.L", "R.R"] {
+            std::fs::write(file(end, "flac"), craft_audio::encode(&one(), &flac).unwrap()).unwrap();
+        }
+        for picked in [file("L.L", "wav"), file("R.R", "flac")] {
+            let r = e.execute("mix.impulse_load", &json!({"track": t, "slot": 0, "path": picked.to_string_lossy()})).unwrap();
+            assert_eq!((r["name"].as_str(), r["channels"].as_u64()), (Some("Hall"), Some(4)), "{r}");
+        }
+        // The file that is asked for is never replaced by one of the same name.
+        let gone = file("L.R", "wav");
+        let e = e.execute("mix.impulse_load", &json!({"track": t, "slot": 0, "path": gone.to_string_lossy()})).unwrap_err().to_string();
+        assert!(e.contains("Hall.L.R.wav"), "{e}");
+        std::fs::remove_dir_all(&d).unwrap();
+    }
+
+    #[test]
+    fn a_set_with_a_file_missing_or_unlike_the_others_is_refused_and_a_file_alone_is_mono() {
+        let d = dir("set-refused");
+        let (mut e, t) = clicked(&d);
+        let file = |end: &str| d.join(format!("Hall.{end}.wav"));
+        let one = || vec![click(4800, 480, 0.5)];
+        let load = |e: &mut Engine| e.execute("mix.impulse_load", &json!({"track": t, "slot": 0, "path": file("L.L").to_string_lossy()}));
+        wav(&file("L.L"), 48_000, one());
+        let alone = load(&mut e).unwrap();
+        assert_eq!((alone["name"].as_str(), alone["channels"].as_u64()), (Some("Hall.L.L"), Some(1)));
+        let before = e.session().sources.len();
+        wav(&file("R.R"), 48_000, one());
+        let missing = load(&mut e).unwrap_err().to_string();
+        assert!(missing.contains("Hall.L.R.wav, Hall.R.L.wav") && !missing.contains("R.R"), "{missing}");
+        wav(&file("L.R"), 48_000, one());
+        wav(&file("R.L"), 48_000, vec![click(4800, 480, 0.5); 2]);
+        assert!(load(&mut e).unwrap_err().to_string().contains("Hall.R.L.wav: 2 channels"));
+        assert_eq!(e.session().sources.len(), before, "no source was added by a refused load");
+        // The stereo file is no part of a set: it is loaded by itself.
+        let stereo = e.execute("mix.impulse_load", &json!({"track": t, "slot": 0, "path": file("R.L").to_string_lossy()})).unwrap();
+        assert_eq!((stereo["name"].as_str(), stereo["channels"].as_u64()), (Some("Hall.R.L"), Some(2)));
+        let before = e.session().sources.len();
+        wav(&file("R.L"), 96_000, one());
+        assert!(load(&mut e).unwrap_err().to_string().contains("96000 Hz"));
+        assert_eq!(e.session().sources.len(), before, "no source was added by a refused load");
+        std::fs::remove_dir_all(&d).unwrap();
+    }
+
+    /// One long file and three short ones: what is read fits, the four channels of the long one's length don't.
+    #[test]
+    fn a_set_has_to_fit_in_the_session_with_its_shorter_files_filled_up() {
+        let d = dir("filled");
+        for (end, len) in super::SET.iter().zip([1_000, 10, 10, 10]) {
+            wav(&d.join(format!("Room{end}.wav")), 48_000, vec![vec![0.5; len]]);
+        }
+        let (name, files) = super::set_of(&d.join("Room.L.L.wav")).unwrap();
+        let why = super::read_set(name.clone(), &files, 2_000).err().unwrap().to_string();
+        assert!(why.contains("already in the session"), "{why}");
+        assert_eq!(super::read_set(name, &files, 4_000).unwrap().audio.frames(), 1_000);
         std::fs::remove_dir_all(&d).unwrap();
     }
 
@@ -626,6 +876,64 @@ mod tests {
         assert!(file(&preset).is_object());
         assert_eq!(file(&next), file(&preset));
         std::fs::remove_dir_all(&d).unwrap();
+    }
+
+    /// A true-stereo response is found by its four channels, also one put together from four mono files, which no file holds
+    /// before a save: in its own session, in one at another rate, and in one that streams it. Another set as long, with the
+    /// sides the other way round, never stands in for it.
+    #[test]
+    fn a_track_preset_finds_a_response_put_together_from_four_files() {
+        let d = dir("preset-set");
+        let ends = ["L.L", "L.R", "R.L", "R.R"];
+        let set = |room: &str, clicks: [usize; 4]| {
+            let files = ends.map(|end| d.join(format!("{room}.{end}.wav")));
+            files.iter().zip(clicks).for_each(|(file, at)| wav(file, 96_000, vec![click(at + 5000, at, 0.5)]));
+            files
+        };
+        let clicks = [1000, 2000, 3000, 4000];
+        let (hall, turned) = (set("Hall", clicks), set("Turned", [3000, 4000, 1000, 2000]));
+        let at = |rate: u32, files: &[&Path]| {
+            let mut e = Engine::default();
+            e.session_mut().sample_rate = soundcraft_time::SampleRate::new(rate).unwrap();
+            e.execute("track.new", &json!({"format": "stereo"})).unwrap();
+            let t = e.session().tracks.last().unwrap().id.0;
+            e.execute("mix.insert", &json!({"track": t, "plugin": "ir_reverb", "slot": 0})).unwrap();
+            for file in files {
+                e.execute("mix.impulse_load", &json!({"track": t, "slot": 0, "path": file.to_string_lossy()})).unwrap();
+            }
+            (e, t)
+        };
+        let (mut own, t) = at(48_000, &[&hall[0]]);
+        let preset = d.join("preset.json");
+        own.execute("track.save_preset", &json!({"path": preset.to_string_lossy(), "track": t})).unwrap();
+        own.execute("mix.impulse_load", &json!({"track": t, "slot": 0, "path": turned[0].to_string_lossy()})).unwrap();
+        // Each has the set too, picked by another of its files, and plays the other one.
+        let (other_rate, u) = at(44_100, &[&hall[2], &turned[0]]);
+        let (mut saved, v) = at(96_000, &[&hall[3], &turned[0]]);
+        let path = d.join("96000.scraft").to_string_lossy().into_owned();
+        saved.execute("session.save_as", &json!({"path": path})).unwrap();
+        let streaming = opened_streaming(&path);
+        assert!(stream(&streaming, "Hall").is_some(), "the test wants it streamed");
+        for (mut e, t) in [(own, t), (other_rate, u), (streaming, v)] {
+            assert_eq!(held(&e, t)[0], Some("Turned"));
+            let r = load_preset(&mut e, &preset, t);
+            assert_eq!(held(&e, t)[0], Some("Hall"), "{r}");
+            assert!(r.get("missing_samples").is_none() && r.get("warning").is_none(), "{r}");
+            let s = e.session();
+            let audio = s.pool.get(s.sources.iter().find(|x| x.name == "Hall").unwrap().id).unwrap();
+            let rate = s.sample_rate.hz() as usize;
+            assert_eq!(audio.buffer.channels.len(), 4);
+            for (c, (heard, at)) in audio.buffer.channels.iter().zip(clicks).enumerate() {
+                let peak = heard.iter().enumerate().max_by(|a, b| a.1.abs().total_cmp(&b.1.abs())).unwrap().0;
+                assert!(peak.abs_diff(at * rate / 96_000) <= 1, "channel {c} peaks at {peak} at {rate} Hz");
+            }
+        }
+
+        let (mut e, t) = at(48_000, &[&turned[0]]);
+        let r = load_preset(&mut e, &preset, t);
+        assert_eq!((held(&e, t)[0], &r["missing_samples"]), (None, &json!(["Hall"])), "{r}");
+        // (the streaming session's waveform overview may still be on its way into the folder)
+        let _ = std::fs::remove_dir_all(&d);
     }
 
     /// A confirmed response that the session streams is read into memory for the reverb. If its file is cut off, the

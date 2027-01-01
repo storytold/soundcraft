@@ -462,7 +462,10 @@ impl SoundApp {
         let agent = self.remote_request || crate::control::gesture_pending(self);
         let writes =
             ["session.", "track.", "clip.", "mix.", "midi.", "event.", "setup.", "options.", "video."].iter().any(|group| id.starts_with(group));
+        // (the Record buttons, and Play in Record Ready, start a take as Record does)
+        let records = id == "transport.record_ready" || (matches!(id, "transport.play" | "transport.toggle") && self.engine.record_ready_on());
         let edits = matches!(id, "edit.undo" | "edit.redo" | "mix.insert_state" | "transport.record")
+            || records
             || soundcraft_engine::find_command(id).is_some_and(|c| c.undoable || (c.journal && writes && !save));
         (agent && edits).then(|| "a session is being opened: wait until `ui.inspect` reports `opening` as null, or run `session.open.cancel`".into())
     }

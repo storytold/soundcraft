@@ -54,8 +54,10 @@ pub mod sync_clock;
 mod sync_output;
 mod sync_status;
 #[cfg(any(target_os = "linux", target_os = "macos", target_os = "windows"))]
+mod thru;
+#[cfg(any(target_os = "linux", target_os = "macos", target_os = "windows"))]
 mod track_midi;
-pub use sync_status::{MidiSyncStatus, OutputLeadSource, OutputTimingIssue};
+pub use sync_status::{MidiSyncStatus, OutputLeadSource, OutputTimingIssue, ThruStatus};
 
 /// Bound per-device compensation in time when a session changes sample rate.
 pub fn max_sync_offset_samples(sr: soundcraft_time::SampleRate) -> i64 {
@@ -1379,6 +1381,12 @@ impl Player {
             let mut side = self.side();
             side.forget_removed(&s);
             side.name_tracks(&s);
+            drop(side);
+            // The MIDI output worker goes on serving live input (MIDI Thru to external gear)
+            // without the audio output: it takes the current session all the same, so that a
+            // disarmed track or Options › MIDI Thru switched off ends what is played through.
+            #[cfg(any(target_os = "linux", target_os = "macos", target_os = "windows"))]
+            self.sync_output.lock().unwrap_or_else(PoisonError::into_inner).follow_session(&s);
             return false;
         }
         let mut side = self.side();
@@ -1908,7 +1916,10 @@ impl Player {
     }
 
     /// Play MIDI devices through record-enabled and input-monitored MIDI and instrument tracks.
+    /// Its input also goes out on the MIDI output of those tracks (MIDI Thru).
     pub fn set_midi(&self, feed: Arc<midi::MidiFeed>) {
+        #[cfg(any(target_os = "linux", target_os = "macos", target_os = "windows"))]
+        self.sync_output.lock().unwrap_or_else(PoisonError::into_inner).set_feed(feed.clone());
         self.side().send_midi(&self.tx, feed);
     }
 
