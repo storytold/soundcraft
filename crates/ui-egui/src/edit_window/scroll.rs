@@ -394,7 +394,9 @@ pub(super) fn scroll_and_zoom(app: &mut SoundApp, ui: &Ui, area: Rect, tl: Rect)
         let exp_factor = |axis: f32| f64::from(zoom_speed * axis).clamp(-50.0, 50.0).exp();
         match wheel_zoom {
             WheelZoom::Horizontal if delta.y != 0.0 => {
-                let _ = app.engine.execute("view.zoom_by", &json!({"factor": exp_factor(delta.y), "width_px": tl.width()}));
+                let factor = exp_factor(delta.y);
+                let locator_at = app.centred_locator();
+                let _ = app.engine.execute("view.zoom_by", &json!({"factor": factor, "width_px": tl.width(), "locator_at": locator_at}));
             }
             WheelZoom::Waveform => {
                 // macOS transposes physical Shift+wheel Y deltas into X; fall back to X when Y is zero.
