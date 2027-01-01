@@ -693,6 +693,19 @@ impl Tokens {
         best
     }
 
+    /// `ink` for something drawn on a selected list row, or the text colour, black or white where the row colour hides `ink`:
+    /// below `least` to 1 on the row, over a panel or in a window.
+    pub fn on_row(&self, ink: Color32, least: f32) -> Color32 {
+        let rows = [self.panel_bg, self.panel_bg2].map(|under| composite(self.row_selected, under));
+        // A translucent colour counts as it looks on the row.
+        let worst = |c: Color32| rows.map(|row| contrast_ratio(composite(c, row), row)).into_iter().fold(f32::INFINITY, f32::min);
+        // The text colour comes first: dim text must not stand out more than normal text.
+        let inks = [ink, self.text, Color32::BLACK, Color32::WHITE];
+        // On a translucent row over panels far apart none may reach `least` on both: then the one that reads best.
+        let best = || inks.into_iter().max_by(|a, b| worst(*a).total_cmp(&worst(*b)));
+        inks.into_iter().find(|c| worst(*c) >= least).or_else(best).unwrap_or(ink)
+    }
+
     /// The thumb of a scroll bar drawn on `bg`: `bg` mixed toward the text colour just far enough to read as a
     /// control (3:1), and further (4.5:1) while the pointer is on the bar or drags it (`active`). When custom colours
     /// leave the text too close to `bg`, it mixes toward the better of the theme's light and dark selection edges, or
@@ -1318,7 +1331,7 @@ fn reads_as_on(panel: Color32, inks: &[Color32], surface: Color32, top: f32) -> 
 const KEY_TOP: f32 = 0.06;
 
 /// `ink`, moved toward black or white just far enough to have `goal` contrast on each of `surfaces`.
-fn legible(ink: Color32, surfaces: &[Color32], goal: f32) -> Color32 {
+pub(crate) fn legible(ink: Color32, surfaces: &[Color32], goal: f32) -> Color32 {
     let worst = |c: Color32| surfaces.iter().map(|bg| contrast_ratio(c, *bg)).fold(f32::MAX, f32::min);
     let end = if worst(Color32::BLACK) > worst(Color32::WHITE) { Color32::BLACK } else { Color32::WHITE };
     (0..=100u8).map(|i| ink.lerp_to_gamma(end, f32::from(i) / 100.0)).find(|c| worst(*c) >= goal).unwrap_or(end)
@@ -2133,6 +2146,35 @@ mod tests {
             let (t, _) = picked(mode, &[(ColorToken::SurfacePanel, near)]);
             assert_eq!(t.row_selected, own.row_selected, "{mode:?}: a panel of the mode's own kind keeps its rows");
         }
+    }
+
+    #[test]
+    fn a_selected_row_reads_in_every_ready_made_look() {
+        for (mode, own) in [(Mode::Dark, Tokens::DARK), (Mode::Light, Tokens::LIGHT)] {
+            for (ink, least) in [(own.text, 4.5), (own.text_dim, 4.5), (own.visible_dot, 3.0)] {
+                assert_eq!(own.on_row(ink, least), ink, "{mode:?}: SoundCraft's own rows keep their colours");
+            }
+            for look in crate::look::PRESETS.iter() {
+                let t = resolve_palette(&theme_in_force(&look.look), mode).0;
+                let row = composite(t.row_selected, t.panel_bg);
+                for (ink, least) in [(t.text, 4.5), (t.text_dim, 4.5), (t.visible_dot, 3.0)] {
+                    let ratio = contrast_ratio(t.on_row(ink, least), row);
+                    assert!(ratio >= least, "{}, {mode:?}: {ink:?} on {row:?} is {ratio:.2}", look.id);
+                }
+                let [dim, text] = [t.text_dim, t.text].map(|ink| contrast_ratio(t.on_row(ink, 4.5), row));
+                assert!(dim <= text, "{}, {mode:?}: dim text stands out more ({dim:.2}) than normal text ({text:.2})", look.id);
+            }
+        }
+    }
+
+    #[test]
+    fn a_translucent_text_or_row_color_still_reads_on_a_selected_row() {
+        let half = Color32::from_black_alpha(128);
+        let faint = Tokens { text: half, ..Tokens::LIGHT };
+        assert_eq!(faint.on_row(faint.text, 4.5), Color32::BLACK, "half black is 3.5:1 on the row");
+        // The row is grey over one panel and black over the other: nothing reads at 4.5:1 on both.
+        let apart = Tokens { panel_bg: Color32::WHITE, panel_bg2: Color32::BLACK, row_selected: half, ..Tokens::LIGHT };
+        assert_eq!(apart.on_row(apart.text, 4.5), Color32::WHITE, "the one that reads best");
     }
 
     #[test]

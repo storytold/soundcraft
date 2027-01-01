@@ -350,6 +350,27 @@ mod strip_tests {
         (e, t)
     }
 
+    /// Separate At Transients leaves a time- or edit-locked clip whole and counts it once, however
+    /// many transients fall inside it.
+    #[test]
+    fn separate_at_transients_reports_a_locked_clip_it_leaves_whole() {
+        for lock in [None, Some("clip.time_lock"), Some("clip.edit_lock")] {
+            let (mut e, t) = tone_gap_tone();
+            let clip = e.session().track(t).unwrap().clips()[0].id.0;
+            if let Some(lock) = lock {
+                e.execute(lock, &json!({"clips": [clip]})).unwrap();
+            }
+            let r = e.execute("edit.separate_at_transients", &json!({"tracks": [t.0], "start": 0, "end": 144_000})).unwrap();
+            let n = e.session().track(t).unwrap().clips().len();
+            if lock.is_some() {
+                assert_eq!((r["separated"].as_u64(), r["skipped_locked"].as_u64(), n), (Some(0), Some(1), 1), "{lock:?}: {r}");
+            } else {
+                assert!(r["separated"].as_u64().unwrap() >= 1 && n > 1, "unlocked control: {r}");
+                assert_eq!(r["skipped_locked"].as_u64(), Some(0), "{r}");
+            }
+        }
+    }
+
     fn strip_mode(mode: &str) -> (Value, Vec<(Samples, Samples)>) {
         let (mut e, t) = tone_gap_tone();
         let p = json!({"track": t.0, "start": 0, "end": 144_000, "pad_before_ms": 0, "pad_after_ms": 0, "mode": mode});

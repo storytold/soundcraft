@@ -570,7 +570,13 @@ fn preview_edit(p: &egui::Painter, r: Rect, t: &Tokens) {
         if i == 1 {
             p.rect_filled(row, 0.0, t.row_selected);
         }
-        p.text(pos2(row.min.x + 6.0, row.center().y), Align2::LEFT_CENTER, track(i), regular(10.0), t.text);
+        p.text(
+            pos2(row.min.x + 6.0, row.center().y),
+            Align2::LEFT_CENTER,
+            track(i),
+            regular(10.0),
+            if i == 1 { t.on_row(t.text, 4.5) } else { t.text },
+        );
     }
     let r = Rect::from_min_max(pos2(list.max.x + 6.0, r.min.y), r.max);
     let header_w = 84.0;
@@ -1020,6 +1026,29 @@ mod tests {
             let h = customization_window(SoundApp::new(soundcraft_engine::demo::demo_engine(), None, services));
             for button in ["Import…", "Export…"] {
                 assert_eq!(h.get_by_role_and_label(Role::Button, button).accesskit_node().is_disabled(), off, "{button}");
+            }
+        }
+    }
+
+    #[test]
+    fn a_selected_track_and_an_active_group_read_in_the_classic_look() {
+        let _palette = lock_test_palette();
+        let _builtin = BuiltinAfter;
+        let mut app = SoundApp::new(soundcraft_engine::demo::demo_engine(), None, Services::default());
+        let first = app.engine.session().tracks[0].clone();
+        app.run("track.group", json!({"name": "Rhythm", "tracks": [first.id.0]})).unwrap();
+        app.run("edit.select", json!({"tracks": [first.id.0], "exact": true})).unwrap();
+        app.run("ui.theme.look", json!({"id": "craft.classic"})).unwrap();
+        let mut h = customization_window(app);
+        h.state_mut().extra.show_ui_customization = false;
+        for mode in ["light", "dark"] {
+            h.state_mut().run("ui.theme", json!({"mode": mode})).unwrap();
+            h.run_steps(4);
+            let row = crate::theme::Tokens::current().row_selected;
+            for (role, name) in [(Role::Button, first.name.as_str()), (Role::CheckBox, "Rhythm")] {
+                let rect = h.get_by_role_and_label(role, name).rect();
+                assert_eq!(ink_and_fill(&h, name, rect).1, row, "{mode}: `{name}` is on a selected row");
+                assert_reads(&h, name, rect);
             }
         }
     }

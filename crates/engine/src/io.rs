@@ -4,7 +4,7 @@ use crate::{Engine, EngineError, Result};
 use craft_audio::{AudioBuffer, BitDepth, EncodeOptions};
 use serde_json::{Value, json};
 use soundcraft_model::FileFormat;
-use soundcraft_model::{BusId, ChannelFormat, Clip, ClipContent, Session, Source, SourceAudio, SourceId, TrackId, TrackKind};
+use soundcraft_model::{BusId, ChannelFormat, Clip, ClipContent, ClipId, Session, Source, SourceAudio, SourceId, TrackId, TrackKind};
 use soundcraft_time::{Range, SampleRate, Samples};
 use std::collections::BTreeSet;
 use std::ffi::OsStr;
@@ -305,7 +305,7 @@ mod aaf_output {
         write(staged.as_file_mut())?;
         check_owner(&meta, staged.as_file())?;
         access.apply_to_file(staged.as_file())?;
-        staged.as_file().sync_all()?;
+        craft_atomic::sync_file(staged.as_file())?;
         let current = std::fs::symlink_metadata(target)?;
         if !current.is_file()
             || current.permissions() != meta.permissions()
@@ -526,8 +526,8 @@ pub use open::{LoadedSession, OpenProgress, OpenRequest};
 pub(crate) use record::{FAIL_TAKE_READ_OF, FAIL_TAKE_READS, REFUSE_PUBLICATION, take_names};
 pub use record::{
     PlacedRecording, PublishedTakes, Recording, Take, TakePlan, add_loop_playlists, add_recording, bytes_to_publish, delete_takes, finish_recording,
-    finish_recording_cut_off, finish_recording_keeping, finish_recording_published, live_span, place_recording, publish_takes, record_folder,
-    refused_takes, take_file_samples, take_header, take_inputs, take_into, take_part,
+    finish_recording_cut_off, finish_recording_keeping, finish_recording_published, live_span, live_span_placed, place_recording, publish_takes,
+    record_folder, refused_takes, take_file_samples, take_header, take_inputs, take_into, take_part,
 };
 pub(crate) use record::{deleted_from_connected_folder, is_take, place_recording_reporting, take_file};
 pub use render::{
@@ -1565,6 +1565,8 @@ pub const LOUDNESS_TOLERANCE_LU: f32 = 0.5;
 #[derive(Debug, Clone, PartialEq)]
 pub struct Bounced {
     pub bytes: u64,
+    /// Its length, which is more than [`Bounce::frames`] when a plugin's latency went up on the way.
+    pub frames: usize,
     pub peak_db: f32,
     pub lufs: f32,
     pub true_peak_db: f32,
@@ -1807,7 +1809,10 @@ impl Bounce {
                     if let Some(conversion) = &mut self.conversion {
                         self.block = conversion.finish();
                         self.consume_delivery()?;
-                        if self.done != self.source_frames || self.delivered_at != self.frames {
+                        let source_frames = self.source_frames.saturating_add(self.render.grown());
+                        let frames =
+                            soundcraft_dsp::offline::converted_len(source_frames as u64, self.session.sample_rate.hz(), self.sample_rate.hz());
+                        if self.done != source_frames || usize::try_from(frames).ok() != Some(self.delivered_at) {
                             return Err(bounce_error("resampler did not deliver the planned frame count"));
                         }
                     }
@@ -2005,6 +2010,7 @@ impl Bounce {
         }
         let mut done = Bounced {
             bytes: 0,
+            frames: if self.conversion.is_some() { self.delivered_at } else { self.done },
             peak_db: soundcraft_dsp::gain_to_db(self.peak),
             lufs,
             true_peak_db: true_peak,
@@ -2185,7 +2191,7 @@ impl Out {
             Out::File(out, _dir) => (|| -> std::io::Result<u64> {
                 let file = out.into_inner().map_err(|err| err.into_error())?;
                 crate::file_access::check_write(file.path()).map_err(std::io::Error::other)?;
-                file.as_file().sync_all()?;
+                craft_atomic::sync_file(file.as_file())?;
                 let len = file.as_file().metadata()?.len();
                 if replace {
                     readonly_target(path)?;
@@ -2256,7 +2262,7 @@ fn copy_new_bounce(source: &mut impl std::io::Read, path: &Path, len: u64) -> st
         if written != len {
             return Err(std::io::Error::new(std::io::ErrorKind::UnexpectedEof, "staged bounce length changed"));
         }
-        output.sync_all()
+        craft_atomic::sync_file(&output)
     })();
     copied.map_err(|err| std::io::Error::new(err.kind(), format!("bounce copy failed; the new destination may be incomplete: {err}")))
 }
@@ -2459,6 +2465,7 @@ mod bounce_publication_tests {
             copy_new_bounce(&mut &b"completed mix"[..], &output, 13).map_err(|err| EngineError::Io(err.to_string()))?;
             Ok(Bounced {
                 bytes: 13,
+                frames: 0,
                 peak_db: 0.0,
                 lufs: 0.0,
                 true_peak_db: 0.0,
@@ -2986,10 +2993,94 @@ impl From<StripNames> for soundcraft_model::AutoName {
     }
 }
 
+/// The selected clips and render inputs at confirmation, independent of later session edits.
+/// The shared document keeps the audio and same-track overlapping clips the renderer needs.
+pub struct ClipExport {
+    session: Arc<Session>,
+    ids: Vec<ClipId>,
+    dir: String,
+    opts: EncodeOptions,
+}
+
+impl ClipExport {
+    pub const COMMAND: &str = "file.export_clips";
+
+    /// Resolve the command's selection, format options, and destination without rendering or touching files.
+    pub fn prepare(e: &Engine, params: &Value) -> Result<Self> {
+        let dir = crate::cmd::str_param(params, "dir").ok_or_else(|| crate::cmd::bad(Self::COMMAND, "`dir` required"))?;
+        let ids = crate::cmd::clip_ids_param(e, Self::COMMAND, params)?;
+        if ids.is_empty() {
+            return Err(crate::cmd::bad(Self::COMMAND, "no clips selected"));
+        }
+        let opts = crate::cmd::file::encode_options(Self::COMMAND, params, params.get("format").filter(|v| !v.is_null()))?;
+        Ok(Self { session: e.session_arc(), ids, dir: dir.to_owned(), opts })
+    }
+
+    pub fn dir(&self) -> &str {
+        &self.dir
+    }
+
+    /// Check all render limits, missing clips, and format support before creating anything,
+    /// then write the files one at a time. Returns `(written, clipped)`.
+    pub fn run(&self) -> Result<(usize, usize)> {
+        let s = &self.session;
+        for (track, clip) in self.ids.iter().filter_map(|id| s.find_clip(*id)) {
+            let channels = s.track(track).map_or(1, |t| t.channels());
+            refuse_longer(s, Self::COMMAND, &clip.name, "export", clip.length, render_limit(channels))?;
+        }
+        write_clips(s, &self.ids, &self.dir, &self.opts)
+    }
+}
+
+/// A registered native export awaiting render and write under the confirming client's file roots.
+#[cfg(not(target_arch = "wasm32"))]
+pub struct PendingClipExport {
+    pub(crate) export: ClipExport,
+    pub(crate) roots: Option<Arc<crate::file_access::AutomationRoots>>,
+    pub(crate) journal: Option<crate::DeferredJournalEntry>,
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+impl PendingClipExport {
+    pub fn run(self) -> Result<FinishedClipExport> {
+        let (written, clipped) = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let render = || self.export.run();
+            match self.roots.as_ref() {
+                Some(roots) => crate::file_access::confine(Some(roots), render),
+                None => crate::file_access::unconfined(render),
+            }
+        }))
+        .map_err(|p| EngineError::Internal(ClipExport::COMMAND.into(), crate::panic_message(&*p)))??;
+        Ok(FinishedClipExport { written, clipped, dir: self.export.dir, journal: self.journal })
+    }
+}
+
+/// Only a successful render and write can produce a command journal entry.
+#[cfg(not(target_arch = "wasm32"))]
+pub struct FinishedClipExport {
+    written: usize,
+    clipped: usize,
+    dir: String,
+    journal: Option<crate::DeferredJournalEntry>,
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+impl FinishedClipExport {
+    pub fn finish(self, engine: &mut Engine) -> (usize, usize, String) {
+        if let Some(entry) = self.journal {
+            engine.journal_finish(ClipExport::COMMAND, entry);
+        }
+        (self.written, self.clipped, self.dir)
+    }
+}
+
 /// Write each clip as a file named after it into `dir` (in the browser, delivered by name
 /// through [`write_file`]). Returns how many were written, and how many an integer depth cut off at full scale.
-pub fn export_clips(e: &Engine, ids: &[soundcraft_model::ClipId], dir: &str, opts: &EncodeOptions) -> Result<(usize, usize)> {
-    let s = e.session();
+pub fn export_clips(e: &Engine, ids: &[ClipId], dir: &str, opts: &EncodeOptions) -> Result<(usize, usize)> {
+    write_clips(e.session(), ids, dir, opts)
+}
+
+fn write_clips(s: &Session, ids: &[ClipId], dir: &str, opts: &EncodeOptions) -> Result<(usize, usize)> {
     // Before anything is written.
     ids.iter().filter_map(|id| s.find_clip(*id)).try_for_each(|(_, c)| refuse_missing_clip(s, "file.export_clips", c))?;
     // A clip the format can't hold is refused before anything is written.
@@ -3268,7 +3359,7 @@ fn publish_session_copy(path: &Path, bytes: &[u8]) -> Result<()> {
     use std::io::Write;
     for tmp in temp_names(path) {
         if let Some(mut file) = create_new_file(&tmp)? {
-            let written = file.write_all(bytes).and_then(|()| file.sync_all());
+            let written = file.write_all(bytes).and_then(|()| craft_atomic::sync_file(&file));
             drop(file);
             return replace_with(&tmp, path, written);
         }
@@ -3620,7 +3711,7 @@ fn publish_written(
         std::fs::OpenOptions::new()
             .write(true)
             .open(file)
-            .and_then(|f| f.sync_all())
+            .and_then(|f| craft_atomic::sync_file(&f))
             .map_err(|err| EngineError::Io(format!("{}: {err}", file.display())))?;
         sync(dir)?;
     } else {
@@ -3631,7 +3722,7 @@ fn publish_written(
 
 fn confirm_directory(dir: &Path) -> Result<()> {
     #[cfg(unix)]
-    std::fs::File::open(dir).and_then(|d| d.sync_all()).map_err(|err| EngineError::Io(format!("{}: {err}", dir.display())))?;
+    std::fs::File::open(dir).and_then(|d| craft_atomic::sync_file(&d)).map_err(|err| EngineError::Io(format!("{}: {err}", dir.display())))?;
     #[cfg(not(unix))]
     let _ = dir;
     Ok(())
@@ -3642,7 +3733,7 @@ fn confirm_directory(dir: &Path) -> Result<()> {
 fn sync_export_dir(dir: &Path, created: bool) -> Result<()> {
     let sync = |path: &Path| {
         crate::file_access::check_write(path).map_err(EngineError::Io)?;
-        std::fs::File::open(path).and_then(|d| d.sync_all()).map_err(|e| EngineError::Io(format!("{}: {e}", path.display())))
+        std::fs::File::open(path).and_then(|d| craft_atomic::sync_file(&d)).map_err(|e| EngineError::Io(format!("{}: {e}", path.display())))
     };
     sync(dir)?;
     if created {
@@ -3669,14 +3760,14 @@ fn check_replaceable(file: &Path) -> Result<()> {
 
 fn sync_dir(dir: &Path) {
     let dir = if dir.as_os_str().is_empty() { Path::new(".") } else { dir };
-    let _ = std::fs::File::open(dir).and_then(|d| d.sync_all());
+    let _ = std::fs::File::open(dir).and_then(|d| craft_atomic::sync_file(&d));
 }
 
 fn write_synced(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
     use std::io::Write;
     let mut f = create_new(path)?;
     f.write_all(bytes)?;
-    f.sync_all()
+    craft_atomic::sync_file(&f)
 }
 
 /// Creates `path` as a new file. A leftover of that name (a part file from an interrupted write)
@@ -4435,7 +4526,7 @@ impl std::io::Seek for SameBytes {
 #[cfg(not(target_arch = "wasm32"))]
 pub(crate) fn write_streamed(f: OpenFile, st: &soundcraft_mix::StreamedAudio, rate: u32) -> std::result::Result<(), CopyError> {
     let w = encode_streamed(std::io::BufWriter::new(f), st, rate)?;
-    w.get_ref().sync_all().map_err(|e| CopyError { why: e.to_string(), writing: true })
+    craft_atomic::sync_file(w.get_ref()).map_err(|e| CopyError { why: e.to_string(), writing: true })
 }
 
 /// Copies the autosave made of audio that plays from disk, by that audio.
@@ -4716,7 +4807,7 @@ fn encode_wav<W: std::io::Write + std::io::Seek>(out: W, audio: &craft_audio::Au
 /// [`encode_wav`] to `file`, made sure of on the disk.
 pub(crate) fn write_wav(file: std::fs::File, audio: &craft_audio::AudioBuffer) -> std::io::Result<()> {
     let out = encode_wav(std::io::BufWriter::new(file), audio)?;
-    out.into_inner().map_err(std::io::IntoInnerError::into_error)?.sync_all()
+    craft_atomic::sync_file(&out.into_inner().map_err(std::io::IntoInnerError::into_error)?)
 }
 
 /// Audio files decoded so far, by path: a session may name one file thousands of times.
@@ -4787,7 +4878,7 @@ pub(crate) fn write_new_file(path: &str, bytes: &[u8], prepare: impl FnOnce(&std
     #[cfg(unix)]
     std::os::unix::fs::OpenOptionsExt::mode(&mut options, PRIVATE_FILE_MODE);
     let mut file = options.open(path).map_err(err)?;
-    if let Err(error) = prepare(&file).and_then(|()| std::io::Write::write_all(&mut file, bytes)).and_then(|()| file.sync_all()) {
+    if let Err(error) = prepare(&file).and_then(|()| std::io::Write::write_all(&mut file, bytes)).and_then(|()| craft_atomic::sync_file(&file)) {
         drop(file);
         let _ = std::fs::remove_file(path);
         return Err(err(error));
@@ -4985,7 +5076,7 @@ fn replace_resolved(
     let (tmp, mut f) = new_beside(file)?;
     // If the old file's permissions can't be given to the new one, the old file is kept.
     let kept = keep_permissions(&f, file, held.as_ref());
-    let written = kept.and_then(|()| write(&mut f, bytes)).and_then(|()| f.sync_all());
+    let written = kept.and_then(|()| write(&mut f, bytes)).and_then(|()| craft_atomic::sync_file(&f));
     drop(f);
     let written = written.and_then(|()| held.as_ref().map_or_else(|| still_free(file), |held| held.unchanged(file)));
     swap_in(&tmp, file, written, held.as_ref(), |file| write(file, bytes))?;
@@ -5249,7 +5340,7 @@ fn write_over(file: &Path, held: &Held, backup: &Path, write: impl Fn(&mut std::
         std::fs::remove_file(backup)
             .map_err(|err| format!("the copy of the old contents could not be removed ({err}) and stays in {}", backup.display()))
     };
-    if let Err(err) = copy.write_all(&old).and_then(|()| copy.sync_all()) {
+    if let Err(err) = copy.write_all(&old).and_then(|()| craft_atomic::sync_file(&copy)) {
         return Err(match drop_copy(copy) {
             Ok(()) => failed(&err),
             Err(kept) => failed(&format!("{err}; {kept}")),
@@ -5260,7 +5351,7 @@ fn write_over(file: &Path, held: &Held, backup: &Path, write: impl Fn(&mut std::
         write(target)?;
         let end = target.stream_position()?;
         target.set_len(end)?;
-        target.sync_all()
+        craft_atomic::sync_file(target)
     };
     let Err(err) = rewrite(&mut target, &write) else {
         // The new contents are in place; a copy that stays is reported rather than left unsaid.
@@ -5618,7 +5709,7 @@ fn write_in_place_unread(file: &Path, bytes: &[u8], write: impl Fn(&mut std::fs:
                 // rename works on every file system a save can write to, unlike a hard link; a copy
                 // that was there was put back or dropped above, or belongs to a file that holds
                 // something else now, and this one takes its place.
-                let kept = copy.write_all(&record).and_then(|()| copy.sync_all()).and_then(|()| std::fs::rename(&name, &backup));
+                let kept = copy.write_all(&record).and_then(|()| craft_atomic::sync_file(&copy)).and_then(|()| std::fs::rename(&name, &backup));
                 if kept.is_err() {
                     let _ = std::fs::remove_file(&name);
                 }
@@ -5646,7 +5737,7 @@ fn write_in_place_unread(file: &Path, bytes: &[u8], write: impl Fn(&mut std::fs:
         // Ends the file where these bytes end, whatever else was written into it meanwhile.
         let end = target.stream_position()?;
         target.set_len(end)?;
-        target.sync_all()
+        craft_atomic::sync_file(target)
     };
     let Err(err) = rewrite(target, bytes, &write) else {
         return drop_backup(Ok(()));
@@ -5864,7 +5955,7 @@ fn restore_saving_backup(target: &mut std::fs::File, file: &Path) -> Result<()> 
         target.set_len(0)?;
         target.rewind()?;
         target.write_all(old)?;
-        target.sync_all()
+        craft_atomic::sync_file(target)
     })();
     restored.map_err(|err| {
         EngineError::Io(format!("{}: putting back the contents an interrupted save kept in {} failed: {err}", file.display(), backup.display()))

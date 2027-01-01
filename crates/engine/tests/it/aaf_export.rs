@@ -153,7 +153,7 @@ fn what_one_track_cannot_hold_is_spread_or_named() {
     assert_eq!(positions(&document, 0), [(0, 4_000, 0), (8_000, 1_000, 0)], "{reply}");
     assert_eq!(positions(&document, 1), [(1_000, 1_000, 100)], "{reply}");
     let notes = notes(&reply);
-    for expected in ["extra tracks", "Muted clips were left out: take 2", "Time-stretched clips were rendered", "Mixer settings"] {
+    for expected in ["extra tracks", "Muted clips were left out: take 2", "Time-stretched clips were rendered"] {
         assert!(notes.contains(expected), "{expected}: {notes}");
     }
     std::fs::remove_dir_all(dir).unwrap();
@@ -226,6 +226,12 @@ fn nothing_to_export_says_why_the_clips_were_left_out() {
     clips_of(&mut e)[0].muted = true;
     let err = e.execute("file.export_aaf", &json!({"path": dir.join("n.aaf")})).unwrap_err().to_string();
     assert!(err.contains("nothing to export") && err.contains("Muted clips were left out"), "{err}");
+    // A marker can be the only thing there is, and be left out as well.
+    e.session_mut().tracks[0].playlists[0].clips.clear();
+    e.execute("markers.add", &json!({"name": "Zoomed in", "at": 0})).unwrap();
+    e.session_mut().markers[0].kind = soundcraft_model::MarkerKind::None;
+    let err = e.execute("file.export_aaf", &json!({"path": dir.join("n.aaf")})).unwrap_err().to_string();
+    assert!(err.contains("Zoomed in"), "{err}");
     std::fs::remove_dir_all(dir).unwrap();
 }
 
@@ -935,5 +941,245 @@ fn an_exported_stereo_track_comes_back_as_its_two_sides() {
         track.mixer.pan = vec![side];
     }
     assert_cancels(&e, &back, "stereo");
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+/// The notes that give `name` after their reason.
+fn naming<'a>(reply: &'a Value, name: &str) -> Vec<&'a str> {
+    let lists = |n: &&str| n.rsplit_once(": ").is_some_and(|(_, names)| names.split(", ").any(|x| x == name));
+    reply["notes"].as_array().unwrap().iter().filter_map(Value::as_str).filter(lists).collect()
+}
+
+/// One track per setting, each set on its own, so a setting nobody names cannot hide behind another.
+#[test]
+fn every_track_setting_that_stays_behind_is_named() {
+    use soundcraft_model::{AutoParam, AutomationLane, AutomationPoint, BusId, Insert, Route, SendSlot, SurroundPan, Track};
+    let set: [(&str, fn(&mut Track)); 13] = [
+        ("volume", |t| t.mixer.volume_db = -6.0),
+        ("trim", |t| t.mixer.trim_db = 3.0),
+        ("pan", |t| t.mixer.pan = vec![0.5]),
+        ("surround", |t| t.mixer.surround = Some(SurroundPan { x: 0.5, ..Default::default() })),
+        ("phase", |t| t.mixer.phase_invert = true),
+        ("vca", |t| t.mixer.vca = Some(9_999)),
+        ("mute", |t| t.mixer.mute = true),
+        ("output", |t| t.mixer.output = Route::Bus(BusId(9_998))),
+        ("plugin", |t| t.mixer.inserts[0] = Some(Insert::new("eq_7band"))),
+        ("send", |t| t.mixer.sends[0] = Some(SendSlot::new(Route::Bus(BusId(9_998))))),
+        ("automation", |t| {
+            let mut lane = AutomationLane::new(AutoParam::Volume);
+            lane.points.push(AutomationPoint { at: 0, value: -3.0 });
+            t.automation.push(lane);
+        }),
+        ("comments", |t| t.comments = "Take the second verse".into()),
+        ("untouched", |_| {}),
+    ];
+    let dir = scratch("settings");
+    let mut e = engine(ChannelFormat::Mono, &[(0, 1_000, 0)]);
+    let clip = clips_of(&mut e)[0].clone();
+    for (name, change) in set {
+        let s = e.session_mut();
+        let id = s.add_track(TrackKind::Audio, ChannelFormat::Mono, Some(name));
+        let mut clip = clip.clone();
+        clip.id = ClipId(s.alloc());
+        let track = s.tracks.iter_mut().find(|t| t.id == id).unwrap();
+        track.playlists[0].clips.push(clip);
+        change(track);
+    }
+    let (reply, _) = export(&mut e, &dir.join("a.aaf"), json!({"audio": "embedded"}));
+    for (name, _) in set {
+        assert_eq!(naming(&reply, name).is_empty(), name == "untouched", "{name}: {reply}");
+    }
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn clip_and_session_details_that_stay_behind_are_named() {
+    use soundcraft_model::{Group, GroupId};
+    let dir = scratch("details");
+    let mut e = engine(
+        ChannelFormat::Mono,
+        &[(0, 1_000, 0), (2_000, 1_000, 0), (4_000, 1_000, 0), (6_000, 1_000, 0), (8_000, 1_000, 0), (10_000, 1_000, 0), (12_000, 1_000, 0)],
+    );
+    let clips = clips_of(&mut e);
+    clips[0].group = Some(1);
+    clips[1].sync_point = 500;
+    clips[2].time_locked = true;
+    clips[3].color = Some([200, 10, 10]);
+    clips[4].rating = 4;
+    clips[5].loop_id = Some(2);
+    let off = clips[0].id;
+    let voice = e.session().tracks[0].id;
+    let s = e.session_mut();
+    let mut spare = s.sources[0].clone();
+    spare.id = SourceId(s.alloc());
+    spare.name = "spare take".into();
+    s.sources.push(spare.clone());
+    // Played by a plugin, so it is no spare.
+    spare.id = SourceId(s.alloc());
+    spare.name = "drum hit".into();
+    let mut sampler = soundcraft_model::Insert::new("sampler");
+    sampler.sample = Some(spare.id);
+    s.sources.push(spare);
+    s.tracks[0].mixer.inserts[0] = Some(sampler);
+    s.edit.values.insert(format!("clip_fx.{}.gain", off.0), 3.0);
+    s.edit.set_flag(&format!("clip_fx.bypass.{}", off.0), true);
+    s.groups.push(Group {
+        id: GroupId(s.next_id),
+        name: "Singers".into(),
+        letter: 'a',
+        members: vec![voice],
+        edit: true,
+        mix: true,
+        active: true,
+        color: [0; 3],
+        attributes: Vec::new(),
+        use_defaults: false,
+    });
+    s.key_signatures.push((0, "D minor".into()));
+    s.comments = "Mixed at night".into();
+    let (reply, _) = export(&mut e, &dir.join("a.aaf"), json!({"audio": "embedded"}));
+    for name in ["take 0", "take 1", "take 2", "take 3", "take 4", "take 5", "Singers", "spare take"] {
+        assert!(!naming(&reply, name).is_empty(), "{name}: {reply}");
+    }
+    for name in ["take 6", "drum hit"] {
+        assert!(naming(&reply, name).is_empty(), "{name}: {reply}");
+    }
+    // Effects that were off were not heard here either.
+    assert!(!notes(&reply).contains("not applied") && notes(&reply).contains("switched off"), "{reply}");
+    assert!(notes(&reply).contains("key signatures") && notes(&reply).contains("session comments"), "{reply}");
+    // Choosing tracks says which recordings are wanted: the others were not dropped.
+    let (chosen, _) = export(&mut e, &dir.join("b.aaf"), json!({"audio": "embedded", "tracks": ["Voice"]}));
+    assert!(naming(&chosen, "spare take").is_empty(), "{chosen}");
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn every_track_comes_back_or_is_named() {
+    let dir = scratch("kinds");
+    let mut e = engine(ChannelFormat::Stereo, &[(0, 1_000, 0)]);
+    let kinds = [TrackKind::Aux, TrackKind::Master, TrackKind::Vca, TrackKind::Folder, TrackKind::Midi, TrackKind::Instrument, TrackKind::Video];
+    for kind in kinds {
+        e.session_mut().add_track(kind, ChannelFormat::Stereo, Some(&format!("{kind:?} one")));
+    }
+    let names: Vec<String> = e.session().tracks.iter().map(|t| t.name.clone()).collect();
+    let (reply, document) = export(&mut e, &dir.join("a.aaf"), json!({"audio": "embedded"}));
+    for name in names {
+        let whole = document.compositions[0].tracks.iter().any(|t| t.name == name);
+        assert!(whole || !naming(&reply, &name).is_empty(), "{name}: {reply}");
+    }
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn a_plain_song_has_nothing_to_report() {
+    let dir = scratch("plain");
+    let mut e = engine(ChannelFormat::Mono, &[(0, 1_000, 0), (2_000, 1_000, 500)]);
+    let (reply, _) = export(&mut e, &dir.join("a.aaf"), json!({"audio": "embedded"}));
+    assert_eq!(reply["notes"], json!([]), "{reply}");
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+/// Nothing of an empty track, or of one with only muted clips, is heard in the AAF.
+#[test]
+fn a_track_without_audio_in_the_file_is_not_called_heard_or_unmuted() {
+    let dir = scratch("not-heard");
+    let mut e = engine(ChannelFormat::Mono, &[(0, 1_000, 0)]);
+    let mut silent = clips_of(&mut e)[0].clone();
+    let s = e.session_mut();
+    let soloed = s.add_track(TrackKind::Instrument, ChannelFormat::Stereo, Some("Synth"));
+    s.add_track(TrackKind::Audio, ChannelFormat::Mono, Some("Empty"));
+    let all_muted = s.add_track(TrackKind::Audio, ChannelFormat::Mono, Some("All muted"));
+    silent.id = ClipId(s.alloc());
+    silent.muted = true;
+    for track in &mut s.tracks {
+        track.mixer.solo = track.id == soloed;
+        track.mixer.mute = track.kind == TrackKind::Audio;
+        if track.id == all_muted {
+            track.playlists[0].clips.push(silent.clone());
+        }
+    }
+    let (reply, _) = export(&mut e, &dir.join("a.aaf"), json!({"audio": "embedded"}));
+    let told = |name: &str, reason: &str| naming(&reply, name).iter().any(|n| n.contains(reason));
+    for reason in ["heard in the AAF", "exported unmuted"] {
+        assert!(told("Voice", reason), "{reply}");
+        for name in ["Empty", "All muted"] {
+            assert!(!told(name, reason), "{name}: {reply}");
+        }
+    }
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+/// The room tone's recording is not in the file; what Elastic Audio stretched is, as its stretched copy.
+#[test]
+fn a_recording_is_missing_only_when_none_of_it_is_in_the_file() {
+    let dir = scratch("used-behind");
+    let mut e = engine(ChannelFormat::Mono, &[(0, 4_800, 0)]);
+    let clip = clips_of(&mut e)[0].id;
+    let s = e.session_mut();
+    let mut room = s.sources[0].clone();
+    room.id = SourceId(s.alloc());
+    room.name = "quiet room".into();
+    s.room_tone = Some(soundcraft_model::RoomTone { source: room.id, offset: 0, length: 1_000, gain_db: 0.0 });
+    s.sources.push(room);
+    let sung = s.sources[0].name.clone();
+    e.execute("track.elastic", &json!({"track": "Voice", "algorithm": "polyphonic"})).unwrap();
+    e.execute("clip.elastic_properties", &json!({"clips": [clip.0], "ratio": 1.5})).unwrap();
+    let (reply, _) = export(&mut e, &dir.join("a.aaf"), json!({"audio": "embedded"}));
+    assert!(!naming(&reply, "quiet room").is_empty(), "{reply}");
+    assert!(naming(&reply, &sung).is_empty(), "{sung}: {reply}");
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+/// What a solo or a VCA silences here is heard in the AAF, whoever carries the button.
+#[test]
+fn tracks_silenced_from_elsewhere_are_named() {
+    let dir = scratch("silenced");
+    let mut e = engine(ChannelFormat::Mono, &[(0, 1_000, 0)]);
+    let s = e.session_mut();
+    let synth = s.add_track(TrackKind::Instrument, ChannelFormat::Stereo, Some("Synth"));
+    let vca = s.add_track(TrackKind::Vca, ChannelFormat::Mono, Some("Band"));
+    let set = |e: &mut Engine, id, change: fn(&mut soundcraft_model::Track)| change(e.session_mut().tracks.iter_mut().find(|t| t.id == id).unwrap());
+    let voice = |e: &mut Engine, file: &str| {
+        let (reply, _) = export(e, &dir.join(file), json!({"audio": "embedded"}));
+        naming(&reply, "Voice").join("; ")
+    };
+    assert_eq!(voice(&mut e, "none.aaf"), "");
+    set(&mut e, synth, |t| t.mixer.solo = true);
+    assert!(voice(&mut e, "solo.aaf").contains("Solo"));
+    set(&mut e, synth, |t| t.mixer.solo = false);
+    // Soloing the only track that is exported leaves nothing to say.
+    e.session_mut().tracks[0].mixer.solo = true;
+    assert_eq!(voice(&mut e, "own.aaf"), "");
+    let s = e.session_mut();
+    s.tracks[0].mixer.solo = false;
+    s.tracks[0].mixer.vca = Some(vca.0);
+    assert!(!voice(&mut e, "vca.aaf").contains("unmuted"));
+    set(&mut e, vca, |t| t.mixer.mute = true);
+    assert!(voice(&mut e, "muted.aaf").contains("unmuted"));
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn a_tempo_change_is_named() {
+    let dir = scratch("tempo");
+    let mut e = engine(ChannelFormat::Mono, &[(0, 1_000, 0)]);
+    e.session_mut().tempo = soundcraft_model::soundcraft_time::TempoMap::new(97.0, 4, 4).unwrap();
+    let (reply, _) = export(&mut e, &dir.join("a.aaf"), json!({"audio": "embedded"}));
+    assert!(notes(&reply).contains("tempo map"), "{reply}");
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+/// Audio that is only on another playlist or in the Clip List is why nothing came out, so the refusal says so.
+#[test]
+fn a_song_whose_audio_is_out_of_reach_says_where_it_is() {
+    let dir = scratch("out-of-reach");
+    let mut e = engine(ChannelFormat::Mono, &[(0, 1_000, 0)]);
+    let refusal = |e: &mut Engine| e.execute("file.export_aaf", &json!({"path": dir.join("a.aaf"), "audio": "embedded"})).unwrap_err().to_string();
+    e.execute("track.playlist_new", &json!({"track": "Voice"})).unwrap();
+    let hidden = refusal(&mut e);
+    assert!(hidden.contains("active playlist") && hidden.contains("Voice"), "{hidden}");
+    e.session_mut().tracks[0].playlists.iter_mut().for_each(|p| p.clips.clear());
+    let unused = refusal(&mut e);
+    assert!(unused.contains("on no track"), "{unused}");
     std::fs::remove_dir_all(dir).unwrap();
 }
