@@ -209,13 +209,15 @@ pub(super) fn controls(ui: &mut egui::Ui, app: &mut SoundApp, range: Option<Boun
             let mut params = params(&source, value);
             params["separate"] = json!(app.ops.beat_separate);
             params["set_tempo"] = json!(app.ops.beat_set_tempo);
+            // With no points from a preview, every detected beat is cut, and the preview's point limit does not apply.
+            let mut command = "event.beat_detective";
             if app.ops.beat_separate
                 && let Some(preview) = &app.ops.beat_preview
             {
                 params["separation_points"] = json!(preview.points);
                 params["preview_context"] = json!(preview.context);
+                command = "event.beat_detective_apply";
             }
-            let command = if app.ops.beat_set_tempo && !app.ops.beat_separate { "event.beat_detective" } else { "event.beat_detective_apply" };
             app.ops.beat_result = app.run(command, params).map_or_else(|e| e, |v| v.to_string());
         }
         if let Some(preview) = &mut app.ops.beat_preview {
