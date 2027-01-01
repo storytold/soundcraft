@@ -1506,6 +1506,8 @@ pub struct Bounce {
     switched_off: Vec<(TrackId, String)>,
     /// The plugins it could not make, once it is rendered.
     missing_slots: Vec<(TrackId, usize)>,
+    /// The plugins that failed while the file itself was rendered: `failed_plugins` has those of the measuring pass too.
+    failed_slots: Vec<(TrackId, usize)>,
     /// The tracks whose instrument was never heard in it, though it had notes, once it is rendered.
     silent: Vec<TrackId>,
     /// What it was asked for, to start over (see [`Bounce::try_again`]).
@@ -1701,6 +1703,7 @@ impl Bounce {
             missing_audio: Vec::new(),
             switched_off,
             missing_slots: Vec::new(),
+            failed_slots: Vec::new(),
             silent: Vec::new(),
             opts: asked,
             fold_stereo,
@@ -1848,6 +1851,7 @@ impl Bounce {
                     self.switched_off.retain(|(track, _)| heard.contains(track));
                     if !self.measuring {
                         self.missing_slots = self.render.missing_plugins(&self.session);
+                        self.failed_slots = self.render.failed_plugins(&self.session);
                         self.silent = self.render.silent_instruments(&self.session);
                         if self.try_again() {
                             continue;
@@ -1933,8 +1937,8 @@ impl Bounce {
     fn has_more_than(&self, first: &Self) -> bool {
         let more = self.silent.len() < first.silent.len() && self.silent.iter().all(|t| first.silent.contains(t));
         // A plugin that failed or could not be made is missing too, but isn't counted as silent.
-        let failed = self.failed_plugins.iter().any(|f| !first.failed_plugins.iter().any(|known| known.place == f.place));
-        more && !failed && self.missing_slots.iter().all(|slot| first.missing_slots.contains(slot))
+        more && self.failed_slots.iter().all(|slot| first.failed_slots.contains(slot))
+            && self.missing_slots.iter().all(|slot| first.missing_slots.contains(slot))
     }
 
     /// What the first pass sees of one delivered block: its peak and, for a loudness target, the
@@ -2546,10 +2550,13 @@ mod bounce_publication_tests {
         let failed = |place| FailedPlugin { plugin: "A".into(), track: "A".into(), files: Vec::new(), place };
         let (mut first, mut again) = (job(&[b]), job(&[]));
         assert!(again.has_more_than(&first));
-        again.failed_plugins = vec![failed((a, 0))];
+        again.failed_slots = vec![(a, 0)];
         assert!(!again.has_more_than(&first), "A failed");
+        // Only reported: it failed while the level was measured, and is in the file.
         first.failed_plugins = vec![failed((a, 0))];
-        assert!(again.has_more_than(&first), "A failed both times");
+        assert!(!again.has_more_than(&first), "the first file has A");
+        first.failed_slots = vec![(a, 0)];
+        assert!(again.has_more_than(&first), "A failed in both files");
         again.missing_slots = vec![(a, 1)];
         assert!(!again.has_more_than(&first), "an insert of A could not be made");
     }
