@@ -82,13 +82,13 @@ pub fn specs() -> Vec<CommandSpec> {
             has_selection,
             extract_midi
         ),
-        cmd!(noundo "track.save_preset", "Save Track Preset...", ["Track"], None, "{path, track?, replace?: false} — writes the track's type, width, mixer, inserts, sends and instrument as JSON; a sampler sample or an IR Reverb's impulse response with no audio in this session is saved by name only, and `incomplete_samples` and `warning` say so", has_selection, save_preset),
+        cmd!(noundo "track.save_preset", "Save Track Preset...", ["Track"], None, "{path, track?, replace?: false} — writes the track's type, width, mixer, inserts, sends and instrument as JSON; a sampler sample or a Convolution Reverb's impulse response with no audio in this session is saved by name only, and `incomplete_samples` and `warning` say so", has_selection, save_preset),
         cmd!(
             "track.load_preset",
             "Load Track Preset",
             [],
             None,
-            "{path, tracks?, use_sources?: [source ids]} — applies a saved track preset's mixer, inserts, sends and instrument; a sampler finds its sample's audio in this session and an IR Reverb its impulse response, else `missing_samples` and `warning` say to load it again (with `unverified_sample` for a preset saved before presets recorded that audio, which never binds by source id by itself: `session_sources` lists what this session holds under the preset's ids as {source, name}, and `use_sources` names the ones that are the preset's audio)",
+            "{path, tracks?, use_sources?: [source ids]} — applies a saved track preset's mixer, inserts, sends and instrument; a sampler finds its sample's audio in this session and a Convolution Reverb its impulse response, else `missing_samples` and `warning` say to load it again (with `unverified_sample` for a preset saved before presets recorded that audio, which never binds by source id by itself: `session_sources` lists what this session holds under the preset's ids as {source, name}, and `use_sources` names the ones that are the preset's audio)",
             has_selection,
             load_preset
         ),
@@ -336,7 +336,7 @@ fn save_preset(e: &mut Engine, p: &Value) -> Result<Value> {
     let text = serde_json::to_string_pretty(&preset).map_err(|err| EngineError::Io(err.to_string()))?;
     crate::io::write_file(&path, text.as_bytes())?;
     e.wrote_other_session(std::path::Path::new(&path));
-    // The preset finds an IR Reverb's response only while a session has its audio, so that stays in this
+    // The preset finds a Convolution Reverb's response only while a session has its audio, so that stays in this
     // one when a step replaces it.
     let plays: Vec<_> = e.session().track(first).into_iter().flat_map(crate::plugin_sources).collect();
     e.impulses_tried.retain(|id, _| !plays.contains(id));
@@ -345,8 +345,10 @@ fn save_preset(e: &mut Engine, p: &Value) -> Result<Value> {
         notes.push(format!("saved without the sampler's sample, which has no audio in this session: load {} again", incomplete.join(", ")));
     }
     if !responses.is_empty() {
-        notes
-            .push(format!("saved without the IR Reverb's impulse response, which has no audio in this session: load {} again", responses.join(", ")));
+        notes.push(format!(
+            "saved without the Convolution Reverb's impulse response, which has no audio in this session: load {} again",
+            responses.join(", ")
+        ));
     }
     if notes.is_empty() {
         return Ok(json!({"path": path, "track": first}));
@@ -360,7 +362,7 @@ const SAMPLE: &str = "sample";
 const RESPONSE: &str = "impulse response";
 
 /// How a preset describes source `id`, which a plugin of its track plays: the sampler's sample, or the
-/// impulse response of an IR Reverb. It is a source of this session, so the preset keeps its name and a
+/// impulse response of a Convolution Reverb. It is a source of this session, so the preset keeps its name and a
 /// fingerprint of its audio, which another session (or this one, after a save renames the file) can
 /// look up. The audio the session plays was resampled to its rate, so the preset also keeps a
 /// fingerprint of the file as decoded at the file's own rate, which a session at another rate finds
@@ -518,11 +520,11 @@ fn load_preset(e: &mut Engine, p: &Value) -> Result<Value> {
     }
     if unverified_response {
         notes.push(
-            "this preset was saved before presets recorded impulse responses, so the IR Reverb loads without one: load the response again"
+            "this preset was saved before presets recorded impulse responses, so the Convolution Reverb loads without one: load the response again"
                 .to_string(),
         );
     } else if !responses.is_empty() {
-        notes.push(format!("the IR Reverb's impulse response isn't in this session: load {} again", responses.join(", ")));
+        notes.push(format!("the Convolution Reverb's impulse response isn't in this session: load {} again", responses.join(", ")));
     }
     if notes.is_empty() {
         return Ok(json!({"tracks": tracks}));
@@ -747,8 +749,8 @@ fn read_file_fingerprint(e: &Engine, id: soundcraft_model::SourceId) -> Option<(
     }
     let audio = soundcraft_mix::whole(audio).ok()?;
     let played = &audio.buffer.channels;
-    // Converted to the session's rate the way loading it was: `io::at_rate` at any quality (the
-    // setting may have changed since), or for an IR Reverb's impulse response `io::response_at_rate`.
+    // Converted to the session's rate the way loading it was: `io::at_rate` at any quality (the setting may
+    // have changed since), or for a Convolution Reverb's impulse response `io::response_at_rate`.
     let still = if buf.sample_rate != at && buf.sample_rate > 0 {
         crate::SrcQuality::ALL
             .into_iter()

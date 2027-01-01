@@ -71,7 +71,7 @@ pub fn plugins_playing<'a>(
         .filter(|(_, plugin)| plugin.sample.is_some_and(|f| files.contains(&f)))
 }
 
-/// Every source a track's plugins play: a Sampler's sample, an IR Reverb's impulse response. What
+/// Every source a track's plugins play: a Sampler's sample, a Convolution Reverb's impulse response. What
 /// copies, strips or reads a track's audio goes by this, so no plugin is left naming a source of
 /// another session.
 pub(crate) fn plugin_sources(t: &Track) -> impl Iterator<Item = soundcraft_model::SourceId> + '_ {
