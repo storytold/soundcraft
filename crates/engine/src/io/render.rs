@@ -29,6 +29,10 @@ pub(crate) fn note_missing_plugins(missing: &mut Vec<MissingPlugin>, s: &Session
         let Some(t) = s.track(*track) else { continue };
         let insert = if *slot == soundcraft_mix::INSTRUMENT_SLOT { &t.instrument } else { t.mixer.inserts.get(*slot).unwrap_or(&None) };
         let Some(insert) = insert else { continue };
+        // One that is switched off after a crash is named in `left_out` instead.
+        if crate::cmd::clap::held_name(&insert.plugin).is_some() {
+            continue;
+        }
         let one = MissingPlugin {
             plugin: crate::cmd::hosted_plugin_name(&insert.plugin),
             track: t.name.clone(),
@@ -197,7 +201,7 @@ pub(crate) fn report_missing_audio(reply: &mut serde_json::Value, missing: &[Mis
 }
 
 /// Adds `text` to the `warning` of a command's answer, after one already there.
-fn add_warning(reply: &mut serde_json::Value, text: String) {
+pub(super) fn add_warning(reply: &mut serde_json::Value, text: String) {
     reply["warning"] = match reply["warning"].as_str() {
         Some(other) => format!("{other}; {text}").into(),
         None => text.into(),

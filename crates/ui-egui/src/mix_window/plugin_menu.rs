@@ -38,6 +38,10 @@ pub(super) fn plugin_menu_with_search(app: &mut SoundApp, ui: &mut Ui, id: Track
         ui.close();
     }
     if occupied {
+        let plugin = app.engine.session().track(id).and_then(|t| t.mixer.inserts.get(slot)?.as_ref().map(|i| i.plugin.clone()));
+        if let Some(plugin) = plugin {
+            turn_on_row(app, ui, &plugin);
+        }
         if ui.action(crate::localization::text("Bypass")).clicked() {
             run_pick(app, ui, "mix.insert_bypass", json!({"track": id.0, "slot": slot}));
         }
@@ -344,6 +348,9 @@ pub fn instrument_menu(app: &mut SoundApp, ui: &mut Ui, id: TrackId) {
             ui.close();
         }
         return;
+    }
+    if let Some(i) = &current {
+        turn_on_row(app, ui, &i.plugin);
     }
     if let Some(info) = current.as_ref().and_then(|i| plugin_info(&i.plugin)) {
         ui.caption(egui::RichText::new(info.name).strong());
@@ -1074,6 +1081,40 @@ pub fn plugin_info(id: &str) -> Option<&'static soundcraft_dsp::PluginInfo> {
         .or_else(|| soundcraft_clap_host::plugin_info(id))
         .or_else(|| soundcraft_vst3_host::plugin_info(id))
         .or_else(|| soundcraft_au_host::plugin_info(id))
+}
+
+/// The name of a hosted plugin that is kept switched off because an earlier run ended inside it;
+/// [`plugin_info`] doesn't know it then.
+pub(crate) fn held_name(id: &str) -> Option<String> {
+    soundcraft_clap_host::held_name(id).or_else(|| soundcraft_vst3_host::held_name(id)).or_else(|| soundcraft_au_host::held_name(id))
+}
+
+/// Why the plugin `name` ([`held_name`]) doesn't play, and what brings it back.
+pub(crate) fn held_text(name: &str) -> String {
+    if soundcraft_dsp::plugin_activity::all_held() {
+        crate::localized_format!(
+            "{name} is switched off because SoundCraft closed unexpectedly during playback. To turn on only this one, right-click it and choose Turn On This Plugin.",
+            name = name
+        )
+    } else {
+        crate::localized_format!(
+            "{name} is switched off because SoundCraft closed unexpectedly while using it. Restart SoundCraft to load it again, or right-click it and choose Turn On This Plugin.",
+            name = name
+        )
+    }
+}
+
+/// The menu row that loads the switched-off plugin `id` again, alone. Nothing when it isn't switched off.
+fn turn_on_row(app: &mut SoundApp, ui: &mut Ui, id: &str) {
+    let hosts = [
+        (soundcraft_clap_host::FORMAT, soundcraft_clap_host::held_name(id)),
+        (soundcraft_vst3_host::FORMAT, soundcraft_vst3_host::held_name(id)),
+        (soundcraft_au_host::FORMAT, soundcraft_au_host::held_name(id)),
+    ];
+    let Some((format, name)) = hosts.into_iter().find_map(|(format, name)| Some((format, name?))) else { return };
+    if ui.action(crate::localization::text("Turn On This Plugin")).clicked() {
+        run_pick(app, ui, "plugins.load_again", json!({"plugin": name, "format": format}));
+    }
 }
 
 /// Why [`plugin_info`] has nothing for an installed plugin that was tried and failed.

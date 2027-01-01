@@ -268,6 +268,25 @@ pub fn resize(window: *mut c_void, w: f64, h: f64) {
     }
 }
 
+/// What the system says this process has used so far.
+fn usage() -> Option<libc::rusage_info_v4> {
+    // SAFETY: a plain C struct of integers, for which all zeros is a value.
+    let mut usage: libc::rusage_info_v4 = unsafe { std::mem::zeroed() };
+    // SAFETY: `usage` is writable and of the type that `RUSAGE_INFO_V4` names.
+    let failed = unsafe { libc::proc_pid_rusage(libc::getpid(), libc::RUSAGE_INFO_V4, (&raw mut usage).cast()) };
+    (failed == 0).then_some(usage)
+}
+
+/// How many bytes this process has read from disks, on any thread. What the system still had in memory isn't counted.
+pub fn reads_of_process() -> Option<u64> {
+    usage().map(|usage| usage.ri_diskio_bytesread)
+}
+
+/// How many bytes of memory this process takes up now.
+pub fn memory_of_process() -> Option<u64> {
+    usage().map(|usage| usage.ri_phys_footprint)
+}
+
 /// Capturing a host window (`window` from [`HostWindow::raw`]) isn't built on this system yet
 /// (see `PluginEditor::capture`).
 pub fn capture(_window: *mut c_void) -> Result<(u32, u32, Vec<u8>), String> {

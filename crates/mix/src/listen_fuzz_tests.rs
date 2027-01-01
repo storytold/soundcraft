@@ -448,7 +448,7 @@ fn every_track_soloed_at_the_limits() {
         s.track_mut(track).unwrap().mixer.inserts[0] = Some(Insert::new("clap:test.latent"));
         let mut latent = Latent(soundcraft_dsp::create("gain").unwrap(), latency, Vec::new());
         soundcraft_dsp::Plugin::prepare(&mut latent, 48_000.0, MAX_BLOCK, slot_ch);
-        eng.adopt(vec![PreparedInstance { track, slot: 0, id: "clap:test.latent".into(), ch: slot_ch, plugin: Box::new(latent) }]);
+        eng.adopt(vec![PreparedInstance { track, slot: 0, id: "clap:test.latent".into(), ch: slot_ch, plugin: Box::new(latent), values: None }]);
     }
     let (mut main, mut path) = (Vec::new(), Vec::new());
     for b in 0..80 {

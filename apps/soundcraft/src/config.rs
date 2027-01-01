@@ -414,12 +414,12 @@ mod config_tests {
         app.ui.narrow_mix = true;
         let mut saved = serde_json::to_value(&app.ui).unwrap();
         saved["preferences_window_pos"] = serde_json::json!([1e300, 100.0]);
-        saved["track_tint"] = serde_json::json!(1e300);
+        saved["ui_scale"] = serde_json::json!(1e300);
         saved["video_window_rect"] = serde_json::json!([0.0, 0.0, 1e300, 100.0]);
         std::fs::write(&path, serde_json::to_vec(&saved).unwrap()).unwrap();
         let loaded = load_ui(&path).unwrap().unwrap();
         assert_eq!(loaded.preferences_window_pos, None);
-        assert!(loaded.track_tint.is_finite());
+        assert!(loaded.ui_scale.is_finite());
         assert_eq!(loaded.video_window_rect, None);
         assert!(loaded.narrow_mix, "the other settings are kept");
         save_ui(&path, &loaded).unwrap();
@@ -449,16 +449,16 @@ mod config_tests {
         let mut app = SoundApp::new(soundcraft_engine::Engine::default(), None, Services::default());
         app.ui.audio.output = Some("Speakers".into());
         app.ui.configurations = vec![
-            ("Wide".into(), serde_json::json!({"size": 1e300, "track_tint": 1e300, "narrow_mix": true})),
+            ("Wide".into(), serde_json::json!({"size": 1e300, "ui_scale": 1e300, "narrow_mix": true})),
             ("Plain".into(), serde_json::json!({"size": 1.0})),
         ];
         let mut saved = serde_json::to_value(&app.ui).unwrap();
         saved["audio"]["unknown"] = serde_json::json!(1e300);
-        saved["track_tint"] = serde_json::json!(1e300);
+        saved["ui_scale"] = serde_json::json!(1e300);
         std::fs::write(&path, serde_json::to_vec(&saved).unwrap()).unwrap();
         let loaded = load_ui(&path).unwrap().unwrap();
         assert_eq!(loaded.audio.output.as_deref(), Some("Speakers"));
-        assert!(loaded.track_tint.is_finite());
+        assert!(loaded.ui_scale.is_finite());
         // A saved configuration keeps what nothing reads and what is fine, and loses the number its recall would save as `null`.
         assert_eq!(loaded.configurations[0].1, serde_json::json!({"size": 1e300, "narrow_mix": true}));
         assert_eq!(loaded.configurations[1], app.ui.configurations[1]);

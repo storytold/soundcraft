@@ -9,8 +9,8 @@ use super::{
 use crate::{Engine, EngineError, Result};
 use craft_audio::{AudioBuffer, BitDepth, BwfInfo, EncodeFormat, EncodeOptions};
 use serde_json::{Value, json};
-use soundcraft_interchange::aaf_export::{Export, Media, build_with_frames, write};
-use soundcraft_mix::{source_frames, source_span, streamed};
+use soundcraft_interchange::aaf_export::{Export, Media, build_with_frames, note, write};
+use soundcraft_mix::{solo_mutes, source_frames, source_span, streamed};
 use soundcraft_model::{BitDepthSetting, Session, TrackId};
 use std::path::{Path, PathBuf};
 
@@ -173,9 +173,12 @@ pub(crate) fn export_aaf(e: &Engine, path: &str, only: Option<&[TrackId]>, p: &V
     let mut export = build_with_frames(session, only, source_frames).map_err(bad)?;
     if export.clips == 0 && export.markers == 0 {
         // Say why: every clip may have been left out (muted, offline, inactive track).
-        let why = if export.notes.is_empty() { String::new() } else { format!(" ({})", export.notes.join("; ")) };
+        let why = if export.missing.is_empty() { String::new() } else { format!(" ({})", export.missing.join("; ")) };
         return Err(bad(format!("nothing to export: no audio clips or markers on the chosen tracks{why}")));
     }
+    // The mixer decides what a solo silences: AAF has no solo, so those tracks are heard there.
+    let silenced = session.tracks.iter().filter(|t| export.heard.contains(&t.id) && solo_mutes(session, t)).map(|t| t.name.as_str());
+    export.notes.extend(note("Solo was left out: these tracks are silent here and heard in the AAF", silenced));
     let bits = bits_param(session, p, &mut export.notes)?;
     let id = export_id();
     for source in &mut export.document.sources {
@@ -335,7 +338,9 @@ fn write_all(
                     )));
                 }
             }
-            std::io::Write::write_all(&mut file, &bytes).and_then(|()| file.sync_all()).map_err(|e| bad(format!("{}: {e}", created.display())))?;
+            std::io::Write::write_all(&mut file, &bytes)
+                .and_then(|()| craft_atomic::sync_file(&file))
+                .map_err(|e| bad(format!("{}: {e}", created.display())))?;
             let name = created.file_name().and_then(|n| n.to_str()).ok_or_else(|| bad("audio file name is not valid text"))?;
             source.path = Some(locator_path(&dir, &format!("{folder}/{name}"), name));
         }

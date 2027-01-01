@@ -329,6 +329,7 @@ fn save_preset(e: &mut Engine, p: &Value) -> Result<Value> {
         "instrument": tr.instrument,
         "sample": sample,
         "insert_samples": insert_samples,
+        "settled": soundcraft_mix::settled_flags(e.session(), first),
         "elastic": tr.elastic,
         "comments": tr.comments,
     });
@@ -462,6 +463,9 @@ fn load_preset(e: &mut Engine, p: &Value) -> Result<Value> {
     // The send slots the preset empties: a send that comes into one later is another send.
     let mut emptied_sends = Vec::new();
     let s = e.session_mut();
+    // What the plugins' states hold, as the session that saved the preset noted it: no other flag comes from a file.
+    let settled = v.get("settled").and_then(Value::as_array).into_iter().flatten().filter_map(Value::as_str);
+    s.edit.flags.extend(settled.filter(|f| f.starts_with(soundcraft_mix::SETTLED_FLAG)).map(str::to_string));
     for t in &tracks {
         if let Some(tr) = s.track_mut(*t) {
             let slots = tr.mixer.inserts.len().max(mixer.inserts.len());
@@ -1232,6 +1236,52 @@ fn toggle_recent(e: &mut Engine, p: &Value) -> Result<Value> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    /// What a plugin's state holds goes along with its track, by a track preset or Import Session Data:
+    /// without it, every stored value would be sent on top of the state in the session it comes to.
+    #[test]
+    fn a_track_brought_to_another_session_keeps_what_its_plugins_states_hold() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = |name: &str| dir.path().join(name).to_string_lossy().into_owned();
+        let (song, preset) = (path("song.scraft"), path("strip.json"));
+        let mut e = Engine::default();
+        e.execute("track.new", &json!({"name": "Keys", "kind": "instrument"})).unwrap();
+        let t = e.session().tracks.iter().find(|t| t.name == "Keys").unwrap().id;
+        let plugin = |id: &str, state: &[u8]| {
+            let mut ins = Insert::new(id);
+            ins.params.insert("7".into(), 0.5);
+            ins.set_state_bytes(state);
+            Some(ins)
+        };
+        let s = e.session_mut();
+        let track = s.track_mut(t).unwrap();
+        (track.mixer.inserts[1], track.instrument) = (plugin("clap:test.effect", b"one"), plugin("clap:test.synth", b"two"));
+        let slots = [1, soundcraft_mix::INSTRUMENT_SLOT];
+        for slot in slots {
+            let flag = soundcraft_mix::settled_flag(s, t, slot, |_| Some(0.5)).unwrap();
+            soundcraft_mix::note_settled(s, &flag);
+        }
+        e.execute("session.save_as", &json!({"path": song})).unwrap();
+        e.execute("track.save_preset", &json!({"path": preset, "track": "Keys"})).unwrap();
+        let held = |e: &Engine, t: TrackId| slots.map(|slot| soundcraft_mix::settled_values(e.session(), t, slot));
+        let holds = held(&e, t);
+        assert_eq!(holds[0], [("7".to_string(), 0.5)]);
+
+        let mut other = Engine::default();
+        let r = other.execute("file.import_session_data", &json!({"path": song, "tracks": ["Keys"]})).unwrap();
+        assert_eq!(held(&other, TrackId(r["tracks"][0].as_u64().unwrap())), holds, "imported");
+
+        // Only such notes come from a preset, no other setting of the session.
+        let mut file: Value = serde_json::from_str(&std::fs::read_to_string(&preset).unwrap()).unwrap();
+        file["settled"].as_array_mut().unwrap().push(json!("options.midi_thru"));
+        std::fs::write(&preset, file.to_string()).unwrap();
+        let mut other = Engine::default();
+        other.execute("track.new", &json!({"name": "New", "kind": "instrument"})).unwrap();
+        other.execute("track.load_preset", &json!({"path": preset, "tracks": ["New"]})).unwrap();
+        let t = other.session().tracks.iter().find(|t| t.name == "New").unwrap().id;
+        assert_eq!(held(&other, t), holds, "from a preset");
+        assert!(!other.session().edit.flag("options.midi_thru"));
+    }
+
     #[test]
     fn bypass_by_category_and_range() {
         let mut e = crate::demo::demo_engine();

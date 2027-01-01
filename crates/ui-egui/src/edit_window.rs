@@ -45,7 +45,7 @@ use drag::drive_drag;
 #[cfg(test)]
 use drag::fade_drag_range;
 pub use folder_block::BlockDrag;
-pub(crate) use header::arrow;
+pub(crate) use header::{arrow, drop_mark};
 #[cfg(test)]
 use header::{header_column, header_selector};
 pub(crate) use input::at_pointer;
