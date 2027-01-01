@@ -91,8 +91,15 @@ fn an_import_read_ahead_is_placed_in_the_session_as_it_is_by_then() {
     let mut other = f.params.clone();
     other["mapping"] = json!("relative");
     assert!(e.execute("file.import_aaf", &other).is_err(), "its file is gone");
-    other["offset_samples"] = json!(-172900000);
-    assert!(AafImport::new(&e, &other).is_err(), "refused before anything is read");
+
+    let f = Fixture::new();
+    let placed_at = |offset: i64| {
+        let mut params = f.params.clone();
+        (params["mapping"], params["offset_samples"]) = (json!("relative"), json!(offset));
+        AafImport::new(&e, &params).map(|_| ()).map_err(|e| e.to_string())
+    };
+    assert_eq!(placed_at(0), Ok(()));
+    assert!(placed_at(-172900000).unwrap_err().contains("precedes session start"), "refused before anything is read");
 }
 /// Stop also ends the reading of an MXF recording, which can be long and on a slow drive.
 #[cfg(any(unix, windows))]
@@ -3709,7 +3716,8 @@ fn an_aaf_that_ends_like_an_omf_is_still_read_as_aaf() {
     assert_eq!(p["tracks"][0]["importable"], true, "{p}");
 }
 
-/// A stereo WAV at a rate no session has is left out, and the mono WAV on the same track comes in, by both readers.
+/// A stereo WAV at a rate no session has, or one the host can't convert, is left out, and the mono WAV on the same track
+/// comes in, by both readers.
 /// Two layouts that could both come in are still refused.
 #[test]
 fn a_file_that_is_left_out_does_not_count_as_a_second_layout_on_its_track() {
@@ -3721,15 +3729,18 @@ fn a_file_that_is_left_out_does_not_count_as_a_second_layout_on_its_track() {
             let (channels, sample_rate) = if odd { (2, self.0) } else { (1, 48_000) };
             Ok(MediaInfo { path: locator.to_string_lossy().into(), relinked_from: None, channels, frames: u64::from(sample_rate), sample_rate })
         }
+        fn converts(&self, wav: &soundcraft_interchange::Media, _: u32) -> bool {
+            wav.sample_rate != 44_100
+        }
     }
-    for (rate, comes_in) in [(4_000, true), (48_000, false)] {
+    for (rate, comes_in) in [(4_000, true), (44_100, true), (96_000, false), (48_000, false)] {
         for items in [vec![cut(0, 0, 10), cut(1, 0, 10)], vec![cut(1, 0, 10), cut(0, 0, 10)]] {
             let f = DocAaf::new();
             let mut odd = f.source("Odd.wav", 1, false);
             (odd.sample_rate, odd.channels, odd.file_channels, odd.length) = (rate, 2, 2, Tick::from_units(rate.into(), rate.into()));
             let sources = vec![odd, f.source("Voice.wav", 48_000, false)];
             f.write(&Document { compositions: vec![sound_composition("Song", FrameRate::FPS_25, items)], sources, ..Default::default() });
-            let options = AafOptions { composition: None, base_dir: &f.dir, default_name: "Song", session_rate: None };
+            let options = AafOptions { composition: None, base_dir: &f.dir, default_name: "Song", session_rate: Some(48_000) };
             let open = || std::fs::File::open(f.path()).unwrap();
             for plan in [read_turnover_from(open(), &options, &mut Files(rate)), read_aaf(open(), &options, &mut Files(rate))] {
                 match plan {
@@ -3738,6 +3749,65 @@ fn a_file_that_is_left_out_does_not_count_as_a_second_layout_on_its_track() {
                 }
             }
         }
+    }
+}
+
+/// A stereo WAV too long to convert, on the same track as a mono one, is left out and named: the mono one comes in.
+#[cfg(any(unix, windows))]
+#[test]
+fn a_wav_too_long_to_convert_does_not_refuse_the_song_for_its_layout() {
+    use craft_aaf::{model::Document, time::FrameRate, time::Tick};
+    for items in [vec![cut(0, 0, 10), cut(1, 0, 10)], vec![cut(1, 0, 10), cut(0, 0, 10)]] {
+        let f = DocAaf::new();
+        let mut endless = f.source("Endless.wav", 1, false);
+        let frames = 1i64 << 28;
+        (endless.sample_rate, endless.channels, endless.file_channels) = (44_100, 2, 2);
+        endless.length = Tick::from_units(frames, 44_100);
+        // Silent and sparse.
+        let header = craft_audio::pcm_wav_header(2 * frames as u32, 2, 44_100, 8);
+        let mut file = std::fs::File::create(f.dir.join(&endless.name)).unwrap();
+        std::io::Write::write_all(&mut file, &header).unwrap();
+        file.set_len(header.len() as u64 + 2 * frames as u64).unwrap();
+        let sources = vec![endless, f.source("Voice.wav", 48_000, false), f.source("Other.wav", 48_000, false)];
+        let mut c = sound_composition("Song", FrameRate::FPS_25, items);
+        c.tracks.push(craft_aaf::model::CTrack { name: "A2".into(), number: 2, items: vec![cut(2, 0, 10)], ..c.tracks[0].clone() });
+        f.write(&Document { compositions: vec![c], sources, ..Default::default() });
+        let mut e = Engine::default();
+        let p = e.execute("file.preview_aaf", &json!({"path": f.path(), "media_dir": f.dir})).unwrap();
+        assert!(p["warnings"].to_string().contains("Endless.wav") && p["warnings"].to_string().contains("too long to convert"), "{p}");
+        e.execute("file.import_aaf", &json!({"plan": p["plan"], "media_dir": f.dir, "selected": [0, 1]})).unwrap();
+        let track = &e.session().tracks[0];
+        assert_eq!((track.channels(), track.clips().len()), (1, 1));
+    }
+}
+
+/// A missing WAV that would be too long to convert can't come online later, so it is left out and doesn't decide the channels of its track:
+/// the clip of another missing WAV there stays. Its own edits are counted as skipped, not as kept.
+#[cfg(any(unix, windows))]
+#[test]
+fn a_missing_wav_too_long_to_convert_has_no_say_in_its_track() {
+    use craft_aaf::{model::Document, time::FrameRate, time::Tick};
+    for items in [vec![cut(0, 0, 10), cut(1, 0, 10)], vec![cut(1, 0, 10), cut(0, 0, 10)]] {
+        let f = DocAaf::new();
+        let mut endless = f.source("Endless.wav", 48_000, false);
+        (endless.sample_rate, endless.channels, endless.file_channels) = (44_100, 2, 2);
+        endless.length = Tick::from_units(1i64 << 28, 44_100);
+        let sources = vec![endless, f.source("Gone.wav", 48_000, false), f.source("Here.wav", 48_000, false)];
+        let mut c = sound_composition("Song", FrameRate::FPS_25, items);
+        c.tracks.push(craft_aaf::model::CTrack { name: "A2".into(), number: 2, items: vec![cut(2, 0, 10)], ..c.tracks[0].clone() });
+        f.write(&Document { compositions: vec![c], sources, ..Default::default() });
+        for gone in ["Endless.wav", "Gone.wav"] {
+            std::fs::remove_file(f.dir.join(gone)).unwrap();
+        }
+        let mut e = Engine::default();
+        let p = e.execute("file.preview_aaf", &json!({"path": f.path(), "media_dir": f.dir})).unwrap();
+        let notes: Vec<_> = p["plan"]["warnings"].as_array().unwrap().iter().filter_map(serde_json::Value::as_str).collect();
+        let says = |file: &str, what: &str| notes.iter().any(|n| n.contains(file) && n.contains(what));
+        assert!(says("Endless.wav", "too long to convert") && !says("Endless.wav", "kept without sound"), "{notes:?}");
+        assert!(says("Gone.wav", "1 edit(s) kept without sound"), "{notes:?}");
+        e.execute("file.import_aaf", &json!({"plan": p["plan"], "media_dir": f.dir, "selected": [0, 1]})).unwrap();
+        let track = &e.session().tracks[0];
+        assert_eq!((track.channels(), track.clips().len()), (1, 1));
     }
 }
 

@@ -150,7 +150,7 @@ impl SoundApp {
             Ok(reply) => {
                 // (a copy that had to link an import's lost original says so)
                 self.say_warning(id, reply);
-                crate::bounce::explain_what_is_missing(self, reply);
+                crate::bounce::explain_what_is_missing(self, id, reply);
                 self.report_settings_not_saved(id, &unread, reply);
                 self.tell_unasked_settings(id, &status_before, reply);
             }

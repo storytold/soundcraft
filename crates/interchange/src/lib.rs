@@ -171,9 +171,18 @@ impl Plan {
         self.leave_out(&out);
     }
 
-    /// Gives each track the channels of the files its edits play, which have to agree. After
-    /// [`Plan::settle_rate`]: a file that was left out doesn't count. Edits of a file that isn't there
-    /// stay only when it has the channels of those that are.
+    /// Leaves out the WAVs at another rate than the song's that the host can't convert to it: `converts`
+    /// tells. After [`Plan::settle_rate`]. A missing one too: the import would refuse the song for it.
+    fn leave_out_unconverted(&mut self, converts: impl Fn(&Media, u32) -> bool) {
+        let rate = self.sample_rate;
+        let out = self.sources.iter().filter(|m| m.file_reference.is_none() && m.sample_rate != rate && !converts(m, rate));
+        let out = out.map(|m| (m.key.clone(), "it is too long to convert".to_owned())).collect();
+        self.leave_out(&out);
+    }
+
+    /// Gives each track the channels of the files its edits play, which have to agree. After the
+    /// files that can't be used were left out, there or missing: they don't count. Edits of a file
+    /// that isn't there stay only when it has the channels of those that are.
     fn settle_layouts(&mut self) -> Result<()> {
         let files: HashMap<&str, (bool, u16)> = self.sources.iter().map(|s| (s.key.as_str(), (s.missing, s.channels))).collect();
         for t in &mut self.tracks {

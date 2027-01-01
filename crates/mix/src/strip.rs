@@ -3,7 +3,7 @@ use super::clips::{ClipFx, clip_fx_params, render_clip, within_lookahead};
 use super::instances::{INSTRUMENT_SLOT, PluginFailures, PreparedInstance, create_instance_for, has_state, is_third_party, made_outside};
 use super::live_midi::{AUDITION_QUIET_SECS, AUDITION_RING_CAP_SECS, AUDITION_TAIL_SECS, Audition, LiveMidi, LiveNotes, MidiPorts, midi_thru};
 use super::meter::{InsertLevels, InsertReadings, insert_peaks};
-use super::midi::{ChaseEvent, chase_controllers, chase_scratch, schedule_notes};
+use super::midi::{ChaseEvent, ClipNotes, chase_controllers, chase_scratch, schedule_notes};
 use super::pan::{PanSpec, apply_matrix_span, build_matrix};
 use super::param_steps::{run_plugin, step_at};
 use super::parts::Offered;
@@ -330,7 +330,7 @@ pub(crate) struct Strip {
     /// Preallocated scratch for controller chase.
     chase_events: Vec<ChaseEvent>,
     /// MIDI notes currently sounding on the instrument (channel and pitch), for note-offs at stops/seek.
-    pub(crate) held: [u128; 16],
+    pub(crate) held: ClipNotes,
     /// Notes held by live MIDI input.
     pub(crate) live: LiveNotes,
     /// The instrument's next block starts somewhere new: send it the controllers in effect there.
@@ -891,7 +891,7 @@ impl Strip {
             p.plugin.reset();
         }
         self.clip_fx.values_mut().for_each(ClipFx::reset);
-        self.held.fill(0);
+        self.held.clear();
         self.live.clear();
         self.chase = true;
     }
@@ -1035,7 +1035,7 @@ impl Strip {
             sample: None,
             sample_source: None,
             chase_events: chase_scratch(),
-            held: [0; 16],
+            held: ClipNotes::new(),
             live: LiveNotes::default(),
             chase: true,
             restore_controllers: false,
@@ -1127,6 +1127,7 @@ impl Strip {
         let planar = [&self.buf, &self.pre, &self.clipbuf, &self.outbuf, &self.listen_buf, &self.steps].into_iter().chain(lines);
         let slots = self.plugins.iter().flatten().chain(&self.instrument);
         let mut out = vec![place(&self.scratch), place(&self.plugins)];
+        out.extend(self.held.places());
         out.extend(planar.flat_map(|b| std::iter::once(place(b)).chain(b.iter().map(place))));
         out.extend(slots.flat_map(|p| [place(&p.applied), place(&p.lanes), place(&p.holds)]));
         out
@@ -1461,14 +1462,14 @@ fn render_instrument(s: &Session, t: &Track, strip: &mut Strip, live: &LiveInput
             // Stopped: the clips are silent, only live MIDI input plays. Playback that ran to its
             // end left the clips' notes without their note-offs: end them here, except a pitch a
             // live key still holds.
-            for (channel, notes) in strip.held.iter_mut().enumerate() {
-                let notes = std::mem::take(notes);
+            for (channel, notes) in strip.held.held().iter().enumerate() {
                 for note in (0..128u8).filter(|note| notes & (1u128 << note) != 0) {
                     if channel != 0 || !strip.live.holds(note) {
                         inst.plugin.note_off_channel(0, channel as u8, note);
                     }
                 }
             }
+            strip.held.clear();
             // The clips' sustain pedal goes up too (its own pedal-up will not be played), or the
             // instrument would hold those notes for good. Live input keeps its pedal in
             // `strip.live`, not on the instrument, so keys held live are not released by this.
@@ -1481,7 +1482,7 @@ fn render_instrument(s: &Session, t: &Track, strip: &mut Strip, live: &LiveInput
                 }
             }
         }
-        let first_channel_notes = strip.held.first().copied().unwrap_or(0);
+        let first_channel_notes = strip.held.held().first().copied().unwrap_or(0);
         strip.live.set_clip_notes((0..128u8).filter(|note| first_channel_notes & (1u128 << note) != 0));
         if midi_thru(t) {
             strip.live.play(t, inst.plugin.as_mut(), live.midi, live.ports, frames);

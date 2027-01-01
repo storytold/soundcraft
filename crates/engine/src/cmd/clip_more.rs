@@ -383,6 +383,7 @@ fn unloop(e: &mut Engine, p: &Value) -> Result<Value> {
     if affected == 0 {
         return Err(bad(id, "the selection is not a looped clip"));
     }
+    crate::edit::forget_performances(s, &gone);
     s.edit.selected_clips.retain(|c| !gone.contains(c));
     Ok(json!({"copies": affected, "removed": remove}))
 }

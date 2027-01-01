@@ -128,7 +128,11 @@ and Redo leave it as it is). A track that received nothing gets no clip. The cli
 stopped before its end (Stop, or Record pressed again) replaces only up to the stop: the notes after
 it stay, and a key held at the stop ends there. A key
 pressed before a punch range (during the pre-roll) and still held when it starts is recorded
-from the start of the range. Recording from an insertion point with pre-roll on starts at the
+from the start of the range. An earlier note that still sounds where the take begins ends there,
+unless its clip is locked. No note is deleted for this, and none is stored shorter than one tick.
+So when the track's Real-Time Properties lengthen its notes, one that starts right before the take
+can still sound a moment into it: at most 9 ticks (960 make a quarter note), at 1000 % duration.
+Recording from an insertion point with pre-roll on starts at the
 insertion point: the pre-roll only plays, like a punch range with no end. Stopped inside the
 pre-roll, the pass records nothing and leaves no take file.
 One **Undo** removes the take. To throw a take away while it records, press **Cmd+.** (**Ctrl+.**
@@ -273,8 +277,9 @@ server is asked to end, Play and Record stop at once. A take that was not saved,
 earlier, is kept as unsaved work by the engine's recovery: the window offers it when it starts. In a
 confined session (plain `mcp` using the agent folders, or `--automation-write-root`), it is in
 `SoundCraft Autosave` in the agent write folder instead, a session file with its audio. When it
-cannot be written, `problems` says so. It refuses to record while an audio track is record-enabled:
-recording audio needs the window.
+cannot be written, `problems` says so. A record-enabled audio track records the default audio input
+instead ([cli.md](cli.md#play-and-record-without-the-window)); audio and MIDI tracks together need
+the window.
 
 ## If something is lost
 

@@ -84,4 +84,13 @@ fn quantize_says_how_many_notes_stayed_in_place() {
         let indices: Vec<usize> = (0..notes.len()).collect();
         h.state_mut().run("midi.note_delete", json!({"clip": clip, "indices": indices})).unwrap();
     }
+    // The line is about this session's notes, so another session doesn't show it.
+    h.state_mut().run("midi.note_add", json!({"clip": clip, "pitch": 60, "start_ticks": 3_700, "length_ticks": 100})).unwrap();
+    h.run_steps(5);
+    h.get_by_label("Quantize").click();
+    h.run_steps(3);
+    assert_eq!(h.state().ui.status, one);
+    h.state_mut().run("session.new", json!({"replace": true})).unwrap();
+    h.run_steps(3);
+    assert_eq!(h.state().ui.status, "");
 }

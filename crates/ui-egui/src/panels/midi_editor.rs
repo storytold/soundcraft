@@ -2436,7 +2436,7 @@ pub(super) fn key_label(name: Option<&str>, key: u8) -> String {
 fn key_menu(app: &mut SoundApp, ui: &mut Ui, names: &BTreeMap<u8, String>, track: TrackId, keys: egui::Id) {
     let key = app.midi.key.unwrap_or(60);
     let note = soundcraft_midi::note_name(key);
-    let name = ui.button(crate::localized_format!("Name {key}…", key = note));
+    let name = ui.action(crate::localized_format!("Name {key}…", key = note));
     if name.clicked() {
         app.dialogs.open_name_key(track, key, names.get(&key).map_or("", String::as_str));
         if !name.clicked_by(PointerButton::Primary) {
@@ -2451,9 +2451,9 @@ fn key_menu(app: &mut SoundApp, ui: &mut Ui, names: &BTreeMap<u8, String>, track
     ];
     for (i, (label, enabled, mut params)) in std::iter::once(of_one).chain(of_all).enumerate() {
         if i == 1 {
-            ui.separator();
+            ui.rule();
         }
-        if ui.add_enabled(enabled, egui::Button::new(&label)).clicked() {
+        if ui.add_enabled(enabled, crate::controls::Action::new(&label)).clicked() {
             ui.close();
             params["track"] = json!(track);
             if app.run("midi.key_names", params).is_ok() {

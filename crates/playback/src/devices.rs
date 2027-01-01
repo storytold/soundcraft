@@ -1565,7 +1565,8 @@ mod tests {
         }
     }
 
-    /// Low Latency Monitoring leaves an input to the interface only when that interface plays as well.
+    /// A take from the interface that also plays is left as it came, and Low Latency Monitoring leaves its input
+    /// to it; one from a device that may have a clock of its own is kept in time and played here.
     #[test]
     fn only_a_device_known_to_be_the_same_shares_a_clock() {
         let ids = |output, input| one_clock(("", output), ("", input));
