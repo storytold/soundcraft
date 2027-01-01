@@ -238,6 +238,12 @@ pub fn draw(painter: &Painter, r: Rect, name: &str, c: Color32) {
         "minus" => {
             line(painter, vec![p(r, 0.22, 0.5), p(r, 0.78, 0.5)], s);
         }
+        "sections" => {
+            // A strip's sections: a tall panel over two short ones.
+            for (top, bottom) in [(0.12, 0.44), (0.54, 0.68), (0.78, 0.92)] {
+                painter.rect_filled(Rect::from_min_max(p(r, 0.08, top), p(r, 0.92, bottom)), 1.0, c);
+            }
+        }
         "triangle_down" => {
             painter.add(Shape::convex_polygon(vec![p(r, 0.25, 0.35), p(r, 0.75, 0.35), p(r, 0.5, 0.68)], c, Stroke::NONE));
         }

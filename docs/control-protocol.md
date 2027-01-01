@@ -271,6 +271,9 @@ reach into closed folders but not hidden tracks, work together, and change only 
 are not saved, and opening another session ends them. Both bring up the Tracks panel, whose heading says what is
 kept; closing it shows every strip again.
 
+`view.mix_clear_peaks {"track":"Drums"}` clears the highest peak shown under a Mix fader; without `track` it clears every
+track's. It is not saved, and leaves the clip lights lit.
+
 `meters.loudness` reads the loudness of the main mix as it has played since the last reset (after the
 master fader, without the metronome): `momentary_lufs`, `short_term_lufs`, `integrated_lufs` and
 `max_momentary_lufs` in LUFS, `true_peak_db` in dBTP, and `measured_secs`, the seconds of programme the

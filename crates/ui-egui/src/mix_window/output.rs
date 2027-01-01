@@ -87,6 +87,7 @@ fn output_window_contents(app: &mut SoundApp, ctx: &egui::Context) {
                                         edit_initial: &format!("{:.0}", v * 100.0),
                                         parse: parse_pan,
                                         reset: 0.0,
+                                        centred_pan: n == 1,
                                     },
                                 );
                                 // The strip's merge key, so a typed value joins a running automation pass.
@@ -120,6 +121,7 @@ fn output_window_contents(app: &mut SoundApp, ctx: &egui::Context) {
                         edit_initial: &format!("{display_db:.1}"),
                         parse: parse_db,
                         reset: 0.0,
+                        centred_pan: false,
                     },
                 );
                 if let Some(db) = typed {

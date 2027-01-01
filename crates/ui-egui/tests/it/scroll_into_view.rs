@@ -64,11 +64,12 @@ fn max_scroll(h: &Harness<'_, SoundApp>) -> f32 {
     h.state().edit_layout.content_h - view_h(h) + 40.0
 }
 
-/// The centre of a Mix strip's name plate: its name is painted centred on it, near the bottom of
-/// the strip (the galley's box, not the glyphs, so "T01" and "T08" line up alike).
+/// The centre of a Mix strip's name plate: its name is painted centred on it, under the
+/// strip's fader (the galley's box, not the glyphs, so "T01" and "T08" line up alike).
 fn plate(h: &Harness<'_, SoundApp>, name: &str) -> Option<Pos2> {
+    let fader = h.query_by_label(&format!("{name} level"))?.rect();
     h.output().shapes.iter().find_map(|shape| match &shape.shape {
-        Shape::Text(text) if text.galley.job.text == name && text.pos.y > SIZE.1 - 60.0 => Some(text.pos + text.galley.size() / 2.0),
+        Shape::Text(text) if text.galley.job.text == name && text.pos.y > fader.max.y => Some(text.pos + text.galley.size() / 2.0),
         _ => None,
     })
 }
@@ -102,7 +103,7 @@ fn near_the_end_it_scrolls_only_as_far_as_the_scroll_bar_goes() {
 
 #[test]
 fn from_the_mix_the_clicked_strip_goes_left_and_the_edit_window_follows() {
-    let mut h = harness(20);
+    let mut h = harness(30);
     let t03 = track_id(&h, "T03");
     h.state_mut().engine.session_mut().edit.selected_tracks = vec![soundcraft_model::TrackId(t03)];
     h.state_mut().ui.window = MainWindow::Mix;
@@ -142,7 +143,7 @@ fn a_track_in_a_closed_folder_scrolls_neither_window() {
 
 #[test]
 fn the_command_takes_a_track_by_name_from_the_control_channel() {
-    let mut h = harness(20);
+    let mut h = harness(30);
     h.state_mut().ui.window = MainWindow::Mix;
     h.run_steps(4);
     let first = plate(&h, "T01").expect("the first strip's name").x;
@@ -159,7 +160,7 @@ fn the_command_takes_a_track_by_name_from_the_control_channel() {
 
 #[test]
 fn a_video_track_leaves_the_scroll_the_mix_has_waiting() {
-    let mut h = harness(20);
+    let mut h = harness(30);
     h.state_mut().run("track.new", json!({"name": "Picture", "kind": "video"})).unwrap();
     h.state_mut().ui.window = MainWindow::Mix;
     h.run_steps(4);
@@ -223,7 +224,7 @@ fn undo_drops_the_scroll_an_offscreen_window_has_waiting_for_a_track_it_removes(
 
 #[test]
 fn undo_of_something_else_leaves_the_scroll_the_mix_has_waiting() {
-    let mut h = harness(20);
+    let mut h = harness(30);
     h.state_mut().ui.window = MainWindow::Mix;
     h.run_steps(4);
     let first = plate(&h, "T01").expect("the first strip's name").x;

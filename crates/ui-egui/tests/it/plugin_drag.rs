@@ -361,9 +361,9 @@ fn a_plugin_dropped_on_a_mix_strip_name_goes_into_its_first_free_insert() {
     h.state_mut().engine.execute("mix.insert", &json!({"track": 1, "slot": 0, "plugin": p.id})).unwrap();
     browse(&mut h, p.name);
     let from = centre(&h, &format!("{}, ", p.name));
-    // The name sits in the strip's foot, below the fader and just above the window's bottom edge.
+    // The name sits in the strip's foot, below the fader.
     let fader = h.get_by_role_and_label(Role::Slider, "Voice level").accesskit_node().bounding_box().unwrap();
-    let to = egui::pos2(((fader.x0 + fader.x1) / 2.0) as f32 + 18.0, 1400.0 - 38.0);
+    let to = h.get_by_label("Voice track name").rect().center();
     assert!(f64::from(to.y) > fader.y1, "below the fader");
     drag(&mut h, from, to);
     let inserts = h.state().engine.session().tracks[0].mixer.inserts.clone();

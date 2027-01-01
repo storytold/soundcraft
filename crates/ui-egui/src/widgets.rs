@@ -520,6 +520,30 @@ pub fn pan_knob(ui: &mut Ui, size: f32, value: &mut f32, tip: &str) -> Response 
     resp.on_hover_text(tip)
 }
 
+/// What a panner that stands in the middle at 0 paints for its [`pan_text`]: there an arrow on each side points at it.
+pub(crate) fn centred_pan_text(text: &str) -> &str {
+    if text == "0" { ">0<" } else { text }
+}
+
+/// Paints a [`pan_text`] with a `<` or `>` at either end drawn as a filled triangle; other text as it is.
+pub(crate) fn paint_pan_text(p: &Painter, at: egui::Pos2, anchor: Align2, text: &str, font: egui::FontId, color: Color32) {
+    let arrows = ['<', '>'];
+    let (before, after) = (text.chars().next().filter(|c| arrows.contains(c)), text.chars().last().filter(|c| arrows.contains(c)));
+    let arrow = vec2(font.size * 0.5, font.size * 0.66);
+    let aside = arrow.x + font.size * 0.2;
+    let room = |side: Option<char>| if side.is_some() { aside } else { 0.0 };
+    let galley = p.layout_no_wrap(text.trim_matches(arrows).to_owned(), font, color);
+    let r = anchor.anchor_size(at, galley.size() + vec2(room(before) + room(after), 0.0));
+    p.galley(r.min + vec2(room(before), 0.0), galley, color);
+    for (side, x) in [(before, r.min.x), (after, r.max.x - arrow.x)] {
+        let Some(side) = side else { continue };
+        let b = Rect::from_center_size(pos2(x + arrow.x / 2.0, r.center().y), arrow);
+        let points =
+            if side == '<' { vec![b.left_center(), b.right_top(), b.right_bottom()] } else { vec![b.right_center(), b.left_bottom(), b.left_top()] };
+        p.add(egui::Shape::convex_polygon(points, color, Stroke::NONE));
+    }
+}
+
 /// Format a pan value like a console: "<45", "0", "45>".
 pub fn pan_text(v: f32) -> String {
     let n = (v * 100.0).round() as i32;
@@ -531,11 +555,18 @@ pub fn pan_text(v: f32) -> String {
 }
 
 /// The dB marks of a meter's scale, also ruled across its bar.
-const METER_MARKS: [f32; 8] = [0.0, -5.0, -10.0, -15.0, -20.0, -30.0, -40.0, -60.0];
+const METER_MARKS: [f32; 11] = [0.0, -5.0, -10.0, -15.0, -20.0, -25.0, -30.0, -35.0, -40.0, -50.0, -60.0];
+
+/// The height of a [`meter`]'s clip light and of the gap under it: smaller on the short meters of the toolbar and the
+/// Transport window.
+fn clip_light_h(r: Rect) -> (f32, f32) {
+    if r.height() < 80.0 { (3.0, 1.0) } else { (6.0, 2.0) }
+}
 
 /// The bar of a [`meter`] drawn in `r`, below its clip light.
 fn meter_bar(r: Rect) -> Rect {
-    Rect::from_min_max(pos2(r.min.x + 1.0, r.min.y + 5.0), pos2(r.max.x - 1.0, r.max.y - 1.0))
+    let (light, gap) = clip_light_h(r);
+    Rect::from_min_max(pos2(r.min.x + 1.0, r.min.y + light + gap + 1.0), pos2(r.max.x - 1.0, r.max.y - 1.0))
 }
 
 /// The marks that fit on `bar`, at least 9 pt apart from the top down, with their heights.
@@ -550,17 +581,27 @@ fn meter_marks(bar: Rect) -> impl Iterator<Item = (f32, f32)> {
     })
 }
 
-/// Vertical peak meter as Pro Tools draws it: a clip light above a bar that lights green, yellow
-/// and red over dark tints of those zones, ruled at the scale's marks. Values are linear peaks.
+/// Vertical peak meter: a clip light in a case of its own above a slim cased bar that lights green, yellow and orange
+/// over dark tints of those zones, ruled at the scale's marks; red is the clip light's alone. Two meters that overlap
+/// by a point read as one case with a line down its middle. Values are linear peaks.
 pub fn meter(ui: &Ui, r: Rect, level: f32, hold: f32, clip: bool) {
     let t = Tokens::current();
     let p = ui.painter();
-    p.rect_filled(Rect::from_min_max(r.min, pos2(r.max.x, r.min.y + 3.0)), 1.0, if clip { t.meter_red } else { t.meter_clip_off });
-    p.rect_filled(Rect::from_min_max(pos2(r.min.x, r.min.y + 4.0), r.max), 0.0, t.meter_bg);
+    let (light_h, gap) = clip_light_h(r);
+    let light = Rect::from_min_max(r.min, pos2(r.max.x, r.min.y + light_h));
+    let lit_light = if clip { t.meter_red } else { t.meter_clip_off };
+    if light_h > 4.0 {
+        p.rect_filled(light, 1.0, t.meter_bg);
+        p.rect_filled(light.shrink(1.0), 0.0, lit_light);
+    } else {
+        p.rect_filled(light, 1.0, lit_light);
+    }
+    p.rect_filled(Rect::from_min_max(pos2(r.min.x, light.max.y + gap), r.max), 1.0, t.meter_bg);
     let bar = meter_bar(r);
     let y = |pos: f32| bar.max.y - bar.height() * pos;
-    let (amber, red) = (meter_pos(-12.0), meter_pos(-3.0));
-    let zones = [(0.0, amber, t.meter_green), (amber, red, t.meter_yellow), (red, 1.0, t.meter_red)];
+    let (yellow, orange) = (meter_pos(-20.0), meter_pos(-6.0));
+    let hot = t.meter_yellow.lerp_to_gamma(t.meter_red, 0.45);
+    let zones = [(0.0, yellow, t.meter_green), (yellow, orange, t.meter_yellow), (orange, 1.0, hot)];
     let lit = level_pos(level);
     let unlit = if t.meter_bg.intensity() > 0.5 { 0.08 } else { 0.18 };
     let mut mesh = Mesh::default();
@@ -575,7 +616,7 @@ pub fn meter(ui: &Ui, r: Rect, level: f32, hold: f32, clip: bool) {
     }
     let held = level_pos(hold);
     if held > 0.01 {
-        let color = zones.iter().find(|z| held <= z.1).map_or(t.meter_red, |z| z.2);
+        let color = zones.iter().find(|z| held <= z.1).map_or(hot, |z| z.2);
         p.rect_filled(Rect::from_x_y_ranges(bar.x_range(), y(held) - 1.0..=y(held) + 1.0), 0.0, color);
     }
 }
@@ -658,13 +699,13 @@ pub fn meter_pos(db: f32) -> f32 {
     if db >= 0.0 {
         return 1.0;
     }
-    // -80..-40: bottom 10 %, -40..-20: 20 %, -20..0: 70 %.
-    if db < -40.0 {
-        (db + 80.0) / 40.0 * 0.1
-    } else if db < -20.0 {
-        0.1 + (db + 40.0) / 20.0 * 0.2
+    // Even down to -40, so the marks there are evenly spaced; the quiet end is squeezed into the bottom fifth.
+    if db < -60.0 {
+        (db + 80.0) / 20.0 * 0.04
+    } else if db < -40.0 {
+        0.04 + (db + 60.0) / 20.0 * 0.16
     } else {
-        0.3 + (db + 20.0) / 20.0 * 0.7
+        0.2 + (db + 40.0) / 40.0 * 0.8
     }
 }
 
@@ -687,6 +728,26 @@ pub fn fader_slot(r: Rect) -> Rect {
     Rect::from_center_size(r.center(), vec2(4.0, r.height() - FADER_CAP_H))
 }
 
+/// A fader's cap: a dished metal block with a lip at each end, its upper face in shade and its lower one lit, and a
+/// notch from either side at the middle, which marks the level.
+fn fader_cap(p: &Painter, cap: Rect) {
+    const LIP: f32 = 5.0;
+    let g = Color32::from_gray;
+    let y = cap.center().y;
+    p.rect_filled(cap.translate(vec2(0.0, 2.0)).expand(1.0), 4.0, Color32::from_black_alpha(80));
+    p.rect_filled(cap, 3.0, g(28));
+    let face = cap.shrink(1.0);
+    let (upper, lower) = (face.min.y + LIP, face.max.y - LIP);
+    rounded_vgradient(p, face, 2.0, g(226), g(104));
+    vgradient(p, Rect::from_x_y_ranges(face.x_range(), upper..=y), g(92), g(158));
+    vgradient(p, Rect::from_x_y_ranges(face.x_range(), y..=lower), g(236), g(198));
+    vgradient(p, Rect::from_x_y_ranges(face.x_range().shrink(1.0), lower..=face.max.y - 1.0), g(138), g(112));
+    p.hline(face.x_range(), lower, Stroke::new(1.0, g(250)));
+    for x in [cap.min.x..=cap.min.x + 5.0, cap.max.x - 5.0..=cap.max.x] {
+        p.hline(x, y, Stroke::new(2.0, g(24)));
+    }
+}
+
 /// A fader: returns the new dB value when dragged. `db` in -144..12. `name` is its accessible
 /// name; it must be unique enough that a label query picks one strip's control.
 pub fn fader(ui: &mut Ui, r: Rect, db: f32, id: egui::Id, name: &str) -> Option<f32> {
@@ -700,29 +761,29 @@ pub fn fader(ui: &mut Ui, r: Rect, db: f32, id: egui::Id, name: &str) -> Option<
     p.vline(slot.min.x + 0.5, slot.min.y + 1.0..=slot.max.y - 1.0, Stroke::new(1.0, Color32::from_black_alpha(120)));
     p.vline(slot.max.x + 0.5, slot.min.y + 2.0..=slot.max.y - 2.0, Stroke::new(1.0, Color32::from_white_alpha(18)));
     let numbers_x = slot.center().x - cap_w * 0.5 - 1.0;
-    let mut last = f32::NEG_INFINITY;
-    for mark in [12.0f32, 6.0, 0.0, -5.0, -10.0, -15.0, -20.0, -30.0, -40.0, -60.0] {
+    let tick = Stroke::new(1.0, t.text_dim.gamma_multiply(0.7));
+    let mut last_number = f32::NEG_INFINITY;
+    let mut above: Option<f32> = None;
+    for mark in [12.0f32, 6.0, 0.0, -5.0, -10.0, -15.0, -20.0, -30.0, -40.0, -60.0, -144.0] {
         let y = slot.max.y - slot.height() * soundcraft_model::fader_db_to_pos(mark);
-        p.hline(slot.min.x - 6.0..=slot.min.x - 2.0, y, Stroke::new(1.0, t.text_dim.gamma_multiply(0.7)));
-        if numbers_x - r.min.x >= 10.0 && y - last >= 9.0 {
-            p.text(pos2(numbers_x, y), Align2::RIGHT_CENTER, format!("{}", mark.abs()), regular(8.0), t.text_dim);
-            last = y;
+        // Short ticks part each step of the scale into fifths, where they stand clear of each other.
+        if let Some(top) = above.filter(|top| y - top >= 15.0) {
+            for k in 1..5 {
+                p.hline(slot.min.x - 4.0..=slot.min.x - 2.0, top + (y - top) * k as f32 / 5.0, tick);
+            }
+        }
+        above = Some(y);
+        p.hline(slot.min.x - 6.0..=slot.min.x - 2.0, y, tick);
+        if numbers_x - r.min.x >= 10.0 && y - last_number >= 9.0 {
+            let number = if mark <= -144.0 { "∞".to_owned() } else { format!("{}", mark.abs()) };
+            p.text(pos2(numbers_x, y), Align2::RIGHT_CENTER, number, regular(8.0), t.text_dim);
+            last_number = y;
         }
     }
     let pos = soundcraft_model::fader_db_to_pos(db);
     let y = slot.max.y - slot.height() * pos;
     let cap = Rect::from_center_size(pos2(slot.center().x, y), vec2(cap_w, FADER_CAP_H));
-    p.rect_filled(cap.translate(vec2(0.0, 2.0)).expand(1.0), 4.0, Color32::from_black_alpha(80));
-    let g = Color32::from_gray;
-    p.rect_filled(cap, 3.0, g(34));
-    let face = cap.shrink(1.0);
-    rounded_vgradient(p, face, 2.0, g(236), g(104));
-    vgradient(p, Rect::from_x_y_ranges(face.x_range(), y + 1.0..=face.max.y - 2.0), g(214), g(150));
-    p.hline(face.min.x + 2.0..=face.max.x - 2.0, face.min.y + 1.5, Stroke::new(1.0, Color32::from_white_alpha(110)));
-    p.hline(face.x_range(), y, Stroke::new(2.0, g(30)));
-    for (x, dx) in [(cap.min.x, 2.5), (cap.max.x, -2.5)] {
-        p.add(egui::Shape::convex_polygon(vec![pos2(x, y - 3.0), pos2(x + dx, y), pos2(x, y + 3.0)], g(34), Stroke::NONE));
-    }
+    fader_cap(p, cap);
     if resp.has_focus() {
         focus_ring(p, cap);
     }

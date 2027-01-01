@@ -295,6 +295,9 @@ pub struct Tokens {
     pub slot_well: Color32,
     pub slot_empty: Color32,
     pub slot_face: [Color32; 2],
+    /// The face of a used insert, send or instrument slot, top and bottom: quieter than the other keys on a dark
+    /// strip, so a full chain doesn't glare.
+    pub insert_face: [Color32; 2],
     /// The marker behind a pre-fader send letter or under its compact arrow.
     pub slot_pre_fader: Color32,
     pub slot_bypassed: [Color32; 2],
@@ -808,7 +811,7 @@ impl Tokens {
         button_hi: Color32::from_rgb(78, 78, 80),
         button_border: Color32::from_rgb(20, 20, 20),
         name_field: Color32::from_rgb(208, 208, 208),
-        name_field_sel: Color32::from_rgb(232, 232, 232),
+        name_field_sel: Color32::from_rgb(255, 255, 255),
         ruler_bg: Color32::from_rgb(40, 40, 41),
         ruler_label_bg: Color32::from_rgb(40, 40, 41),
         ruler_text: Color32::from_rgb(150, 150, 152),
@@ -851,8 +854,8 @@ impl Tokens {
         meter_yellow: Color32::from_rgb(230, 210, 60),
         meter_red: Color32::from_rgb(230, 50, 40),
         fader_track: Color32::from_rgb(12, 12, 12),
-        strip_bg: Color32::from_rgb(46, 46, 48),
-        strip_section: Color32::from_rgb(36, 36, 38),
+        strip_bg: Color32::from_rgb(47, 47, 49),
+        strip_section: Color32::from_rgb(36, 36, 37),
         slot_bg: Color32::from_rgb(28, 28, 29),
         automation_line: Color32::from_rgb(240, 240, 240),
         menu_bar: Color32::from_rgb(22, 22, 23),
@@ -878,7 +881,7 @@ impl Tokens {
         row_selected: Color32::from_rgb(52, 70, 96),
         visible_dot: Color32::from_rgb(200, 200, 200),
         big_counter_bg: Color32::from_rgb(0, 0, 0),
-        strip_selected: Color32::from_rgb(54, 58, 64),
+        strip_selected: Color32::from_rgb(55, 59, 65),
         marker_text: Color32::from_rgb(236, 236, 236),
         playlist_lane: Color32::from_rgb(30, 30, 31),
         waveform_ground: Color32::from_rgb(30, 30, 31),
@@ -903,10 +906,11 @@ impl Tokens {
         column_title_text: Color32::from_rgb(200, 200, 200),
         comment_bg: Color32::from_rgb(43, 43, 43),
         slot_well: Color32::from_rgb(43, 43, 43),
-        slot_empty: Color32::from_rgb(39, 39, 39),
+        slot_empty: Color32::from_rgb(32, 32, 33),
         slot_face: [Color32::from_rgb(74, 74, 74), Color32::from_rgb(58, 58, 58)],
+        insert_face: [Color32::from_rgb(56, 56, 56), Color32::from_rgb(44, 44, 44)],
         slot_pre_fader: Color32::from_rgb(132, 190, 231),
-        slot_bypassed: [Color32::from_rgb(66, 96, 146), Color32::from_rgb(50, 76, 120)],
+        slot_bypassed: [Color32::from_rgb(50, 72, 110), Color32::from_rgb(38, 57, 90)],
         slot_mark: Color32::from_rgb(159, 159, 159),
         cleanq: CleanQColours::DARK,
         fretboard: Color32::from_rgb(160, 112, 70),
@@ -1076,6 +1080,7 @@ impl Tokens {
         slot_well: Color32::from_rgb(212, 214, 218),
         slot_empty: Color32::from_rgb(198, 200, 205),
         slot_face: [Color32::from_rgb(230, 230, 230), Color32::from_rgb(200, 200, 200)],
+        insert_face: [Color32::from_rgb(230, 230, 230), Color32::from_rgb(200, 200, 200)],
         slot_pre_fader: Color32::from_rgb(151, 200, 237),
         slot_bypassed: [Color32::from_rgb(190, 210, 240), Color32::from_rgb(160, 186, 228)],
         slot_mark: Color32::from_rgb(92, 95, 102),
@@ -1529,12 +1534,13 @@ fn surfaces_follow_panel(t: &mut Tokens) {
     let [top, bottom] = base.slot_face;
     [t.slot_face[0], t.slot_face[1], t.slot_empty, t.slot_well] =
         readable([top, bottom, base.slot_empty, base.slot_well].map(step), &[dim, text], panel, 0.0);
+    t.insert_face = readable(base.insert_face.map(step), &[dim, text], panel, 0.0);
     t.slot_bypassed = readable(base.slot_bypassed, &[text], panel, 0.0);
-    t.slot_mark = legible(base.slot_mark, &[t.slot_face[0], t.slot_face[1], t.slot_empty], 3.0);
+    t.slot_mark = legible(base.slot_mark, &[t.insert_face[0], t.insert_face[1], t.slot_empty], 3.0);
     // The Edit window's track columns have grounds of their own only beside SoundCraft's own panels.
     (t.column_bg, t.comment_bg, t.column_line) = (t.slot_well, t.slot_well, t.border);
     (t.column_slot, t.column_mark, t.column_text) = (t.slot_empty, t.slot_mark, dim);
-    t.muted_send = legible(base.mute, &t.slot_face, 4.5);
+    t.muted_send = legible(base.mute, &t.insert_face, 4.5);
     // The automation mode is written on the button that picks it.
     let picker = [t.slot_face[0], t.slot_face[1], t.button];
     [t.auto_read, t.auto_write, t.auto_touch, t.auto_latch] =
@@ -2188,10 +2194,10 @@ mod tests {
             ("hovered button", t.text, t.button_hi),
             ("text field", t.text, t.slot_bg),
             ("hint in a text field", t.text_dim, t.slot_bg),
-            ("insert", t.text, t.slot_face[0]),
-            ("insert's lower half", t.text, t.slot_face[1]),
-            ("muted send", t.muted_send, t.slot_face[0]),
-            ("muted send's lower half", t.muted_send, t.slot_face[1]),
+            ("insert", t.text, t.insert_face[0]),
+            ("insert's lower half", t.text, t.insert_face[1]),
+            ("muted send", t.muted_send, t.insert_face[0]),
+            ("muted send's lower half", t.muted_send, t.insert_face[1]),
             ("bypassed insert", t.text, t.slot_bypassed[0]),
             ("empty slot's letter", t.text_dim, t.slot_empty),
             ("empty slot's letter in a track column", t.column_text, t.column_slot),
@@ -2222,7 +2228,7 @@ mod tests {
                 ("button", t.button, own.button),
                 ("hovered button", t.button_hi, own.button_hi),
                 ("text field", t.slot_bg, own.slot_bg),
-                ("insert", t.slot_face[0], own.slot_face[0]),
+                ("insert", t.insert_face[0], own.insert_face[0]),
                 ("empty slot", t.slot_empty, own.slot_empty),
                 ("track column", t.column_bg, own.column_bg),
                 ("ruler", t.ruler_bg, own.ruler_bg),

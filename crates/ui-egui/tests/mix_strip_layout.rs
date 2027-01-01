@@ -87,8 +87,9 @@ fn stereo_strips_line_up_with_mono_strips() {
     assert!(bottom - top < 0.5, "solo keys span {top}..{bottom}");
 }
 
+/// The meter stands beside the whole of the fader's travel, from above its top mark to below its last.
 #[test]
-fn the_meter_starts_level_with_the_top_of_the_faders_travel() {
+fn the_meter_spans_the_faders_travel() {
     let _palette = PALETTE.lock().unwrap_or_else(|e| e.into_inner());
     let harness = mix(ThemeMode::Dark);
     let numbers: Vec<_> = texts(harness.output(), |t| t.galley.job.sections[0].format.font_id.size == 8.0)
@@ -97,8 +98,15 @@ fn the_meter_starts_level_with_the_top_of_the_faders_travel() {
     let fader_tops: Vec<_> = numbers.iter().filter(|(text, _)| *text == "12").map(|(_, r)| *r).collect();
     assert!(fader_tops.len() >= 6, "found {} fader scales", fader_tops.len());
     for top in fader_tops {
-        let meter_top = numbers.iter().find(|(text, r)| *text == "0" && r.min.x > top.max.x + 16.0 && r.min.x < top.max.x + 60.0);
-        assert!(meter_top.is_some_and(|(_, r)| (r.center().y - top.center().y).abs() < 0.5), "meter scale beside {top:?}: {meter_top:?}");
+        let meter = |mark: &str| {
+            let beside = |r: &egui::Rect| r.min.x > top.max.x + 16.0 && r.min.x < top.max.x + 60.0;
+            numbers.iter().find(|(text, r)| *text == mark && beside(r)).unwrap_or_else(|| panic!("no meter {mark} beside {top:?}")).1
+        };
+        // The fader's own lowest number, in the column of its top one.
+        let low = numbers.iter().filter(|(_, r)| (r.max.x - top.max.x).abs() < 1.0).map(|(_, r)| r.center().y).fold(f32::MIN, f32::max);
+        assert!(low > top.center().y, "no fader scale under {top:?}");
+        assert!(meter("0").center().y <= top.center().y, "the meter starts under the fader's top mark {top:?}");
+        assert!(meter("60").center().y >= low, "the meter ends over the fader's last mark at {low}");
     }
 }
 

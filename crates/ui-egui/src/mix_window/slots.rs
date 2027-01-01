@@ -29,11 +29,12 @@ pub(crate) fn instrument_slot(app: &mut SoundApp, ui: &mut Ui, track: &Track, r:
         w.current_text_value = held.as_ref().map(|name| crate::localized_format!("{}, switched off after a crash", name));
         w
     });
-    let faces = if held.is_some() { t.slot_bypassed } else { t.slot_face }.map(|f| dimmed(f, t.slot_empty, enabled));
+    let faces = if held.is_some() { t.slot_bypassed } else { t.insert_face }.map(|f| dimmed(f, t.slot_empty, enabled));
     let color = if enabled { t.text } else { t.text_dim };
     match held.as_deref().or(shown) {
         Some(name) => used_slot(ui.painter(), r, faces, Mark::Dot, name, color, None),
-        None => empty_slot(ui, r, enabled && resp.hovered(), Mark::Dot),
+        // A step darker than the panel it sits on, which has the other empty slots' grey.
+        None => empty_slot_in(ui, r, enabled && resp.hovered(), Mark::Dot, t.slot_empty),
     }
     if !enabled {
         egui::Popup::close_id(ui.ctx(), egui::Popup::default_response_id(&resp));
@@ -186,12 +187,18 @@ pub(super) fn in_edit_column(ui: &Ui) -> bool {
     ui.stack().iter().any(|s| s.tags().contains(EDIT_COLUMN))
 }
 
+/// An empty insert or send slot, in the grey of the strip's panels, such as the instrument's.
 pub(super) fn empty_slot(ui: &Ui, r: Rect, hovered: bool, mark: Mark) {
+    empty_slot_in(ui, r, hovered, mark, Tokens::current().strip_section);
+}
+
+/// [`empty_slot`], filled with `strip_fill` in a Mix strip.
+fn empty_slot_in(ui: &Ui, r: Rect, hovered: bool, mark: Mark, strip_fill: Color32) {
     let t = Tokens::current();
     let (fill, plain, letter) = if in_edit_column(ui) {
         (t.column_slot, t.column_mark, t.column_text)
     } else {
-        (t.slot_empty, t.slot_mark, t.slot_mark.lerp_to_gamma(t.text, 0.55))
+        (strip_fill, t.slot_mark, t.slot_mark.lerp_to_gamma(t.text, 0.55))
     };
     ui.painter().rect_filled(r, 2.0, if hovered { shade(fill, 0.06) } else { fill });
     draw_mark(ui.painter(), r, mark, if matches!(mark, Mark::Send { letter: Some(_), .. }) { letter } else { plain });
@@ -263,7 +270,7 @@ pub(crate) fn insert_slot(app: &mut SoundApp, ui: &mut Ui, track: &Track, slot: 
     match &ins {
         None => empty_slot(ui, r, enabled && resp.hovered(), Mark::Dot),
         Some(i) => {
-            let faces = if i.bypass || held.is_some() { t.slot_bypassed } else { t.slot_face }.map(|f| dimmed(f, t.slot_empty, enabled));
+            let faces = if i.bypass || held.is_some() { t.slot_bypassed } else { t.insert_face }.map(|f| dimmed(f, t.slot_empty, enabled));
             let color = if enabled { t.text } else { t.text_dim };
             slot_face(ui.painter(), r, faces, Mark::Dot, (name, !i.active), color, None);
         }
@@ -843,7 +850,7 @@ mod tests {
     fn the_dots_focus_ring_stands_out_on_every_used_slot_face() {
         for (name, t) in [("dark", Tokens::DARK), ("light", Tokens::LIGHT)] {
             let ring = dot_focus_colour(&t);
-            for face in t.slot_face.iter().chain(&t.slot_bypassed) {
+            for face in t.insert_face.iter().chain(&t.slot_bypassed) {
                 let ratio = contrast(ring, *face);
                 assert!(ratio >= 3.0, "{name}: focus ring {ring:?} on {face:?} is only {ratio:.2}:1");
             }

@@ -669,6 +669,40 @@ fn clear_all_clip_indicators_clears_every_meter() {
     assert!(!app.meters[&kick].clip && !app.main_meter.clip);
 }
 
+/// The peak under a Mix fader stays until it is pressed, by mouse or keyboard: that clears the track's own, and with Alt
+/// every track's.
+#[test]
+fn pressing_a_peak_level_clears_it_and_with_alt_every_tracks() {
+    use egui_kittest::kittest::{NodeT, Queryable};
+    let mut app = SoundApp::new(soundcraft_engine::demo::demo_engine(), None, Services::default());
+    let [kick, snare] = ["Kick", "Snare"].map(|n| app.engine.session().track_by_name(n).unwrap().id);
+    app.run("window.mix", json!({})).unwrap();
+    let mut h =
+        egui_kittest::Harness::builder().with_context_setup(crate::framework::install_headless).with_size(egui::vec2(1600.0, 1000.0)).build_ui_state(
+            |ui, app: &mut SoundApp| {
+                app.logic(ui.ctx());
+                app.ui(ui);
+            },
+            app,
+        );
+    h.run_steps(4);
+    for (modifiers, snare_kept) in [(egui::Modifiers::NONE, true), (egui::Modifiers::ALT, false)] {
+        for t in [kick, snare] {
+            h.state_mut().meters.entry(t).or_default().peak = 0.5;
+        }
+        // Long enough for the meters and their two-second holds to fall.
+        h.run_steps(300);
+        let node = h.get_by_label("Clear peak level of Kick");
+        assert_eq!(node.accesskit_node().value().as_deref(), Some("-6.0"), "the peak stays while nothing plays");
+        node.focus();
+        h.run_steps(1);
+        h.key_press_modifiers(modifiers, egui::Key::Enter);
+        h.run_steps(2);
+        assert_eq!(h.state().meters[&kick].peak, 0.0, "{modifiers:?}");
+        assert_eq!(h.state().meters[&snare].peak > 0.0, snare_kept, "{modifiers:?}");
+    }
+}
+
 /// The demo session in the Edit window, with Kick's and Snare's clip lights lit; returns their ids.
 fn clipped_kick_and_snare() -> (egui_kittest::Harness<'static, SoundApp>, TrackId, TrackId) {
     let app = SoundApp::new(soundcraft_engine::demo::demo_engine(), None, Services::default());

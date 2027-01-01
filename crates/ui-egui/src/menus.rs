@@ -133,6 +133,7 @@ pub const UI_COMMANDS: &[(&str, &str, &str, Option<&str>)] = &[
     ("view.clip_list_clips", "Show Clips in Clip List", "", None),
     ("view.mix_find", "Find Mix Strips", "", None),
     ("view.mix_spill", "Spill in Mix", "", None),
+    ("view.mix_clear_peaks", "Clear Peak Levels", "", None),
     (CLIP_GAIN_DIALOG_COMMAND, CLIP_GAIN_DIALOG_LABEL, CLIP_GAIN_DIALOG_PATH, None),
     ("ui.new_tracks_dialog", "New Tracks…", "", None),
     ("ui.bounce_dialog", "Bounce Mix…", "", None),
@@ -178,7 +179,7 @@ const RULER_ITEMS: &[(&str, &str)] =
 const MIX_VIEW_LABELS: &[&str] =
     &["Sends A-E", "Sends F-J", "I/O", "Track Color", "Comments", "EQ Curve", "Meters and Faders", "All", "Minimal", "Mic Preamps", "Instruments"];
 
-fn mix_view_labels() -> impl Iterator<Item = &'static str> {
+pub(crate) fn mix_view_labels() -> impl Iterator<Item = &'static str> {
     INSERT_SECTIONS.iter().map(|s| s.label).chain(MIX_VIEW_LABELS.iter().copied())
 }
 
@@ -695,7 +696,7 @@ fn ruler_id(label: &str) -> &'static str {
     }
 }
 
-fn mix_section_id(label: &str) -> &'static str {
+pub(crate) fn mix_section_id(label: &str) -> &'static str {
     if let Some(section) = INSERT_SECTIONS.iter().find(|s| s.label == label) {
         return section.id;
     }
@@ -1529,6 +1530,7 @@ pub fn run_ui_command(app: &mut SoundApp, id: &str, p: &Value) -> Option<Result<
             request_scroll_into_view(app, track);
             json!({"track": track.0})
         }
+        "view.mix_clear_peaks" => return Some(crate::mix_window::clear_peaks(app, p)),
         "view.mix_find" | "view.mix_spill" => return Some(crate::mix_window::find_command(app, id, p)),
         "ui.new_tracks_dialog" => {
             return Some(Err("ui.new_tracks_dialog opens a dialog from the menu only; call track.new with parameters".into()));

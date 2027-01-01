@@ -57,21 +57,36 @@ fn the_dot_in_the_track_list_shows_and_hides_its_track() {
 }
 
 #[test]
-fn a_volume_is_typed_in_the_mix_window_without_the_mouse() {
+fn a_pan_is_typed_in_the_mix_window_without_the_mouse() {
     let mut h = harness();
     h.state_mut().run("window.mix", json!({"value": true})).unwrap();
     h.run_steps(4);
-    let volume = |h: &Harness<'_, SoundApp>| h.state().engine.session().tracks.iter().find(|t| t.name == "Snare").unwrap().mixer.volume_db;
-    let before = volume(&h);
-    let said = h.get_by_role_and_label(Role::Button, "Type Snare volume").accesskit_node().value();
+    let pan = |h: &Harness<'_, SoundApp>| h.state().engine.session().tracks.iter().find(|t| t.name == "Snare").unwrap().mixer.pan[0];
+    let before = pan(&h);
+    let said = h.get_by_role_and_label(Role::Button, "Type Snare pan 1").accesskit_node().value();
     assert!(said.is_some_and(|v| !v.is_empty()), "the button says the current value");
-    press(&mut h, Role::Button, "Type Snare volume");
+    press(&mut h, Role::Button, "Type Snare pan 1");
     h.key_press_modifiers(egui::Modifiers::COMMAND, Key::A);
     h.event(egui::Event::Text("-20".into()));
     h.run_steps(2);
     h.key_press(Key::Enter);
     h.run_steps(3);
-    assert!(volume(&h) < before && (volume(&h) + 20.0).abs() < 0.01, "{}", volume(&h));
+    assert!(pan(&h) < before && (pan(&h) + 0.2).abs() < 0.01, "{}", pan(&h));
+}
+
+/// The volume under a Mix fader is only shown: it says whose it is and its value, and a click on it opens no field.
+#[test]
+fn the_volume_under_a_mix_fader_is_not_a_field() {
+    let mut h = harness();
+    h.state_mut().run("window.mix", json!({"value": true})).unwrap();
+    h.run_steps(4);
+    let at = h.get_by_label_contains("Snare volume -4.0").rect().center();
+    h.hover_at(at);
+    h.drag_at(at);
+    h.drop_at(at);
+    h.run_steps(3);
+    assert!(!h.ctx.text_edit_focused(), "a click opened a field");
+    assert!(h.query_by_label_contains("Snare volume -4.0").is_some(), "the value is still shown");
 }
 
 /// Typed in without the mouse, the button has the focus again, and one long press of Enter counts once. After a click
@@ -86,7 +101,7 @@ fn a_typed_value_gives_the_focus_back_to_the_button_that_opened_it() {
         let mut h = harness();
         h.state_mut().run("window.mix", json!({"value": true})).unwrap();
         h.run_steps(4);
-        let name = "Type Snare volume";
+        let name = "Type Snare pan 1";
         let button = |h: &Harness<'_, SoundApp>| h.query_by_role_and_label(Role::Button, name).map(|n| n.accesskit_node().is_focused());
         if mouse {
             let pos = h.get_by_role_and_label(Role::Button, name).rect().center();

@@ -1,5 +1,5 @@
 //! The colours a folder's Mix strip paints, read from real frames in both themes, wide and narrow: its comments,
-//! name plate, selection ring, folder button and the button's focus ring. Only routing folders exist so far.
+//! name, name plate when selected, folder button and the button's focus ring. Only routing folders exist so far.
 //!
 //! Its own test binary, as `mix_strip_layout.rs` and `mix_instrument_contrast.rs` are: the palette is process-wide,
 //! so switching themes here would race the shared `it` binary's tests. The tests in this file take turns.
@@ -10,6 +10,7 @@ use egui::{Color32, Key, Rect, vec2};
 use egui_kittest::Harness;
 use egui_kittest::kittest::{NodeT, Queryable};
 use serde_json::json;
+use soundcraft_ui_egui::mix_window::strip_width;
 use soundcraft_ui_egui::theme::Tokens;
 use soundcraft_ui_egui::{Services, SoundApp};
 
@@ -49,8 +50,7 @@ fn set_narrow(h: &mut Harness<'_, SoundApp>, narrow: bool) {
 /// A strip's column, full height: its fader starts 4 pt in from the column's left edge.
 fn column(h: &Harness<'_, SoundApp>, track: &str) -> Rect {
     let x = h.get_by_role_and_label(Role::Slider, &format!("{track} level")).rect().min.x - 4.0;
-    let w = if h.state().ui.narrow_mix { 64.0 } else { 98.0 };
-    Rect::from_min_max(egui::pos2(x, f32::NEG_INFINITY), egui::pos2(x + w, f32::INFINITY))
+    Rect::from_min_max(egui::pos2(x, f32::NEG_INFINITY), egui::pos2(x + strip_width(h.state().ui.narrow_mix), f32::INFINITY))
 }
 
 /// Every painted shape, flattened out of shape lists.
@@ -131,13 +131,14 @@ fn contrast(a: Color32, b: Color32) -> f32 {
     (a.max(b) + 0.05) / (a.min(b) + 0.05)
 }
 
-/// A painted text inside `within`, and the smallest opaque rectangle under its centre: what it is read against.
+/// A painted text inside `within`, and the smallest opaque rectangle or gradient under its centre: what it is read
+/// against. Of a gradient's colours, the one the text reads worst on.
 fn text_on(h: &Harness<'_, SoundApp>, text: &str, within: Rect) -> (Color32, Color32, Rect) {
     text_where(h, text, within, |t| t == text)
 }
 
-/// A strip's painted name, read on its name plate, whatever the fonts of the machine let fit: the name itself, or its shortened form, which
-/// starts with the name's first letter. Read against the plate under it like [`text_on`].
+/// A strip's painted name, what it is read on and its name control's place, whatever the fonts of the machine let fit: the name itself, or its shortened form, which
+/// starts with the name's first letter. Read against what is under it like [`text_on`].
 fn name_on(h: &Harness<'_, SoundApp>, name: &str, within: Rect) -> (Color32, Color32, Rect) {
     let plate = h
         .get_all_by_role_and_label(Role::Button, &format!("{name} track name"))
@@ -145,7 +146,8 @@ fn name_on(h: &Harness<'_, SoundApp>, name: &str, within: Rect) -> (Color32, Col
         .find(|r| within.x_range().contains(r.center().x))
         .unwrap_or_else(|| panic!("no name plate for {name:?}"));
     let first = name.chars().next().unwrap().to_string();
-    text_where(h, name, plate, |t| t.starts_with(&first))
+    let (ink, under, _) = text_where(h, name, plate, |t| t.starts_with(&first));
+    (ink, under, plate)
 }
 
 fn text_where(h: &Harness<'_, SoundApp>, text: &str, within: Rect, matches: impl Fn(&str) -> bool) -> (Color32, Color32, Rect) {
@@ -162,16 +164,20 @@ fn text_where(h: &Harness<'_, SoundApp>, text: &str, within: Rect, matches: impl
     let under = all
         .iter()
         .filter_map(|s| match s {
-            Shape::Rect(r) if r.fill.a() == 255 && r.rect.contains(at) => Some(r.clone()),
+            Shape::Rect(r) if r.fill.a() == 255 && r.rect.contains(at) => Some((r.fill, r.rect)),
+            Shape::Mesh(m) if m.calc_bounds().contains(at) && m.vertices.iter().all(|v| v.color.a() == 255) => {
+                let worst = m.vertices.iter().map(|v| v.color).min_by(|a, b| contrast(ink, *a).total_cmp(&contrast(ink, *b)))?;
+                Some((worst, m.calc_bounds()))
+            }
             _ => None,
         })
-        .min_by(|a, b| a.rect.area().total_cmp(&b.rect.area()))
+        .min_by(|a, b| a.1.area().total_cmp(&b.1.area()))
         .unwrap_or_else(|| panic!("nothing painted under {text:?}"));
-    (ink, under.fill, under.rect)
+    (ink, under.0, under.1)
 }
 
-/// The colours actually painted on a folder's strip: its comments and name on the folder's colour at 4.5:1, its
-/// button's mark at 3:1 on the button, and, selected, a ring at 3:1 on the plate while the plate keeps its colour.
+/// The colours actually painted on a folder's strip: its comments on the folder's colour and its name on
+/// a plate of the strip's grey at 4.5:1, its button's mark at 3:1 on the button, and, selected, its name on a plate of its own.
 /// In both themes, wide and narrow, for a light and a dark folder colour.
 #[test]
 fn a_folder_strips_painted_colours_read_in_both_themes_and_widths() {
@@ -193,23 +199,15 @@ fn a_folder_strips_painted_colours_read_in_both_themes_and_widths() {
                     h.run_steps(3);
                     let col = column(&h, folder);
                     let (ink, under, _) = text_on(&h, comment, col);
-                    assert_eq!(under, fill, "{what}: the comments box is filled with the folder's colour");
+                    // A shade darker than the folder's colour round it.
+                    assert!(under != Tokens::current().strip_bg && contrast(under, fill) < 1.5, "{what}: the comments box is {under:?} on {fill:?}");
                     assert!(contrast(ink, under) >= 4.5, "{what}: comments {:.2}:1", contrast(ink, under));
-                    let (ink, plate, plate_rect) = name_on(&h, folder, col);
-                    assert_eq!(plate, fill, "{what} selected={selected}: the name plate keeps the folder's colour");
-                    assert!(contrast(ink, plate) >= 4.5, "{what}: name {:.2}:1", contrast(ink, plate));
-                    let ring = shapes(&h).into_iter().find_map(|s| match s {
-                        Shape::Rect(r) if r.fill.a() == 0 && plate_rect.contains_rect(r.rect) && r.rect.width() < plate_rect.width() - 1.0 => Some(r),
-                        _ => None,
-                    });
-                    match (selected, ring) {
-                        (true, Some(r)) => {
-                            let ratio = contrast(r.stroke.color, plate);
-                            assert!(ratio >= 3.0, "{what}: the selection ring {ratio:.2}:1");
-                        }
-                        (true, None) => panic!("{what}: a selected folder's plate has no ring"),
-                        (false, Some(r)) => panic!("{what}: an unselected plate has a ring {r:?}"),
-                        (false, None) => {}
+                    let (ink, under, _) = name_on(&h, folder, col);
+                    assert!(contrast(ink, under) >= 4.5, "{what} selected={selected}: name {:.2}:1", contrast(ink, under));
+                    if selected {
+                        assert_eq!(under, Tokens::current().name_field_sel, "{what}: a selected folder's name has the selection plate");
+                    } else {
+                        assert!(body(&h, folder).contains(&under), "{what}: an unselected name stands on the strip's grey, not {under:?}");
                     }
                 }
                 // The button's face and the open/closed mark on it.
@@ -334,24 +332,10 @@ fn body(h: &Harness<'_, SoundApp>, track: &str) -> Vec<Color32> {
         .1
 }
 
-/// How far `c`'s hue leans along `toward`'s: its chroma (what is left of it less its grey) projected on `toward`'s.
-/// Brightness doesn't count, so a dimmed tint still leans; a grey leans 0.
-fn lean(c: Color32, toward: Color32) -> f32 {
-    let chroma = |c: Color32| {
-        let v = [f32::from(c.r()), f32::from(c.g()), f32::from(c.b())];
-        let grey = (v[0] + v[1] + v[2]) / 3.0;
-        v.map(|x| x - grey)
-    };
-    let (a, b) = (chroma(c), chroma(toward));
-    let norm = (b[0] * b[0] + b[1] * b[1] + b[2] * b[2]).sqrt().max(1e-3);
-    (a[0] * b[0] + a[1] * b[1] + a[2] * b[2]) / norm
-}
-
-/// A folder's strip body leans toward the folder's colour, further than any other strip's, while the theme's text
-/// on it reads as well as on a plain strip, at 4.5:1 wherever a plain one does; other strips' bodies are unchanged. In both themes, wide and narrow,
-/// selected or not.
+/// A folder's strip has the plain grey body of every other strip, with the folder's colour down both its sides and, from
+/// its name to its foot, all round. In both themes, wide and narrow, selected or not.
 #[test]
-fn a_folder_strips_body_is_tinted_with_its_colour_and_its_text_still_reads() {
+fn a_folder_strip_is_plain_with_its_colour_round_it() {
     let _palette = PALETTE.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
     let mut h = mix();
     for theme in ["dark", "light"] {
@@ -363,46 +347,36 @@ fn a_folder_strips_body_is_tinted_with_its_colour_and_its_text_still_reads() {
                 let ids: Vec<_> = h.state().engine.session().tracks.iter().map(|t| t.id).collect();
                 h.state_mut().engine.session_mut().edit.selected_tracks = if selected { ids } else { vec![] };
                 h.run_steps(3);
-                let t = Tokens::current();
-                let (keys, bass) = (body(&h, "Keys"), body(&h, "Bass"));
-                assert_eq!(keys, bass, "{what}: a member's body is the same as a top-level strip's");
                 for (folder, colour) in [("Drums", DRUMS), ("Rhythm", RHYTHM)] {
                     let fill = Color32::from_rgb(colour[0], colour[1], colour[2]);
-                    let tinted = body(&h, folder);
-                    let most = |cs: &[Color32]| cs.iter().map(|c| lean(*c, fill)).fold(f32::NEG_INFINITY, f32::max);
-                    assert!(most(&tinted) > most(&keys) + 4.0, "{what}: {folder}'s body {tinted:?} doesn't lean toward {fill:?} past {keys:?}");
-                    assert_eq!(tinted.len(), keys.len(), "{what}: both bodies are one gradient");
-                    // At each end of the gradient, the folder's body reads at least as well as a plain strip's, and
-                    // at 4.5:1 wherever a plain one does.
-                    for (bg, plain) in tinted.iter().zip(&keys) {
-                        for (name, ink) in [("text", t.text), ("dim text", t.text_dim), ("section label", t.section_label)] {
-                            let (ratio, floor) = (contrast(ink, *bg), contrast(ink, *plain).min(4.5));
-                            assert!(ratio >= floor - 0.01, "{what}: {name} on {folder}'s body reads {ratio:.2}:1, under {floor:.2}:1");
-                        }
-                    }
+                    assert_eq!(body(&h, folder), body(&h, "Keys"), "{what}: {folder}'s body is a plain one");
+                    let fader = h.get_by_role_and_label(Role::Slider, &format!("{folder} level")).rect();
+                    let meter = h.get_by_label(&format!("{folder} clip light")).rect();
+                    let col = column(&h, folder).x_range();
+                    let sides: Vec<f32> = shapes(&h)
+                        .into_iter()
+                        .filter_map(|s| match s {
+                            Shape::Rect(r)
+                                if r.fill == fill
+                                    && r.rect.width() < 2.0
+                                    && col.contains(r.rect.center().x)
+                                    && r.rect.min.y <= fader.min.y
+                                    && r.rect.max.y >= fader.max.y =>
+                            {
+                                Some(r.rect.center().x)
+                            }
+                            _ => None,
+                        })
+                        .collect();
+                    assert!(sides.iter().any(|x| *x < fader.min.x) && sides.iter().any(|x| *x > meter.max.x), "{what}: {folder}'s sides {sides:?}");
+                    let name = h.get_by_role_and_label(Role::Button, &format!("{folder} track name")).rect();
+                    let round = |s: &Shape| matches!(s, Shape::Rect(r) if r.fill == fill && r.rect.contains_rect(name.expand(1.0)));
+                    assert!(shapes(&h).iter().any(round), "{what}: {folder}'s colour isn't round its name");
                 }
             }
         }
     }
     h.state_mut().run("ui.theme", json!({"mode": "dark"})).unwrap();
-}
-
-/// A dark folder colour, near the plain body's own brightness, still tints a selected folder's body in the dark
-/// theme, where the dim text on it is already at its floor.
-#[test]
-fn a_dark_folder_colour_still_tints_a_selected_body() {
-    let _palette = PALETTE.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-    let mut h = mix();
-    h.state_mut().run("ui.theme", json!({"mode": "dark"})).unwrap();
-    let dark = [0x4B, 0x31, 0x41];
-    h.state_mut().run("track.color", json!({"tracks": ["Drums"], "color": dark})).unwrap();
-    let ids: Vec<_> = h.state().engine.session().tracks.iter().map(|t| t.id).collect();
-    h.state_mut().engine.session_mut().edit.selected_tracks = ids;
-    h.run_steps(3);
-    let fill = Color32::from_rgb(dark[0], dark[1], dark[2]);
-    let (tinted, keys) = (body(&h, "Drums"), body(&h, "Keys"));
-    let most = |cs: &[Color32]| cs.iter().map(|c| lean(*c, fill)).fold(f32::NEG_INFINITY, f32::max);
-    assert!(most(&tinted) > most(&keys) + 4.0, "Drums' body {tinted:?} doesn't lean toward {fill:?} past {keys:?}");
 }
 
 /// The filled shapes painted on a name plate other than the plate itself, the name and a selection ring.
@@ -457,10 +431,10 @@ fn a_folder_strip_has_a_folder_mark_by_its_name() {
     h.state_mut().run("ui.theme", json!({"mode": "dark"})).unwrap();
 }
 
-/// The folder button's focus ring stands out 3:1 from the whole of the selected, tinted body it is painted on, from
-/// the gradient's top to its foot: here a deep blue folder in the dark theme, whose body is lighter higher up.
+/// The folder button's focus ring stands out 3:1 from the whole of the selected strip's body it is painted on, from
+/// the gradient's top to its foot.
 #[test]
-fn the_focus_ring_reads_on_a_selected_tinted_body_from_top_to_foot() {
+fn the_focus_ring_reads_on_a_selected_body_from_top_to_foot() {
     let _palette = PALETTE.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
     let mut h = mix();
     h.state_mut().run("ui.theme", json!({"mode": "dark"})).unwrap();
@@ -489,4 +463,32 @@ fn the_focus_ring_reads_on_a_selected_tinted_body_from_top_to_foot() {
         let ratio = contrast(ring.stroke.color, bg);
         assert!(ratio >= 3.0, "the focus ring {:?} has {ratio:.3}:1 on the body's {bg:?}", ring.stroke.color);
     }
+}
+
+/// A folder's comments box being typed in has a ring round it that stands out 3:1 from the folder's colour, whichever
+/// that is, in both themes.
+#[test]
+fn a_focused_folder_comments_box_has_a_ring_that_reads_on_its_colour() {
+    let _palette = PALETTE.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+    let mut h = mix();
+    h.state_mut().run("view.mix_section", json!({"section": "comments"})).unwrap();
+    for theme in ["dark", "light"] {
+        h.state_mut().run("ui.theme", json!({"mode": theme})).unwrap();
+        h.run_steps(3);
+        for (folder, colour) in [("Drums", DRUMS), ("Rhythm", RHYTHM)] {
+            let fill = Color32::from_rgb(colour[0], colour[1], colour[2]);
+            let label = format!("Comments for {folder}");
+            let field = h.get_by_role_and_label(Role::MultilineTextInput, &label);
+            let rect = field.rect();
+            field.focus();
+            h.run_steps(3);
+            let ring = shapes(&h).into_iter().rev().find_map(|s| match s {
+                Shape::Rect(r) if r.fill.a() == 0 && r.stroke.width > 1.0 && (r.rect.center() - rect.center()).length() < 1.0 => Some(r.stroke.color),
+                _ => None,
+            });
+            let ring = ring.unwrap_or_else(|| panic!("{theme} {folder}: no ring"));
+            assert!(contrast(ring, fill) >= 3.0, "{theme} {folder}: {:.2}:1", contrast(ring, fill));
+        }
+    }
+    h.state_mut().run("ui.theme", json!({"mode": "dark"})).unwrap();
 }

@@ -141,3 +141,77 @@ fn a_tall_mix_still_scrolls_horizontally_when_the_strips_overflow() {
     assert!(last.right() <= size.x);
     assert_eq!(last.center().y, first.y);
 }
+
+/// The colour across a strip's top stays in view, over its controls, as the Mix scrolls down.
+#[test]
+fn the_colour_at_a_strips_top_stays_as_the_mix_scrolls_down() {
+    let mut h = mix(vec2(1000.0, 600.0), 1);
+    let color = h.state().engine.session().tracks[0].color;
+    let band = |h: &Harness<'_, SoundApp>| {
+        let fader = h.get_by_label("Channel 1 level").rect();
+        let rows = h.output().shapes.iter().filter_map(|s| match &s.shape {
+            egui::Shape::Rect(r)
+                if r.fill == egui::Color32::from_rgb(color[0], color[1], color[2])
+                    && r.rect.x_range().contains(fader.center().x)
+                    && r.rect.max.y < fader.min.y =>
+            {
+                Some((r.rect, s.clip_rect))
+            }
+            _ => None,
+        });
+        rows.min_by(|a, b| a.0.min.y.total_cmp(&b.0.min.y)).expect("a band over the fader")
+    };
+    let top = "Insert A for Channel 1";
+    let (before, control) = (band(&h).0, h.get_by_label(top).rect());
+    wheel(&mut h, control.center(), vec2(0.0, -300.0));
+    assert!(h.get_by_label(top).rect().max.y < control.min.y - 100.0, "the strip scrolled");
+    let (after, clip) = band(&h);
+    assert_eq!(after, before);
+    assert!(clip.contains_rect(after.shrink(0.5)), "the band {after:?} is cut by {clip:?}");
+}
+
+/// The button by the scroll bar opens, from the keyboard, a list that shows and hides the strips' sections and stays
+/// open for the next one; Escape gives the focus back to the button.
+#[test]
+fn the_sections_button_hides_and_shows_a_section_by_keyboard() {
+    let mut h = mix(vec2(1000.0, 1400.0), 1);
+    let (button, output) = ("Show or hide strip sections", "Output for Channel 1");
+    h.get_by_label(button).focus();
+    h.run_steps(2);
+    h.key_press(Key::Enter);
+    h.run_steps(4);
+    for shown in [false, true] {
+        h.get_by_role_and_label(Role::CheckBox, "I/O").focus();
+        h.run_steps(2);
+        h.key_press(Key::Space);
+        h.run_steps(4);
+        assert_eq!(h.query_by_label(output).is_some(), shown);
+    }
+    h.key_press(Key::Escape);
+    h.run_steps(4);
+    assert!(h.query_by_role_and_label(Role::CheckBox, "I/O").is_none(), "Escape closes the list");
+    assert!(h.get_by_label(button).accesskit_node().is_focused());
+}
+
+/// A trackpad swipe past the Mix's edge stops there instead of pulling the strips away from it.
+#[test]
+fn a_swipe_past_the_edge_leaves_the_strips_in_place() {
+    let mut h = mix(vec2(1000.0, 600.0), 14);
+    let top = "Insert A for Channel 1";
+    let at = h.get_by_label(top).rect();
+    h.hover_at(at.center());
+    h.run_steps(2);
+    let swipe = |phase, delta| Event::MouseWheel {
+        unit: MouseWheelUnit::Point,
+        delta,
+        modifiers: Modifiers::NONE,
+        phase,
+        source: egui::MouseWheelSource::Trackpad,
+    };
+    h.event(swipe(egui::TouchPhase::Start, Vec2::ZERO));
+    for _ in 0..6 {
+        h.event(swipe(egui::TouchPhase::Move, vec2(40.0, 40.0)));
+        h.step();
+        assert_eq!(h.get_by_label(top).rect(), at);
+    }
+}

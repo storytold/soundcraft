@@ -149,7 +149,7 @@ fn populated_mix_instrument_uses_readable_palette_in_real_frames() {
         let ordinary = slot(harness.output(), "SubSynth");
         let insert = slot(harness.output(), "EQ7");
         let palette = if light { soundcraft_ui_egui::theme::Tokens::LIGHT } else { soundcraft_ui_egui::theme::Tokens::DARK };
-        let face = palette.slot_face;
+        let face = palette.insert_face;
         assert!(near(insert.faces, face), "{name}: insert faces {:?}", insert.faces);
         // The empty instrument track's slot sits beside the populated one, drawn as an empty cell.
         let row = ordinary.rect.center().y;
