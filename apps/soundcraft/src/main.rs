@@ -12,6 +12,8 @@
 #![cfg_attr(all(target_os = "windows", not(debug_assertions)), windows_subsystem = "windows")]
 #![deny(clippy::unwrap_used, clippy::expect_used, clippy::panic, clippy::unimplemented, clippy::todo, clippy::unreachable)]
 
+#[cfg(target_os = "macos")]
+mod apple_events;
 #[cfg(test)]
 mod build_channel;
 mod build_flavor;
@@ -33,6 +35,7 @@ mod nightly_session;
 #[cfg(any(windows, test))]
 mod overdue;
 mod process_identity;
+mod start_failure;
 mod switch;
 #[cfg(all(unix, not(target_os = "macos")))]
 mod x11_errors;
@@ -40,17 +43,20 @@ mod x11_errors;
 use env::Env;
 use soundcraft_dsp::plugin_activity;
 use soundcraft_engine::Engine;
+use soundcraft_ui_egui::localization::{self, Language};
 use soundcraft_ui_egui::{Services, SoundApp, UiState, dialogs, os_window, video_window};
 
 /// The window's app, its logger, the environment, the settings notice that a file still loading at
-/// launch may have replaced on the status line (put back once it is done), on macOS the menu, and on Windows what
-/// sends for overdue frames.
+/// launch may have replaced on the status line (put back once it is done), on macOS the menu, the
+/// queue of Apple events and the held window, and on Windows what sends for overdue frames.
 struct App(
     SoundApp,
     Option<&'static logging::AppLogger>,
     Env,
     Option<String>,
     #[cfg(target_os = "macos")] Option<native_menu::NativeMenu>,
+    #[cfg(target_os = "macos")] apple_events::AppleEvents,
+    #[cfg(target_os = "macos")] Option<HeldWindow>,
     #[cfg(windows)] Option<overdue::Overdue>,
 );
 
@@ -83,6 +89,36 @@ fn set_title(ctx: &egui::Context, title: String) {
     if ctx.data(|d| d.get_temp::<String>(id)).as_deref() != Some(title.as_str()) {
         ctx.data_mut(|d| d.insert_temp(id, title.clone()));
         ctx.send_viewport_cmd(egui::ViewportCommand::Title(title));
+    }
+}
+
+#[cfg(target_os = "macos")]
+type HeldWindow = (objc2::rc::Weak<objc2_app_kit::NSWindow>, bool);
+
+/// A title change can still be queued when the modal opens. Match the root's content view instead.
+#[cfg(target_os = "macos")]
+fn hold_still(held: &mut Option<HeldWindow>, blocked: bool, frame: &eframe::Frame) {
+    use eframe::wgpu::rwh::{HasWindowHandle, RawWindowHandle};
+    if !blocked {
+        if let Some((window, movable)) = held.take()
+            && let Some(window) = window.load()
+        {
+            window.setMovable(movable);
+        }
+        return;
+    }
+    if held.is_some() {
+        return;
+    }
+    let Some(mtm) = objc2::MainThreadMarker::new() else { return };
+    let Ok(handle) = frame.window_handle() else { return };
+    let RawWindowHandle::AppKit(root) = handle.as_raw() else { return };
+    for window in objc2_app_kit::NSApplication::sharedApplication(mtm).windows() {
+        if window.contentView().is_some_and(|view| std::ptr::eq(objc2::rc::Retained::as_ptr(&view).cast(), root.ns_view.as_ptr())) {
+            *held = Some((objc2::rc::Weak::from_retained(&window), window.isMovable()));
+            window.setMovable(false);
+            break;
+        }
     }
 }
 
@@ -158,11 +194,10 @@ impl eframe::App for App {
         }
         // Files dropped on the window: audio on an instrument track or a Sampler window loads
         // the sampler; otherwise sessions open and audio/MIDI import.
-        for f in self.0.take_dropped_files() {
-            if !f.path().as_os_str().is_empty() {
-                dialogs::open_path(&mut self.0, f.path());
-            }
-        }
+        dialogs::open_dropped_files(&mut self.0);
+        // Files opened from Finder and the Dock's Quit (see `apple_events`).
+        #[cfg(target_os = "macos")]
+        apple_events::apply(&mut self.0, ctx, self.5.pending());
         if self.0.quit_requested {
             ctx.send_viewport_cmd(egui::ViewportCommand::Close);
         }
@@ -210,6 +245,8 @@ impl eframe::App for App {
         watch(self.4.as_ref(), false);
         soundcraft_ui_egui::framework::before_ui(ui.ctx(), &*frame);
         #[cfg(target_os = "macos")]
+        hold_still(&mut self.6, soundcraft_ui_egui::main_window_blocked(ui.ctx()), frame);
+        #[cfg(target_os = "macos")]
         let mix_separate = self.0.ui.mix_separate;
         self.0.guarded(|app| app.ui(ui));
         // The system menu bar syncs in `logic`, before this pass: ask for another pass when the
@@ -239,8 +276,9 @@ impl eframe::App for App {
             logger.report_audio_thread();
         }
         // The system Quit (⌘Q) ends the process from inside the event loop, so `run_native` never
-        // returns: release the player's plugin instances and shut plugin hosting down here, and
-        // start the helper of an update that waits for the app to close.
+        // returns: release the plugin instances of a running render and of the player, shut plugin
+        // hosting down here, and start the helper of an update that waits for the app to close.
+        self.0.stop_background_work();
         self.0.set_player(None);
         soundcraft_engine::shutdown_plugin_hosts();
         self.0.start_pending_update();
@@ -254,12 +292,31 @@ fn prefs_path(env: &Env) -> Option<std::path::PathBuf> {
     env.config_dir.as_ref().map(|b| b.join("ui.json"))
 }
 
+/// A run with no saved profile starts in the language the desktop asks for, so a Chinese
+/// desktop opens in Chinese instead of English; the choice is then saved with the rest of the UI
+/// state and changes only through the menu or `ui.language`.
+fn fresh_state(language: Language) -> UiState {
+    log::info!("no saved settings: interface language `{}` from the desktop locale", language.id());
+    UiState { language, ..UiState::default() }
+}
+
 /// Runs without preferences (`SOUNDCRAFT_NO_PREFS`, agents' test runs) neither read nor write them.
 fn load_prefs(env: &Env) -> Option<config::Start> {
+    load_prefs_from(env, localization::desktop_language)
+}
+
+/// [`load_prefs`] with the desktop's language passed in, so a test can stand in for the desktop.
+fn load_prefs_from(env: &Env, desktop: impl FnOnce() -> Language) -> Option<config::Start> {
     if !env.prefs_enabled() {
         return None;
     }
-    prefs_path(env).map(|path| config::start_ui(&path))
+    let path = prefs_path(env)?;
+    let first_run = matches!(path.try_exists(), Ok(false));
+    let mut start = config::start_ui(&path);
+    if first_run {
+        start.ui = fresh_state(desktop());
+    }
+    Some(start)
 }
 
 fn save_prefs(env: &Env, ui: &UiState) {
@@ -329,7 +386,22 @@ fn services() -> Services {
             d.save_file()
         })),
         pick_folder: Some(Box::new(|start: &std::path::Path| rfd::FileDialog::new().set_directory(start).pick_folder())),
+        open_midi_studio: open_midi_studio(),
         ..Services::default()
+    }
+}
+
+/// Setup › MIDI › MIDI Studio: on macOS, Audio MIDI Setup, where MIDI devices are named (Pro Tools
+/// Reference Guide p.196). Other systems have no such app.
+fn open_midi_studio() -> Option<soundcraft_ui_egui::OpenMidiStudioFn> {
+    if cfg!(target_os = "macos") {
+        Some(Box::new(|| {
+            // `open -b` launches the app by bundle id, or brings it forward if it is running.
+            let status = std::process::Command::new("/usr/bin/open").args(["-b", "com.apple.audio.AudioMIDISetup"]).status()?;
+            if status.success() { Ok("Audio MIDI Setup".to_string()) } else { Err(soundcraft_ui_egui::MidiStudioError::Exited(status)) }
+        }))
+    } else {
+        None
     }
 }
 
@@ -343,6 +415,7 @@ fn save_filter(purpose: &str) -> Option<(&'static str, &'static [&'static str])>
         "file.print_score" => Some(("SVG", &["svg"])),
         "file.export_session_text" => Some(("Text", &["txt"])),
         "file.export_clip_groups" => Some(("Clip Groups", &[soundcraft_engine::clip_group_file::EXTENSION])),
+        "file.export_aaf" => Some(("AAF", &["aaf"])),
         "track.save_preset" => None,
         "ui.theme.export" => Some(("Theme", &["json"])),
         _ => Some(("SoundCraft Session", &["scraft"])),
@@ -483,11 +556,25 @@ fn prepare_launch() -> Option<Vec<std::ffi::OsString>> {
     Some(early.passthrough_args)
 }
 
+/// For a helper that tries a plugin: macOS lists it as an app of its own once the plugin touches the window system. As an
+/// accessory it gets no Dock icon, and a window the plugin opens (a licence dialog, say) can still be used.
+#[cfg(target_os = "macos")]
+fn stay_out_of_the_dock() {
+    use objc2_app_kit::{NSApplication, NSApplicationActivationPolicy};
+    if let Some(main_thread) = objc2::MainThreadMarker::new() {
+        NSApplication::sharedApplication(main_thread).setActivationPolicy(NSApplicationActivationPolicy::Accessory);
+    }
+}
+
 fn main() -> eframe::Result {
     // A plugin-scan helper, started by the app itself to load one plugin file out of process
     // (`soundcraft_vst3_host::isolated`): answer and exit before anything else, so it never opens
     // a window, the user's log file or a launch profile.
     let helper_args: Vec<std::ffi::OsString> = std::env::args_os().skip(1).collect();
+    #[cfg(target_os = "macos")]
+    if helper_args.get(2).is_some_and(|arg| arg == soundcraft_clap_host::isolated::TRY_ARG) {
+        stay_out_of_the_dock();
+    }
     if let Some(code) =
         soundcraft_vst3_host::isolated::worker_main(&helper_args).or_else(|| soundcraft_clap_host::isolated::worker_main(&helper_args))
     {
@@ -508,6 +595,7 @@ fn main() -> eframe::Result {
     // First, so every start-up record (and the engine's panic hook, installed with the first
     // Engine) is captured; see `logging`.
     let logger = logging::install(env::rust_log().as_deref());
+    soundcraft_engine::open_files::allow_many();
     // Help, version and usage errors print and exit here, before a window or a log file exists.
     let launch = launch_args::parse(launch_args::command_for_profile(launch_profile::current().is_nightly()), arguments).unwrap_or_else(|e| e.exit());
     // After the arguments and the logger: reading resolves the settings folder, which creates it,
@@ -545,6 +633,10 @@ fn main() -> eframe::Result {
         Err(e) => log::warn!("plugins are scanned in-process: cannot find this program's path: {e}"),
     }
 
+    // Before the event loop starts: the Finder double-click that launched the app arrives as an
+    // Apple event while it finishes launching, before the first frame.
+    #[cfg(target_os = "macos")]
+    let apple_events = apple_events::AppleEvents::install();
     let mut engine = if demo { soundcraft_engine::demo::demo_engine() } else { Engine::default() };
     // Plugin favorites and hidden plugins are kept per user, beside `ui.json`; with saved
     // preferences turned off they last for this run only.
@@ -553,6 +645,8 @@ fn main() -> eframe::Result {
     }
     let config::Start { ui: prefs, notice: settings_notice, save } = load_prefs(&env).unwrap_or_default();
     env.keep_settings_file = !save;
+    // The start-up failure dialog speaks the user's language, even when the window never opens.
+    let language = prefs.language;
     #[cfg(any(unix, windows))]
     {
         engine.set_media_catalog(prefs.media_catalog.clone());
@@ -649,6 +743,7 @@ fn main() -> eframe::Result {
                 log::warn!("a plugin that crashes SoundCraft won't be named at the next launch: {e}");
             }
         }
+        plugin_activity::hold(&engine.plugin_crashes);
         for n in &engine.plugin_crashes {
             log::warn!("the last run ended inside plugin {} ({}): {:?}", n.plugin, n.format, n.action);
         }
@@ -672,7 +767,7 @@ fn main() -> eframe::Result {
         app.preset_dir = env.config_dir.as_ref().map(|d| d.join("Presets"));
         app.dialogs.template_dir = env.config_dir.as_ref().map(|d| d.join("Templates"));
         app.extra.ui_scale = prefs.ui_scale;
-        app.ui = prefs;
+        app.set_ui_state(prefs);
         // The Nightly window has no control server: no inherited port, no stable token file.
         if let Some(port) = control_port.filter(|_| !launch_profile::current().is_nightly()) {
             let rx = control_server::start(port, cc.egui_ctx.clone(), env.config_dir.as_deref());
@@ -698,6 +793,7 @@ fn main() -> eframe::Result {
         {
             app.services.at_exit = Some(Box::new(finish_at_exit));
         }
+        // While a crash notice is up they wait until it is closed.
         for f in &files {
             dialogs::open_path(&mut app, f);
         }
@@ -719,6 +815,8 @@ fn main() -> eframe::Result {
                 settings_notice = None;
             }
         }
+        #[cfg(target_os = "macos")]
+        apple_events.connect(&cc.egui_ctx);
         // If the system menu bar cannot be built, keep the egui menu bar rather than fail to start.
         #[cfg(target_os = "macos")]
         let menu = match native_menu::NativeMenu::new(&app, &cc.egui_ctx, other_viewports) {
@@ -738,7 +836,9 @@ fn main() -> eframe::Result {
             settings_notice,
             #[cfg(target_os = "macos")]
             menu,
-            #[cfg(windows)]
+            #[cfg(target_os = "macos")]
+            apple_events,
+            #[cfg(any(target_os = "macos", windows))]
             None,
         )))
     };
@@ -774,6 +874,13 @@ fn main() -> eframe::Result {
     plugin_activity::finish();
     control_server::remove_token();
     nightly_session::finish_once(&nightly_session, unclean_notice_shown.load(std::sync::atomic::Ordering::Relaxed));
+    // Say why instead of exiting silently (`start_failure`). The session has finished first: the
+    // process may be ended from outside while the dialog is up, and the next start should not
+    // then report this one as interrupted. The wait on the dialog is bounded, so a run with no
+    // desktop to show it on still returns the error.
+    if let Err(e) = &result {
+        start_failure::report(e, language);
+    }
     result
 }
 
@@ -813,12 +920,36 @@ fn sane_window_size([w, h]: [f32; 2]) -> [f32; 2] {
 
 #[cfg(test)]
 mod tests {
-    use super::{UiState, config, remember_root_window, sane_window_size, set_title};
+    use super::{UiState, config, fresh_state, remember_root_window, sane_window_size, set_title};
     use crate::launch_profile::tests::TempDir;
     use egui::{Pos2, RawInput, Rect, ViewportId, ViewportInfo, pos2, vec2};
+    use soundcraft_ui_egui::localization::Language;
 
     fn window_input(window: ViewportInfo, screen_rect: Option<Rect>) -> RawInput {
         RawInput { screen_rect, viewports: [(ViewportId::ROOT, window)].into_iter().collect(), ..Default::default() }
+    }
+
+    #[test]
+    fn a_profile_without_saved_settings_starts_in_the_desktop_language() {
+        let state = fresh_state(Language::SimplifiedChinese);
+        assert_eq!(state.language, Language::SimplifiedChinese);
+        // Only the language follows the locale; the rest is the ordinary default.
+        assert_eq!(state.show_tracks_list, UiState::default().show_tracks_list);
+    }
+
+    #[test]
+    fn a_saved_profile_keeps_its_language_over_the_desktop_locale() {
+        let directory = std::env::temp_dir().join(format!("soundcraft-language-prefs-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&directory);
+        std::fs::create_dir_all(&directory).unwrap();
+        let env = super::Env { config_dir: Some(directory.clone()), ..Default::default() };
+        let chinese_desktop = || Language::SimplifiedChinese;
+        // A profile with no ui.json yet follows the desktop...
+        assert_eq!(super::load_prefs_from(&env, chinese_desktop).map(|start| start.ui.language), Some(Language::SimplifiedChinese));
+        // ...and once settings exist their saved choice wins, including English on a Chinese desktop.
+        std::fs::write(directory.join("ui.json"), br#"{"language":"en"}"#).unwrap();
+        assert_eq!(super::load_prefs_from(&env, chinese_desktop).map(|start| start.ui.language), Some(Language::English));
+        std::fs::remove_dir_all(&directory).unwrap();
     }
 
     #[test]

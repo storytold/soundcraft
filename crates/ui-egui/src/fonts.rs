@@ -1,12 +1,18 @@
-//! Fonts: egui's bundled defaults, plus the operating system's own UI fonts loaded at runtime when
-//! present (never redistributed). The web build, which reaches no operating-system fonts, bundles a
-//! small Open Font License subset of Noto Sans SC instead (see `assets/fonts/` and
+//! Fonts: craft-ui's Inter for interface text and JetBrains Mono for monospace text (egui's Hack in a build without
+//! craft-fonts). Behind them come egui's bundled defaults and the operating system's own UI fonts, loaded at runtime
+//! when present (never redistributed), for the characters they lack. The web build, which reaches no operating-system
+//! fonts, bundles a small Open Font License subset of Noto Sans SC instead (see `assets/fonts/` and
 //! `ATTRIBUTION.md`). A "bold" family is always defined so the UI can use it.
 
+use craft_ui::fonts::EmbeddedFace;
 use egui::{FontData, FontDefinitions, FontFamily};
 use std::sync::Arc;
 
-/// (path, ttc index) candidates for regular and bold UI text, by platform.
+/// JetBrains Mono, when the build had a craft-fonts checkout with it (`build.rs`).
+static MONO_FACE: &[EmbeddedFace] = include!(concat!(env!("OUT_DIR"), "/mono_face.rs"));
+/// (path, ttc index) candidates for the regular and bold system faces behind Inter, by platform, for
+/// characters it lacks. Which ones depends on the face: those of Windows and Linux add Hebrew and Arabic, Helvetica Neue
+/// does not.
 #[cfg(not(target_arch = "wasm32"))]
 const REGULAR: &[(&str, u32)] = &[
     ("/System/Library/Fonts/HelveticaNeue.ttc", 0),
@@ -272,7 +278,32 @@ fn cjk_order(language: &str) -> [&'static str; 3] {
     }
 }
 
-/// The font set: egui's bundled defaults, the operating system's faces where present and when
+/// Puts `face` first in `family`, which must exist, and nowhere else in it.
+fn lead(fonts: &mut FontDefinitions, family: &FontFamily, name: &str, face: Arc<FontData>) {
+    if let Some(chain) = fonts.families.get_mut(family) {
+        chain.retain(|existing| existing != name);
+        chain.insert(0, name.to_owned());
+        fonts.font_data.insert(name.to_owned(), face);
+    }
+}
+
+/// Puts the app's own faces ahead of every other: craft-ui's Inter in the proportional and bold families, and the
+/// monospace face, the first of `mono`, when the build has it.
+fn lead_with_app_faces(fonts: &mut FontDefinitions, mono: &[EmbeddedFace]) {
+    let suite = craft_ui::fonts::deflated_default_definitions();
+    for (from, to) in
+        [(FontFamily::Proportional, FontFamily::Proportional), (FontFamily::Name(craft_ui::fonts::SEMIBOLD.into()), FontFamily::Name("bold".into()))]
+    {
+        if let Some((name, face)) = suite.families.get(&from).and_then(|f| f.first()).and_then(|n| suite.font_data.get_key_value(n)) {
+            lead(fonts, &to, name, face.clone());
+        }
+    }
+    if let Some(face) = mono.first() {
+        lead(fonts, &FontFamily::Monospace, face.family, Arc::new(FontData { index: face.index, ..FontData::from_static(face.bytes) }));
+    }
+}
+
+/// The font set: the app's own faces, egui's bundled defaults, the operating system's faces where present and when
 /// `system_fonts` is true, and (web, or native with the `bundled-han` feature and no system fonts) the bundled Han face as the last
 /// fallback of every family. The interface language decides the order of the two CJK fallbacks.
 pub fn definitions(system_fonts: bool) -> FontDefinitions {
@@ -339,6 +370,12 @@ pub fn definitions(system_fonts: bool) -> FontDefinitions {
     if let Some(symbols) = load(SYMBOLS, "", None, system_fonts) {
         add_fallback(&mut fonts, "system-symbols", symbols);
     }
+    // Some Linux defaults lack the sort arrows used in the plug-in list.
+    #[cfg(any(target_os = "linux", target_os = "freebsd"))]
+    if system_fonts && let Some(symbols) = load_from_fontconfig(":charset=25b2 25bc", None, Some(0x25b2)) {
+        add_fallback(&mut fonts, "system-symbols", symbols);
+    }
+    lead_with_app_faces(&mut fonts, MONO_FACE);
     fonts
 }
 
@@ -354,6 +391,15 @@ pub fn install(ctx: &egui::Context, system_fonts: bool) {
     fonts.families.entry(craft_ui::fonts::FontRef::signature().family()).or_insert(proportional);
     fonts.families.entry(FontFamily::Name(craft_ui::fonts::SEMIBOLD.into())).or_insert(bold);
     craft_ui::fonts::load(ctx, fonts);
+}
+
+/// Adds real Han glyphs to an initialized headless fixture without depending on system fonts. They come from a font
+/// provider, so a later [`install`] (a language switch) keeps them.
+#[cfg(test)]
+pub(crate) fn add_bundled_han_for_test(ctx: &egui::Context) {
+    ctx.add_font_provider(Arc::new(|_: &egui::FallbackRequest<'_>| {
+        Some(egui::FontInsert::new("test-bundled-han", FontData::from_static(BUNDLED_HAN), Vec::new()))
+    }));
 }
 
 #[cfg(test)]
@@ -393,22 +439,63 @@ mod tests {
     /// without relying on an installed system font. This is the 0.37 font-feature regression test.
     #[test]
     fn bundled_faces_cover_the_ui_glyphs_in_every_family() {
-        let mut defs = FontDefinitions::default();
-        let proportional = defs.families.get(&FontFamily::Proportional).cloned().unwrap_or_default();
-        defs.families.insert(FontFamily::Name("bold".into()), proportional);
         let ctx = egui::Context::default();
-        ctx.set_fonts(defs);
+        ctx.set_fonts(definitions(false));
         let mut output = ctx.run_ui(egui::RawInput::default(), |_| {});
         output.textures_delta.clear();
         // Status/menu text, transport/meter symbols, file/audio/search icons, music symbols and
         // platform key hints used by the UI. Close/delete controls paint a cross in `icons.rs`
         // instead of typesetting U+2715, which no bundled face covers in every family.
-        let glyphs = ["›", "v", "♩", "𝄞", "⌘", "📁", "🔊", "🔍", "⬆", "−", "∞"];
+        // Czech diacritics and quotation marks must work without system fonts too.
+        let glyphs = ["áčďéěíňóřšťúůýžÁČĎÉĚÍŇÓŘŠŤÚŮÝŽ„“…", "›", "v", "♩", "𝄞", "⌘", "📁", "🔊", "🔍", "⬆", "−", "∞"];
         for family in [FontFamily::Proportional, FontFamily::Monospace, FontFamily::Name("bold".into())] {
             let font = egui::FontId::new(13.0, family.clone());
             for glyph in glyphs {
                 assert!(ctx.fonts_mut(|f| f.has_glyphs(&font, glyph)), "{family:?} has no glyph for {glyph:?}");
             }
+        }
+    }
+
+    /// Interface text draws in craft-ui's Inter and monospace text in the face the build embeds, whether or not the
+    /// system's fonts are used; every face that led before stays behind them for the characters they lack.
+    #[test]
+    fn the_apps_own_faces_lead_every_family() {
+        let own = craft_ui::fonts::deflated_default_definitions();
+        let before = FontDefinitions::default();
+        let mono: &'static [u8] = include_bytes!(concat!(env!("CARGO_MANIFEST_DIR"), "/../../assets/fonts/NotoSansSC-SoundCraftSubset.ttf"));
+        for system_fonts in [false, true] {
+            let mut fonts = definitions(system_fonts);
+            for (family, source, system) in [
+                (FontFamily::Proportional, FontFamily::Proportional, "system-regular"),
+                (FontFamily::Name("bold".into()), FontFamily::Name(craft_ui::fonts::SEMIBOLD.into()), "system-bold"),
+            ] {
+                assert_eq!(fonts.families[&family][0], own.families[&source][0], "{family:?}, system fonts {system_fonts}");
+                assert!(before.families[&FontFamily::Proportional].iter().all(|name| fonts.families[&family].contains(name)));
+                // Not every system has the face; one that was loaded stays behind Inter.
+                assert!(!fonts.font_data.contains_key(system) || fonts.families[&family].iter().any(|name| name == system));
+            }
+            // Stands in for JetBrains Mono, which only a build with craft-fonts has.
+            lead_with_app_faces(&mut fonts, &[EmbeddedFace::new("Stand-in", "Regular", &["Latn"], mono)]);
+            let chain = &fonts.families[&FontFamily::Monospace];
+            let first: &[u8] = (*fonts.font_data[&chain[0]].font).as_ref();
+            assert!(first == mono, "monospace starts with {}", chain[0]);
+            assert!(before.families[&FontFamily::Monospace].iter().all(|name| chain.contains(name)));
+        }
+    }
+
+    /// The toolbar's counters run in Inter: every digit takes the same width, or they would shift while they play.
+    #[test]
+    fn numerals_are_equally_wide() {
+        let ctx = egui::Context::default();
+        crate::framework::install_headless(&ctx);
+        install(&ctx, false);
+        let mut output = ctx.run_ui(egui::RawInput::default(), |_| {});
+        output.textures_delta.clear();
+        let painter = ctx.debug_painter();
+        let width = |text: &str| crate::theme::numerals(&painter, text, 26.0, egui::Color32::WHITE).size().x;
+        let zero = width("0000");
+        for digit in 1..=9 {
+            assert!((width(&digit.to_string().repeat(4)) - zero).abs() < 0.01, "{digit} is not as wide as 0");
         }
     }
 

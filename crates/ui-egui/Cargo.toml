@@ -13,6 +13,7 @@ repository.workspace = true
 bundled-han = []
 
 [dependencies]
+craft-atomic.workspace = true
 craft-i18n.workspace = true
 craft-mime.workspace = true
 craft-ui.workspace = true
@@ -51,9 +52,10 @@ image.workspace = true
 unicode-segmentation = "1.13"
 
 [target.'cfg(target_os = "linux")'.dependencies]
-zbus = "5"
+zbus = "6"
 
 [target.'cfg(not(target_arch = "wasm32"))'.dependencies]
+craft-browse.workspace = true
 craft-update = { workspace = true }
 # Agents in the open window: the ArtCraft Launcher's switch, the link host (control server, token,
 # connection file) and the Agents page of Preferences.
@@ -65,6 +67,7 @@ name = "plugin_reports"
 harness = false
 
 [dev-dependencies]
+craft-aaf.workspace = true
 egui_kittest = { workspace = true, features = ["wgpu", "snapshot"] }
 tempfile = "3"
 
@@ -72,5 +75,6 @@ tempfile = "3"
 workspace = true
 
 [build-dependencies]
+craft-fonts-build = { workspace = true }
 serde_json = { workspace = true }
 toml = "1"

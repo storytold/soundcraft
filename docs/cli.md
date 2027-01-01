@@ -50,16 +50,47 @@ soundcraft-cli script render-midi.txt --bounce song.wav
 This imports the MIDI file into a new session and uses its tempo map when present. SoundCraft
 assigns its built-in Drum Synth to percussion-only tracks on MIDI channel 10 and its Subtractive
 Synth to other tracks. The WAV contains the resulting session mix. With neither `--start` nor `--end`,
-`--bounce` renders from the start through the end of the session content. To leave time for synth
+`--bounce` renders from the start through the end of the last clip or, if it is later, the last note. To leave time for synth
 release or effects to decay, add `--start 0 --end 12.5`, replacing `12.5` with an end time in seconds
 that extends far enough past the last note.
 
+## Play and record without the window
+
+`setup.midi_input_devices` lists the MIDI devices of this computer. `transport.record` records them
+onto the record-enabled MIDI and instrument tracks, and `transport.play` plays the session through the
+default audio output. Nobody can press Stop here, so both need `seconds`: how long to run.
+
+```sh
+soundcraft-cli run --cmd setup.midi_input_devices
+soundcraft-cli run --cmd 'track.new={"name":"Keys","kind":"instrument","format":"stereo"}' \
+  --cmd 'mix.record_arm={"value":true}' --cmd 'transport.record={"seconds":30}' --save take.scraft
+soundcraft-cli run --in take.scraft --cmd 'transport.play={"seconds":30}'
+```
+
+A record-enabled audio track records the default audio input the same way, from the insertion point
+or into the timeline selection. Its take goes in the `Audio Files` folder beside the session, so the
+session has to be saved first, and again after the take:
+
+```sh
+soundcraft-cli run --cmd 'track.new={"name":"Voice","kind":"audio","format":"mono"}' \
+  --cmd 'mix.record_arm={"value":true}' --cmd 'session.save={"path":"song.scraft"}' \
+  --cmd 'transport.record={"seconds":30}' --save song.scraft
+```
+
+The take is placed by the latencies the devices report, without the app's record offset. The input
+isn't heard while it records. The reply names the input (`audio_input`), and `problems` says when it
+delivered only silence, which on macOS can mean that the terminal may not use the microphone. Loop
+Record, pre- and post-roll, recording a bus, and audio together with MIDI need the open window.
+
+The [MIDI input guide](midi-input.md#5-without-the-window) has the details. On Linux this uses the ALSA library; a `soundcraft-cli` built with
+`--no-default-features` does without it, and without these commands.
+
 ## Commands that need the open window
 
-There is no audio device here, so nothing can play or record. The commands that start playback or
-recording (`transport.play`, `transport.record`, `edit.play_timeline` and so on) fail and say they need
-the open window, as `window.plugin` does. `soundcraft-cli app` sends them to a running app. To render
-a session without the window, use `--bounce`.
+The other commands that start playback or recording (`edit.play_timeline`, `transport.toggle` and so
+on) fail and say they need the open window, as `window.plugin` does, and so do `transport.play` and
+`transport.record` without `seconds`. `soundcraft-cli app` sends them to a running app. To render a
+session without the window, use `--bounce`.
 
 ## Output and exit codes
 
@@ -69,8 +100,10 @@ pretty-print it; `--compact` prints the same JSON on one line. The result lines 
 `script` (`ID: JSON`) and the `--bounce` and `--save` results are always one line each. `commands`
 (without `--json`), `plugins`, `parity` and the `.scraft` summary of `info` are text. The
 `enabled` and `disabled_reason` fields of `describe` and `commands --json` are worked out against
-an empty session, not a session you have open. Errors go to standard error as `error: <message>`, and so do the warnings and errors SoundCraft and the plugin hosts log (`warning: <message>`, `error: <message>`), such as a plugin that fails to load. `mcp` writes only the protocol
-to standard output.
+an empty session, not a session you have open. Errors go to standard error as `error: <message>`, and so do the warnings and errors SoundCraft and the plugin hosts log (`warning: <message>`, `error: <message>`), such as a plugin that fails to load.
+The CLI escapes control characters and line separators in log records and in engine warnings from
+`run` and `script`, so each diagnostic occupies one line. `mcp` writes only the protocol to standard
+output.
 
 | Exit code | Meaning |
 |---|---|
@@ -135,8 +168,11 @@ The desktop app keeps separate scan results. Neither `mcp` nor `app` uses the CL
 
 With persistence enabled, listing plugins can use the cache. Before creating the first
 instance of a plugin ID, the CLI runs one extra helper on the selected bundle to confirm
-that it provides that ID, even after a fresh scan. This includes creating an instance
+that it provides that ID and can make an instance of it without crashing, even after a
+fresh scan. This includes creating an instance
 to read its parameters. Later instances of the same ID in that process reuse the check.
+Without persistence (including `mcp`), a plugin that crashes or hangs that helper is
+refused in the same way.
 
 A plugin that crashes the scanner or times out stays skipped across runs until one of
 those values changes or you force a rescan. If the helper reports a load error or

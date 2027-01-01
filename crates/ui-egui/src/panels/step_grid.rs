@@ -1,17 +1,20 @@
 //! Step Sequencer, a view of the MIDI Editor: rows of pitches by 16 steps per page for the target MIDI clip. The grid's edits go through
 //! `midi.step_set`, the Fill and Randomize menus' through `midi.step_fill` and `midi.step_randomize`, the velocity lane's through `midi.notes_velocity`; the grid is read with `midi.step_grid` (again only when the
-//! document changes).
+//! document changes). A row can have its own number of steps and step width (`midi.step_row`, in [`rows`]): its columns
+//! are then its own steps, and the lane writes their velocity with `midi.step_set`, which changes every repeat.
 //! Keyboard follows the WAI-ARIA grid pattern with one tab stop: arrows, Home/End and
 //! PageUp/PageDown move focus, Enter toggles a step. Space stays Play/Stop (see [`has_keyboard`]).
 use crate::SoundApp;
+use crate::controls::EditorUi as _;
 use crate::theme::{Tokens, bold, regular};
 use egui::{Align2, Event, EventFilter, Id, Key, Modifiers, Rect, Role, Sense, Stroke, StrokeKind, WidgetInfo, pos2, vec2};
 use serde_json::{Value, json};
 use soundcraft_midi::Note;
 use soundcraft_model::{ClipContent, ClipId};
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use std::sync::Arc;
 
+mod rows;
 mod tools;
 
 /// The length of a step in ticks: a sixteenth, the grid `midi.step_grid` and `midi.step_set` use by default.
@@ -24,6 +27,8 @@ const CELL: f32 = 26.0;
 const GAP: f32 = 3.0;
 const BEAT_GAP: f32 = 7.0;
 const NAME_WIDTH: f32 = 190.0;
+/// The room for a row's own controls, between its name and its steps.
+const SETUP_WIDTH: f32 = 100.0;
 const MARGIN: f32 = 4.0;
 /// The height kept for the help line under the lane.
 const HELP_H: f32 = 24.0;
@@ -35,13 +40,15 @@ const LANE_SPACE: f32 = LANE_HEIGHT + 4.0;
 /// low floor tom, closed and open hi-hat, low tom, crash cymbal), so a new pattern is ready to click.
 const DEFAULT_ROWS: [u8; 8] = [36, 38, 39, 41, 42, 45, 46, 49];
 
-/// The row label: the General MIDI percussion name with the note name, or the note name alone.
-/// Names come from `soundcraft_midi`, as in the event list, and are not translated.
-fn row_name(pitch: u8) -> String {
-    match soundcraft_midi::gm_drum_name(pitch) {
-        Some(name) => format!("{name} ({})", soundcraft_midi::note_name(pitch)),
-        None => soundcraft_midi::note_name(pitch),
-    }
+/// The name the track gives the key, or the General MIDI percussion name. Those come from `soundcraft_midi`, as in the
+/// event list, and are not translated.
+fn drum_name(names: &BTreeMap<u8, String>, pitch: u8) -> Option<&str> {
+    names.get(&pitch).map(String::as_str).or_else(|| soundcraft_midi::gm_drum_name(pitch))
+}
+
+/// The row label: the key's name, if it has one, with the note name.
+fn row_name(names: &BTreeMap<u8, String>, pitch: u8) -> String {
+    super::midi_editor::key_label(drum_name(names, pitch), pitch)
 }
 
 /// What a first step says that begins before the clip does.
@@ -65,13 +72,32 @@ struct Grid {
     clip: u64,
     revision: u64,
     steps: i64,
+    /// Whether the clip has room for a sixteenth. Without it only the rows with steps of their own can be edited, and the
+    /// steps are those of the first of them.
+    sixteenths: bool,
+    /// In percent.
+    swing: i64,
     /// Where step 0 starts in ticks from the clip start: the steps follow the song's bars, not the clip (negative: before it).
     origin: i64,
     /// How far into a beat step 0 is, in steps.
     beat_step: i64,
     on: HashMap<(u8, i64), u8>,
-    /// The pitches shown, low to high: the default drum rows and every pitch with a step on.
+    /// The rows with steps of their own. The others run through the clip's steps once.
+    own: HashMap<u8, rows::Setup>,
+    /// The pitches shown, low to high: the default drum rows, every pitch with a step on and every row set up.
     rows: Vec<u8>,
+    names: BTreeMap<u8, String>,
+}
+
+impl Grid {
+    /// How many steps the row of `pitch` has.
+    fn cells(&self, pitch: u8) -> i64 {
+        self.own.get(&pitch).map_or(self.steps, |r| r.length)
+    }
+
+    fn editable(&self, pitch: u8) -> bool {
+        self.sixteenths || self.own.contains_key(&pitch)
+    }
 }
 
 fn cell_id(pitch: u8, step: i64) -> Id {
@@ -92,25 +118,34 @@ pub(crate) fn has_keyboard(ctx: &egui::Context) -> bool {
 
 fn read_grid(app: &mut SoundApp, clip: u64) -> Result<Grid, String> {
     let g = app.engine.execute("midi.step_grid", &json!({"clip": clip})).map_err(|e| e.to_string())?;
-    let mut on = HashMap::new();
+    let (mut on, mut own) = (HashMap::new(), HashMap::new());
     for row in g["rows"].as_array().into_iter().flatten() {
         let pitch = row["pitch"].as_u64().and_then(|p| u8::try_from(p).ok()).unwrap_or(0);
+        if let Some(length) = row["length"].as_i64() {
+            own.insert(pitch, rows::Setup { length, size: row["step_size"].as_str().unwrap_or_default().to_string() });
+        }
         for s in row["steps"].as_array().into_iter().flatten() {
             on.insert((pitch, s["step"].as_i64().unwrap_or(0)), s["velocity"].as_u64().and_then(|v| u8::try_from(v).ok()).unwrap_or(100));
         }
     }
-    let mut rows: Vec<u8> = DEFAULT_ROWS.iter().copied().chain(on.keys().map(|k| k.0)).collect();
+    let mut rows: Vec<u8> = DEFAULT_ROWS.iter().copied().chain(on.keys().map(|k| k.0)).chain(own.keys().copied()).collect();
     rows.sort_unstable();
     rows.dedup();
+    let s = app.engine.session();
+    let names = s.find_clip(ClipId(clip)).map(|(track, _)| soundcraft_engine::cmd::midi_key_names(&s.edit, track)).unwrap_or_default();
     let number = |key: &str| g[key].as_i64().unwrap_or(0);
     Ok(Grid {
         clip,
         revision: app.engine.revision,
         steps: number("steps"),
+        sixteenths: g["grid"] == "1/16",
+        swing: number("swing"),
         origin: number("origin_ticks"),
         beat_step: number("bar_step").rem_euclid(BEAT),
         on,
+        own,
         rows,
+        names,
     })
 }
 
@@ -149,21 +184,24 @@ pub(super) fn show(app: &mut SoundApp, ui: &mut egui::Ui, first: bool) {
     let g = match grid(app, &ctx, clip.0) {
         Ok(g) => g,
         Err(e) => {
-            ui.label(crate::localization::error_text(&e));
+            ui.add(crate::controls::report_text(crate::localization::error_text(&e)));
             return;
         }
     };
-    let (steps, on, rows) = (g.steps, &g.on, &g.rows);
+    let (on, rows, names) = (&g.on, &g.rows, &g.names);
+    // The longest row decides the pages: one of short steps can have more than the clip has sixteenths.
+    let steps = rows.iter().map(|p| g.cells(*p)).max().unwrap_or(g.steps);
     let (cursor_key, page_key, want_key) = (Id::unique("step_grid_cursor"), Id::unique("step_grid_page"), Id::unique("step_grid_want_focus"));
     let pages = (steps + PAGE - 1) / PAGE;
     let saved = ctx.data(|d| d.get_temp::<Cursor>(cursor_key));
-    let mut cursor = saved.filter(|c| rows.contains(&c.pitch) && c.step < steps).unwrap_or(Cursor { pitch: rows[0], step: 0 });
+    let mut cursor = saved.filter(|c| rows.contains(&c.pitch) && c.step < g.cells(c.pitch)).unwrap_or(Cursor { pitch: rows[0], step: 0 });
     let mut page = ctx.data(|d| d.get_temp::<i64>(page_key)).unwrap_or(0).clamp(0, pages - 1);
     let mut want: Option<Id> = ctx.data(|d| d.get_temp::<Option<Id>>(want_key)).flatten();
     // The cursor cell went away (its row lost its last note, or the clip got shorter): keep the nearest cell,
     // and keep focus on the grid if it was on the old one, or the page would have no tab stop.
     if let Some(old) = saved.filter(|c| *c != cursor) {
-        cursor = Cursor { pitch: rows.iter().copied().min_by_key(|p| p.abs_diff(old.pitch)).unwrap_or(rows[0]), step: old.step.min(steps - 1) };
+        let pitch = rows.iter().copied().min_by_key(|p| p.abs_diff(old.pitch)).unwrap_or(rows[0]);
+        cursor = Cursor { pitch, step: old.step.min(g.cells(pitch) - 1) };
         page = cursor.step / PAGE;
         let old_id = cell_id(old.pitch, old.step);
         if want == Some(old_id) || ctx.memory(|m| m.focused()) == Some(old_id) {
@@ -177,42 +215,55 @@ pub(super) fn show(app: &mut SoundApp, ui: &mut egui::Ui, first: bool) {
     let mut toggle: Option<(Cursor, bool)> = None;
     let mut velocity_delta = 0;
 
+    // The page buttons move the cursor, and a click in a row does too. The row's controls stay where they are until the
+    // next frame: a length typed for the row is entered only while its field is drawn.
+    let controls_row = cursor.pitch;
     let before = page;
     ui.horizontal_wrapped(|ui| {
         // Before the page buttons, so Tab goes from those straight into the grid.
-        tools::show(app, ui, clip.0, cursor.pitch, rows);
-        let previous = ui.add_enabled(page > 0, egui::Button::new(crate::localization::text("Previous steps")));
+        tools::show(app, ui, clip.0, cursor.pitch, rows, names, g.swing);
+        let previous = ui.add_enabled_control(page > 0, crate::controls::Action::new(crate::localization::text("Previous steps")));
         if previous.clicked() {
             page -= 1;
         }
         let from = page * PAGE + 1;
         let to = ((page + 1) * PAGE).min(steps);
-        ui.label(crate::localized_format!("Steps {from}–{to} of {steps}", from = from, to = to, steps = steps));
-        let next = ui.add_enabled(page + 1 < pages, egui::Button::new(crate::localization::text("Next steps")));
+        ui.caption(crate::localized_format!("Steps {from}–{to} of {steps}", from = from, to = to, steps = steps));
+        let next = ui.add_enabled_control(page + 1 < pages, crate::controls::Action::new(crate::localization::text("Next steps")));
         if next.clicked() {
             page += 1;
         }
     });
     if page != before {
         // The cursor goes with the page, so the grid keeps a cell to Tab into.
-        cursor.step = (page * PAGE + cursor.step % PAGE).min(steps - 1);
+        // A row that ends before this page hands it to the nearest one that does not.
+        let here = rows.iter().copied().filter(|p| g.cells(*p) > page * PAGE);
+        cursor.pitch = here.min_by_key(|p| p.abs_diff(cursor.pitch)).unwrap_or(cursor.pitch);
+        cursor.step = (page * PAGE + cursor.step % PAGE).min(g.cells(cursor.pitch) - 1);
         // A button that has just turned off cannot keep focus: hand it to the cell.
         if page == 0 || page + 1 >= pages {
             want = Some(cell_id(cursor.pitch, cursor.step));
         }
     }
     // No repaint request here: while it plays the app already repaints at the meter rate (#207).
-    let now = playing_step(app, clip, steps, g.origin);
+    let now = playing_step(app, clip, g.steps, g.origin);
 
     let first_step = page * PAGE;
     let count = (steps - first_step).min(PAGE);
     let odd_beat = |step: i64| ((g.beat_step + step) / BEAT) % 2 == 1;
     // The part of step 0 that is before the clip, 0 to a half.
     let cut = (-g.origin).max(0) as f32 / STEP_TICKS as f32;
-    let x_of = |i: i64| MARGIN + NAME_WIDTH + i as f32 * (CELL + GAP) + ((g.beat_step + i) / BEAT) as f32 * BEAT_GAP;
+    let x_of = |i: i64| MARGIN + NAME_WIDTH + SETUP_WIDTH + i as f32 * (CELL + GAP) + ((g.beat_step + i) / BEAT) as f32 * BEAT_GAP;
     let width = x_of(PAGE) + MARGIN;
     let mut ring: Option<Rect> = None;
     let mut focused_cell: Option<Id> = None;
+    let setup_of = |pitch: u8| match g.own.get(&pitch) {
+        Some(r) => rows::Setup { length: r.length, size: r.size.clone() },
+        None => rows::Setup { length: g.steps, size: "1/16".into() },
+    };
+    let mut row_change: Option<(u8, Value)> = None;
+    // A click below moves the cursor. The lane stays on this row until the next frame: the page shown is still its own.
+    let shown_row = cursor.pitch;
     // The editor can be narrower than the grid: the header and the rows scroll sideways together.
     egui::ScrollArea::horizontal().auto_shrink([false, true]).show(ui, |ui| {
         // Step numbers stay put while the rows scroll. The playing step is bold and carries a triangle in the playhead colour.
@@ -239,26 +290,62 @@ pub(super) fn show(app: &mut SoundApp, ui: &mut egui::Ui, first: bool) {
         let mut reveal = None;
         egui::ScrollArea::vertical().max_height(room).auto_shrink([false, true]).show(ui, |ui| {
             let (area, _) = ui.allocate_exact_size(vec2(width, (CELL + GAP) * rows.len() as f32 + MARGIN * 2.0), Sense::hover());
+            let mut setup_at = None;
             for (r, &pitch) in rows.iter().enumerate() {
                 let y = area.min.y + MARGIN + (CELL + GAP) * r as f32;
-                let name = row_name(pitch);
-                ui.painter().text(pos2(area.min.x + MARGIN + NAME_WIDTH - 8.0, y + CELL / 2.0), Align2::RIGHT_CENTER, &name, regular(12.0), t.text);
+                let name = row_name(names, pitch);
+                // A long name is cut, not its note.
+                let (key, right) = (drum_name(names, pitch).unwrap_or_default(), pos2(area.min.x + MARGIN + NAME_WIDTH - 8.0, y + CELL / 2.0));
+                let note = ui.painter().text(right, Align2::RIGHT_CENTER, name.strip_prefix(key).unwrap_or(&name), regular(12.0), t.text);
+                let key = crate::widgets::elided(ui.painter(), key, regular(12.0), t.text, note.min.x - area.min.x - MARGIN);
+                ui.painter().galley(Align2::RIGHT_CENTER.anchor_size(note.left_center(), key.size()).min, key, t.text);
+                let setup = Rect::from_min_size(pos2(area.min.x + MARGIN + NAME_WIDTH, y), vec2(SETUP_WIDTH - 8.0, CELL));
+                if pitch == controls_row {
+                    setup_at = Some((pitch, setup));
+                } else {
+                    // The other rows say how they are set up; a click brings the controls there.
+                    let words = rows::summary(&setup_of(pitch));
+                    ui.painter().text(setup.left_center() + vec2(4.0, 0.0), Align2::LEFT_CENTER, &words, regular(11.0), t.text);
+                    let resp = ui.interact(setup, Id::unique("step_row_summary").with(pitch), Sense::CLICK);
+                    resp.widget_info(|| {
+                        WidgetInfo::labeled(Role::Button, true, crate::localized_format!("{row}: {setup}", row = name, setup = words))
+                    });
+                    if resp.clicked() {
+                        cursor = Cursor { pitch, step: cursor.step.min(g.cells(pitch) - 1) };
+                        // The row may end before this page.
+                        page = cursor.step / PAGE;
+                    }
+                }
                 for i in 0..count {
                     let step = first_step + i;
                     let rect = Rect::from_min_size(pos2(area.min.x + x_of(i), y), vec2(CELL, CELL));
-                    let starts_early = step == 0 && cut > 0.0;
+                    if step >= g.cells(pitch) {
+                        // Past the end of the row: no step to set, only its place.
+                        ui.painter().hline(rect.shrink(8.0).x_range(), rect.center().y, Stroke::new(1.0, t.text_dim));
+                        continue;
+                    }
+                    // A row's own steps are not the clip's: the cut first step and the playing one are the clip's.
+                    let own = g.own.contains_key(&pitch);
+                    let now = now.filter(|_| !own);
+                    let starts_early = !own && step == 0 && cut > 0.0;
                     // A step that starts before the clip shows only its part in the clip.
                     let shown = if starts_early { rect.with_min_x(rect.min.x + CELL * cut) } else { rect };
                     let id = cell_id(pitch, step);
                     let here = Cursor { pitch, step };
                     // One tab stop: only the cursor cell takes keyboard focus, the others still click.
-                    let sense = if here == cursor { Sense::click() } else { Sense::CLICK };
+                    let editable = g.editable(pitch);
+                    let sense = match (here == cursor, editable) {
+                        (true, true) => Sense::click(),
+                        (true, false) => Sense::focusable_noninteractive(),
+                        (false, true) => Sense::CLICK,
+                        (false, false) => Sense::hover(),
+                    };
                     let resp = ui.interact(shown, id, sense);
                     let velocity = on.get(&(pitch, step)).copied();
                     // Built only when egui asks: for an event or a screen reader, not on every frame.
                     resp.widget_info(|| {
                         let label = crate::localized_format!("{row}, step {step}", row = name, step = step + 1);
-                        let mut info = WidgetInfo::selected(Role::Cell, true, velocity.is_some(), label);
+                        let mut info = WidgetInfo::selected(Role::Cell, editable, velocity.is_some(), label);
                         info.value = velocity.map(f64::from);
                         info
                     });
@@ -294,10 +381,23 @@ pub(super) fn show(app: &mut SoundApp, ui: &mut egui::Ui, first: bool) {
                         focused_cell = Some(id);
                         toggle = Some((here, velocity.is_some()));
                     }
-                    paint_cell(ui, shown, velocity, now == Some(step), odd_beat(step), &t);
+                    if editable || velocity.is_some() {
+                        paint_cell(ui, shown, velocity, now == Some(step), odd_beat(step), &t);
+                    } else {
+                        ui.painter().hline(rect.shrink(8.0).x_range(), rect.center().y, Stroke::new(1.0, t.text_dim));
+                    }
                     if starts_early {
                         resp.on_hover_text(crate::localization::text(EARLY_STEP));
                     }
+                }
+            }
+            // After the cells, so Tab goes from the step to its row's controls.
+            if let Some((pitch, rect)) = setup_at {
+                let (change, focused) = rows::controls(app, ui, rect, (clip.0, pitch), &setup_of(pitch), g.steps, g.own.contains_key(&pitch));
+                row_change = change.map(|p| (pitch, p));
+                if focused {
+                    ui.scroll_to_rect(rect, None);
+                    reveal = Some(rect.with_min_x(area.min.x));
                 }
             }
             // After every cell, so a neighbour never covers it.
@@ -311,17 +411,30 @@ pub(super) fn show(app: &mut SoundApp, ui: &mut egui::Ui, first: bool) {
             ui.scroll_to_rect_animation(r, None, egui::style::ScrollAnimation::none());
         }
         // In the same sideways scroll as the grid, so its bars stay under their columns.
-        velocity_lane(
-            app,
-            ui,
-            &Lane { clip: clip.0, pitch: cursor.pitch, first_step, count, now, width, x: &x_of, origin: g.origin, steps, cut, odd_beat: &odd_beat },
-            on,
-            &t,
-        );
+        let own = g.own.contains_key(&shown_row);
+        let cells = g.cells(shown_row);
+        let lane = Lane {
+            clip: clip.0,
+            pitch: shown_row,
+            name: &row_name(names, shown_row),
+            own,
+            first_step,
+            count: count.min(cells - first_step).max(1),
+            now: now.filter(|_| !own),
+            width,
+            x: &x_of,
+            origin: g.origin,
+            steps: cells,
+            step_ticks: rows::step_ticks(&setup_of(shown_row).size),
+            cut: if own { 0.0 } else { cut },
+            odd_beat: &odd_beat,
+        };
+        let none = HashMap::new();
+        velocity_lane(app, ui, &lane, if g.editable(shown_row) { on } else { &none }, &t);
     });
 
     ui.add_space(4.0);
-    ui.label(
+    ui.caption(
         egui::RichText::new(crate::localization::text("Arrow keys move, Enter turns a step on or off, plus and minus change its velocity.")).small(),
     );
 
@@ -366,19 +479,26 @@ pub(super) fn show(app: &mut SoundApp, ui: &mut egui::Ui, first: bool) {
     if let Some(m) = mv {
         let row = rows.iter().position(|p| *p == cursor.pitch).unwrap_or(0);
         match m {
-            Move::Step(d) => cursor.step = (cursor.step + d).clamp(0, steps - 1),
-            Move::Row(down) => cursor.pitch = rows[if down { (row + 1).min(rows.len() - 1) } else { row.saturating_sub(1) }],
+            Move::Step(d) => cursor.step = (cursor.step + d).clamp(0, g.cells(cursor.pitch) - 1),
+            Move::Row(down) => {
+                cursor.pitch = rows[if down { (row + 1).min(rows.len() - 1) } else { row.saturating_sub(1) }];
+                cursor.step = cursor.step.min(g.cells(cursor.pitch) - 1);
+            }
         }
         page = cursor.step / PAGE;
         want = Some(cell_id(cursor.pitch, cursor.step));
     }
     if velocity_delta != 0
+        && g.editable(cursor.pitch)
         && let Some(v) = on.get(&(cursor.pitch, cursor.step))
     {
-        set_step(app, clip.0, cursor, true, Some((i64::from(*v) + velocity_delta).clamp(1, 127)));
+        set_step(app, clip.0, cursor, "velocity", (i64::from(*v) + velocity_delta).clamp(1, 127));
     }
     if let Some((c, was_on)) = toggle {
-        set_step(app, clip.0, c, !was_on, None);
+        set_step(app, clip.0, c, "on", !was_on);
+    }
+    if let Some((pitch, params)) = row_change {
+        rows::apply(app, clip.0, pitch, &row_name(names, pitch), params);
     }
     ctx.data_mut(|d| {
         d.insert_temp(cursor_key, cursor);
@@ -392,6 +512,9 @@ pub(super) fn show(app: &mut SoundApp, ui: &mut egui::Ui, first: bool) {
 struct Lane<'a> {
     clip: u64,
     pitch: u8,
+    name: &'a str,
+    /// Whether the row has steps of its own.
+    own: bool,
     first_step: i64,
     count: i64,
     now: Option<i64>,
@@ -399,8 +522,10 @@ struct Lane<'a> {
     x: &'a dyn Fn(i64) -> f32,
     /// Where step 0 starts, in ticks from the clip start.
     origin: i64,
-    /// How many steps the clip has.
+    /// How many steps the row has.
     steps: i64,
+    /// How long each of them is, in ticks.
+    step_ticks: i64,
     /// The part of step 0 that is before the clip.
     cut: f32,
     odd_beat: &'a dyn Fn(i64) -> bool,
@@ -409,10 +534,11 @@ struct Lane<'a> {
 /// The merge key of a lane drag: one undo step. Writes that do not belong to the drag (a plugin editor's, say) stay out of it.
 pub(crate) const VELOCITY_GESTURE: &str = "step_velocity";
 
-/// Which lane a drag started on: clip, row, page, and the grid's mapping of notes to steps (where step 0 starts, how many
-/// steps there are). A change of any of them ends the drag's memory, so a meter or tempo edit, or a move of the clip, that
-/// puts other notes in the columns does not leave the drag writing the notes of the old ones.
-type Gesture = (u64, u8, i64, i64, i64);
+/// Which lane a drag started on: document (`SoundApp::doc_epoch`), clip, row, page, and the grid's mapping of notes to steps
+/// (where step 0 starts, how many steps there are, whether they are the row's own, how long one is). A change of any of them
+/// ends the drag's memory, so a meter, tempo or step width edit, or a move of the clip, that puts other notes in the columns
+/// does not leave the drag writing the notes of the old ones. Another session can have a clip of the same id.
+type Gesture = (u64, u64, u8, i64, i64, i64, bool, i64);
 
 /// What a lane drag keeps between frames.
 #[derive(Clone, Default)]
@@ -441,10 +567,29 @@ fn velocity_at(y: f32, bars: Rect) -> u8 {
 /// Sets the velocity of one note of `step` to `v`: the one this drag wrote there before, or else the step's own,
 /// which the lane shows. By index, so a second note in the step keeps its own. A step the drag has written leaves
 /// that note alone once another edit has moved or removed it: the step's own note is not the drag's to change then.
-fn set_lane_velocity(app: &mut SoundApp, l: &Lane, step: i64, v: u8, written: &mut HashMap<i64, (usize, Note)>) {
+/// True when a row of its own now has `v` on that step; the bars of other rows are read back from `written`.
+fn set_lane_velocity(app: &mut SoundApp, l: &Lane, step: i64, v: u8, written: &mut HashMap<i64, (usize, Note)>) -> bool {
+    if l.own {
+        // The step's note in every repeat. A call that changes nothing adds no undo step.
+        let p = json!({"clip": l.clip, "pitch": l.pitch, "step": step, "velocity": v});
+        let in_use = super::midi_editor::notes_in_use(app);
+        return match app.engine.execute_merged("midi.step_set", &p, VELOCITY_GESTURE) {
+            Ok(reply) => {
+                if let Some((clip, notes)) = in_use {
+                    super::midi_editor::follow_notes(app, clip, notes.as_deref(), &reply);
+                }
+                true
+            }
+            Err(e) => {
+                app.show_command_error("midi.step_set", &e);
+                log::warn!("midi.step_set: {e}");
+                false
+            }
+        };
+    }
     let before = app.engine.session_arc();
-    let Some((_, clip)) = before.find_clip(ClipId(l.clip)) else { return };
-    let ClipContent::Midi { sequence } = &clip.content else { return };
+    let Some((_, clip)) = before.find_clip(ClipId(l.clip)) else { return false };
+    let ClipContent::Midi { sequence } = &clip.content else { return false };
     let tick = |at| before.tempo.samples_to_ticks(at, before.sample_rate);
     // A note past the clip's end does not sound, so it is no step's.
     let clip_end = tick(clip.end()) - tick(clip.start);
@@ -467,10 +612,10 @@ fn set_lane_velocity(app: &mut SoundApp, l: &Lane, step: i64, v: u8, written: &m
                 .map(|(i, n)| (i, *n))
         }
     };
-    let Some((index, note)) = target else { return };
+    let Some((index, note)) = target else { return false };
     // Only a real change goes to the engine: a call that changes nothing would still add an undo step.
     if note.velocity == v {
-        return;
+        return false;
     }
     let p = json!({"clip": l.clip, "indices": [index], "values": [v]});
     let in_use = super::midi_editor::notes_in_use(app);
@@ -492,6 +637,7 @@ fn set_lane_velocity(app: &mut SoundApp, l: &Lane, step: i64, v: u8, written: &m
             log::warn!("midi.notes_velocity: {e}");
         }
     }
+    false
 }
 
 /// A lane under the grid with one bar per on-step of the cursor row. Pressing or dragging with the primary button
@@ -510,7 +656,7 @@ fn velocity_lane(app: &mut SoundApp, ui: &mut egui::Ui, l: &Lane, on: &HashMap<(
     let last_key = Id::unique("step_grid_lane_last");
     let at = |i: i64| l.first_step + i;
     let mut shown: HashMap<i64, u8> = (0..l.count).filter_map(|i| Some((at(i), *on.get(&(l.pitch, at(i)))?))).collect();
-    let gesture = (l.clip, l.pitch, l.first_step, l.origin, l.steps);
+    let gesture = (app.doc_epoch, l.clip, l.pitch, l.first_step, l.origin, l.steps, l.own, l.step_ticks);
     // egui presses a widget with any button. The release frame still carries the drag's last position.
     let (down, released) = ui.input(|i| (i.pointer.primary_down(), i.pointer.primary_released()));
     // A press here is a drag at once: before egui has told a drag from a click, a release that also moved the
@@ -546,8 +692,11 @@ fn velocity_lane(app: &mut SoundApp, ui: &mut egui::Ui, l: &Lane, on: &HashMap<(
                 let step = l.first_step + drag.column + k * (here - drag.column).signum();
                 // Within one column there is no line to follow: the height is the pointer's now.
                 let y = if span == 0 { pos.y } else { drag.y + (pos.y - drag.y) * k as f32 / span as f32 };
-                if shown.contains_key(&step) {
-                    set_lane_velocity(app, l, step, velocity_at(y, bars), &mut drag.written);
+                if let Some(bar) = shown.get_mut(&step) {
+                    let v = velocity_at(y, bars);
+                    if set_lane_velocity(app, l, step, v, &mut drag.written) {
+                        *bar = v;
+                    }
                 }
             }
             // The bars follow the notes the drag writes, also where another note of the step now comes first.
@@ -567,11 +716,10 @@ fn velocity_lane(app: &mut SoundApp, ui: &mut egui::Ui, l: &Lane, on: &HashMap<(
             app.engine.end_merge();
         }
     }
-    resp.widget_info(|| WidgetInfo::labeled(Role::Group, true, crate::localized_format!("Velocity, {row}", row = row_name(l.pitch))));
+    resp.widget_info(|| WidgetInfo::labeled(Role::Group, true, crate::localized_format!("Velocity, {row}", row = l.name)));
 
     // A long row name wraps in the names' column instead of running out of it.
-    let name = row_name(l.pitch);
-    let label = ui.painter().layout(crate::localized_format!("Velocity, {row}", row = name), regular(12.0), t.text, NAME_WIDTH - 8.0);
+    let label = ui.painter().layout(crate::localized_format!("Velocity, {row}", row = l.name), regular(12.0), t.text, NAME_WIDTH - 8.0);
     ui.painter().galley(pos2(first_x - 8.0 - label.size().x, area.center().y - label.size().y / 2.0), label, t.text);
     for i in 0..l.count {
         let step = l.first_step + i;
@@ -584,7 +732,7 @@ fn velocity_lane(app: &mut SoundApp, ui: &mut egui::Ui, l: &Lane, on: &HashMap<(
             ui.painter().rect_filled(bar_rect, 2.0, t.mode_on);
             ui.painter().rect_stroke(bar_rect, 2.0, Stroke::new(1.0, t.text), StrokeKind::Inside);
             let bar = ui.interact(col, lane_id.with(step), Sense::hover());
-            let label = crate::localized_format!("{row}, step {step} velocity", row = name, step = step + 1);
+            let label = crate::localized_format!("{row}, step {step} velocity", row = l.name, step = step + 1);
             bar.widget_info(|| {
                 let mut info = WidgetInfo::labeled(Role::Meter, true, label.clone());
                 info.value = Some(f64::from(v));
@@ -597,11 +745,10 @@ fn velocity_lane(app: &mut SoundApp, ui: &mut egui::Ui, l: &Lane, on: &HashMap<(
     }
 }
 
-fn set_step(app: &mut SoundApp, clip: u64, c: Cursor, on: bool, velocity: Option<i64>) {
-    let mut p = json!({"clip": clip, "pitch": c.pitch, "step": c.step, "on": on});
-    if let Some(v) = velocity {
-        p["velocity"] = Value::from(v);
-    }
+/// Turns a step on or off (`what` is `on`) or changes the velocity of the notes it has.
+fn set_step(app: &mut SoundApp, clip: u64, c: Cursor, what: &str, value: impl Into<Value>) {
+    let mut p = json!({"clip": clip, "pitch": c.pitch, "step": c.step});
+    p[what] = value.into();
     // `run` keeps the piano roll's selection on its notes.
     let _ = app.run("midi.step_set", p);
 }

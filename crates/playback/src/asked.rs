@@ -82,21 +82,25 @@ mod tests {
                 speed: AtomicU32::new(1000),
                 meters: Mutex::default(),
                 output_latency: latency::ReportedLatency::default(),
+                probe: Default::default(),
                 one_device: AtomicBool::new(true),
                 audition: Default::default(),
                 heard: Default::default(),
                 preview: Default::default(),
+                unplayable: Default::default(),
             });
             let (tx, sent) = channel();
             let (to_callback, rx) = channel();
             let callback = AudioState::new(rx, Arc::clone(&shared), Arc::new(Session::default()), 48_000.0, channel().0);
             let player = Player {
+                keeps_device_rate: false,
                 shared,
                 asked: Asked::new(&tx),
                 fault: Arc::default(),
                 load: Arc::default(),
                 watch: Mutex::new(None),
                 tx,
+                plays: AtomicU64::new(0),
                 side: Arc::new(Mutex::new(Side::new(48_000.0, channel().1))),
                 _stream: None,
                 #[cfg(any(target_os = "linux", target_os = "macos", target_os = "windows"))]
@@ -105,10 +109,19 @@ mod tests {
                 returned: channel().1,
                 clock: None,
                 held: Mutex::new(None),
+                #[cfg(all(windows, feature = "asio"))]
+                asio_recovery: None,
+                #[cfg(all(windows, feature = "asio"))]
+                asio_device: None,
+                #[cfg(all(windows, feature = "asio"))]
+                asio_watch: Mutex::new(None),
                 device_name: String::new(),
+                audio_system: None,
                 device_id: String::new(),
                 device_rate: 48_000,
                 device_channels: 2,
+                extras: Default::default(),
+                main_device_channels: 2,
                 device_buffer: None,
                 device_buffer_range: None,
                 device_buffer_running: None,

@@ -2,6 +2,7 @@
 //! craft-ui's shared parameter dialog on the app's dialog host (see `setup_forms`); this module holds its values, its
 //! rows and the rules between them.
 
+use crate::controls::EditorUi as _;
 use craft_theme::Srgba;
 use craft_ui::choice::{RadioGroup, Swatch};
 use craft_ui::contract::{Bind, Gap, Outcome as _, Show as _, ShowContainer as _};
@@ -157,15 +158,15 @@ impl Location {
     }
 
     /// A new location of `kind` at `at` on `ruler`, or where `markers.add` would put it: the edit
-    /// selection for a selection, else the playhead while playing or the selection start.
+    /// selection for a selection, else the playhead while playing or where Play starts.
     pub fn new(e: &Engine, kind: MarkerKind, at: Option<Samples>, ruler: u8) -> Location {
         let s = e.session();
         let sel = s.edit.selection;
+        let playhead = if e.transport.playing { e.transport.position } else { soundcraft_engine::playback_range(s).start };
         let range = match at {
             Some(a) => (a, a),
             None if kind == MarkerKind::Selection => (sel.start, sel.end),
-            None if e.transport.playing => (e.transport.position, e.transport.position),
-            None => (sel.start, sel.start),
+            None => (playhead, playhead),
         };
         let number = soundcraft_engine::free_marker_number(s);
         let mut d = Location::with(s, None, format!("Marker {number}"), number, kind, (range.0.max(0), range.1.max(range.0).max(0)));
@@ -331,6 +332,16 @@ pub(super) fn snapshot(fields: &DialogFields) -> Value {
     serde_json::to_value(fields).unwrap_or(Value::Null)
 }
 
+/// Whether `comments` is as long as a location's Comments can be.
+fn is_full(comments: &str) -> bool {
+    comments.chars().count() >= soundcraft_model::MAX_COMMENT_CHARS
+}
+
+/// What the dialog says of a full Comments box.
+fn full_line() -> String {
+    crate::localized_format!("Comments can hold {} characters", soundcraft_model::MAX_COMMENT_CHARS)
+}
+
 /// The form value of `color`.
 fn color_value(color: Option<[u8; 3]>) -> FieldValue {
     FieldValue::Json(color.map_or(Value::Null, |c| json!(c)))
@@ -378,6 +389,8 @@ impl Location {
                 }
                 row
             }),
+            // Over the box, not in the notes under the rows: a long text makes the box taller than the dialog shows.
+            Param::read_only_text("comments_full", "", full_line()).full_width().shown(is_full(&self.comments)),
             // Enter in Comments starts a new line, so it does not press OK.
             Param::new("comments", text("Comments"), ParamKind::text(self.comments.clone()))
                 .multiline(3)
@@ -437,11 +450,10 @@ impl Location {
 
     /// One pass of the open form: takes its values, puts back a Start and End a change of Type moved, and lets OK be
     /// pressed only while the values can be sent, saying why not under the rows. The Comments box takes what a comment
-    /// can hold and no more, so a pasted text can lose its end there: a full box says so under the rows too. Returns
+    /// can hold and no more, so a pasted text can lose its end there: a full box says so in the line over it. Returns
     /// that line when this pass found the box newly full, for the status line.
     pub(super) fn sync(&mut self, s: &Session, form: &mut HostedParamDialog) -> Option<String> {
-        let max = soundcraft_model::MAX_COMMENT_CHARS;
-        let was_full = self.comments_full.unwrap_or_else(|| self.comments.chars().count() >= max);
+        let was_full = self.comments_full.unwrap_or_else(|| is_full(&self.comments));
         let fields = form.fields().clone();
         if self.refused.as_ref().is_some_and(|r| r.0 != snapshot(&fields)) {
             self.refused = None;
@@ -457,14 +469,15 @@ impl Location {
             form.refuse(None);
         }
         let reason = problem.map(|p| crate::localization::text(p).to_owned());
-        let full = (self.comments.chars().count() >= max).then(|| crate::localized_format!("Comments can hold {} characters", max));
+        let full = is_full(&self.comments);
         let shown_reason = reason.as_ref().filter(|_| self.refused.is_none());
-        self.comments_full = Some(full.is_some());
-        form.set_notes(shown_reason.into_iter().chain(&full).map(|line| line.clone().into()).collect());
+        self.comments_full = Some(full);
+        form.set_param_shown("comments_full", full);
+        form.set_notes(shown_reason.map(|line| line.clone().into()).into_iter().collect());
         if let Ok(mut v) = self.verdict.lock() {
             *v = (snapshot(form.fields()), reason);
         }
-        full.filter(|_| !was_full)
+        (full && !was_full).then(full_line)
     }
 
     /// Checks the values the last pass took against `s` again, for the form's OK to follow what `s` holds now.
@@ -540,7 +553,7 @@ fn colour_row(ui: &mut Ui, color: &mut Option<Option<[u8; 3]>>, original: Option
     }
     let named = focused.or_else(|| offered.iter().position(|o| Some(o.1) == *color));
     if let Some((name, _)) = named.and_then(|i| offered.get(i)) {
-        ui.label(crate::localization::text(name));
+        ui.caption(crate::localization::text(name));
     }
     group.output.response().clone()
 }

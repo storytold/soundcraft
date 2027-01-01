@@ -4,8 +4,8 @@
 //! The file is JSON: clips per lane with starts relative to the group, plus the audio they play
 //! as 32-bit float WAVs in a `<name> Audio/` folder next to it.
 
+use crate::clip_effects::{ClipEffects, step_row_prefix, step_swing_key};
 use crate::{Engine, EngineError, Result};
-use craft_audio::EncodeOptions;
 use serde::{Deserialize, Serialize};
 use soundcraft_model::FileFormat;
 use soundcraft_model::{Clip, ClipContent, ClipId, Session, SourceId, TrackId, TrackKind};
@@ -41,6 +41,19 @@ struct Beside {
     effects: BTreeMap<String, f64>,
     #[serde(default)]
     effects_bypassed: bool,
+    /// The tempo that Conform to Tempo recorded for the clip's audio. A warped clip has none here: its audio in the file was
+    /// rendered at another speed.
+    #[serde(default)]
+    tempo: Option<f64>,
+    /// The Step Sequencer's swing, in percent.
+    #[serde(default)]
+    step_swing: Option<f64>,
+    /// The Step Sequencer's rows with their own length and step width, as `<pitch>.<setting>`.
+    #[serde(default)]
+    step_rows: BTreeMap<String, f64>,
+    /// Per-note and aftertouch provenance for Step Swing.
+    #[serde(default)]
+    step_swing_state: Option<String>,
     /// Whether its clip gain is bypassed.
     #[serde(default)]
     gain_bypassed: bool,
@@ -90,9 +103,14 @@ impl Beside {
     fn of(s: &Session, c: &Clip, origin: Samples) -> Beside {
         let prefix = format!("clip_fx.{}.", c.id.0);
         let effects = s.edit.values.range(prefix.clone()..).map_while(|(key, value)| Some((key.strip_prefix(&prefix)?.to_string(), *value)));
+        let warped = s.edit.values.contains_key(&format!("elastic.{}.src", c.id.0));
         Beside {
             effects: effects.collect(),
             effects_bypassed: s.edit.flag(&format!("clip_fx.bypass.{}", c.id.0)),
+            tempo: s.edit.values.get(&format!("clip.bpm.{}", c.id.0)).copied().filter(|_| !warped),
+            step_swing: s.edit.values.get(&step_swing_key(c.id)).copied(),
+            step_rows: ClipEffects::of(s, c.id).step_rows.into_iter().collect(),
+            step_swing_state: crate::clip_effects::raw_swing_state(s, c.id),
             gain_bypassed: soundcraft_mix::clip_gain_bypassed(s, c.id),
             performance: s.midi_originals.get(&c.id.0).cloned(),
             ticks: matches!(c.content, ClipContent::Midi { .. }).then(|| Beats::of(s, c, origin)),
@@ -113,6 +131,23 @@ impl Beside {
         s.edit.values.extend(usable.map(|(setting, value)| (format!("clip_fx.{}.{setting}", clip.0), capped(&setting, value))));
         if self.effects_bypassed {
             s.edit.set_flag(&format!("clip_fx.bypass.{}", clip.0), true);
+        }
+        if let Some(bpm) = self.tempo.filter(|bpm| c.is_audio() && bpm.is_normal() && *bpm > 0.0) {
+            s.edit.values.insert(format!("clip.bpm.{}", clip.0), bpm);
+        }
+        if let Some(swing) = self.step_swing.filter(|v| (0.0..=100.0).contains(v)) {
+            s.edit.values.insert(step_swing_key(clip), swing);
+        }
+        // Only names of row settings; their values are checked where the rows are read.
+        let of_a_row = |setting: &str| {
+            setting.split_once('.').is_some_and(|(pitch, name)| {
+                pitch.parse().is_ok_and(|p: u8| p < 128 && p.to_string() == pitch) && matches!(name, "length" | "size" | "filled")
+            })
+        };
+        let rows = self.step_rows.into_iter().filter(|(setting, _)| of_a_row(setting));
+        s.edit.values.extend(rows.map(|(setting, value)| (format!("{}{setting}", step_row_prefix(clip)), value)));
+        if let Some(state) = self.step_swing_state.and_then(|raw| crate::clip_effects::SwingState::decode(&raw)) {
+            crate::clip_effects::set_swing_state(s, clip, &state);
         }
         if self.gain_bypassed {
             crate::clip_effects::bypass_gain(s, clip, true);
@@ -249,12 +284,10 @@ pub fn export(e: &Engine, ids: &[ClipId], path: &str) -> Result<usize> {
             {
                 let stem = format!("{}_{}", crate::io::sanitize_name(&src.name), source.0);
                 crate::io::make_dir(&audio_dir)?;
-                let opts = EncodeOptions::new(craft_audio::EncodeFormat::Wav).with_bit_depth(craft_audio::BitDepth::Float32);
                 let buf = soundcraft_mix::whole(buf).map_err(EngineError::Io)?;
-                let bytes = craft_audio::encode(&buf.buffer, &opts).map_err(|err| EngineError::Io(err.to_string()))?;
                 // As a session's audio is saved, never over other audio: another group's can be here, from a session
                 // whose source has the same name and id.
-                let (name, _) = crate::io::store_wav(&audio_dir, &stem, &bytes, &|_| false, &mut |_, _| ())?;
+                let (name, _) = crate::io::store_wav(&audio_dir, &stem, &buf.buffer, &|_| false, &mut |_, _| ())?;
                 slot.insert(format!("{audio_dir_name}/{name}"));
             }
             lane.push(c);
@@ -271,6 +304,8 @@ fn decode_group_audio(
     audio_entries: &BTreeMap<u64, String>,
     dir: &Path,
     rate: u32,
+    quality: crate::SrcQuality,
+    mut held: crate::io::DecodedAudioUse,
     cmd_id: &str,
 ) -> Result<(Vec<(String, craft_audio::AudioBuffer)>, BTreeMap<u64, usize>)> {
     let (mut decoded, mut index, mut file_of) = (Vec::new(), BTreeMap::new(), BTreeMap::new());
@@ -295,9 +330,11 @@ fn decode_group_audio(
             Some(n) => *n,
             None => {
                 let bytes = crate::io::read_file_inside(&full, &root)?;
-                let (_, buf) = craft_audio::decode(&bytes, Some("wav")).map_err(|err| EngineError::Io(format!("{rel}: {err}")))?;
-                let buf = crate::io::at_rate(buf, rate, crate::io::MAX_IMPORT_SAMPLES)
-                    .map_err(|r| EngineError::Io(format!("{rel}: {}", r.message("too large to import"))))?;
+                let (_, buf) =
+                    crate::io::decode_whole(&bytes, Some("wav"), held.remaining()).map_err(|err| EngineError::Io(format!("{rel}: {err}")))?;
+                let (limit, why) = crate::io::limit_within(held.remaining(), crate::io::MAX_IMPORT_SAMPLES, "too large to import");
+                let buf = crate::io::at_rate(buf, rate, quality, limit).map_err(|r| EngineError::Io(format!("{rel}: {}", r.message(why))))?;
+                held.charge_buffer(&buf);
                 decoded.push((rel.clone(), buf));
                 index.insert(key, decoded.len() - 1);
                 decoded.len() - 1
@@ -358,7 +395,7 @@ pub fn import(e: &mut Engine, path: &str, tracks: &[TrackId], named: bool, at: S
     let dir = Path::new(path).parent().map(Path::to_path_buf).unwrap_or_default();
     // Decode audio first so a bad file changes nothing, and each file once however many ids name it.
     let rate = e.session().sample_rate.hz();
-    let (decoded, file_of) = decode_group_audio(&file.audio, &dir, rate, id)?;
+    let (decoded, file_of) = decode_group_audio(&file.audio, &dir, rate, e.src_quality(), crate::io::DecodedAudioUse::from_session(e.session()), id)?;
     // Nothing to place (video only, or no lanes): leave the session as it is, with no sources or tracks added.
     if file.lanes.is_empty() {
         return Ok((Vec::new(), 0));

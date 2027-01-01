@@ -4,6 +4,7 @@ pub mod auto_pan;
 pub mod captured_amp;
 pub mod cleanq;
 pub mod convolution;
+pub mod drum_kit;
 pub mod drums;
 pub mod dynamics;
 pub mod eq;
@@ -55,6 +56,7 @@ pub(crate) static REGISTRY: &[&PluginInfo] = &[
     &utility::DITHER_INFO,
     &synth::SYNTH_INFO,
     &drums::DRUM_INFO,
+    &drum_kit::DRUM_KIT_INFO,
     &sampler::SAMPLER_INFO,
 ];
 
@@ -94,6 +96,7 @@ pub(crate) fn instantiate(id: &str) -> Option<Box<dyn Plugin>> {
         "dither" => Box::new(utility::Dither::new()),
         "subtractive_synth" => Box::new(synth::SubtractiveSynth::new()),
         "drum_synth" => Box::new(drums::DrumSynth::new()),
+        "drum_kit" => Box::new(drum_kit::DrumKit::new()),
         "sampler" => Box::new(sampler::Sampler::new()),
         _ => return None,
     })
@@ -108,3 +111,6 @@ pub(crate) fn view(id: &str) -> Option<PluginView> {
         _ => return None,
     })
 }
+
+#[cfg(test)]
+mod rest_tests;
