@@ -432,6 +432,10 @@ pub trait Plugin: Send {
     fn gain_reduction_db(&self) -> f32 {
         0.0
     }
+    /// The least of it within the last block: a gate that opened for less than a block says so only here.
+    fn least_gain_reduction_db(&self) -> f32 {
+        self.gain_reduction_db()
+    }
     /// The transport for the next block, given before `process`.
     fn set_transport(&mut self, _transport: &Transport) {}
     /// Instruments: a SysEx message at a sample offset within the next block, in order with the notes and controllers
