@@ -1298,6 +1298,35 @@ fn a_callback_after_a_half_speed_stop_publishes_no_full_speed_stamp() {
     assert_eq!(st.shared.heard.heard_at(64.0, 48_000.0), before, "the half-speed stamps still tell the pass");
 }
 
+/// A playback is stopped and a record pass is begun from another position (a pass from stop that
+/// waited through Play), the three requests read by one callback: the pass is stamped at the
+/// position it starts from, not where the playback had got to.
+#[test]
+fn a_pass_begun_behind_a_stop_of_a_playback_is_stamped_at_its_own_start() {
+    use std::time::{Duration, Instant};
+    let (mut st, tx) = audio_output_state_and_commands(soundcraft_model::ChannelFormat::Stereo, vec![vec![0.0; 480_000]; 2]);
+    st.shared.output_latency.observe(Some(Duration::from_micros(6_750)), 480, 48_000);
+    tx.send(Cmd::Play { id: 0, from: 100_000, end: None, looped: None }).unwrap();
+    let t0 = Instant::now();
+    let at = |k: u32| t0 + Duration::from_micros(u64::from(k) * 16_000 / 3);
+    for k in 0..4 {
+        st.callback_at = Some(at(k));
+        st.fill(&mut [0.0; 512], 2);
+    }
+    assert!(st.shared.position.load(Ordering::Relaxed) > 100_000, "the playback runs");
+    // `Player::stop`, then the pass from its start: `set_recording(true)` and the play.
+    tx.send(Cmd::Stop).unwrap();
+    st.shared.heard.begin_record();
+    tx.send(Cmd::Recording(true, 0)).unwrap();
+    tx.send(Cmd::Play { id: 0, from: 384_000, end: None, looped: None }).unwrap();
+    for k in 4..8 {
+        st.callback_at = Some(at(k));
+        st.fill(&mut [0.0; 512], 2);
+    }
+    let (begun, _) = st.shared.heard.take_start_stamps(None, None, 48_000.0).expect("the pass is stamped");
+    assert_eq!(begun.sample, 384_000.0, "stamped at its start, not where the playback had got to");
+}
+
 /// A stream marked lost keeps its last output report for timing (an ASIO driver can report an
 /// error and play on): the stamps still include it, as the audio does, so a take they time keeps
 /// its device timing; only the shown figures go.

@@ -4563,15 +4563,22 @@ mod tests {
         app.handle_transport(0.0);
         assert!(app.engine.transport.recording && app.record_start == from, "a pass from stop: {} {}", app.record_start, app.ui.status);
         let player = app.player.as_ref().unwrap();
-        let started = std::time::Instant::now();
-        let stamp = loop {
-            if let Some((begun, _)) = player.take_start_stamps(None, None, 48_000.0) {
-                break begun;
-            }
-            assert!(started.elapsed() < std::time::Duration::from_secs(5), "the pass is stamped");
-            std::thread::sleep(std::time::Duration::from_millis(5));
-        };
-        assert!((stamp.sample - from as f64).abs() < 4_800.0, "stamped at its start {from}, not where Play had got to: {}", stamp.sample);
+        if player.silent {
+            // The silent clock has no output callback to time, so no record stamp: the clock itself
+            // is at the pass's start, not where Play had got to.
+            let at = player.position();
+            assert!((at - from).abs() < 48_000, "the clock runs from the pass's start {from}, not from where Play had got to: {at}");
+        } else {
+            let started = std::time::Instant::now();
+            let stamp = loop {
+                if let Some((begun, _)) = player.take_start_stamps(None, None, 48_000.0) {
+                    break begun;
+                }
+                assert!(started.elapsed() < std::time::Duration::from_secs(5), "the pass is stamped");
+                std::thread::sleep(std::time::Duration::from_millis(5));
+            };
+            assert!((stamp.sample - from as f64).abs() < 4_800.0, "stamped at its start {from}, not where Play had got to: {}", stamp.sample);
+        }
         app.stop_play();
     }
 
