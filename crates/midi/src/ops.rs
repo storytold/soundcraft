@@ -1,11 +1,11 @@
 //! MIDI editing operations (Event Operations): quantize, transpose, reverse, invert, velocity, duration,
 //! humanize, split.
 //!
-//! All operations work in place on a slice of notes and never change the slice length, so they
+//! The note operations work in place on a slice of notes and never change the slice length, so they
 //! can be applied to a selection. Randomised operations use a deterministic [`XorShift`] seeded
 //! with [`DEFAULT_SEED`] (or an explicit seed via the `*_with_seed` variants).
 
-use crate::{Note, XorShift};
+use crate::{CtrlEvent, CtrlKind, Note, XorShift};
 
 /// Seed used by [`quantize`] and [`change_velocity`] for their random components.
 pub const DEFAULT_SEED: u64 = 0x5EED_50DC_4AF7_0001;
@@ -140,6 +140,71 @@ pub fn reverse(notes: &mut [Note]) {
     for n in notes.iter_mut() {
         n.start = first.saturating_add(last.saturating_sub(n.end()));
     }
+}
+
+/// The lane `kind` belongs to when controllers are reversed in time, `None` for what stays put: polyphonic aftertouch
+/// goes with its note, data entry and parameter selection (CC 6, 38, 96 to 101) only mean something in their order, and
+/// the channel mode messages (CC 120 and up) hold no value.
+fn reversed_lane(kind: CtrlKind) -> Option<u8> {
+    match kind {
+        CtrlKind::Cc(6 | 38 | 96..=101 | 120..) | CtrlKind::PolyPressure(_) => None,
+        CtrlKind::Cc(n) => Some(n),
+        CtrlKind::PitchBend => Some(128),
+        CtrlKind::ChannelPressure => Some(129),
+        CtrlKind::Program => Some(130),
+    }
+}
+
+/// Plays each controller lane (one controller on one channel) backwards within `span`, the ticks its notes cover, in a
+/// clip that plays up to the tick `end`. An event holds its value up to the next one, so the values keep the time they
+/// are held for. A lane with no event before the span keeps its first value until the span ends, as the one before that
+/// is not known. After the span, or on the last tick the clip plays, each lane gets back the value it had there: what
+/// follows sounds as before, and no pedal stays down.
+///
+/// The events keep the places of `ctrls` they take up between them and new ones go to the end: sort by tick afterwards.
+pub fn reverse_ctrls(ctrls: &mut Vec<CtrlEvent>, span: std::ops::Range<i64>, end: i64) {
+    let mut lanes = std::collections::BTreeMap::<(u8, u8), Vec<CtrlEvent>>::new();
+    let mut places = Vec::new();
+    for (i, c) in ctrls.iter().enumerate().filter(|(_, c)| span.contains(&c.tick)) {
+        if let Some(lane) = reversed_lane(c.kind) {
+            lanes.entry((c.channel, lane)).or_default().push(*c);
+            places.push(i);
+        }
+    }
+    let mirrored = |tick: i64| span.start.saturating_add(span.end.saturating_sub(tick));
+    let back = span.end.min(end.saturating_sub(1));
+    let mut reversed = Vec::with_capacity(places.len());
+    for (key, mut lane) in lanes {
+        lane.sort_by_key(|c| c.tick);
+        let others = || ctrls.iter().filter(|c| reversed_lane(c.kind).map(|lane| (c.channel, lane)) == Some(key));
+        let (Some(first), Some(last)) = (lane.first().copied(), lane.last().copied()) else { continue };
+        // Each value begins where the one after it did, and the last one at the start.
+        let mut ends = span.end;
+        for c in lane.iter().rev() {
+            reversed.push(CtrlEvent { tick: mirrored(ends), ..*c });
+            ends = c.tick;
+        }
+        let mut left = first.value;
+        if first.tick > span.start
+            && let Some(before) = others().filter(|c| (0..span.start).contains(&c.tick)).max_by_key(|c| c.tick)
+        {
+            reversed.push(CtrlEvent { tick: mirrored(first.tick), ..*before });
+            left = before.value;
+        }
+        let follows = span.end < end && others().any(|c| c.tick == span.end);
+        if left != last.value && !follows && back > span.start {
+            reversed.push(CtrlEvent { tick: back, ..last });
+        }
+    }
+    // A bank goes before the program change that selects from it.
+    reversed.sort_by_key(|c| (c.tick, !matches!(c.kind, CtrlKind::Cc(0 | 32))));
+    let mut reversed = reversed.into_iter();
+    for (i, c) in places.into_iter().zip(reversed.by_ref()) {
+        if let Some(place) = ctrls.get_mut(i) {
+            *place = c;
+        }
+    }
+    ctrls.extend(reversed);
 }
 
 /// Mirrors the pitches between the highest and the lowest: those two swap and the rest follow,

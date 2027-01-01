@@ -135,6 +135,36 @@ fn reverse_plays_the_notes_backwards_within_their_span() {
     }
 }
 
+fn ctrl(tick: i64, kind: CtrlKind, value: i32) -> CtrlEvent {
+    CtrlEvent { tick, channel: 0, kind, value }
+}
+
+/// The value `like`'s lane has at `tick`: that of its last event by then.
+fn held(ctrls: &[CtrlEvent], like: &CtrlEvent, tick: i64) -> Option<i32> {
+    let lane = ctrls.iter().filter(|c| (c.channel, c.kind) == (like.channel, like.kind));
+    lane.filter(|c| c.tick <= tick).max_by_key(|c| c.tick).map(|c| c.value)
+}
+
+/// A bank selects nothing until the program change after it, so it still comes first. The messages that set a registered
+/// parameter only work in their order, and All Notes Off is no value: they stay put.
+#[test]
+fn reversed_controllers_keep_a_bank_before_its_program_and_leave_sequences_alone() {
+    use CtrlKind::{Cc, Program};
+    let stay = [ctrl(10, Cc(101), 0), ctrl(10, Cc(100), 0), ctrl(10, Cc(6), 12), ctrl(20, Cc(123), 0)];
+    let mut ctrls = vec![ctrl(0, Cc(0), 1), ctrl(0, Program, 5), ctrl(480, Program, 6), ctrl(960, Cc(0), 2), ctrl(960, Program, 7)];
+    ctrls.extend(stay);
+    reverse_ctrls(&mut ctrls, 0..1920, 3840);
+    ctrls.sort_by_key(|c| c.tick);
+    let (stayed, patches): (Vec<_>, Vec<_>) = ctrls.iter().copied().partition(|c| stay.contains(c));
+    assert_eq!(stayed, stay);
+    let mut bank = None;
+    let mut heard = Vec::new();
+    for c in patches.iter().filter(|c| c.tick < 1920) {
+        if c.kind == Program { heard.push((bank, c.value)) } else { bank = Some(c.value) }
+    }
+    assert_eq!(heard, [(Some(2), 7), (Some(1), 6), (Some(1), 5)], "{patches:?}");
+}
+
 #[test]
 fn invert_swaps_the_highest_and_lowest_pitch() {
     let before = vec![n(60, 0, 1), n(64, 1, 1), n(67, 2, 1), n(64, 3, 1)];
@@ -171,9 +201,35 @@ proptest! {
         prop_assert_eq!(&inverted, &notes);
     }
 
+    /// At every tick of the span each lane has the value it had at the tick as far from the other end, and after the span
+    /// the one it had there.
+    #[test]
+    fn reversed_controllers_hold_their_values_backwards(
+        moves in proptest::collection::vec((0i64..40, 0u8..2, 0u8..4, 0i32..4), 0..24),
+    ) {
+        let kinds = [CtrlKind::Cc(64), CtrlKind::Cc(1), CtrlKind::PitchBend, CtrlKind::ChannelPressure];
+        let lanes: Vec<_> = (0..2u8).flat_map(|channel| kinds.map(|kind| CtrlEvent { tick: 0, channel, kind, value: 9 })).collect();
+        let moved = moves.into_iter().map(|(tick, channel, kind, value)| CtrlEvent { tick, channel, kind: kinds[usize::from(kind)], value });
+        let before: Vec<_> = lanes.iter().copied().chain(moved).collect();
+        let (start, end) = (10, 30);
+        let mut after = before.clone();
+        reverse_ctrls(&mut after, start..end, 40);
+        after.sort_by_key(|c| c.tick);
+        for lane in &lanes {
+            for tick in 0..40 {
+                let from = if (start..end).contains(&tick) { start + end - 1 - tick } else { tick };
+                prop_assert_eq!(held(&after, lane, tick), held(&before, lane, from), "{:?} at {}: {:?} became {:?}", lane, tick, before, after);
+            }
+        }
+    }
+
     #[test]
     fn reverse_and_invert_never_panic(raw in proptest::collection::vec((any::<u8>(), any::<i64>(), any::<i64>()), 0..8)) {
         let mut notes: Vec<Note> = raw.into_iter().map(|(pitch, start, length)| n(pitch, start, length)).collect();
+        let mut ctrls: Vec<_> = notes.iter().map(|n| ctrl(n.start, CtrlKind::PitchBend, 1)).collect();
+        for n in &notes {
+            reverse_ctrls(&mut ctrls, n.start..n.length, n.length);
+        }
         reverse(&mut notes);
         invert(&mut notes);
     }
