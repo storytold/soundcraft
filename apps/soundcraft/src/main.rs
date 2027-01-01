@@ -43,6 +43,7 @@ mod x11_errors;
 use env::Env;
 use soundcraft_dsp::plugin_activity;
 use soundcraft_engine::Engine;
+use soundcraft_ui_egui::localization::{self, Language};
 use soundcraft_ui_egui::{Services, SoundApp, UiState, dialogs, os_window, video_window};
 
 /// The window's app, its logger, the environment, the settings notice that a file still loading at
@@ -193,11 +194,7 @@ impl eframe::App for App {
         }
         // Files dropped on the window: audio on an instrument track or a Sampler window loads
         // the sampler; otherwise sessions open and audio/MIDI import.
-        for f in self.0.take_dropped_files() {
-            if !f.path().as_os_str().is_empty() {
-                dialogs::open_path(&mut self.0, f.path());
-            }
-        }
+        dialogs::open_dropped_files(&mut self.0);
         // Files opened from Finder and the Dock's Quit (see `apple_events`).
         #[cfg(target_os = "macos")]
         apple_events::apply(&mut self.0, ctx, self.5.pending());
@@ -283,9 +280,10 @@ impl eframe::App for App {
             logger.report_audio_thread();
         }
         // The system Quit (⌘Q) ends the process from inside the event loop, so `run_native` never
-        // returns: release the player's plugin instances and shut plugin hosting down here, and
-        // start the helper of an update that waits for the app to close.
+        // returns: release the plugin instances of a running render and of the player, shut plugin
+        // hosting down here, and start the helper of an update that waits for the app to close.
         let unloading = std::time::Instant::now();
+        self.0.stop_background_work();
         self.0.set_player(None);
         let player_stopped = unloading.elapsed();
         soundcraft_engine::shutdown_plugin_hosts();
@@ -305,12 +303,31 @@ fn prefs_path(env: &Env) -> Option<std::path::PathBuf> {
     env.config_dir.as_ref().map(|b| b.join("ui.json"))
 }
 
+/// A run with no saved profile starts in the language the desktop asks for, so a Chinese
+/// desktop opens in Chinese instead of English; the choice is then saved with the rest of the UI
+/// state and changes only through the menu or `ui.language`.
+fn fresh_state(language: Language) -> UiState {
+    log::info!("no saved settings: interface language `{}` from the desktop locale", language.id());
+    UiState { language, ..UiState::default() }
+}
+
 /// Runs without preferences (`SOUNDCRAFT_NO_PREFS`, agents' test runs) neither read nor write them.
 fn load_prefs(env: &Env) -> Option<config::Start> {
+    load_prefs_from(env, localization::desktop_language)
+}
+
+/// [`load_prefs`] with the desktop's language passed in, so a test can stand in for the desktop.
+fn load_prefs_from(env: &Env, desktop: impl FnOnce() -> Language) -> Option<config::Start> {
     if !env.prefs_enabled() {
         return None;
     }
-    prefs_path(env).map(|path| config::start_ui(&path))
+    let path = prefs_path(env)?;
+    let first_run = matches!(path.try_exists(), Ok(false));
+    let mut start = config::start_ui(&path);
+    if first_run {
+        start.ui = fresh_state(desktop());
+    }
+    Some(start)
 }
 
 fn save_prefs(env: &Env, ui: &UiState) {
@@ -409,6 +426,7 @@ fn save_filter(purpose: &str) -> Option<(&'static str, &'static [&'static str])>
         "file.print_score" => Some(("SVG", &["svg"])),
         "file.export_session_text" => Some(("Text", &["txt"])),
         "file.export_clip_groups" => Some(("Clip Groups", &[soundcraft_engine::clip_group_file::EXTENSION])),
+        "file.export_aaf" => Some(("AAF", &["aaf"])),
         "track.save_preset" => None,
         "ui.theme.export" => Some(("Theme", &["json"])),
         _ => Some(("SoundCraft Session", &["scraft"])),
@@ -588,6 +606,7 @@ fn main() -> eframe::Result {
     // First, so every start-up record (and the engine's panic hook, installed with the first
     // Engine) is captured; see `logging`.
     let logger = logging::install(env::rust_log().as_deref());
+    soundcraft_engine::open_files::allow_many();
     // Help, version and usage errors print and exit here, before a window or a log file exists.
     let launch = launch_args::parse(launch_args::command_for_profile(launch_profile::current().is_nightly()), arguments).unwrap_or_else(|e| e.exit());
     // After the arguments and the logger: reading resolves the settings folder, which creates it,
@@ -743,6 +762,7 @@ fn main() -> eframe::Result {
                 log::warn!("a plugin that crashes SoundCraft won't be named at the next launch: {e}");
             }
         }
+        plugin_activity::hold(&engine.plugin_crashes);
         for n in &engine.plugin_crashes {
             log::warn!("the last run ended inside plugin {} ({}): {:?}", n.plugin, n.format, n.action);
         }
@@ -792,6 +812,7 @@ fn main() -> eframe::Result {
         {
             app.services.at_exit = Some(Box::new(finish_at_exit));
         }
+        // While a crash notice is up they wait until it is closed.
         for f in &files {
             dialogs::open_path(&mut app, f);
         }
@@ -918,12 +939,36 @@ fn sane_window_size([w, h]: [f32; 2]) -> [f32; 2] {
 
 #[cfg(test)]
 mod tests {
-    use super::{UiState, config, remember_root_window, sane_window_size, set_title};
+    use super::{UiState, config, fresh_state, remember_root_window, sane_window_size, set_title};
     use crate::launch_profile::tests::TempDir;
     use egui::{Pos2, RawInput, Rect, ViewportId, ViewportInfo, pos2, vec2};
+    use soundcraft_ui_egui::localization::Language;
 
     fn window_input(window: ViewportInfo, screen_rect: Option<Rect>) -> RawInput {
         RawInput { screen_rect, viewports: [(ViewportId::ROOT, window)].into_iter().collect(), ..Default::default() }
+    }
+
+    #[test]
+    fn a_profile_without_saved_settings_starts_in_the_desktop_language() {
+        let state = fresh_state(Language::SimplifiedChinese);
+        assert_eq!(state.language, Language::SimplifiedChinese);
+        // Only the language follows the locale; the rest is the ordinary default.
+        assert_eq!(state.show_tracks_list, UiState::default().show_tracks_list);
+    }
+
+    #[test]
+    fn a_saved_profile_keeps_its_language_over_the_desktop_locale() {
+        let directory = std::env::temp_dir().join(format!("soundcraft-language-prefs-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&directory);
+        std::fs::create_dir_all(&directory).unwrap();
+        let env = super::Env { config_dir: Some(directory.clone()), ..Default::default() };
+        let chinese_desktop = || Language::SimplifiedChinese;
+        // A profile with no ui.json yet follows the desktop...
+        assert_eq!(super::load_prefs_from(&env, chinese_desktop).map(|start| start.ui.language), Some(Language::SimplifiedChinese));
+        // ...and once settings exist their saved choice wins, including English on a Chinese desktop.
+        std::fs::write(directory.join("ui.json"), br#"{"language":"en"}"#).unwrap();
+        assert_eq!(super::load_prefs_from(&env, chinese_desktop).map(|start| start.ui.language), Some(Language::English));
+        std::fs::remove_dir_all(&directory).unwrap();
     }
 
     #[test]
