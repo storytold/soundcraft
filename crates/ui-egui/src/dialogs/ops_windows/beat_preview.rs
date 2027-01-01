@@ -160,7 +160,9 @@ pub(super) fn controls(ui: &mut egui::Ui, app: &mut SoundApp, range: Option<Boun
         let source = PreviewSource::current(app, bounds);
         let value = app.ops.beat_sensitivity;
         let (arrow_down, arrow_released) = ui.input(|input| {
-            let arrows = [egui::Key::ArrowLeft, egui::Key::ArrowRight];
+            // Up and Down step the number box, so a held one is as much an adjustment as Left and Right.
+            // The first repeat can come later than the quiet period, which must not end while a key is down.
+            let arrows = [egui::Key::ArrowLeft, egui::Key::ArrowRight, egui::Key::ArrowUp, egui::Key::ArrowDown];
             (arrows.iter().any(|&key| input.key_down(key)), arrows.iter().any(|&key| input.key_released(key)))
         });
         let focused = sensitivity.has_focus();

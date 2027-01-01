@@ -596,3 +596,26 @@ fn typing_or_stepping_the_sensitivity_value_refreshes_once_after_the_keys_stop()
     h.run_steps(8);
     assert!(!disabled(&h, "Apply"), "an analysis follows the last key");
 }
+
+#[test]
+fn a_held_up_or_down_key_in_the_sensitivity_value_waits_for_its_release() {
+    let (app, _, _) = kick_at_another_tempo();
+    let mut h = beat_harness(app, Harness::builder().with_step_dt(1.0 / 32.0));
+    h.run_steps(2);
+    click(&mut h, "Analyze");
+    let analysed = h.state().ops.beat_result.clone();
+    let value = h.get_by_role_and_label(Role::SpinButton, "Sensitivity");
+    value.focus();
+    h.run_steps(2);
+    let before = h.state().ops.beat_sensitivity;
+    let key = |pressed| Event::Key { key: Key::ArrowDown, physical_key: None, pressed, repeat: false, modifiers: Modifiers::NONE };
+    h.event(key(true));
+    // The first repeat of a held key can come well after the 150 ms quiet period.
+    h.run_steps(16);
+    assert_ne!(h.state().ops.beat_sensitivity, before);
+    assert_eq!(h.state().ops.beat_result, analysed, "no analysis while the key is down");
+    assert!(disabled(&h, "Apply"));
+    h.event(key(false));
+    h.run_steps(8);
+    assert!(!disabled(&h, "Apply"), "an analysis follows the release");
+}

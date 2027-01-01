@@ -140,7 +140,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Apply Beat Analysis",
             [],
             None,
-            "{tracks?, start?, end?, sensitivity?: 0.5, subdivision?: note value, separate?: false, set_tempo?: false, separation_points?: [sample], preview_context?: object, preview_set_tempo?: false} — Analyze without either apply flag and echo the returned preview_context unchanged with edited cuts. With `preview_set_tempo: true` (analysis only, refused with separate or set_tempo) a subdivision's lines follow the detected tempo that Set Tempo would apply, and the session is left unchanged. It binds the running host, session revision, resolved tracks, sample range, sensitivity and subdivision. Refuses more than 2000 cuts; tempo still comes from detection.",
+            "{tracks?, start?, end?, sensitivity?: 0.5, subdivision?: note value, separate?: false, set_tempo?: false, separation_points?: [sample], preview_context?: object, preview_set_tempo?: false} — Analyze without either apply flag and echo the returned preview_context unchanged with edited cuts. With `preview_set_tempo: true` (analysis only, refused with separate or set_tempo) a subdivision's lines follow the detected tempo that Set Tempo would apply, and the session is left unchanged. It binds the running host, session revision, resolved tracks, sample range, sensitivity, subdivision and whether its lines follow the detected tempo (`preview_set_tempo` at analysis, `set_tempo` when applying). Refuses more than 2000 cuts; tempo still comes from detection.",
             has_range,
             beat_detective_apply
         ),
@@ -809,7 +809,17 @@ fn beat_detective_apply(e: &mut Engine, p: &Value) -> Result<Value> {
     run_beat_analysis(e, p, BeatAnalysisCommand::PreviewApply)
 }
 
-fn beat_preview_context(e: &Engine, id: &str, tracks: &[TrackId], range: Range, sensitivity: f32, subdivision: Option<GridValue>) -> Result<Value> {
+/// What a preview is bound to. `tempo_grid` is whether the subdivision's lines lie on the detected tempo rather than the session's.
+struct PreviewBinding<'a> {
+    tracks: &'a [TrackId],
+    range: Range,
+    sensitivity: f32,
+    subdivision: Option<GridValue>,
+    tempo_grid: bool,
+}
+
+fn beat_preview_context(e: &Engine, id: &str, binding: PreviewBinding<'_>) -> Result<Value> {
+    let PreviewBinding { tracks, range, sensitivity, subdivision, tempo_grid } = binding;
     // A fresh process can reuse the same session serial and revision.
     static RUNTIME: std::sync::OnceLock<String> = std::sync::OnceLock::new();
     let runtime = if let Some(runtime) = RUNTIME.get() {
@@ -830,6 +840,7 @@ fn beat_preview_context(e: &Engine, id: &str, tracks: &[TrackId], range: Range, 
         "end": range.end,
         "sensitivity": sensitivity.abs().to_bits(),
         "subdivision": subdivision,
+        "tempo_grid": tempo_grid,
     }))
 }
 
@@ -859,17 +870,25 @@ fn run_beat_analysis(e: &mut Engine, p: &Value, command: BeatAnalysisCommand) ->
     if tempo_preview && !previewing {
         return Err(bad(id, "`preview_set_tempo` is for analysis only; leave out `separate` and `set_tempo`"));
     }
+    // The lines lie on the detected tempo when Set Tempo applies it, or when the analysis previews that.
+    let binding = PreviewBinding {
+        tracks: &tracks,
+        range: r,
+        sensitivity: sens,
+        subdivision,
+        tempo_grid: (set_tempo || tempo_preview) && subdivision.is_some(),
+    };
     let context = if edited.is_some() {
         let supplied = p.get("preview_context").ok_or_else(|| bad(id, "edited cuts require `preview_context` from analysis"))?;
-        if *supplied != beat_preview_context(e, id, &tracks, r, sens, subdivision)? {
+        if *supplied != beat_preview_context(e, id, binding)? {
             return Err(bad(
                 id,
-                "the Beat Analysis preview is stale; analyze again with the current session, range, tracks, sensitivity and subdivision",
+                "the Beat Analysis preview is stale; analyze again with the current session, range, tracks, sensitivity, subdivision and Set Tempo choice",
             ));
         }
         None
     } else if previewing {
-        Some(beat_preview_context(e, id, &tracks, r, sens, subdivision)?)
+        Some(beat_preview_context(e, id, binding)?)
     } else {
         None
     };
@@ -1742,6 +1761,37 @@ mod tests {
         assert_eq!(e.execute(id, &applied).unwrap()["beats"], new["beats"], "Apply cuts where the preview listed");
         preview["separate"] = json!(true);
         assert!(e.execute(id, &preview).unwrap_err().to_string().contains("analysis only"));
+    }
+
+    /// Points listed on the session's lines are refused when the Apply sets the tempo, and the other way round.
+    #[test]
+    fn edited_cuts_must_come_from_the_tempo_grid_apply_uses() {
+        let beat = 48_000.0 * 60.0 / 140.0;
+        let at: Vec<usize> = (1..30).map(|i| (f64::from(i) * beat) as usize).collect();
+        let (mut e, t) = clicks_at(&at, 48_000 * 14);
+        let id = "event.beat_detective_apply";
+        let analysis = json!({"tracks": [t.0], "start": 0, "end": 48_000 * 14, "subdivision": "1/4"});
+        let mut on_new_lines = analysis.clone();
+        on_new_lines["preview_set_tempo"] = json!(true);
+        let session_grid = e.execute(id, &analysis).unwrap();
+        let new_grid = e.execute(id, &on_new_lines).unwrap();
+        assert_ne!(session_grid["preview_context"], new_grid["preview_context"]);
+        let before = e.session_arc();
+        for (listed, set_tempo) in [(&session_grid, true), (&new_grid, false)] {
+            let mut apply = analysis.clone();
+            apply["separate"] = json!(true);
+            apply["set_tempo"] = json!(set_tempo);
+            apply["separation_points"] = listed["beats"].clone();
+            apply["preview_context"] = listed["preview_context"].clone();
+            assert!(e.execute(id, &apply).unwrap_err().to_string().contains("preview is stale"));
+            assert!(std::sync::Arc::ptr_eq(&e.session_arc(), &before));
+        }
+        let mut apply = analysis;
+        apply["separate"] = json!(true);
+        apply["set_tempo"] = json!(true);
+        apply["separation_points"] = new_grid["beats"].clone();
+        apply["preview_context"] = new_grid["preview_context"].clone();
+        assert_eq!(e.execute(id, &apply).unwrap()["separated"].as_u64(), Some(at.len() as u64));
     }
 
     /// Hits on two tracks closer than 30 ms count as one, but the one on the line is the one to keep.

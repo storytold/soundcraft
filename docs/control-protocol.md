@@ -160,7 +160,8 @@ To get a `preview_context`, analyze with `event.beat_detective_apply` without `s
 `preview_set_tempo: true` to the analysis: the subdivision's lines then follow the detected tempo,
 as they do when Apply cuts, and the session is not changed (it is refused with `separate` or
 `set_tempo`). Apply must resolve to the same tracks and sample bounds and use the same
-sensitivity and subdivision. Track names or IDs and equivalent track orderings are accepted. Analyze again after
+sensitivity and subdivision, and its `set_tempo` must match the analysis's `preview_set_tempo`
+when there is a subdivision. Track names or IDs and equivalent track orderings are accepted. Analyze again after
 changing any of those settings, editing or replacing the session, or restarting the host.
 The legacy `event.beat_detective` still analyzes and can apply its detected cuts without that limit.
 
