@@ -351,6 +351,8 @@ pub fn show(app: &mut SoundApp, ctx: &egui::Context) {
                 let preview = state.preview.clone();
                 let embedded = preview.as_ref().is_some_and(|p| p["plan"].get("embedded_aaf").is_some());
                 let linked = preview.as_ref().and_then(|p| p["linked"].as_u64()).unwrap_or(0);
+                // A song with audio inside the AAF may have the rest of it in files, which can need another folder.
+                let has_files = !embedded || preview.as_ref().is_some_and(|p| p["separate_files"] == true);
                 // The import that is running was started with what is chosen here; the compatibility report stays readable.
                 ui.horizontal_top(|ui| {
                 crate::controls::enabled_ui(ui, state.importing.is_none(), |ui| {
@@ -370,7 +372,7 @@ pub fn show(app: &mut SoundApp, ctx: &egui::Context) {
                     ui.add_space(8.0);
                     ui.group(|ui| {
                         ui.caption(RichText::new("Media Options").strong());
-                        if !embedded {
+                        if has_files {
                         let label=ui.caption(if linked>0 {crate::localization::text("Locate source files in:")} else {"Locate source WAV files in:"});
                         if ui.add_enabled_control(state.idle(),crate::controls::Input::new(&mut state.media_dir).desired_width(275.0)).labelled_by(label.id).changed(){state.preview=None;}
                         if ui.add_enabled_control(state.idle(),crate::controls::Action::new("Choose media folder…")).clicked()
@@ -664,6 +666,28 @@ mod tests {
         h.get_by_label("Import markers (2)").click();
         h.run_steps(3);
         assert!(!h.state().aaf_import.markers);
+    }
+    /// The folder of the separate files can be chosen for a song that has some, whatever else is inside its AAF.
+    #[test]
+    fn the_media_folder_can_be_chosen_when_the_song_has_separate_files() {
+        use egui_kittest::kittest::Queryable;
+        let mut app = SoundApp::new(soundcraft_engine::Engine::default(), None, crate::Services::default());
+        app.aaf_import.open = true;
+        let mut h = egui_kittest::Harness::builder()
+            .with_context_setup(crate::framework::install_headless)
+            .with_size([1400.0, 900.0])
+            // The window's text fields have no names yet (#2980).
+            .with_accessibility_check(false)
+            .build_ui_state(|ui, app: &mut SoundApp| show(app, ui.ctx()), app);
+        let mut offered = |separate_files: bool| {
+            let track = json!({"name": "Vocal", "channels": 1, "clips": 1, "importable": false, "problem": "cut short"});
+            h.state_mut().aaf_import.selected = vec![true];
+            h.state_mut().aaf_import.preview = Some(json!({"plan": {"embedded_aaf": {}}, "separate_files": separate_files, "tracks": [track]}));
+            h.run_steps(3);
+            h.query_by_label("Choose media folder…").is_some()
+        };
+        assert!(!offered(false), "all of it is inside");
+        assert!(offered(true), "also when no track can come in");
     }
     /// Import leaves the window working while the audio is read. Stop gives it up; otherwise the tracks come
     /// in once playback has stopped, or not at all when another session was opened meanwhile.

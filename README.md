@@ -298,10 +298,9 @@ SoundCraft is **pre-alpha**: it covers 94 % of the incumbent's menu items (measu
 its features by presence, and is roughly 40 % of the way to replacing it for real work: record,
 edit, mix and bounce work end to end, but choosing an audio interface and buffer size,
 recording MIDI from a controller and broader session interchange remain on the alpha checklist.
-[Desktop-only AAF audio import](docs/file-format-parity.md) supports external PCM WAV or selected
-tracks with embedded packed PCM. When a composition uses embedded audio, its external WAV tracks
-are unavailable for import. AAF export writes audio tracks, clips, fades, clip gain and markers; no
-other audio program has opened one yet. OMF import/export and native Pro Tools session (.ptx)
+[Desktop-only AAF audio import](docs/file-format-parity.md) supports external PCM WAV,
+linked mono OP-Atom MXF recordings and embedded packed PCM, also in one composition. AAF export
+writes audio tracks, clips, fades, clip gain and markers; no other audio program has opened one yet. OMF import/export and native Pro Tools session (.ptx)
 exchange are unavailable.
 
 Czech (`cs`) is available under `Setup › Appearance › Language` or through `ui.language` with `{"language":"cs"}`, with the same catalog coverage as pt-BR and its own catalog tests (AI-assisted, skimmed by a native speaker, not reviewed line by line).

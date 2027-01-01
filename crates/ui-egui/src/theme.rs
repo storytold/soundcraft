@@ -1318,7 +1318,7 @@ fn reads_as_on(panel: Color32, inks: &[Color32], surface: Color32, top: f32) -> 
 const KEY_TOP: f32 = 0.06;
 
 /// `ink`, moved toward black or white just far enough to have `goal` contrast on each of `surfaces`.
-fn legible(ink: Color32, surfaces: &[Color32], goal: f32) -> Color32 {
+pub(crate) fn legible(ink: Color32, surfaces: &[Color32], goal: f32) -> Color32 {
     let worst = |c: Color32| surfaces.iter().map(|bg| contrast_ratio(c, *bg)).fold(f32::MAX, f32::min);
     let end = if worst(Color32::BLACK) > worst(Color32::WHITE) { Color32::BLACK } else { Color32::WHITE };
     (0..=100u8).map(|i| ink.lerp_to_gamma(end, f32::from(i) / 100.0)).find(|c| worst(*c) >= goal).unwrap_or(end)

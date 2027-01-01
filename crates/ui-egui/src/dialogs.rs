@@ -3353,6 +3353,8 @@ mod tests {
         std::fs::write(&file, &bytes).unwrap();
         save_and_close(&mut app);
         assert!(app.engine.session().sources.is_empty(), "nothing was left out, so it closes: {}", app.ui.status);
+        // The saved copy plays from disk, and its overview is written beside it on another thread.
+        assert!(soundcraft_engine::io::finish_overviews(std::time::Duration::from_secs(60)));
         std::fs::remove_dir_all(&dir).unwrap();
     }
 
