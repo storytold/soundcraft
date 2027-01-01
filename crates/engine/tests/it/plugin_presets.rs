@@ -38,7 +38,8 @@ fn run(e: &mut Engine, id: &str, mut params: Value) -> Result<Value, String> {
     e.execute(id, &params).map_err(|e| e.to_string())
 }
 
-fn class_of(name: &str) -> String {
+/// The class id of the VST3 test plugin called `name`, built and installed for this test process.
+pub fn class_of(name: &str) -> String {
     fixture::fixture_dir();
     soundcraft_vst3_host::scan().into_iter().find(|d| d.name == name).unwrap().class_id
 }
@@ -75,10 +76,12 @@ fn a_vst3_preset_is_found_and_changes_the_sound_until_undone() {
     e.execute("edit.undo", &json!({})).unwrap();
     assert!((peak(&e) - before).abs() < 1e-6);
 
-    // A value the session stores is sent after the state, so it has to become the preset's.
+    // A value the session stores has to become the preset's.
     run(&mut e, "mix.insert_params", json!({"params": {"7": 1.0}})).unwrap();
     run(&mut e, "mix.load_plugin_preset", json!({"path": found["presets"][0]["path"]})).unwrap();
     assert_eq!(stored(&e)["7"], 0.25, "the values shown are the preset's");
+    let track = e.session().tracks[0].id;
+    assert_eq!(soundcraft_mix::settled_values(e.session(), track, 0), [("7".to_string(), 0.25)], "and aren't sent on top of it");
     assert!(peak(&e) < before * 0.75, "before {before}, with the preset over a stored value {}", peak(&e));
 }
 
@@ -174,7 +177,7 @@ fn live(e: &Engine) -> (soundcraft_mix::MixEngine, Box<dyn soundcraft_dsp::Plugi
     let (editor, state) = (plugin.editor().unwrap(), plugin.state_reader().unwrap());
     let mut mix = soundcraft_mix::MixEngine::new(48_000.0, 512);
     mix.set_external_instances(true);
-    mix.adopt(vec![soundcraft_mix::PreparedInstance { track: spec.track, slot: spec.slot, id: spec.id, ch: spec.ch, plugin }]);
+    mix.adopt(vec![soundcraft_mix::PreparedInstance { track: spec.track, slot: spec.slot, id: spec.id, ch: spec.ch, plugin, values: None }]);
     (mix, editor, state)
 }
 

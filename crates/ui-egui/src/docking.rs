@@ -630,7 +630,11 @@ fn publish_visibility(app: &mut crate::SoundApp, workspace: &Workspace, edit: bo
     app.ui.show_plugins = shown(Panel::Plugins) || elsewhere && app.ui.show_plugins;
     app.ui.show_plugin_browser = shown(Panel::PluginBrowser) || elsewhere && app.ui.show_plugin_browser;
     if !slot_panel_elsewhere(app, workspace, edit) {
+        let was_shown = app.ui.show_plugin_slot;
         app.ui.show_plugin_slot = layout.contains(&Panel::PluginSlot);
+        if was_shown && !app.ui.show_plugin_slot {
+            app.plugin_slot.bump_target_gen();
+        }
     }
     // Brought to the front once; a tab picked over it afterwards stays picked.
     // Brought forward by the window it was meant for; a window without the panel hands the request to any that has it.
