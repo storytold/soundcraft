@@ -1142,6 +1142,8 @@ pub(crate) struct ChaseEvent {
     time: i64,
     order: usize,
     message: [u8; 3],
+    /// A move of the clips skipped it: it was not played before.
+    skipped: bool,
 }
 
 /// Whether a channel that keeps its controller state takes this event again. Program change,
@@ -1247,10 +1249,12 @@ pub(crate) enum Chase {
     Reset(u16),
     /// Live input's channel needs a reset during an offset move. Keep sounding clip notes.
     RestoreAfterMove,
-    /// The clips moved under the notes that sound. This is the first clip-time sample the old offset would have
-    /// played next. Replay ordinary controllers and bends, restoring defaults for values that are ahead again or
-    /// cleared by a skipped reset.
-    Moved(Samples),
+    /// The clips moved under the notes that sound: the first clip-time sample the old offset would have played next,
+    /// and the delay in ticks ([`rtp_delay`]) they played with. Replay ordinary controllers and bends, restoring
+    /// defaults for values that are ahead again or cleared by a skipped reset. A skipped program change is sent too,
+    /// with the bank it skips, but not where [`Chase::RestoreAfterMove`] sent it in this block (the last field): a newer
+    /// bank may wait for the next program by now.
+    Moved(Samples, i64, bool),
 }
 
 /// Reconcile the clip controllers at `pos`. Channels specified by [`Chase::Reset`] receive a
@@ -1277,18 +1281,18 @@ pub(crate) fn chase_controllers(
     live: &mut LiveNotes,
 ) {
     let multichannel = is_third_party(&inst.id);
-    let (channels, played_to) = match why {
-        Chase::Reset(channels) => (channels, None),
-        Chase::RestoreAfterMove => (1, None),
-        Chase::Moved(played_to) => (0, Some(played_to)),
+    let (channels, moved_from, restored) = match why {
+        Chase::Reset(channels) => (channels, None, false),
+        Chase::RestoreAfterMove => (1, None, false),
+        Chase::Moved(played_to, delay, restored) => (0, Some((played_to, delay)), restored),
     };
     let restoring_after_move = matches!(why, Chase::RestoreAfterMove);
     let reset = if multichannel { channels } else { channels & 1 };
     // Channels that keep their state: a hosted instrument's others, and all of them after a move.
-    let kept = if multichannel || played_to.is_some() { !channels } else { 0 };
+    let kept = if multichannel || moved_from.is_some() { !channels } else { 0 };
     // During a move a built-in instrument has one set of resettable controllers, including the
     // reset itself. A value from any clip channel can keep a shared controller from defaulting.
-    let state_channel = |channel, slot| if !multichannel && played_to.is_some() && (slot == 121 || cleared_by_reset(slot)) { 0 } else { channel };
+    let state_channel = |channel, slot| if !multichannel && moved_from.is_some() && (slot == 121 || cleared_by_reset(slot)) { 0 } else { channel };
     for channel in (0..16u8).filter(|channel| reset & (1 << channel) != 0) {
         inst.plugin.midi(0, [0xB0 | channel, 121, 0]);
     }
@@ -1299,6 +1303,10 @@ pub(crate) fn chase_controllers(
     // are played (`schedule_notes`), so a value is in the past here when it was already sent.
     let delay = rtp_delay(s, t.id);
     let sr = s.sample_rate;
+    // Before the move, an event was played where the old delay had it.
+    let played = |clip: &Clip, base: i64, tick: i64| {
+        moved_from.is_some_and(|(played_to, delay)| event_sample(s, clip, base.saturating_add(delayed_tick(tick, delay))) < played_to.min(clip.end()))
+    };
     let candidates = || {
         t.clips()
             .iter()
@@ -1317,13 +1325,17 @@ pub(crate) fn chase_controllers(
                     if restoring_after_move && matches!(c.kind, CtrlKind::Cc(n) if matches!(n & 0x7F, 120 | 123..=127)) {
                         return None;
                     }
-                    // A reset is recorded for the filter below, not sent again.
-                    if kept & (1 << c.channel) != 0 && !replays_without_reset(c.kind) && chase_slot(c.kind) != Some(121) {
-                        return None;
-                    }
                     let tick = base.saturating_add(delayed_tick(c.tick, delay));
                     let at = event_sample(s, clip, tick);
-                    (at < until).then_some((c, tick, at))
+                    let skipped = moved_from.is_some() && !played(clip, base, c.tick);
+                    // A program change that the move skipped was not sent yet, nor was its bank.
+                    let sent = restored && (c.channel == 0 || !multichannel);
+                    let patch = skipped && !sent && matches!(c.kind, CtrlKind::Program | CtrlKind::Cc(0 | 32));
+                    // A reset is recorded for the filter below, not sent again.
+                    if kept & (1 << c.channel) != 0 && !replays_without_reset(c.kind) && !patch && chase_slot(c.kind) != Some(121) {
+                        return None;
+                    }
+                    (at < until).then_some((c, tick, at, skipped))
                 }))
             })
             .flatten()
@@ -1333,12 +1345,10 @@ pub(crate) fn chase_controllers(
     let mut skipped_pedal_ups = [[false; HOLDING_PEDALS.len()]; 16];
     // Without such a note no pedal down is sent late: asked once, not for every pedal down.
     let has_instant_notes = instant_note(s, t, None, |_, _| true);
-    for (order, (c, tick, at)) in candidates() {
+    for (order, (c, tick, at, skipped)) in candidates() {
         let Some(slot) = chase_slot(c.kind) else { continue };
         let channel = usize::from(state_channel(c.channel, slot));
-        if played_to.is_some_and(|from| from <= at)
-            && let Some(pedals) = skipped_pedal_ups.get_mut(channel)
-        {
+        if skipped && let Some(pedals) = skipped_pedal_ups.get_mut(channel) {
             for (lifted, pedal) in pedals.iter_mut().zip(HOLDING_PEDALS) {
                 *lifted |= slot == 121 || (slot == pedal && c.value < 64);
             }
@@ -1346,7 +1356,7 @@ pub(crate) fn chase_controllers(
         let index = channel * CHASE_PER_CHANNEL + slot;
         let message = ctrl_message(c.kind, c.value, 0);
         // Playback would have sent what the move skipped by now, after what live input set before.
-        if played_to.is_some_and(|from| from <= at) && (c.channel == 0 || !multichannel) {
+        if skipped && (c.channel == 0 || !multichannel) {
             live.clip_controller(message, 0);
         }
         let late = has_instant_notes && follows_instant_note(s, t, message, tick, multichannel.then_some(c.channel));
@@ -1354,7 +1364,7 @@ pub(crate) fn chase_controllers(
         if let Some(event) = last.get_mut(index)
             && (event.order == 0 || (at, order) > (event.time, event.order))
         {
-            *event = ChaseEvent { time: at, order, message: on_channel(message, c.channel) };
+            *event = ChaseEvent { time: at, order, message: on_channel(message, c.channel), skipped };
         }
     }
     for (channel, (row, pedals)) in
@@ -1364,13 +1374,14 @@ pub(crate) fn chase_controllers(
         if reset.order != 0 {
             // A reset the instrument already played cleared these older values. A skipped reset
             // owes the same defaults, sent individually so the channel keeps its other state.
-            let skipped = played_to.is_some_and(|from| from <= reset.time);
             for (slot, event) in row.iter_mut().enumerate().filter(|(slot, _)| cleared_by_reset(*slot)) {
                 // Live input may have set one that the clips have not.
                 let set = event.order != 0 || channel == 0 && live.has_set(slot);
                 if set && (event.time, event.order) < (reset.time, reset.order) {
                     *event = ChaseEvent::default();
-                    if skipped && let Some(message) = default_message(slot) {
+                    if reset.skipped
+                        && let Some(message) = default_message(slot)
+                    {
                         *event = ChaseEvent { message: on_channel(message, channel as u8), ..reset };
                     }
                 }
@@ -1384,17 +1395,18 @@ pub(crate) fn chase_controllers(
         }
     }
     // A controller whose first value is ahead again gets its default before the replay.
-    for clip in played_to.iter().flat_map(|_| t.clips()).filter(|clip| !clip.muted) {
+    for clip in moved_from.iter().flat_map(|_| t.clips()).filter(|clip| !clip.muted) {
         let ClipContent::Midi { sequence } = &clip.content else { continue };
-        let ahead = pos..played_to.unwrap_or(pos).min(clip.end());
+        let ahead = |tick| event_sample(s, clip, tick) >= pos.min(clip.end());
         let base = s.tempo.samples_to_ticks(clip.start, sr);
         for c in sequence.ctrls.iter().filter(|c| c.tick >= 0 && c.channel < 16) {
             let Some((slot, message)) = chase_slot(c.kind).and_then(|slot| Some((slot, default_message(slot)?))) else { continue };
             if let Some(event) = last.get_mut(usize::from(state_channel(c.channel, slot)) * CHASE_PER_CHANNEL + slot)
                 && event.order == 0
-                && ahead.contains(&event_sample(s, clip, base.saturating_add(delayed_tick(c.tick, delay))))
+                && played(clip, base, c.tick)
+                && ahead(base.saturating_add(delayed_tick(c.tick, delay)))
             {
-                *event = ChaseEvent { time: i64::MIN, order: 1, message: on_channel(message, c.channel) };
+                *event = ChaseEvent { time: i64::MIN, order: 1, message: on_channel(message, c.channel), skipped: false };
             }
         }
     }
@@ -1408,7 +1420,7 @@ pub(crate) fn chase_controllers(
         }
     }
     if needs_bank.iter().flatten().any(|&needed| needed) {
-        for (order, (c, _, at)) in candidates() {
+        for (order, (c, _, at, skipped)) in candidates() {
             let (component, slot) = match c.kind {
                 CtrlKind::Cc(0) => (0, PROGRAM_BANK_MSB),
                 CtrlKind::Cc(32) => (1, PROGRAM_BANK_LSB),
@@ -1425,7 +1437,7 @@ pub(crate) fn chase_controllers(
                 && let Some(bank) = last.get_mut(base + slot)
                 && (bank.order == 0 || at >= bank.time)
             {
-                *bank = ChaseEvent { time: at, order, message: on_channel(ctrl_message(c.kind, c.value, 0), c.channel) };
+                *bank = ChaseEvent { time: at, order, message: on_channel(ctrl_message(c.kind, c.value, 0), c.channel), skipped };
             }
         }
     }
