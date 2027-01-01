@@ -531,13 +531,14 @@ pub use record::{
 };
 pub(crate) use record::{deleted_from_connected_folder, is_take, place_recording_reporting, take_file};
 pub use render::{
-    FailedPlugin, MissingAudio, MissingPlugin, NAMED_MISSING_AUDIO, commit_track, consolidate, fit_name, merge_to_stereo, name_part, refuse_longer,
-    render_clip_gain, render_limit, sanitize_name, sounding_end,
+    FailedPlugin, MissingAudio, MissingPlugin, NAMED_MISSING_AUDIO, SilentInstrument, commit_track, consolidate, fit_name, merge_to_stereo,
+    name_part, refuse_longer, render_clip_gain, render_limit, sanitize_name, sounding_end,
 };
 pub(crate) use render::{
     RENDER_BLOCK, Render, RenderOut, RenderedFiles, add_rendered, add_whole, begin_rendered, copy_blocks, end_rendered, go_on, last_ring_tick,
     missing_audio, note_failed_plugins, note_missing_plugins, refuse_missing_clip, render_audio, render_clips_to, render_clips_whole,
-    render_track_checked, report_failed_plugins, report_missing_audio, report_missing_plugins, take_rendered, with_ending,
+    render_track_checked, report_failed_plugins, report_missing_audio, report_missing_plugins, report_silent_instruments, silent_instruments,
+    take_rendered, with_ending,
 };
 #[cfg(test)]
 pub(crate) use session::StreamThreshold;
@@ -1503,6 +1504,19 @@ pub struct Bounce {
     missing_audio: Vec<MissingAudio>,
     /// The plugins that were switched off after a crash when the bounce began, by track.
     switched_off: Vec<(TrackId, String)>,
+    /// The plugins it could not make, once it is rendered.
+    missing_slots: Vec<(TrackId, usize)>,
+    /// The plugins that failed while the file itself was rendered: `failed_plugins` has those of the measuring pass too.
+    failed_slots: Vec<(TrackId, usize)>,
+    /// The tracks whose instrument was never heard in it, though it had notes, once it is rendered.
+    silent: Vec<TrackId>,
+    /// What it was asked for, to start over (see [`Bounce::try_again`]).
+    opts: EncodeOptions,
+    fold_stereo: bool,
+    /// Does what plugins left for the main thread between blocks ([`soundcraft_mix::RangeRender::run_main_loop`]).
+    runs_main_loop: bool,
+    /// The complete bounce without that, while this one tries to get more instruments to play.
+    first: Option<Box<Bounce>>,
     /// The error that stopped the bounce. A later `step` returns it again instead of finishing a file that is
     /// missing the block that failed.
     failed: Option<EngineError>,
@@ -1580,6 +1594,8 @@ pub struct Bounced {
     pub missing_audio: Vec<MissingAudio>,
     /// The names of the plugins it is without because they are switched off after a crash.
     pub left_out: BTreeSet<String>,
+    /// The instruments of other makers that had notes to play and made no sound at all.
+    pub silent_instruments: Vec<SilentInstrument>,
 }
 
 /// Settings for the delivered mix; rendering and plugins stay at the session rate.
@@ -1631,6 +1647,7 @@ impl Bounce {
         let converting = sample_rate != s.sample_rate;
         let conversion = converting.then(|| soundcraft_dsp::offline::StreamResampler::new(channels, s.sample_rate.hz(), sample_rate.hz()));
         // Broadcast Wave stores the timeline stamp in samples at the file's delivery rate.
+        let asked = opts.clone();
         let mut opts = opts.clone();
         opts.bwf.get_or_insert_with(|| time_stamp(&s, r.start, sample_rate));
         let wide = u16::try_from(channels).unwrap_or(u16::MAX);
@@ -1685,6 +1702,13 @@ impl Bounce {
             failed_plugins: Vec::new(),
             missing_audio: Vec::new(),
             switched_off,
+            missing_slots: Vec::new(),
+            failed_slots: Vec::new(),
+            silent: Vec::new(),
+            opts: asked,
+            fold_stereo,
+            runs_main_loop: false,
+            first: None,
             failed: None,
             #[cfg(not(target_arch = "wasm32"))]
             background_publication: false,
@@ -1778,7 +1802,14 @@ impl Bounce {
                 Ok(None)
             };
         }
-        let out = caught("file.bounce_mix", || self.render_blocks(more, live));
+        let mut out = caught("file.bounce_mix", || self.render_blocks(more, live));
+        if let Err(err) = &out
+            && let Some(first) = self.first.take()
+        {
+            log::warn!("the second try of a bounce with a silent instrument failed, so the first is kept: {err}");
+            *self = *first;
+            out = caught("file.bounce_mix", || self.finish(live));
+        }
         if let Err(err) = &out {
             self.failed = Some(err.clone());
         }
@@ -1819,6 +1850,12 @@ impl Bounce {
                     self.missing_audio = missing_audio(&self.session, &heard, range);
                     self.switched_off.retain(|(track, _)| heard.contains(track));
                     if !self.measuring {
+                        self.missing_slots = self.render.missing_plugins(&self.session);
+                        self.failed_slots = self.render.failed_plugins(&self.session);
+                        self.silent = self.render.silent_instruments(&self.session);
+                        if self.try_again() {
+                            continue;
+                        }
                         return self.finish(live);
                     }
                     self.gain = match self.loudness {
@@ -1836,6 +1873,9 @@ impl Bounce {
                     self.measuring = false;
                     self.render = soundcraft_mix::RangeRender::new(self.session.source(), self.bus, self.range, 1024);
                     self.render.set_alignment(self.alignment.clone());
+                    if self.runs_main_loop {
+                        self.render.run_main_loop();
+                    }
                     if self.conversion.is_some() {
                         self.conversion = Some(soundcraft_dsp::offline::StreamResampler::new(
                             self.block.len(),
@@ -1849,6 +1889,56 @@ impl Bounce {
                 return Ok(None);
             }
         }
+    }
+
+    /// Once the bounce is rendered: whether it starts over, because an instrument made no sound. Some (Decent Sampler)
+    /// finish loading on the main thread, which nothing gives them time on in a program without a window. That is no
+    /// default, as others (Ample Guitar SC) go silent from it. So the bounce is made both ways then, and the second is
+    /// only kept if it has all the first has, and more.
+    fn try_again(&mut self) -> bool {
+        if let Some(first) = self.first.take() {
+            if !self.has_more_than(&first) {
+                *self = *first;
+            }
+            return false;
+        }
+        if self.silent.is_empty() || !soundcraft_vst3_host::main_loop_stands_still() {
+            return false;
+        }
+        let delivery = BounceDelivery { sample_rate: self.sample_rate, normalize: self.normalize, fold_stereo: self.fold_stereo };
+        let again = Self::new_at_rate(Arc::clone(&self.session), &self.requested_path, self.range, &self.opts, self.bus, delivery);
+        let mut again = match again {
+            Ok(again) => again.with_alignment(self.alignment.clone()).with_replace(self.replace),
+            Err(err) => {
+                log::warn!("a bounce with a silent instrument could not be tried again: {err}");
+                return false;
+            }
+        };
+        if let Some(target) = self.loudness {
+            again = again.with_loudness(target);
+        }
+        // Their slots are empty in this session already, so the new bounce doesn't know of them.
+        again.switched_off.extend(self.switched_off.iter().cloned());
+        again.write_roots.clone_from(&self.write_roots);
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            again.background_publication = self.background_publication;
+        }
+        again.runs_main_loop = true;
+        again.render.run_main_loop();
+        // The plugins of the first try go before those of the second are made: their sounds may take up much memory.
+        self.render = soundcraft_mix::RangeRender::new(self.session.source(), self.bus, Range::new(self.range.start, self.range.start), 1024);
+        std::mem::swap(self, &mut again);
+        self.first = Some(Box::new(again));
+        true
+    }
+
+    /// Whether an instrument is heard here that made no sound in `first`, and nothing is lost for it.
+    fn has_more_than(&self, first: &Self) -> bool {
+        let more = self.silent.len() < first.silent.len() && self.silent.iter().all(|t| first.silent.contains(t));
+        // A plugin that failed or could not be made is missing too, but isn't counted as silent.
+        more && self.failed_slots.iter().all(|slot| first.failed_slots.contains(slot))
+            && self.missing_slots.iter().all(|slot| first.missing_slots.contains(slot))
     }
 
     /// What the first pass sees of one delivered block: its peak and, for a loudness target, the
@@ -1987,7 +2077,7 @@ impl Bounce {
 
     fn finish(&mut self, live: Option<&Engine>) -> Result<Option<Bounced>> {
         let mut missing_plugins = Vec::new();
-        note_missing_plugins(&mut missing_plugins, &self.session, &self.render.missing_plugins(&self.session));
+        note_missing_plugins(&mut missing_plugins, &self.session, &self.missing_slots);
         // The second pass measures what was written: check it before calling the target reached.
         self.meter.flush_true_peak();
         let (lufs, true_peak) = (self.meter.integrated_lufs(), self.meter.true_peak_db());
@@ -2014,6 +2104,7 @@ impl Bounce {
             missing_plugins,
             missing_audio: std::mem::take(&mut self.missing_audio),
             left_out: std::mem::take(&mut self.switched_off).into_iter().map(|(_, name)| name).collect(),
+            silent_instruments: silent_instruments(&self.session, &self.silent),
         };
         let Some(enc) = self.enc.take() else { return Ok(Some(done)) };
         crate::file_access::check_write(&self.destination).map_err(EngineError::Io)?;
@@ -2443,6 +2534,33 @@ mod bounce_publication_tests {
         assert_eq!(std::fs::read(&path).unwrap(), bytes);
     }
 
+    /// The second try of a bounce is kept when an instrument more is heard in it, but not when another plugin
+    /// failed or could not be made in it: that one isn't silent, it is gone.
+    #[test]
+    fn a_second_try_that_loses_a_plugin_is_not_kept() {
+        let dir = tempfile::tempdir().unwrap();
+        let opts = EncodeOptions::new(craft_audio::EncodeFormat::Wav);
+        let (a, b) = (TrackId(1), TrackId(2));
+        let job = |silent: &[TrackId]| {
+            let session = Arc::new(crate::Engine::default().session().clone());
+            let mut job = Bounce::new(session, &dir.path().join("Mix.wav"), Range::new(0, 1024), &opts, None, false, false).unwrap();
+            job.silent = silent.to_vec();
+            job
+        };
+        let failed = |place| FailedPlugin { plugin: "A".into(), track: "A".into(), files: Vec::new(), place };
+        let (mut first, mut again) = (job(&[b]), job(&[]));
+        assert!(again.has_more_than(&first));
+        again.failed_slots = vec![(a, 0)];
+        assert!(!again.has_more_than(&first), "A failed");
+        // Only reported: it failed while the level was measured, and is in the file.
+        first.failed_plugins = vec![failed((a, 0))];
+        assert!(!again.has_more_than(&first), "the first file has A");
+        first.failed_slots = vec![(a, 0)];
+        assert!(again.has_more_than(&first), "A failed in both files");
+        again.missing_slots = vec![(a, 1)];
+        assert!(!again.has_more_than(&first), "an insert of A could not be made");
+    }
+
     #[test]
     fn step_polls_a_blocked_publication_without_waiting_for_the_copy() {
         let dir = tempfile::tempdir().unwrap();
@@ -2466,6 +2584,7 @@ mod bounce_publication_tests {
                 loudness: None,
                 failed_plugins: Vec::new(),
                 missing_plugins: Vec::new(),
+                silent_instruments: Vec::new(),
                 missing_audio: Vec::new(),
                 left_out: BTreeSet::new(),
             })
@@ -2688,8 +2807,9 @@ fn may_send_while_muted(s: &Session, t: &soundcraft_model::Track, start: Samples
 
 /// Whether the main mix of `s`, in time with `alignment`, plays anything at all over `r`. Renders it up to the first
 /// sound. A part that can't be read plays as silence, so silence with a failed read is an error, which names `stem`.
-/// Silence for want of a missing file or of a plugin that could not be loaded or dropped out is noted in `out`, as there is no stem to name
-/// them with.
+/// Silence for want of a missing file or of a plugin that could not be loaded, dropped out or made no sound of its
+/// notes is noted in `out`, as there is no stem to name them with. Such an instrument gets a second try, as in
+/// [`Bounce::again`].
 fn plays_sound(
     s: &Session,
     r: Range,
@@ -2699,18 +2819,37 @@ fn plays_sound(
     out: &mut Stems,
 ) -> Result<bool> {
     let before = soundcraft_mix::read_failures_by_source(s);
+    let sounds = |render: &mut soundcraft_mix::RangeRender| {
+        render.set_alignment(alignment.clone());
+        while let Some((block, n)) = render.next_block(s) {
+            if block.iter().any(|c| c.iter().take(n).any(|v| *v != 0.0)) {
+                return true;
+            }
+        }
+        false
+    };
     let mut render = soundcraft_mix::RangeRender::new(s, None, r, 1024);
-    render.set_alignment(alignment);
-    while let Some((block, n)) = render.next_block(s) {
-        if block.iter().any(|c| c.iter().take(n).any(|v| *v != 0.0)) {
+    if sounds(&mut render) {
+        return Ok(true);
+    }
+    let mut silent = render.silent_instruments(s);
+    if !silent.is_empty() && soundcraft_vst3_host::main_loop_stands_still() {
+        let mut again = soundcraft_mix::RangeRender::new(s, None, r, 1024);
+        again.run_main_loop();
+        if sounds(&mut again) {
             return Ok(true);
         }
+        // One that played this time may still be silenced further on. One that failed or wasn't made did not play.
+        let still = again.silent_instruments(s);
+        let lost = [again.failed_plugins(s), again.missing_plugins(s)].concat();
+        silent.retain(|t| still.contains(t) || lost.contains(&(*t, soundcraft_mix::INSTRUMENT_SLOT)));
     }
     if soundcraft_mix::read_failures_since(s, render.rendered(), &before) > 0 {
         return Err(EngineError::Io(format!("{stem}: a streamed source could not be read")));
     }
     note_failed_plugins(&mut out.failed_plugins, s, &render.failed_plugins(s));
     note_missing_plugins(&mut out.missing_plugins, s, &render.missing_plugins(s));
+    out.silent_instruments.extend(silent_instruments(s, &silent));
     let heard = render.tracks_heard(s);
     out.note_missing_audio(missing_audio(s, &heard, r));
     out.left_out.extend(switched_off.iter().filter(|(track, _)| heard.contains(track)).map(|(_, name)| name.clone()));
@@ -2790,6 +2929,8 @@ pub struct Stems {
     pub left_out: BTreeSet<String>,
     /// The plugins that could not be loaded: a stem is without them.
     pub missing_plugins: Vec<MissingPlugin>,
+    /// See [`Bounced::silent_instruments`].
+    pub silent_instruments: Vec<SilentInstrument>,
 }
 
 impl Stems {
@@ -2958,6 +3099,8 @@ impl StemBounce {
                 self.out.missing_plugins.push(m);
             }
         }
+        // Only its own track's instrument plays in a stem.
+        self.out.silent_instruments.extend(done.silent_instruments);
         self.out.note_missing_audio(done.missing_audio);
         self.out.left_out.extend(done.left_out);
         self.out.files.push(path.to_string_lossy().into_owned());
@@ -2976,6 +3119,7 @@ impl StemBounce {
         report_failed_plugins(&mut reply, &self.out.failed_plugins);
         report_missing_plugins(&mut reply, &self.out.missing_plugins);
         name_left_out(&mut reply, &self.out.left_out);
+        report_silent_instruments(&mut reply, &self.out.silent_instruments);
         reply
     }
 }

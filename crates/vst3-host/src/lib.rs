@@ -279,6 +279,16 @@ mod api {
     pub fn memory_of_process() -> Option<u64> {
         None
     }
+    pub fn main_loop_stands_still() -> bool {
+        #[cfg(target_os = "macos")]
+        return ffi::window::main_loop_stands_still();
+        #[cfg(not(target_os = "macos"))]
+        false
+    }
+    pub fn run_main_loop() {
+        #[cfg(target_os = "macos")]
+        ffi::window::run_main_loop();
+    }
 }
 
 #[cfg(target_arch = "wasm32")]
@@ -386,6 +396,10 @@ mod api {
     pub fn memory_of_process() -> Option<u64> {
         None
     }
+    pub fn main_loop_stands_still() -> bool {
+        false
+    }
+    pub fn run_main_loop() {}
 }
 
 /// Every plugin in the standard VST3 folders, `VST3_PATH` and folders added with
@@ -587,6 +601,18 @@ pub fn reads_of_process() -> Option<u64> {
 /// that the system still had in memory, which [`reads_of_process`] doesn't show there.
 pub fn memory_of_process() -> Option<u64> {
     api::memory_of_process()
+}
+
+/// Whether plugins of any format may leave work for the main thread that nothing does (macOS): this is that thread, and
+/// no run loop runs on it, as in a program without a window.
+pub fn main_loop_stands_still() -> bool {
+    api::main_loop_stands_still()
+}
+
+/// Does what plugins left for the main thread, where [`main_loop_stands_still`]. Some instruments only have their sounds
+/// after it, and some go silent for good, so it is no default.
+pub fn run_main_loop() {
+    api::run_main_loop()
 }
 
 /// Paints the app's window from a helper thread. Windows sends a paint only once no other message
