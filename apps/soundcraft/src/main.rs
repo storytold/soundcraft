@@ -272,6 +272,7 @@ impl eframe::App for App {
             log::warn!("bounce publication on exit: {error}");
         }
         self.0.close_autosave();
+        self.0.wait_for_clip_export();
         save_prefs(&self.2, &self.0.ui);
         // Unloading plugins below can take seconds on this thread, during which the window would
         // read "Not responding": it goes first, the process ends when the plugins are gone.

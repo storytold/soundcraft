@@ -115,6 +115,8 @@ impl SoundApp {
             play_loop: None,
             lost_shown: 0,
             take_plan: None,
+            record_alignment_pending: false,
+            punch_tail_deadline: None,
             pass_dropouts: 0,
             take_skipped: false,
             #[cfg(test)]
@@ -176,6 +178,7 @@ impl SoundApp {
             focus_listen_level: false,
             meter_snapshot: soundcraft_playback::MeterSnapshot::default(),
             gesture: None,
+            zoom_drag: Default::default(),
             fader_gesture_in_mix: false,
             stopped_volume_overrides: Default::default(),
             stopped_send_overrides: Default::default(),
@@ -313,6 +316,8 @@ impl SoundApp {
             freeze_unasked: None,
             stems: None,
             imports: import::Imports::default(),
+            #[cfg(not(target_arch = "wasm32"))]
+            clip_export: crate::clip_export::ClipExportState::default(),
             work: crate::work::Works::default(),
             opening: opening::Opening::default(),
             #[cfg(any(unix, windows))]
@@ -562,6 +567,8 @@ impl SoundApp {
             opening::step(self);
             crate::freeze::step(self, ctx);
             import::step(self, ctx);
+            #[cfg(not(target_arch = "wasm32"))]
+            crate::clip_export::step(self, ctx);
             crate::work::step(self, ctx);
             #[cfg(any(unix, windows))]
             crate::media_catalog::step(self, ctx);

@@ -14,6 +14,9 @@ use std::sync::{Mutex, MutexGuard, TryLockError, Weak};
 /// How the audio output is doing, for the UI.
 #[derive(Default)]
 pub(crate) struct Fault {
+    /// Callback cycles of an ASIO output, shared with a recorder on the same device.
+    #[cfg(all(windows, feature = "asio"))]
+    pub(crate) record_clock: std::sync::Arc<crate::record_clock::OutputClock>,
     /// A block panicked: output stays silent from then on.
     pub(crate) failed: AtomicBool,
     /// The device went away or the stream was invalidated: a reconnect restores audio, and with
@@ -454,6 +457,8 @@ pub(crate) struct AudioState {
     /// ([`record::InputRing::clear`]).
     input_unread: bool,
     recording: bool,
+    /// This block is the first of a play that started with recording on.
+    pub(crate) started_now: bool,
     /// The record pass records MIDI only ([`soundcraft_mix::MixEngine::midi_only`]).
     midi_only: bool,
     /// [`Cmd::MidiOnlyPass`] came: the next pass that starts is MIDI only.
@@ -697,6 +702,7 @@ impl AudioState {
             one_interface: false,
             input_unread: false,
             recording: false,
+            started_now: false,
             midi_only: false,
             next_midi_only: false,
             punch: None,
@@ -897,6 +903,7 @@ impl AudioState {
                         self.latch_record_before_jump(speed);
                     }
                     self.break_heard();
+                    self.started_now = self.recording;
                     self.pos = from;
                     #[cfg(any(target_os = "linux", target_os = "macos", target_os = "windows"))]
                     if let Some(clock) = &mut self.clock {
@@ -1878,6 +1885,7 @@ impl AudioState {
 
     /// The session's part of it: silence while nothing plays or is monitored.
     fn fill_session(&mut self, out: &mut [f32], channels: usize, device_frames: usize) {
+        self.started_now = false;
         let channels = channels.max(1);
         let callback_frames = out.len() / channels;
         // The speed is read once: the callback renders at the speed it keeps for the ages of

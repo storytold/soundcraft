@@ -20,6 +20,8 @@ pub mod appearance;
 mod batch_rename;
 pub mod bounce;
 pub mod channel_titles;
+#[cfg(not(target_arch = "wasm32"))]
+pub mod clip_export;
 pub mod control;
 mod controls;
 pub mod credits;
@@ -727,6 +729,18 @@ pub enum Gesture {
     },
 }
 
+/// What a Zoom drag (a [`Gesture::ZoomBox`]) keeps besides where it started: kept here, not in the public
+/// [`Gesture`], so that enum keeps its shape. Only read while the gesture is a `ZoomBox`, and set when one begins.
+#[derive(Debug, Clone, Copy, Default)]
+pub(crate) struct ZoomDrag {
+    /// A zoom-out drag (chosen by Alt at the press): it draws no box and zooms out on release.
+    pub(crate) out: bool,
+    /// The pointer's latest x, clamped to the timeline.
+    pub(crate) current: f32,
+    /// The top and bottom of the track the box is drawn over.
+    pub(crate) lane_y: [f32; 2],
+}
+
 /// One instrument parameter edited in the plugin's own editor, held until the gesture ends.
 ///
 /// `session_at_queue` is the value in the instrument's `params` map when this parameter was
@@ -1018,6 +1032,10 @@ pub struct SoundApp {
     /// Where the takes being recorded go, autosaved with the session so a crash can't lose them.
     /// After Stop, the plan of the takes in a Media Folder it couldn't read, for recovery to place.
     take_plan: Option<soundcraft_engine::io::Recording>,
+    /// The take on the pass in `take_plan` is placed by the ASIO output's callback clock the input shares, once measured.
+    record_alignment_pending: bool,
+    /// When a punch aligned by it stops waiting for the rest of its capture after playback ended.
+    punch_tail_deadline: Option<f64>,
     /// The output's dropout count ([`soundcraft_playback::Player::dropouts`]) when the record
     /// pass began, and whether the audio device skipped during the pass that ended last.
     pass_dropouts: u64,
@@ -1129,6 +1147,8 @@ pub struct SoundApp {
     /// peaks since the previous take. The only reader of the player's meters; windows read this.
     pub(crate) meter_snapshot: soundcraft_playback::MeterSnapshot,
     pub gesture: Option<Gesture>,
+    /// The live state of a Zoom drag, read only while `gesture` is a [`Gesture::ZoomBox`].
+    pub(crate) zoom_drag: ZoomDrag,
     /// Whether a fader gesture was last set in the separate Mix window's pass, not in the main window's. A touch that the
     /// system takes back there ends only a gesture of its own window.
     pub(crate) fader_gesture_in_mix: bool,
@@ -1424,6 +1444,8 @@ pub struct SoundApp {
     pub(crate) stems: Option<bounce::StemsExport>,
     /// Audio files importing in the background (issue #597).
     pub imports: import::Imports,
+    #[cfg(not(target_arch = "wasm32"))]
+    clip_export: clip_export::ClipExportState,
     /// The command rendering audio in the background.
     pub work: work::Works,
     /// The session being read in the background, to open next.
