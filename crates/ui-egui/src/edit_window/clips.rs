@@ -307,18 +307,31 @@ pub(super) fn trim_lane_preview(app: &SoundApp, s: &Session, track: &Track) -> O
 }
 
 /// Where the pass's plan will place `len` recorded samples; the selection and Loop Record can change while it runs.
-pub(super) fn live_take_span(app: &SoundApp, len: Samples) -> Option<(Samples, Range)> {
+/// `bus` is for the take of a bus, which the mix has lined up already: no measured delay moves it.
+pub(super) fn live_take_span(app: &SoundApp, len: Samples, bus: bool) -> Option<(Samples, Range)> {
+    // A take the ASIO output's callback clock places is shown where its measured delay puts it.
+    if !bus
+        && app.record_alignment_pending
+        && let Some(plan) = app.take_plan.as_ref().filter(|plan| plan.placement_offset != 0)
+    {
+        let start = plan.pass.and(plan.punch).map_or(plan.start, |loop_range| loop_range.start);
+        // Measured from where the passes start: a loop take's pre-roll is skipped, as placement
+        // skips it.
+        let lead = plan.placement_offset.saturating_add(start.saturating_sub(plan.start));
+        return soundcraft_engine::io::live_span_placed(start, lead, plan.pass, plan.crop(), len);
+    }
     let (start, pass) = app.take_plan.as_ref().map_or((app.record_start, None), |plan| (plan.start, plan.pass));
     soundcraft_engine::io::live_span(start, pass, app.punch, len)
 }
 
 /// The take `track` is recording, drawn in red as it grows, as in Pro Tools.
 pub(super) fn draw_live_take(app: &SoundApp, painter: &egui::Painter, s: &Session, track: &Track, tl: Rect, lane: Rect) {
-    let recording = app.recorder.iter().chain(&app.bus_recorders).find_map(|rec| Some((rec.take_rate(), rec.live_take(track.id)?)));
-    let Some((rate, take)) = recording else { return };
+    let recorders = app.recorder.iter().map(|rec| (false, rec)).chain(app.bus_recorders.iter().map(|rec| (true, rec)));
+    let recording = recorders.into_iter().find_map(|(bus, rec)| Some((bus, rec.take_rate(), rec.live_take(track.id)?)));
+    let Some((bus, rate, take)) = recording else { return };
     let block_len = soundcraft_playback::record::LIVE_BLOCK as f64 * s.sample_rate.as_f64() / f64::from(rate.max(1));
     let len = soundcraft_time::to_samples(take.first().map_or(0, Vec::len) as f64 * block_len);
-    let Some((origin, span)) = live_take_span(app, len) else { return };
+    let Some((origin, span)) = live_take_span(app, len, bus) else { return };
     let r = Rect::from_min_max(pos2(x_of(s, tl, span.start), lane.min.y + 1.0), pos2(x_of(s, tl, span.end), lane.max.y - 1.0));
     let t = Tokens::current();
     let (body, _, wave) = clip_colors([t.rec.r(), t.rec.g(), t.rec.b()], false);

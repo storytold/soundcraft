@@ -17,6 +17,7 @@ pub mod biquad;
 pub mod follow;
 pub mod load_turn;
 pub mod meter;
+mod midi_moved;
 pub mod offline;
 mod osc;
 pub mod pan;
@@ -28,10 +29,11 @@ pub mod spectrum;
 mod util;
 pub mod view;
 
+pub use midi_moved::MidiMoved;
 pub use offline::FadeShape;
 pub use osc::Waveform;
 pub use plugins::cleanq::{cleanq_band_response, cleanq_response};
-pub use plugins::dynamics::compressed_level_db;
+pub use plugins::dynamics::{compressed_level_db, de_essed_db, gated_level_db};
 pub use plugins::eq::{eq1_response, eq7_response};
 pub use plugins::modulation::{linked_side_pairs, linked_sides, mod_delay_times};
 pub use view::{ChoiceIs, EqBand, EqView, PluginView};
@@ -352,6 +354,17 @@ pub trait Plugin: Send {
     fn admit_param(&mut self, id: &str, value: f32) -> ParamAdmission {
         if self.set_param(id, value) { ParamAdmission::Accepted } else { ParamAdmission::Rejected }
     }
+    /// Whether the plugin has every value given to `set_param`: a hosted one gets them with the
+    /// next block it processes. Called on the audio thread.
+    fn has_params_set(&self) -> bool {
+        true
+    }
+    /// Whether MIDI can have moved the parameter at `index` of [`PluginInfo::params`] since
+    /// `set_param` or a state last gave it a value. Called on the audio thread.
+    fn moved_by_midi(&self, _index: usize) -> bool {
+        false
+    }
+
     /// [`Plugin::admit_param`] for the value the session stored for the parameter, when the plugin
     /// is first given its stored parameters. A plugin may skip a value that is its own untouched
     /// default: a stored value is not a choice. Values that are chosen now (an edit, a reset or

@@ -342,6 +342,49 @@ fn a_request_over_unreadable_samples_stops_at_the_no_picture_budget() {
     assert!(matches!(&r, Err(VideoError::Decode(e)) if e.contains("no picture in 256 samples")), "{r:?}");
 }
 
+/// A source that gives zeros for one read, as for a damaged part of a file, and counts the reads.
+struct OneDamagedRead {
+    bytes: Vec<u8>,
+    damaged: AtomicUsize,
+    reads: AtomicUsize,
+}
+
+impl ByteSource for OneDamagedRead {
+    fn len(&self) -> u64 {
+        self.bytes.len() as u64
+    }
+    fn read_at(&self, offset: u64, buf: &mut [u8]) -> std::io::Result<()> {
+        let start = usize::try_from(offset).unwrap_or(usize::MAX);
+        let kept = self.bytes.get(start..start.saturating_add(buf.len())).ok_or_else(|| std::io::Error::other("past the end"))?;
+        if self.reads.fetch_add(1, Ordering::Relaxed) == self.damaged.load(Ordering::Relaxed) {
+            buf.fill(0);
+        } else {
+            buf.copy_from_slice(kept);
+        }
+        Ok(())
+    }
+}
+
+/// One damaged picture never comes out of the decoder. The request for it used to decode the rest of the movie.
+#[test]
+fn a_damaged_picture_does_not_decode_the_rest_of_the_movie() {
+    let src = Arc::new(OneDamagedRead { bytes: h264_mp4(600, 1).unwrap(), damaged: usize::MAX.into(), reads: 0.into() });
+    let mut m = Movie::open_source(src.clone()).unwrap();
+    for _ in 0..2 {
+        // Every picture is a keyframe here, so the first sample read is the one of picture 10.
+        src.damaged.store(src.reads.load(Ordering::Relaxed), Ordering::Relaxed);
+        let before = src.reads.load(Ordering::Relaxed);
+        let r = m.frame(10);
+        assert!(matches!(&r, Err(VideoError::Decode(_))), "{r:?}");
+        let read = src.reads.load(Ordering::Relaxed) - before;
+        assert!(read < 30, "{read} samples read for one picture");
+        // The picture after it is there, already decoded on the way.
+        let before = src.reads.load(Ordering::Relaxed);
+        assert_solid(&m.frame(11).unwrap(), expected_rgb(11), 1);
+        assert_eq!(src.reads.load(Ordering::Relaxed), before, "nothing is read again for the next picture");
+    }
+}
+
 #[test]
 fn mjpeg_frame_size_is_capped_from_its_header_but_may_differ_from_the_track() {
     // A frame whose header differs from the track's size still decodes (within the dimension cap, as before)...

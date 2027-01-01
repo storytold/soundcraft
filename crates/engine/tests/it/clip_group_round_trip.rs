@@ -79,6 +79,32 @@ fn a_clip_group_brings_the_step_swing_along() {
 }
 
 #[test]
+fn a_clip_group_brings_the_step_rows_along() {
+    let rows = |e: &Engine, clip: u64| -> Vec<(String, f64)> {
+        let prefix = format!("midi.step_row.{clip}.");
+        e.session().edit.values.iter().filter_map(|(key, value)| Some((key.strip_prefix(&prefix)?.to_string(), *value))).collect()
+    };
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("keys.scgrp");
+    let mut e = demo_engine();
+    let keys = clips(&e, "Keys")[0].id;
+    e.execute("midi.step_row", &json!({"clip": keys.0, "pitch": 36, "length": 3})).unwrap();
+    export(&mut e, &path, &[keys]);
+    let mut file: Value = serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
+    // No such key on a keyboard, and one written another way.
+    for setting in ["200.length", "036.length"] {
+        file["beside"][keys.0.to_string()]["step_rows"][setting] = json!(3.0);
+    }
+    std::fs::write(&path, file.to_string()).unwrap();
+
+    let mut n = Engine::default();
+    let r = n.execute("file.import_clip_groups", &json!({"path": path, "at": 0})).unwrap();
+    let id = placed(&n, &r)[0].id.0;
+    assert_eq!(rows(&n, id).len(), 3, "its length, its step width and how far it is written");
+    assert_eq!(rows(&n, id), rows(&e, keys.0));
+}
+
+#[test]
 fn a_clip_group_brings_the_original_midi_performance_along() {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("keys.scgrp");
