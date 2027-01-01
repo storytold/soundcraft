@@ -1451,7 +1451,7 @@ fn report(app: &mut SoundApp, cmd: &str, v: &Value) {
         && let Some(warning) = v["warning"].as_str()
     {
         // A track preset saved or loaded without audio one of its plugins plays (the Sampler's
-        // sample, an IR Reverb's impulse response) says which, rather than look complete.
+        // sample, a Convolution Reverb's impulse response) says which, rather than look complete.
         app.ui.say(crate::localization::error_text(warning));
     } else if cmd == "clip.loop" {
         // Fit to Grid left some clips alone: say so, instead of showing a partial result as success.
@@ -3117,6 +3117,24 @@ mod tests {
         output.textures_delta.clear();
     }
 
+    /// A session that fails to open leaves its error on the status line also when the transport
+    /// was armed for recording: the stop comes before the open, not as a request after it.
+    #[test]
+    fn a_failed_open_keeps_its_error_with_record_ready_armed() {
+        let mut app = SoundApp::new(Engine::default(), None, crate::Services::default());
+        app.run("track.new", json!({"name": "Vox", "kind": "audio", "format": "mono"})).unwrap();
+        app.run("mix.record_arm", json!({"value": true})).unwrap();
+        app.run("transport.record_ready", json!({})).unwrap();
+        app.handle_transport(1.0 / 60.0);
+        assert!(app.record_ready());
+        app.dialogs.pending_session = Some(("broken.sc".into(), b"not a session".to_vec()));
+        open_pending_session(&mut app);
+        let status = app.ui.status.clone();
+        assert!(!status.starts_with("Opened") && !status.starts_with("Record Ready"), "{status}");
+        app.handle_transport(1.0 / 60.0);
+        assert_eq!(app.ui.status, status, "nothing later replaces the result of the open");
+    }
+
     /// Constructs one non-repeating key-press event for dialog tests.
     fn key(key: egui::Key, modifiers: egui::Modifiers) -> egui::Event {
         egui::Event::Key { key, physical_key: None, pressed: true, repeat: false, modifiers }
@@ -3947,7 +3965,7 @@ mod tests {
         e.session_mut().track_mut(keys).unwrap().instrument = playing("sampler");
         assert_eq!(ask(&e), "Remove 3 clips and 1 file from the session? This plugin loses the audio it plays: Sampler on Keys.");
         e.session_mut().track_mut(verb).unwrap().mixer.inserts[4] = playing("ir_reverb");
-        assert!(ask(&e).ends_with(" These plugins lose the audio they play: Sampler on Keys, IR Reverb on Verb."), "{}", ask(&e));
+        assert!(ask(&e).ends_with(" These plugins lose the audio they play: Sampler on Keys, Convolution Reverb on Verb."), "{}", ask(&e));
     }
 
     #[test]
@@ -4543,8 +4561,8 @@ mod tests {
         app.run("transport.record", json!({})).unwrap();
         app.handle_transport(0.0);
         assert!(app.engine.transport.recording);
-        app.midi_take.push(RecordedMidi { at: 2_400, port: 0, status: 0x90, data1: 60, data2: 100, arrived: 0 });
-        app.midi_take.push(RecordedMidi { at: 4_800, port: 0, status: 0x80, data1: 60, data2: 0, arrived: 0 });
+        app.midi_take.push(RecordedMidi { at: 2_400, port: 0, status: 0x90, data1: 60, data2: 100, arrived: 0, echo: false });
+        app.midi_take.push(RecordedMidi { at: 4_800, port: 0, status: 0x80, data1: 60, data2: 0, arrived: 0, echo: false });
         app.handle_transport(0.5);
         for id in ["track.new", "track.duplicate", "track.delete"] {
             assert!(!app.dialogs.open_for_command(&app.engine, id), "{id}: no dialog");
@@ -4575,7 +4593,7 @@ mod tests {
         app.midi_inputs = Some(MidiInputs::with_port_names(Vec::new(), vec!["Keys".to_string()]));
         app.run("transport.record", json!({})).unwrap();
         app.handle_transport(0.0);
-        app.midi_take.push(RecordedMidi { at: 2_400, port: 0, status: 0x90, data1: 60, data2: 100, arrived: 0 });
+        app.midi_take.push(RecordedMidi { at: 2_400, port: 0, status: 0x90, data1: 60, data2: 100, arrived: 0, echo: false });
         app.handle_transport(0.5);
         let enabled = |app: &SoundApp, cmd: &str| crate::edit_window::track_menu_item_enabled(app, cmd, &[keys.0]);
         for cmd in ["track.delete", "track.split_into_mono", "track.move_to_new_folder"] {
@@ -4605,7 +4623,7 @@ mod tests {
         app.run("track.rename", json!({"track": keys.0, "name": "Lead"})).unwrap();
         app.run("transport.record", json!({})).unwrap();
         app.handle_transport(0.0);
-        app.midi_take.push(RecordedMidi { at: 2_400, port: 0, status: 0x90, data1: 60, data2: 100, arrived: 0 });
+        app.midi_take.push(RecordedMidi { at: 2_400, port: 0, status: 0x90, data1: 60, data2: 100, arrived: 0, echo: false });
         app.handle_transport(0.5);
         for (id, path) in [
             ("session.new", "File > New Session..."),
@@ -4668,7 +4686,7 @@ mod tests {
             }
             app.run("transport.record", json!({})).unwrap();
             app.handle_transport(0.0);
-            app.midi_take.push(RecordedMidi { at: 2_400, port: 0, status: 0x90, data1: 60, data2: 100, arrived: 0 });
+            app.midi_take.push(RecordedMidi { at: 2_400, port: 0, status: 0x90, data1: 60, data2: 100, arrived: 0, echo: false });
             app.handle_transport(0.5);
             assert_eq!(app.engine.is_dirty(), modified);
             for way in ["quit", "close", "drop", "browser"] {
@@ -4710,7 +4728,7 @@ mod tests {
         app.midi_inputs = Some(MidiInputs::with_port_names(Vec::new(), vec!["Keys".to_string()]));
         app.run("transport.record", json!({})).unwrap();
         app.handle_transport(0.0);
-        app.midi_take.push(RecordedMidi { at: 2_400, port: 0, status: 0x90, data1: 60, data2: 100, arrived: 0 });
+        app.midi_take.push(RecordedMidi { at: 2_400, port: 0, status: 0x90, data1: 60, data2: 100, arrived: 0, echo: false });
         app.handle_transport(0.5);
         let cmd = egui::Modifiers { command: true, mac_cmd: true, ..Default::default() };
         let cmd_shift = egui::Modifiers { shift: true, ..cmd };

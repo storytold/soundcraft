@@ -1,5 +1,5 @@
 //! The MIDI Editor's toolbar, under its title strip (#2443): the view switch and the tools, the
-//! Actions menu and Humanize, the menus for note color, grid and note length, the scale pickers with Snap to Scale,
+//! Actions menu, Humanize and Select…, the menus for note color, grid and note length, the scale pickers with Snap to Scale,
 //! Quantize with its strength and swing, Fit, and the switch that keeps the editor on the selected
 //! track. Everything it changes goes through a registered command.
 //!
@@ -10,7 +10,8 @@
 //! still leaves too little, [`BARE`] has the values alone and the tooltips name them. No control is
 //! ever left out or cut off.
 use super::{
-    announce, clip_notes, follow_note_map, header_radio, humanize_popup, note_op_hint, selected_notes, tool_icon_and_name, view_icon_and_name,
+    announce, clip_notes, follow_note_map, header_radio, humanize_popup, note_op_hint, scale_result_words, select_popup, selected_notes,
+    tool_icon_and_name, view_icon_and_name,
 };
 use crate::SoundApp;
 use crate::controls::EditorUi as _;
@@ -90,6 +91,7 @@ enum Item {
     Tool(MidiEditorTool),
     Actions,
     Humanize,
+    SelectNotes,
     Color,
     Grid,
     Length,
@@ -104,14 +106,15 @@ enum Item {
 }
 
 /// The groups shown in `view`. The Step Sequencer edits steps, so the note tools and settings
-/// don't apply to it. The neck doesn't color its notes, has no rows for a scale to highlight and
+/// don't apply to it. The neck doesn't color its notes or show which are selected, has no rows for a scale to highlight and
 /// always shows whole. Without a clip there is nothing for the clip's controls to act on.
 fn groups(view: MidiEditorView, has_clip: bool) -> Vec<Vec<Item>> {
     let mut groups = vec![MidiEditorView::ALL.map(Item::View).to_vec()];
     if view != MidiEditorView::StepGrid {
         groups.push(MidiEditorTool::ALL.map(Item::Tool).to_vec());
         if has_clip {
-            groups.push(vec![Item::Actions, Item::Humanize]);
+            let select = (view == MidiEditorView::PianoRoll).then_some(Item::SelectNotes);
+            groups.push([Item::Actions, Item::Humanize].into_iter().chain(select).collect());
             let color = (view == MidiEditorView::PianoRoll).then_some(Item::Color);
             groups.push(color.into_iter().chain([Item::Grid, Item::Length]).collect());
             if view == MidiEditorView::PianoRoll {
@@ -275,6 +278,7 @@ fn width(app: &SoundApp, ui: &Ui, item: Item, size: Size, clip: Option<ClipId>) 
         Item::Tool(_) | Item::Quantize | Item::FollowTrack => size.icon_w,
         Item::Actions => text_width(ui, text("Actions"), font()) + PAD + 4.0 + CARET_W,
         Item::Humanize => text_width(ui, text("Humanize…"), font()) + 2.0 * PAD,
+        Item::SelectNotes => text_width(ui, text("Select…"), font()) + 2.0 * PAD,
         Item::Fit => (text_width(ui, text("Fit"), font()) + 2.0 * PAD).max(size.icon_w),
         Item::SnapToScale => (text_width(ui, text("Snap to Scale"), font()) + 2.0 * PAD).max(size.icon_w),
         Item::ScaleRoot | Item::Scale => {
@@ -330,11 +334,23 @@ enum Run {
     Fit,
     /// The Humanize button, every frame: its popup shows under it while open.
     Humanize(egui::Response),
+    /// The Select… button, every frame, for its popup.
+    SelectNotes(egui::Response),
+    /// Move the selected notes to a new track.
+    ToNewTrack,
+}
+
+/// What an open popup of the toolbar would do, for the roll to show before it is done.
+pub(super) enum Preview {
+    /// The clip's notes as Humanize would leave them.
+    Humanized(Vec<Note>),
+    /// The notes Select… would pick, as sorted indices.
+    Picked(Vec<usize>),
 }
 
 /// Draw the toolbar from `top` down in the editor `full`; returns its bottom edge, and the live
-/// preview of Humanize while its popup is open.
-pub(super) fn show(app: &mut SoundApp, ui: &mut Ui, full: Rect, top: f32, clip: Option<ClipId>, grid_ticks: i64) -> (f32, Option<Vec<Note>>) {
+/// preview of Humanize or Select… while its popup is open.
+pub(super) fn show(app: &mut SoundApp, ui: &mut Ui, full: Rect, top: f32, clip: Option<ClipId>, grid_ticks: i64) -> (f32, Option<Preview>) {
     let t = Tokens::current();
     let groups = groups(MidiEditorView::current(app.engine.session()), clip.is_some());
     let place = |size: Size| {
@@ -373,9 +389,12 @@ pub(super) fn show(app: &mut SoundApp, ui: &mut Ui, full: Rect, top: f32, clip: 
         }
     }
     let mut preview = None;
+    // Set again by the Select… popup, which only the piano roll's toolbar has.
+    app.midi.select_open = false;
     for run in runs {
         match (run, clip) {
-            (Run::Humanize(button), Some(cid)) => preview = humanize_popup(app, &button, cid),
+            (Run::Humanize(button), Some(cid)) => preview = preview.or(humanize_popup(app, &button, cid).map(Preview::Humanized)),
+            (Run::SelectNotes(button), Some(cid)) => preview = preview.or(select_popup(app, &button, cid).map(Preview::Picked)),
             (run, _) => run_one(app, ui, run, clip),
         }
     }
@@ -415,6 +434,17 @@ fn run_one(app: &mut SoundApp, ui: &Ui, run: Run, clip: Option<ClipId>) {
         (Run::Fit, _) => {
             let _ = app.run("ui.midi_fit", json!({}));
         }
+        (Run::ToNewTrack, Some(cid)) => match app.run("midi.notes_to_new_track", json!({"clip": cid.0, "indices": app.midi.selected})) {
+            Ok(reply) => {
+                // The form's last result described notes that have now moved.
+                app.ops.split_result.clear();
+                let track = reply["track"].as_u64().and_then(|t| app.engine.session().track(soundcraft_model::TrackId(t)));
+                let name = track.map_or_else(String::new, |t| t.name.clone());
+                let moved = reply["notes"].as_u64().unwrap_or(0);
+                announce(app, crate::dialogs::ops_windows::moved_words(moved, &name));
+            }
+            Err(e) => refuse(app, &e),
+        },
         (Run::Notes { label, id, params }, Some(cid)) => run_on_notes(app, cid, label, id, params),
         (Run::Velocity { label, add }, Some(cid)) => {
             match app.run_note_edit("midi.notes_velocity", json!({"clip": cid.0, "indices": app.midi.selected, "add": add})) {
@@ -450,6 +480,10 @@ fn control(app: &SoundApp, ui: &mut Ui, item: Item, r: Rect, size: Size, clip: O
         Item::Humanize => {
             let tip = text("Add random variation to velocity, timing and duration");
             Some(Run::Humanize(text_button(ui, r, "midi_humanize", text("Humanize…"), tip)))
+        }
+        Item::SelectNotes => {
+            let tip = text("Select notes by pitch, velocity or length");
+            Some(Run::SelectNotes(text_button(ui, r, "midi_select_notes", text("Select…"), tip)))
         }
         Item::Fit => text_button(ui, r, "midi_fit", text("Fit"), text("Show the whole clip")).clicked().then_some(Run::Fit),
         Item::ScaleRoot | Item::Scale => scale_picker(app, ui, item, r, size, clip?),
@@ -753,8 +787,8 @@ fn note_values(ui: &mut Ui, values: &[NoteValue], current: Option<NoteLength>, m
     (picked, focus)
 }
 
-/// The Actions menu: operations on the whole clip, Reverse Notes and Invert Pitches on the selected notes or, with
-/// none, the whole clip, and the velocity steps on the selected notes only.
+/// The Actions menu: operations on the whole clip, Reverse Notes, Invert Pitches, Double Length and Halve Length on the
+/// selected notes or, with none, the whole clip, and the velocity steps and Move Selected to New Track on the selected notes only.
 fn actions(app: &SoundApp, ui: &mut Ui, r: Rect) -> Option<Run> {
     let has_selection = !app.midi.selected.is_empty();
     let label = text("Actions");
@@ -768,6 +802,8 @@ fn actions(app: &SoundApp, ui: &mut Ui, r: Rect) -> Option<Run> {
             (text("Transpose down an octave"), "event.transpose", json!({"semitones": -12})),
             (text("Reverse Notes"), "event.reverse_notes", json!({})),
             (text("Invert Pitches"), "event.invert_pitches", json!({})),
+            (text("Double Length"), "event.double_length", json!({})),
+            (text("Halve Length"), "event.halve_length", json!({})),
             (text("Remove Duplicate Notes"), "event.remove_duplicate_notes", json!({})),
         ];
         for (label, id, params) in items {
@@ -786,6 +822,14 @@ fn actions(app: &SoundApp, ui: &mut Ui, r: Rect) -> Option<Run> {
             let resp = ui.add_enabled(has_selection, crate::controls::Action::new(label));
             if resp.on_disabled_hover_text(text("Select notes to change their velocity")).clicked() {
                 run = Some(Run::Velocity { label, add });
+            }
+        }
+        // Only the piano roll shows which notes would go.
+        if MidiEditorView::current(app.engine.session()) == MidiEditorView::PianoRoll {
+            let resp = ui.add_enabled(has_selection, crate::controls::Action::new(text("Move Selected to New Track")));
+            let resp = resp.on_hover_text(text("Move the selected notes to a new instrument track"));
+            if resp.on_disabled_hover_text(text("Select notes to move them to a new track")).clicked() {
+                run = Some(Run::ToNewTrack);
             }
         }
         // The fretboard always names the notes on its neck.
@@ -877,7 +921,9 @@ fn run_on_notes(app: &mut SoundApp, cid: ClipId, label: &str, id: &str, mut para
                 app.midi.selected.clear();
             }
             if !say_left_in_place(app, id, &reply) {
-                announce(app, crate::localized_format!("Done: {action}", action = label));
+                let done = crate::localized_format!("Done: {action}", action = label);
+                // Double Length and Halve Length can leave notes past the clip's end, or locked clips as they were.
+                announce(app, scale_result_words(&reply).map_or_else(|| done.clone(), |said| format!("{done} · {said}")));
             }
         }
         Err(e) => refuse(app, &e),

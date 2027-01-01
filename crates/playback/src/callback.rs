@@ -1893,6 +1893,11 @@ impl AudioState {
     /// Fill a part of an interleaved device buffer of `device_frames` frames, whose parts are all
     /// filled in one device callback: no input arrives between them.
     pub(crate) fn fill_part(&mut self, out: &mut [f32], channels: usize, device_frames: usize) {
+        // Set by a test only (`Player::hold_callbacks_until_stop_for_tests`).
+        if self.shared.held.load(Ordering::Acquire) {
+            out.fill(0.0);
+            return;
+        }
         if let Some(at) = self.callback_at.filter(|_| self.chunk_offset == 0) {
             let latency = &self.shared.output_latency;
             latency.clock.asked_for(device_frames, at, latency.last_report());
@@ -2038,7 +2043,7 @@ impl AudioState {
         // A keyboard plays through record-enabled and input-monitored MIDI and instrument tracks:
         // a connected port, or the MIDI Keyboard window while it is open (`MidiFeed::live`).
         let midi_live = self.midi.as_ref().is_some_and(|f| f.live())
-            && self.session.tracks.iter().any(|t| matches!(t.kind, TrackKind::Instrument | TrackKind::Midi) && midi_thru(t));
+            && self.session.tracks.iter().any(|t| matches!(t.kind, TrackKind::Instrument | TrackKind::Midi) && midi_thru(&self.session, t));
         // A note the editor auditions plays while stopped too, until its tail has rung out.
         let auditioning = !self.mix.audition.is_empty() || self.mix.audition_lost || self.mix.auditioning();
         let audio_monitoring = soundcraft_mix::monitors_audio_input(&self.session, self.input.is_some());
@@ -3971,7 +3976,7 @@ impl Side {
         let retry = releases != self.releases;
         let frozen = s.tracks.iter().filter(|t| t.frozen).flat_map(|t| std::iter::once(t.id).chain(soundcraft_mix::freeze_feeds(s, t.id))).collect();
         let midi = |t: &&soundcraft_model::Track| matches!(t.kind, TrackKind::Instrument | TrackKind::Midi);
-        let plays_input = s.tracks.iter().filter(midi).filter(|t| soundcraft_mix::midi_thru(t)).map(|t| t.id).collect();
+        let plays_input = s.tracks.iter().filter(midi).filter(|t| soundcraft_mix::midi_thru(s, t)).map(|t| t.id).collect();
         let mut plan = PreparedSlots {
             rate,
             releases,

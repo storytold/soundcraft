@@ -41,7 +41,7 @@
 //!   creates third-party plugins itself, synchronously, restores their stored state before the
 //!   first `process`, and drops retired instances at the end of `sync`.
 //!
-//! A built-in insert that plays an impulse response (the IR Reverb with a response loaded, see
+//! A built-in insert that plays an impulse response (the Convolution Reverb with a response loaded, see
 //! [`made_outside`]) is kept off the audio thread the same way, because working a response out
 //! takes far longer than an audio block: the host makes it with [`create_spec_instance`], which
 //! loads the response, and `sync` adopts it. Offline, `sync` loads the response itself.
@@ -110,8 +110,8 @@ use automation::{
 };
 pub use clips::{clip_gain_bypassed, without_bypassed_gain};
 pub use freeze::{
-    FreezeError, FreezeRender, can_freeze, feeds as freeze_feeds, frozen_source, has_render, plays_render, same_freeze, set_frozen_late,
-    set_frozen_source,
+    FreezeError, FreezeRender, MAX_TAIL_SECS, can_freeze, feeds as freeze_feeds, frozen_source, has_render, plays_render, same_freeze,
+    set_frozen_late, set_frozen_source,
 };
 pub use instances::{
     INSTRUMENT_SLOT, InstanceSpec, NewInstance, PluginFailures, PreparedInstance, TryWaiting, create_instance, create_spec_instance,
@@ -125,7 +125,7 @@ pub use listen::{
 };
 pub use live_midi::{
     AUDITION_QUIET_SECS, AUDITION_RING_CAP_SECS, AUDITION_SILENT, AUDITION_TAIL_SECS, Audition, AuditionEvent, LiveMidi, MAX_MIDI_PORTS, MAX_OWNERS,
-    MONITOR_ARMED_INPUT, MidiPorts, midi_port_bit, midi_thru, monitors_armed_input,
+    MONITOR_ARMED_INPUT, MidiPorts, NO_MIDI_THRU, midi_port_bit, midi_thru, midi_thru_enabled, monitors_armed_input, own_echo,
 };
 pub use meter::{InsertLevels, Late, Loudness, StripMeter};
 pub use midi::{
@@ -148,7 +148,8 @@ use parts::{Offered, bus_channels, new_bus, structure_key};
 pub use priority::{PriorityRefused, lower_audio_priority, raise_audio_priority};
 use routing::{FolderSolo, active_vca, any_solo, processing_order, solo_muted_tracks};
 pub use routing::{
-    can_play_bus, feeds_itself, hears_audio_input, midi_output_muted, plays_its_bus, plays_live_input, reads_bus, returns_behind, solo_mutes,
+    can_play_bus, feeds_itself, hears_audio_input, midi_output_muted, midi_output_muted_fixed, plays_its_bus, plays_live_input, reads_bus,
+    returns_behind, solo_mutes,
 };
 pub use settled::{LiveValues, SETTLED_FLAG, note_settled, settled_flag, settled_flags, settled_values};
 pub use stream::disk_trouble;
@@ -1818,6 +1819,17 @@ impl MixEngine {
         true
     }
 
+    fn track_pdc_latency(&self, pdc: bool, work: &[(usize, Strip)]) -> usize {
+        if !pdc {
+            return 0;
+        }
+        let latency = work.iter().map(|(_, st)| st.latency.max(st.held_latency)).max().unwrap_or(0);
+        // Even when an insert uses up all the parallel wait, Commit's primary
+        // output still waits for the signal through its slower return.
+        let waited = if self.least.commit_wait == 0 { latency } else { latency.saturating_add(self.least.commit_wait).min(strip::MAX_LATENCY) };
+        waited.max(self.least.tracks)
+    }
+
     /// Delay compensation for the independent strips (`work`), then route them back into the engine.
     fn compensate_delay(&mut self, s: &Session, work: &mut Vec<(usize, Strip)>, blk: Block, prepared: Option<&[send_automation::TrackValidity]>) {
         let frames = blk.frames;
@@ -1834,7 +1846,7 @@ impl MixEngine {
                 }
             }
         }
-        let lmax_t = if pdc { work.iter().map(|(_, st)| st.latency.max(st.held_latency)).max().unwrap_or(0).max(self.least.tracks) } else { 0 };
+        let lmax_t = self.track_pdc_latency(pdc, work);
         // An inactive return isn't rendered: its strip keeps the latency it had last, which nothing waits for.
         let returns = self.strips.iter().filter(|(id, _)| s.track(**id).is_some_and(|t| is_live(t) && self.plays_bus(s, t)));
         let lmax_a = if pdc { returns.map(|(_, st)| st.latency.max(st.held_latency)).max().unwrap_or(0).max(self.least.auxes) } else { 0 };
@@ -2038,7 +2050,7 @@ impl MixEngine {
                                 *levels = InsertLevels { before, after: meter::insert_peaks(&strip.buf, frames) };
                             }
                             age = age.delayed(ran.latency);
-                            strip.readings.note_reduction(i, ran.gain_reduction_db);
+                            strip.readings.note_reduction(i, ran.gain_reduction_db, ran.least_reduction_db);
                         }
                     }
                 }

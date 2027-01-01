@@ -932,10 +932,11 @@ fn the_tooltip_of_a_tool_does_not_name_a_key_that_was_given_away() {
     assert_eq!(smart.as_deref(), Some("Smart Tool"));
 }
 
-/// F12 records as well as Cmd+Space, and is named with it until it is given to another command.
+/// F12 records at once as well as Cmd+Space, and the Record button (which arms Record Ready) names it with it until
+/// it is given to another command.
 #[test]
 fn the_tooltip_of_record_names_f12_only_while_it_records() {
-    for (given, shown) in [(false, "Record (F12 or Cmd+Space)"), (true, "Record (Cmd+Space)")] {
+    for (given, shown) in [(false, "Record Ready (record at once: F12 or Cmd+Space)"), (true, "Record Ready (record at once: Cmd+Space)")] {
         let mut app = demo();
         if given {
             app.run("ui.shortcut", json!({"command": "edit.undo", "shortcut": "F12"})).unwrap();

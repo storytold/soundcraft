@@ -3,7 +3,9 @@ use super::clips::{ClipFx, clip_fx_params, render_clip, within_lookahead};
 use super::instances::{INSTRUMENT_SLOT, PluginFailures, PreparedInstance, create_instance_for, has_state, is_third_party, made_outside};
 use super::live_midi::{AUDITION_QUIET_SECS, AUDITION_RING_CAP_SECS, AUDITION_TAIL_SECS, Audition, LiveMidi, LiveNotes, MidiPorts, midi_thru};
 use super::meter::{InsertLevels, InsertReadings, insert_peaks};
-use super::midi::{Chase, ChaseEvent, ClipNotes, chase_controllers, chase_scratch, midi_offset, release_moved, schedule_notes, tell_clip_notes};
+use super::midi::{
+    Chase, ChaseEvent, ClipNotes, chase_controllers, chase_scratch, midi_offset, release_moved, rtp_delay, schedule_notes, tell_clip_notes,
+};
 use super::pan::{PanSpec, apply_matrix_span, build_matrix};
 use super::param_steps::{run_plugin, step_at};
 use super::parts::Offered;
@@ -384,8 +386,9 @@ pub(crate) struct Strip {
     pub(crate) restore_controllers: bool,
     /// The last block played the clips: stopped monitoring has their sustain pedal to let go of.
     pub(crate) clips_played: bool,
-    /// How late the clips' MIDI played in the last block that played them ([`midi_offset`]).
-    clips_offset: i64,
+    /// How late the clips' MIDI played in the last block that played them: [`midi_offset`] in samples and [`rtp_delay`]
+    /// in ticks.
+    clips_late: (i64, i64),
     pub(crate) bounce_skip_source: bool,
     pub(crate) bounce_skip_fader: bool,
     pub(crate) muted: bool,
@@ -1086,7 +1089,7 @@ impl Strip {
             chase: true,
             restore_controllers: false,
             clips_played: false,
-            clips_offset: 0,
+            clips_late: (0, 0),
             bounce_skip_source: false,
             bounce_skip_fader: false,
             muted: false,
@@ -1492,15 +1495,15 @@ fn render_instrument(s: &Session, t: &Track, strip: &mut Strip, live: &LiveInput
         // moved the first channel, where live input plays.
         let restore = std::mem::take(&mut strip.restore_controllers);
         let mut chased = chase || restore;
-        // An offset changed while playing moves the clips under the playhead. The notes whose end that skips end before
-        // any controllers are sent: a pedal that is down at the new place would hold them.
+        // An offset or a Real-Time Properties delay changed while playing moves the clips under the playhead. The notes
+        // whose end that skips end before any controllers are sent: a pedal that is down at the new place would hold them.
         let mut moved_from = None;
         if !live.monitor_only {
-            let offset = midi_offset(s, t);
-            let before = std::mem::replace(&mut strip.clips_offset, offset);
-            if before != offset && !chase && strip.clips_played {
+            let (offset, delay) = (midi_offset(s, t), rtp_delay(s, t.id));
+            let before = std::mem::replace(&mut strip.clips_late, (offset, delay));
+            if before != (offset, delay) && !chase && strip.clips_played {
                 release_moved(s, t, pos, inst, &mut strip.held, &mut strip.live);
-                moved_from = Some(pos.saturating_sub(before));
+                moved_from = Some((pos.saturating_sub(before.0), before.1));
             }
         }
         let restore_live = || if moved_from.is_some() { Chase::RestoreAfterMove } else { Chase::Reset(1) };
@@ -1511,8 +1514,8 @@ fn render_instrument(s: &Session, t: &Track, strip: &mut Strip, live: &LiveInput
             strip.live.resend_controllers(inst.plugin.as_mut());
         }
         // Apply skipped pedal releases and reconcile the controllers at the new clip position.
-        if let Some(from) = moved_from {
-            chase_controllers(s, t, pos, inst, &mut strip.chase_events, Chase::Moved(from), &mut strip.live);
+        if let Some((played_to, delay)) = moved_from {
+            chase_controllers(s, t, pos, inst, &mut strip.chase_events, Chase::Moved(played_to, delay, restore), &mut strip.live);
             strip.live.resend_after_move(inst.plugin.as_mut());
         }
         // Live sources that went away (a port that lost input, an input the track no longer
@@ -1524,7 +1527,7 @@ fn render_instrument(s: &Session, t: &Track, strip: &mut Strip, live: &LiveInput
         // events of this block come after that, so a controller a clip changes right at the
         // start of the block keeps its new value.
         strip.live.begin_block();
-        if midi_thru(t) && strip.live.reconcile(t, live.midi_lost, live.ports, inst.plugin.as_mut()) {
+        if midi_thru(s, t) && strip.live.reconcile(t, live.midi_lost, live.ports, inst.plugin.as_mut()) {
             chase_controllers(s, t, pos, inst, &mut strip.chase_events, restore_live(), &mut strip.live);
             strip.live.resend_controllers(inst.plugin.as_mut());
             chased = true;
@@ -1563,8 +1566,8 @@ fn render_instrument(s: &Session, t: &Track, strip: &mut Strip, live: &LiveInput
             }
         }
         tell_clip_notes(&strip.held, &mut strip.live);
-        if midi_thru(t) {
-            strip.live.play(t, inst.plugin.as_mut(), live.midi, live.ports, frames);
+        if midi_thru(s, t) {
+            strip.live.play(t, soundcraft_model::MidiOutput::of(&s.edit, t.id), inst.plugin.as_mut(), live.midi, live.ports, frames);
         } else if strip.live.touched() && strip.live.release(inst.plugin.as_mut()) {
             // Live controllers moved the instrument: the next block sets them from the clips.
             strip.restore_controllers = true;
@@ -1732,7 +1735,7 @@ fn run_inserts(t: &Track, strip: &mut Strip, blk: Block, transport: &Transport, 
         }
         latency = latency.saturating_add(ran.latency);
         send_age = send_age.delayed(ran.latency);
-        readings.note_reduction(i, ran.gain_reduction_db);
+        readings.note_reduction(i, ran.gain_reduction_db, ran.least_reduction_db);
     }
     strip.readings = readings;
     strip.latency = latency.min(MAX_LATENCY);
@@ -1951,7 +1954,7 @@ pub(crate) fn process_strip(s: &Session, t: &Track, strip: &mut Strip, busses: &
         // doing so, to release its notes), and one the editor auditions a note on.
         TrackKind::Instrument | TrackKind::Midi
             if live.monitor_only
-                && !midi_thru(t)
+                && !midi_thru(s, t)
                 && !strip.live.touched()
                 && !strip.live.auditioning()
                 && !live.audition.iter().any(|a| a.track == t.id) =>

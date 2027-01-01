@@ -600,6 +600,17 @@ fn muted_with_feeders(s: &Session, i: usize, t: &Track, any_solo: bool, folders:
 /// when Solo Safe; never in AFL or PFL, where a solo mutes nothing), its mute automation, and the
 /// Mute and mute automation of its VCA Master, as for its audio. An inactive track sends nothing.
 pub fn midi_output_muted(s: &Session, t: &Track, at: soundcraft_time::Samples) -> bool {
+    midi_output_muted_at(s, t, Some(at))
+}
+
+/// [`midi_output_muted`] without the mute automation. It does not change with the play position,
+/// so a track that stops being muted this way came from a change of the session, while one that
+/// is unmuted by its automation was routed and playing all along.
+pub fn midi_output_muted_fixed(s: &Session, t: &Track) -> bool {
+    midi_output_muted_at(s, t, None)
+}
+
+fn midi_output_muted_at(s: &Session, t: &Track, at: Option<soundcraft_time::Samples>) -> bool {
     if t.inactive {
         return true;
     }
@@ -607,7 +618,7 @@ pub fn midi_output_muted(s: &Session, t: &Track, at: soundcraft_time::Samples) -
     t.mixer.mute
         || vca.is_some_and(|v| v.mixer.mute)
         || super::listen::solo_shades(s, t)
-        || crate::strip::mute_automation_at(t, vca).is_some_and(|muted| muted(at))
+        || at.is_some_and(|at| crate::strip::mute_automation_at(t, vca).is_some_and(|muted| muted(at)))
 }
 
 #[cfg(test)]
