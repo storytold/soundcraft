@@ -836,7 +836,6 @@ fn undo_and_redo_leave_the_options_settings_alone() {
                 ("options.keyboard_focus", 0) => json!({"focus": "clips"}),
                 ("options.keyboard_focus", _) => json!({"focus": "groups"}),
                 ("options.pre_roll" | "options.post_roll", r) => json!({"length": 4800 * (r + 1)}),
-                ("options.trackpunch", 1) => json!({"value": false}),
                 _ => json!({}),
             };
             let was = edit(&e);

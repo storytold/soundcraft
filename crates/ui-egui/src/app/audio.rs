@@ -741,6 +741,7 @@ impl SoundApp {
         let polled = self.stored_plugin_states();
         self.capture_plugin_states();
         let captured = self.stored_plugin_states();
+        let own = self.player.as_ref().map(Player::own_values).unwrap_or_default();
         self.retire_player();
         // The device opened here replaces one a device reset would have reopened, and answers the
         // stop a clock failure noted.
@@ -753,7 +754,7 @@ impl SoundApp {
             drop(self.player.take());
         }
         let player = reopen(&mut self.player, &self.ui.audio, || {
-            open_player(self.engine.session_arc(), self.engine.state_generations(), &self.ui.audio, after_reset)
+            Player::in_place_of(own, self.engine.session_arc(), self.engine.state_generations(), &self.ui.audio, after_reset)
         });
         self.restore_refused_plugin_states(&player, &before, &polled, &captured);
         self.attach_midi(&player);
@@ -978,17 +979,6 @@ impl SoundApp {
             log::warn!("restoring plugin state (mix.insert_state): {e}");
         }
     }
-}
-
-/// A new player for `cfg`, for a session whose plugin slots are at `gens`. `after_reset`: it
-/// replaces one that a device reset asked to be reopened (`Player::reopened_after_reset`).
-fn open_player(
-    session: std::sync::Arc<soundcraft_model::Session>,
-    gens: &soundcraft_playback::StateGenerations,
-    cfg: &soundcraft_playback::AudioConfig,
-    after_reset: bool,
-) -> Player {
-    if after_reset { Player::reopened_after_reset_with_generations(session, gens, cfg) } else { Player::with_generations(session, gens, cfg) }
 }
 
 /// The shortest time between two automatic reopens after a device reset (see
