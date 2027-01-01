@@ -20,6 +20,9 @@ pub(crate) fn harness(app: SoundApp) -> Harness<'static, SoundApp> {
             },
             app,
         );
+    // SoundCraft's own theme is in force before the first click, as in the app: its buttons have another width.
+    let ctx = h.ctx.clone();
+    h.state_mut().before_input(&ctx, &egui::RawInput::default());
     h.run_steps(3);
     h
 }
