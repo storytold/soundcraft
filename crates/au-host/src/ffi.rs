@@ -28,8 +28,6 @@ const MAX_PARAMS: usize = 4096;
 const MAX_COMPONENTS: usize = 4096;
 /// Most value strings read for one indexed parameter.
 const MAX_VALUE_STRINGS: CFIndex = 256;
-/// Most factory presets read from a unit.
-const MAX_FACTORY_PRESETS: CFIndex = 10_000;
 /// Largest state blob accepted or produced.
 const MAX_STATE: usize = 64 << 20;
 const CF_NUMBER_SINT64: CFIndex = 4;
@@ -1143,7 +1141,7 @@ impl Instance {
             return None;
         }
         // SAFETY: `arr` is a live CFArray we own.
-        let n = unsafe { CFArrayGetCount(arr) }.clamp(0, MAX_FACTORY_PRESETS);
+        let n = unsafe { CFArrayGetCount(arr) };
         let found = (0..n).find_map(|i| {
             // SAFETY: `i` is below the count. The elements are pointers to `AUPreset`s, which the live unit and array keep.
             let preset = unsafe { CFArrayGetValueAtIndex(arr, i).cast::<AuPreset>().as_ref() }?;

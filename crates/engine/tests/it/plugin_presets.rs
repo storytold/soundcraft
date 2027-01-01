@@ -164,6 +164,13 @@ fn an_audio_units_own_presets_are_listed_and_loaded() {
     for wrong in [json!({"factory": 9_999}), json!({"factory": "Cathedral"}), json!({"factory": number("Cathedral"), "path": "a.aupreset"})] {
         assert!(run(&mut e, "mix.load_plugin_preset", wrong.clone()).is_err(), "{wrong}");
     }
+    let moved = |mut p: Value| {
+        p["track"] = json!(e.session().tracks[0].id.0);
+        p["slot"] = json!(0);
+        e.plugin_slots_moved("mix.load_plugin_preset", &p).len()
+    };
+    assert_eq!(moved(json!({"factory": 1})), 1);
+    assert_eq!([moved(json!({"factory": "1"})), moved(json!({"path": 42}))], [0, 0], "a refused load names no slot");
 }
 
 #[test]

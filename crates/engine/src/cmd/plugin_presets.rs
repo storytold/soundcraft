@@ -90,13 +90,30 @@ impl Format {
     }
 }
 
-/// Whether [`LOAD`] with `p` can get as far as reading a file for `plugin`.
-pub(super) fn can_load(plugin: &str, p: &Value) -> bool {
-    match Format::of(plugin) {
-        Ok(Format::Au) => given(p, "path") != given(p, "factory"),
-        Ok(_) => str_param(p, "path").is_some(),
-        Err(_) => false,
+/// Which preset [`LOAD`] is asked for.
+enum Wanted<'a> {
+    File(&'a str),
+    /// The number of one the Audio Unit carries itself.
+    Factory(i32),
+}
+
+impl<'a> Wanted<'a> {
+    fn of(p: &'a Value, format: Format, plugin: &str) -> std::result::Result<Self, String> {
+        if !given(p, "factory") {
+            return str_param(p, "path").map(Self::File).ok_or_else(|| "`path` or `factory` required".into());
+        }
+        only_audio_units(format, plugin)?;
+        if given(p, "path") {
+            return Err("give `path` or `factory`, not both".into());
+        }
+        let number = p["factory"].as_i64().and_then(|n| i32::try_from(n).ok());
+        number.map(Self::Factory).ok_or_else(|| "`factory` must be a preset's number, from mix.plugin_presets with `factory`".into())
     }
+}
+
+/// Whether [`LOAD`] with `p` can get as far as reading a preset for `plugin`.
+pub(super) fn can_load(plugin: &str, p: &Value) -> bool {
+    Format::of(plugin).is_ok_and(|format| Wanted::of(p, format, plugin).is_ok())
 }
 
 fn given(p: &Value, key: &str) -> bool {
@@ -212,17 +229,13 @@ fn only_audio_units(format: Format, plugin: &str) -> std::result::Result<(), Str
 
 /// The name and the state of the preset that `p` asks for.
 fn preset(p: &Value, format: Format, plugin: &str) -> Result<(String, Vec<u8>)> {
-    if given(p, "factory") {
-        only_audio_units(format, plugin).map_err(|why| bad(LOAD, why))?;
-        if given(p, "path") {
-            return Err(bad(LOAD, "give `path` or `factory`, not both"));
+    let path = match Wanted::of(p, format, plugin).map_err(|why| bad(LOAD, why))? {
+        Wanted::File(path) => path,
+        Wanted::Factory(number) => {
+            let made = soundcraft_au_host::factory_preset_state(plugin, number).map_err(|why| bad(LOAD, why.to_string()))?;
+            return made.ok_or_else(|| bad(LOAD, format!("`{plugin}` has no factory preset {number}, or can't use it")));
         }
-        let number = p["factory"].as_i64().and_then(|n| i32::try_from(n).ok());
-        let number = number.ok_or_else(|| bad(LOAD, "`factory` must be a preset's number, from mix.plugin_presets with `factory`"))?;
-        let made = soundcraft_au_host::factory_preset_state(plugin, number).map_err(|why| bad(LOAD, why.to_string()))?;
-        return made.ok_or_else(|| bad(LOAD, format!("`{plugin}` has no factory preset {number}, or can't use it")));
-    }
-    let path = str_param(p, "path").ok_or_else(|| bad(LOAD, "`path` or `factory` required"))?;
+    };
     let refuse = |why: &str| EngineError::Io(format!("{path}: {why}"));
     let data = io::read_file_capped(path, MAX_PRESET_BYTES as u64)?;
     if data.len() > MAX_PRESET_BYTES {
