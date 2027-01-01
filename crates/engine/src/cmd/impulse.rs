@@ -76,7 +76,7 @@ struct Response {
 }
 
 /// Reads the audio file at `path`.
-fn read(path: &Path, room: usize) -> Result<Response> {
+fn read(path: &Path, room: u64) -> Result<Response> {
     let bytes = crate::io::read_file(path)?;
     let name = path.file_name().and_then(std::ffi::OsStr::to_str).unwrap_or("Impulse Response").to_string();
     let ext = Path::new(&name).extension().and_then(std::ffi::OsStr::to_str).map(str::to_ascii_lowercase);
@@ -131,7 +131,7 @@ pub(super) fn unfit(files: &[PathBuf; 4]) -> Option<String> {
 }
 
 /// Reads the four files of a set as one response of four channels, as long as the longest of them.
-fn read_set(name: String, files: &[PathBuf; 4], room: usize) -> Result<Response> {
+fn read_set(name: String, files: &[PathBuf; 4], room: u64) -> Result<Response> {
     if let Some(why) = incomplete(files) {
         return Err(EngineError::Io(why));
     }
@@ -139,7 +139,7 @@ fn read_set(name: String, files: &[PathBuf; 4], room: usize) -> Result<Response>
     let mut parts = Vec::with_capacity(files.len());
     for f in files {
         let part = read(f, left)?;
-        left = left.saturating_sub(part.audio.frames().saturating_mul(usize::from(part.audio.num_channels())));
+        left = left.saturating_sub((part.audio.frames() as u64).saturating_mul(u64::from(part.audio.num_channels())));
         parts.push(part);
     }
     let (format, rate) = parts.first().map_or((FileFormat::Wav, 0), |p| (p.format, p.audio.sample_rate));
