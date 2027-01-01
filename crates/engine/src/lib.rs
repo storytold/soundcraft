@@ -21,6 +21,7 @@ pub mod feature_names;
 pub mod file_access;
 pub mod folders;
 pub mod freeze;
+pub mod hosted;
 pub mod inspect;
 pub mod io;
 pub mod keys;
@@ -29,6 +30,7 @@ mod live;
 #[cfg(any(unix, windows))]
 pub use io::managed;
 pub mod no_input;
+pub mod open_files;
 pub mod plugin_catalog;
 pub mod plugin_scan;
 pub mod plugin_thumbnails;
@@ -273,7 +275,7 @@ pub struct Clipboard {
     /// Visible duration at copy time. An ordinary paste keeps the underlying clip's trim handles,
     /// whereas merging materializes only its selected MIDI events, even after a tempo change.
     pub midi_tick_lengths: std::collections::BTreeMap<soundcraft_model::ClipId, i64>,
-    /// The Clip Effects of the copied clips that have any, as they were at the copy.
+    /// The Clip Effects and recorded tempos of the copied clips that have any, as they were at the copy.
     pub effects: std::collections::BTreeMap<soundcraft_model::ClipId, ClipEffects>,
     /// Where the copied MIDI clips were in musical time, from the start of the copied range: a paste where the tempo is
     /// another one fits them to it.
@@ -397,7 +399,7 @@ impl Clipboard {
     /// Store one track of range-relative clips and capture the source tempo before a paste.
     pub(crate) fn push_clips(&mut self, session: &Session, range_start: Samples, clips: Vec<Clip>) {
         for clip in &clips {
-            let effects = ClipEffects::of_copy(session, clip.id, range_start);
+            let effects = ClipEffects::of_copy(session, clip, range_start);
             if effects != ClipEffects::default() {
                 self.effects.insert(clip.id, effects);
             }
@@ -412,7 +414,7 @@ impl Clipboard {
         self.tracks.push(clips);
     }
 
-    /// Give each clip of `s` pasted from one of `copied` the Clip Effects that one was copied with.
+    /// Give each clip of `s` pasted from one of `copied` the Clip Effects and tempo that one was copied with.
     pub(crate) fn give_effects(&self, s: &mut Session, copied: &[Clip], pasted: &[soundcraft_model::ClipId]) {
         for (clip, new) in copied.iter().zip(pasted) {
             if let Some(effects) = self.effects.get(&clip.id) {
@@ -1679,8 +1681,15 @@ impl Engine {
     pub(crate) fn renew_state_generations(&mut self) {
         self.state_gens = Arc::default();
         self.parted_gens.clear();
+        let tracks: Vec<TrackId> = self.doc.tracks.iter().map(|t| t.id).collect();
+        self.new_plugin_instances(&tracks);
+    }
+
+    /// Gives each plugin slot of `tracks`, just made as copies, a generation not used before: Undo gives their numbers
+    /// free, and the next track made can get the same.
+    pub(crate) fn new_plugin_instances(&mut self, tracks: &[TrackId]) {
         let doc = Arc::clone(&self.doc);
-        for t in &doc.tracks {
+        for t in doc.tracks.iter().filter(|t| tracks.contains(&t.id)) {
             let inserts = t.mixer.inserts.iter().enumerate().filter_map(|(slot, ins)| ins.is_some().then_some(slot));
             for slot in inserts.chain(t.instrument.is_some().then_some(soundcraft_mix::INSTRUMENT_SLOT)) {
                 self.replace_plugin_state(t.id, slot);
@@ -1832,6 +1841,19 @@ impl Engine {
         self.undo.iter().map(|h| h.label.clone()).collect()
     }
 
+    /// The names of the session's plugins that are kept switched off after a crash.
+    pub fn switched_off_plugins(&self) -> Vec<String> {
+        let names: std::collections::BTreeSet<String> = cmd::clap::held_by_track(&self.doc).into_iter().map(|(_, name)| name).collect();
+        names.into_iter().collect()
+    }
+
+    /// Those of [`Engine::switched_off_plugins`] on one track, and whether each is its instrument. None for a track
+    /// heard by its frozen render, which has their sound.
+    pub fn switched_off_on(&self, track: TrackId) -> Vec<(String, bool)> {
+        let live = self.doc.track(track).filter(|t| !soundcraft_mix::plays_render(&self.doc, t));
+        live.map(cmd::clap::held_heard).unwrap_or_default()
+    }
+
     /// Rebase a cancelled Zoom Toggle height over nearby history that didn't change that track's
     /// document height, stopping at the first height edit so Undo still restores it.
     pub(crate) fn preserve_track_heights_in_history(&mut self, heights: &[(TrackId, TrackHeight, TrackHeight)]) {
@@ -1971,7 +1993,14 @@ impl Engine {
     /// A state read from the live instance of a slot is also what that instance held in the steps taken back since with
     /// the same parameters. They get it too, or Redo would make the plugin again from what they had stored before. A freeze
     /// in one of them only stays when its settings are the document's and `same_sound` says that `state` sounds like those.
-    pub(crate) fn store_state_in_undone_steps(&mut self, at: (TrackId, usize), state: Option<&[u8]>, same_sound: bool) {
+    /// `settled` gives the note about what the state holds, for a session that has it stored.
+    pub(crate) fn store_state_in_undone_steps(
+        &mut self,
+        at: (TrackId, usize),
+        state: Option<&[u8]>,
+        same_sound: bool,
+        settled: impl Fn(&Session) -> Option<String>,
+    ) {
         let doc = Arc::clone(&self.doc);
         let Some(now) = plugin_at(&doc, at) else { return };
         let state = state.filter(|b| !b.is_empty()).map(soundcraft_model::b64::encode);
@@ -1983,6 +2012,9 @@ impl Engine {
             let was = Arc::clone(&h.doc);
             if let Some(ins) = plugin_at_mut(Arc::make_mut(&mut h.doc), at) {
                 ins.state.clone_from(&state);
+            }
+            if let Some(flag) = settled(&h.doc) {
+                soundcraft_mix::note_settled(Arc::make_mut(&mut h.doc), &flag);
             }
             if !as_rendered {
                 freeze::settle(Some(&was), &mut h.doc);

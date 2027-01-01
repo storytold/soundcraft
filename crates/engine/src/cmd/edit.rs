@@ -32,7 +32,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Paste",
             ["Edit"],
             Some("Cmd+V"),
-            "{tracks?, at?} → {pasted: clips, skipped_lanes: automation left out because the plugin on that track doesn't let the parameter be automated}",
+            "{tracks?, at?} → {pasted: clips, skipped_lanes: automation left out because the plugin on that track doesn't let the parameter be automated, or is switched off after a crash and has no automation for it yet}",
             has_clipboard,
             paste
         ),
@@ -147,9 +147,33 @@ pub fn specs() -> Vec<CommandSpec> {
         ),
         cmd!("edit.shift", "Shift...", ["Edit"], Some("Alt+H"), "{by: samples|{seconds}, later?: bool}", has_range, shift),
         cmd!("edit.insert_silence", "Insert Silence", ["Edit"], Some("Cmd+Shift+E"), "{tracks?, start?, end?}", has_range, insert_silence),
-        cmd!("edit.separate", "At Selection", ["Edit", "Separate"], Some("Cmd+E"), "{tracks?, at?|start/end}", has_selection, separate),
-        cmd!("edit.separate_on_grid", "On Grid", ["Edit", "Separate"], None, "{tracks?, start?, end?}", has_range, separate_on_grid),
-        cmd!("edit.separate_at_transients", "At Transients", ["Edit", "Separate"], None, "{sensitivity?: 0..1}", has_range, separate_at_transients),
+        cmd!(
+            "edit.separate",
+            "At Selection",
+            ["Edit", "Separate"],
+            Some("Cmd+E"),
+            "{tracks?, at?|start/end} — returns separated count and skipped_locked (locked clips left whole)",
+            has_selection,
+            separate
+        ),
+        cmd!(
+            "edit.separate_on_grid",
+            "On Grid",
+            ["Edit", "Separate"],
+            None,
+            "{tracks?, start?, end?} — returns separated count and skipped_locked",
+            has_range,
+            separate_on_grid
+        ),
+        cmd!(
+            "edit.separate_at_transients",
+            "At Transients",
+            ["Edit", "Separate"],
+            None,
+            "{sensitivity?: 0..1} — returns separated count and skipped_locked",
+            has_range,
+            separate_at_transients
+        ),
         cmd!(
             "edit.heal",
             "Heal Separation",
@@ -599,7 +623,7 @@ fn paste(e: &mut Engine, p: &Value) -> Result<Value> {
         if cb.automation_only {
             for l in cb.automation.get(i).into_iter().flatten().filter(|l| !l.points.is_empty()) {
                 let Some(tr) = s.track_mut(*t) else { continue };
-                if super::not_automatable(tr, &l.param).is_some() {
+                if super::takes_no_automation(tr, &l.param) {
                     skipped_lanes += 1;
                     continue;
                 }
@@ -614,7 +638,7 @@ fn paste(e: &mut Engine, p: &Value) -> Result<Value> {
         if follow && let Some(lanes) = from.get(i) {
             let mut write_lanes = |s: &mut Session| {
                 for l in lanes.iter().filter(|l| !l.points.is_empty()) {
-                    if s.track(*t).is_some_and(|tr| super::not_automatable(tr, &l.param).is_some()) {
+                    if s.track(*t).is_some_and(|tr| super::takes_no_automation(tr, &l.param)) {
                         // A curve covers every lane with any breakpoint; only a lane with a breakpoint
                         // inside the copied range had automation to leave out.
                         let inside = cb.automation.get(i).is_some_and(|a| a.iter().any(|m| m.param == l.param && !m.points.is_empty()));
@@ -1102,31 +1126,45 @@ fn separate(e: &mut Engine, p: &Value) -> Result<Value> {
         let r = range_param(e, "edit.separate", p)?;
         if r.is_empty() { vec![r.start] } else { vec![r.start, r.end] }
     };
+    let cut = |s: &mut Session, t: TrackId, ats: &[Samples]| ats.iter().map(|&at| ops::separate_at(s, t, at)).sum();
+    Ok(separate_tracks(e, tracks.into_iter().map(|t| (t, points.as_slice())).collect(), cut))
+}
+
+/// Separates each track at its points. A time- or edit-locked clip stays whole and counts once in
+/// `skipped_locked`, however many points fall inside it. When nothing would be cut, the session is
+/// left as it was, so no undo step is made. `cut` separates one track at its points. The check visits
+/// each clip once per track, not once per point.
+fn separate_tracks<P: AsRef<[Samples]>>(e: &mut Engine, cuts: Vec<(TrackId, P)>, cut: impl Fn(&mut Session, TrackId, &[Samples]) -> usize) -> Value {
+    let s = e.session();
+    let mut left = std::collections::HashSet::new();
+    let mut any = false;
+    for (t, ats) in &cuts {
+        let (locked, would_cut) = ops::separate_preview(s, *t, ats.as_ref());
+        left.extend(locked);
+        any |= would_cut;
+    }
+    if !any {
+        return json!({"separated": 0, "skipped_locked": left.len()});
+    }
     let s = e.session_mut();
     let mut n = 0;
-    for t in &tracks {
-        for at in &points {
-            n += ops::separate_at(s, *t, *at);
-        }
+    for (t, ats) in &cuts {
+        n += cut(s, *t, ats.as_ref());
     }
-    Ok(json!({"separated": n}))
+    json!({"separated": n, "skipped_locked": left.len()})
 }
 
 /// Separates selected clips at every active Grid boundary in the requested range.
 fn separate_on_grid(e: &mut Engine, p: &Value) -> Result<Value> {
     let tracks = tracks_required(e, "edit.separate_on_grid", p)?;
     let r = range_param(e, "edit.separate_on_grid", p)?;
-    let s = e.session_mut();
+    let s = e.session();
     let max = if s.edit.grid_clips_markers { usize::MAX } else { 10_001 };
     let lines = s.grid_lines(r.start, r.end, max);
     if lines.len() > 10_000 {
         return Err(bad("edit.separate_on_grid", "the range contains more than 10,000 grid boundaries"));
     }
-    let mut n = 0;
-    for t in &tracks {
-        n += ops::separate_at_each(s, *t, &lines);
-    }
-    Ok(json!({"separated": n}))
+    Ok(separate_tracks(e, tracks.into_iter().map(|t| (t, lines.as_slice())).collect(), ops::separate_at_each))
 }
 
 fn separate_at_transients(e: &mut Engine, p: &Value) -> Result<Value> {
@@ -1137,12 +1175,7 @@ fn separate_at_transients(e: &mut Engine, p: &Value) -> Result<Value> {
     let all = tracks.len().max(1) as f32;
     let find = |(i, t): (usize, &TrackId)| part(i as f32 / all, (i + 1) as f32 / all, || crate::io::transients_in(e.session(), *t, r, sens));
     let hits = tracks.iter().enumerate().map(find).collect::<Result<Vec<_>>>()?;
-    let s = e.session_mut();
-    let mut n = 0;
-    for (t, hits) in tracks.iter().zip(hits) {
-        n += ops::separate_at_each(s, *t, &hits);
-    }
-    Ok(json!({"separated": n}))
+    Ok(separate_tracks(e, tracks.into_iter().zip(hits).collect(), ops::separate_at_each))
 }
 
 fn heal(e: &mut Engine, p: &Value) -> Result<Value> {
@@ -1302,10 +1335,12 @@ fn copy_to_new_playlist(e: &mut Engine, p: &Value) -> Result<Value> {
     let s = e.session_mut();
     for t in &tracks {
         let clips = ops::copy_range(s, *t, r);
+        let performances = ops::copied_performances(s, *t, r, &clips);
         let mut fresh = Vec::new();
-        for mut c in clips {
-            c.id = crate::clip_effects::id_for_part(s, c.id, r.start);
+        for (mut c, performance) in clips.into_iter().zip(performances) {
+            c.id = crate::clip_effects::id_for_part(s, &c, r.start);
             c.start += r.start;
+            ops::keep_performances(s, &[c.id], vec![performance]);
             fresh.push(c);
         }
         if let Some(tr) = s.track_mut(*t) {
@@ -2230,7 +2265,8 @@ mod tests {
         let clips = e.session().track(t).unwrap().clips().to_vec();
         assert_eq!(clips.iter().map(|c| (c.start, c.end())).collect::<Vec<_>>(), vec![(0, at(2)), (at(2), at(10)), (at(10), at(12))]);
         let ClipContent::Midi { sequence } = &clips[1].content else { panic!("not MIDI") };
-        assert_eq!(sequence.notes, vec![note(1, 1, 62), note(7, 1, 65)]);
+        // The held note goes on past its clip, under the muted one.
+        assert_eq!(sequence.notes, vec![note(1, 2, 62), note(7, 1, 65)]);
         assert_eq!(sequence.ctrls, vec![soundcraft_midi::CtrlEvent { tick: 6 * soundcraft_time::TICKS_PER_QUARTER, ..cc }]);
     }
 
@@ -2296,6 +2332,38 @@ mod tests {
         e.session_mut().edit.automation_follows_edit = false;
         e.execute("edit.nudge", &json!({"direction": -1})).unwrap();
         assert_eq!(points(&e), [5_000, 20_000, 30_000, 55_000], "the option off: the points stay");
+    }
+
+    /// Dropped back on its own slot in Shuffle, a clip moves nothing and the lane stays as it was. Two clips that change
+    /// places leave the points after them alone, also those in the open space in front of a locked clip.
+    #[test]
+    fn a_shuffle_move_leaves_the_automation_past_the_clips_it_moves() {
+        use soundcraft_model::AutoParam;
+        for by in [-10, 10, 400, -1_000] {
+            let (mut e, t, ids) = trim_session(&[(0, 1_000, 0), (1_000, 1_000, 9_000), (5_000, 1_000, 18_000)]);
+            let s = e.session_mut();
+            s.edit.automation_follows_edit = true;
+            s.track_mut(t).unwrap().playlist_mut().unwrap().clips.iter_mut().find(|c| c.id == ids[2]).unwrap().time_locked = true;
+            for (at, value) in [(100, -3.0), (1_500, -6.0), (4_500, -9.0)] {
+                s.track_mut(t).unwrap().lane_mut(&AutoParam::Volume).set_point(at, value);
+            }
+            s.track_mut(t).unwrap().lane_mut(&AutoParam::Pan(0));
+            e.execute("edit.mode", &json!({"mode": "shuffle"})).unwrap();
+            let lane = |e: &Engine| e.session().track(t).unwrap().lane(&AutoParam::Volume).unwrap().clone();
+            let (clips, before) = (bounds(&e, t), lane(&e));
+            e.execute("edit.move_clips", &json!({"clips": [ids[1]], "by": by})).unwrap();
+            let after = lane(&e);
+            if by == -1_000 {
+                assert_eq!(bounds(&e, t)[..2], [(0, 1_000, 9_000), (1_000, 2_000, 0)], "they change places");
+                for at in (2_000..7_000).step_by(100) {
+                    assert!((after.value_at(at, 0.0) - before.value_at(at, 0.0)).abs() < 1e-3, "at {at}: {after:?}");
+                }
+                assert!(after.points.iter().any(|p| (p.at, p.value) == (4_500, -9.0)), "{after:?}");
+            } else {
+                assert_eq!((bounds(&e, t), after.points), (clips, before.points), "by {by}: nothing moved");
+            }
+            assert!(e.session().track(t).unwrap().lane(&AutoParam::Pan(0)).unwrap().points.is_empty(), "by {by}: a lane without points gets none");
+        }
     }
 
     /// Two runs on one track, either side of a locked clip: each automation point moves once, by

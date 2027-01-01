@@ -5,6 +5,7 @@ use super::input::snap;
 use super::layout::{sample_at, x_of};
 use super::rulers::RulerRow;
 use super::{Align2, Color32, Rect, Samples, Sense, Session, SoundApp, Stroke, Tokens, Ui, bold, json, pos2};
+use crate::controls::EditorUi as _;
 use soundcraft_engine::keys::Key;
 
 /// What [`SoundApp::drag_origin`] holds while a key change is dragged.
@@ -250,7 +251,7 @@ fn menu(app: &mut SoundApp, ui: &mut Ui, s: &Session, stop: &Stop, control: egui
     let by_key = |resp: &egui::Response| !resp.clicked_by(egui::PointerButton::Primary);
     ui.set_max_width(200.0);
     ui.add(egui::Label::new(egui::RichText::new(&stop.name).strong()).truncate());
-    let edit = ui.button(crate::localization::text("Edit…"));
+    let edit = ui.action(crate::localization::text("Edit…"));
     if edit.clicked() {
         app.dialogs.open_key_change(&app.engine, stop.at);
         if by_key(&edit) {
@@ -261,14 +262,14 @@ fn menu(app: &mut SoundApp, ui: &mut Ui, s: &Session, stop: &Stop, control: egui
     // The way to move a change without the pointer.
     let to = s.edit.selection.start.max(0);
     let free = stop.stored && !s.key_signatures.iter().any(|(at, _)| *at == to);
-    let go = ui.add_enabled(free, egui::Button::new(crate::localization::text("Move to Insertion Point")));
+    let go = ui.add_enabled(free, crate::controls::Action::new(crate::localization::text("Move to Insertion Point")));
     if go.clicked() {
         if move_change(app, s, &stop.name, stop.at, to) && by_key(&go) {
             focus(ui, landed);
         }
         ui.close();
     }
-    let delete = ui.add_enabled(stop.stored, egui::Button::new(crate::localization::text("Delete")));
+    let delete = ui.add_enabled(stop.stored, crate::controls::Action::new(crate::localization::text("Delete")));
     if delete.clicked() {
         if delete_change(app, stop) && by_key(&delete) {
             focus(ui, beside);

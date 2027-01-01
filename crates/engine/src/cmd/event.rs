@@ -78,7 +78,7 @@ pub fn specs() -> Vec<CommandSpec> {
             None,
             "{clips?} | {clip, indices: [n]} → {notes, note_map, indices?} — the highest and lowest pitches swap and the rest mirror between them; with indices, only those notes of clip, and the result gives their new indices. Notes hidden past the clip's end stay as they are. Polyphonic aftertouch goes with its note.",
             has_selection,
-            |e, p| note_op(e, p, "event.invert_pitches", |notes, _| soundcraft_midi::ops::invert(notes))
+            invert_pitches
         ),
         cmd!(
             "event.change_velocity",
@@ -508,6 +508,7 @@ fn cut_time(e: &mut Engine, p: &Value) -> Result<Value> {
     let ids: Vec<_> = s.tracks.iter().map(|t| t.id).collect();
     for t in ids {
         on_every_playlist(s, t, |s| {
+            crate::edit::end_held_notes(s, t, r.start, false);
             crate::edit::clear_all_range(s, t, r, false);
             crate::edit::shift_from(s, t, r.end, -r.len());
         });
@@ -626,7 +627,15 @@ fn midi_op_in_clip(
 
 fn transpose(e: &mut Engine, p: &Value) -> Result<Value> {
     let st = i64_or(p, "semitones", 0).clamp(-127, 127);
-    midi_op_in_clip(e, "event.transpose", p, false, |seq, _| {
+    const CMD: &str = "event.transpose";
+    let clips: std::collections::HashSet<_> = clip_ids_param(e, CMD, p)?.into_iter().collect();
+    for clip in clips {
+        // Only a clip that has such rows is touched: a transpose that changes nothing leaves the session as it is.
+        if st != 0 && crate::clip_effects::has_step_rows(e.session(), clip) {
+            crate::clip_effects::transpose_step_rows(e.session_mut(), clip, st);
+        }
+    }
+    midi_op_in_clip(e, CMD, p, false, |seq, _| {
         let before = seq.notes.clone();
         soundcraft_midi::ops::transpose(&mut seq.notes, st as i32);
         // Polyphonic aftertouch goes with the key it belongs to.
@@ -665,6 +674,35 @@ fn note_op(e: &mut Engine, p: &Value, cmd: &str, f: impl Fn(&mut [soundcraft_mid
         let mut indices: Vec<u64> = named.iter().filter_map(|&i| reply["note_map"][0]["new_of"][i].as_u64()).collect();
         indices.sort_unstable();
         reply["indices"] = json!(indices);
+    }
+    Ok(reply)
+}
+
+/// Inverts the pitches; the Step Sequencer's rows go with the notes of a whole clip, as in a transpose.
+fn invert_pitches(e: &mut Engine, p: &Value) -> Result<Value> {
+    const CMD: &str = "event.invert_pitches";
+    let mut rows = Vec::new();
+    if p.get("indices").is_none() {
+        let (tempo, sr) = (e.session().tempo.clone(), e.session().sample_rate);
+        let clips: std::collections::BTreeSet<_> = clip_ids_param(e, CMD, p)?.into_iter().collect();
+        for id in clips {
+            if !crate::clip_effects::has_step_rows(e.session(), id) {
+                continue;
+            }
+            let (Some(place), Ok(seq)) = (ClipPlace::of(e.session(), id), super::midi::seq_ref(e, id, CMD)) else { continue };
+            let pitches = || seq.notes.iter().filter(|n| place.plays(n.start, &tempo, sr)).map(|n| i64::from(n.pitch));
+            if let (Some(low), Some(high)) = (pitches().min(), pitches().max())
+                && low < high
+            {
+                let hidden: std::collections::BTreeSet<_> =
+                    seq.notes.iter().filter(|n| !place.plays(n.start, &tempo, sr)).map(|n| i64::from(n.pitch)).collect();
+                rows.push((id, low + high, hidden));
+            }
+        }
+    }
+    let reply = note_op(e, p, CMD, |notes, _| soundcraft_midi::ops::invert(notes))?;
+    for (id, sum, hidden) in rows {
+        crate::clip_effects::invert_step_rows(e.session_mut(), id, sum, &hidden);
     }
     Ok(reply)
 }
@@ -723,26 +761,31 @@ fn quantize(e: &mut Engine, p: &Value) -> Result<Value> {
     Ok(reply)
 }
 
-/// Quantizes the notes of a clip to the session's beat: the grid counts from the start of the bar the clip begins in, as
-/// a clip can begin anywhere in a bar after a split, a trim or a recording. One that begins less than half a grid step
-/// ahead of a bar counts from that bar. A note the grid would take out of the clip, before its start or where it does not
-/// play, stays where it is, and so do the notes the clip hides past its end. Returns how many notes that play stayed.
-fn quantize_in_clip(notes: &mut [soundcraft_midi::Note], clip: ClipPlace, tempo: &TempoMap, sr: SampleRate, opts: &QuantizeOptions) -> usize {
-    let start = tempo.samples_to_ticks(clip.range.start, sr);
+/// How far into the quantize grid a clip that begins at tick `start` is. The grid counts from the start of the bar the clip
+/// begins in, as a clip can begin anywhere in a bar after a split, a trim or a recording. One that begins less than half a
+/// grid step ahead of a bar counts from that bar.
+pub(crate) fn ticks_into_grid(tempo: &TempoMap, start: i64, grid: i64) -> i64 {
     let bar = tempo.bar_beat_at_tick(start).bar;
     let next = tempo.bar_start_tick(bar.saturating_add(1));
     let (into_bar, to_next) = (start.saturating_sub(tempo.bar_start_tick(bar)), next.saturating_sub(start));
     // Counted from the next bar the clip begins before 0, where notes can't be: two steps on, the grid is the same.
-    let into_bar = if to_next < into_bar.min(opts.grid_ticks / 2) { opts.grid_ticks.saturating_mul(2).saturating_sub(to_next) } else { into_bar };
+    if to_next < into_bar.min(grid / 2) { grid.saturating_mul(2).saturating_sub(to_next) } else { into_bar }
+}
+
+/// Quantizes the notes of a clip to the session's beat, on the grid of [`ticks_into_grid`]. A note the grid would take out
+/// of the clip, before its start or where it does not play, stays where it is, and so do the notes the clip hides past its
+/// end. Returns how many notes that play stayed.
+fn quantize_in_clip(notes: &mut [soundcraft_midi::Note], clip: ClipPlace, tempo: &TempoMap, sr: SampleRate, opts: &QuantizeOptions) -> usize {
+    let into_grid = ticks_into_grid(tempo, tempo.samples_to_ticks(clip.range.start, sr), opts.grid_ticks);
     let plays = |n: &soundcraft_midi::Note| clip.plays(n.start, tempo, sr);
     let before = notes.to_vec();
     for n in notes.iter_mut() {
-        n.start = n.start.saturating_add(into_bar);
+        n.start = n.start.saturating_add(into_grid);
     }
     soundcraft_midi::ops::quantize(notes, opts);
     let mut stayed = 0;
     for (n, old) in notes.iter_mut().zip(&before) {
-        n.start = n.start.saturating_sub(into_bar);
+        n.start = n.start.saturating_sub(into_grid);
         let played = plays(old);
         // As the mixer does, a note before the clip's start plays at it; a grid line there is outside the clip all the same.
         if !played || n.start < 0 || !plays(n) {

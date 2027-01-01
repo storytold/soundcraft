@@ -4,7 +4,7 @@
 //! crossfaded where the gap is longer than the tone, so it can be edited like any other clip.
 
 use super::{CommandSpec, always, bad, clip_ids_param, f64_or, has_range, range_param, tracks_required};
-use crate::{Engine, Result, cmd};
+use crate::{ClipEffects, Engine, Result, cmd};
 use serde_json::{Value, json};
 use soundcraft_model::{Clip, ClipContent, Fade, FadeShape, RoomTone, Session, TrackId, TrackKind};
 use soundcraft_time::{Range, Samples};
@@ -26,7 +26,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Set Room Tone",
             ["Edit", "Room Tone"],
             None,
-            "{clip?} — the clip (default: the selected clip) becomes the session's room tone; with no `clip`, an edit selection inside the clip picks just that part. At least 0.1 s, not elastic. Returns the window",
+            "{clip?} — the clip (default: the selected clip) becomes the session's room tone with its clip effects and gain; with no `clip`, an edit selection inside the clip picks just that part. At least 0.1 s, not elastic. Returns the window",
             always,
             set
         ),
@@ -47,8 +47,9 @@ pub fn specs() -> Vec<CommandSpec> {
             "{} — forgets the room tone; clips already filled stay",
             has_tone,
             |e, _| {
-                let was = e.session_mut().room_tone.take();
-                Ok(json!({"cleared": was.is_some()}))
+                let was = e.session().room_tone.is_some();
+                crate::clip_effects::clear_room_tone(e.session_mut());
+                Ok(json!({"cleared": was}))
             }
         ),
         cmd!(query "edit.room_tone", "Room Tone", [], None, "{} — the room tone window {source, offset, length, gain_db}, or null", always, |e, _| {
@@ -105,7 +106,11 @@ fn set(e: &mut Engine, p: &Value) -> Result<Value> {
     if tone.length < s.sample_rate.samples(MIN_TONE_SECONDS) {
         return Err(bad(SET, format!("room tone must be at least {MIN_TONE_SECONDS} s long")));
     }
+    let raw_gain = clip.gain_db;
     let s = e.session_mut();
+    if !ClipEffects::capture_tone(s, id, raw_gain) {
+        return Err(bad(SET, "the clip has too many or invalid effect settings"));
+    }
     // A session reopens with the room tone cut to the stored count, so record the decoded one.
     if let Some(f) = s.sources.iter_mut().find(|f| f.id == source && f.frames < frames) {
         f.frames = frames;
@@ -155,7 +160,6 @@ fn tiles(tone: RoomTone, gap: Range, fade: Samples, edge: Samples, budget: usize
     while at < gap.end && out.len() <= budget {
         let length = tone.length.min(gap.end - at);
         let mut c = Clip::audio(soundcraft_model::ClipId(0), CLIP_NAME, tone.source, tone.offset, at, length);
-        c.gain_db = tone.gain_db;
         let crossfade = Fade { len: fade.min(length), shape: FadeShape::EqualPower, curvature: 0.0 };
         if let Some(prev) = out.last_mut() {
             prev.fade_out = crossfade;
@@ -217,10 +221,14 @@ fn fill(e: &mut Engine, p: &Value) -> Result<Value> {
     if gap_count == 0 {
         return Err(bad(FILL, "no empty space to fill on the audio tracks in that range"));
     }
+    let (effects, gain_db) = ClipEffects::for_fill(s, count)
+        .ok_or_else(|| bad(FILL, "too many or invalid room tone settings to copy; check the effects or fill a shorter range"))?;
     let s = e.session_mut();
     for (t, mut clips) in plan {
         for c in &mut clips {
             c.id = s.new_clip_id();
+            c.gain_db = gain_db;
+            effects.give(s, c.id);
         }
         if let Some(pl) = s.track_mut(t).and_then(|tr| tr.playlist_mut()) {
             pl.clips.extend(clips);
@@ -289,6 +297,166 @@ mod tests {
 
     fn clips(e: &Engine, t: TrackId) -> Vec<Clip> {
         e.session().track(t).map(|tr| tr.clips().to_vec()).unwrap_or_default()
+    }
+
+    #[test]
+    fn every_tile_plays_the_captured_effects_after_the_clip_is_gone_and_the_session_reopens() {
+        let (mut e, t, ids) = engine(&[(0, RATE), (3 * RATE, RATE)]);
+        let id = ids[0];
+        e.execute("clip.gain", &json!({"clip": id.0, "db": -12.0})).unwrap();
+        e.execute("clip.gain_bypass", &json!({"clip": id.0, "value": true})).unwrap();
+        e.execute("clip.effects_set", &json!({"clip": id.0, "params": {"gain": -6.0, "eq.output_gain": -3.0}})).unwrap();
+        e.session_mut().edit.values.insert(crate::clip_effects::step_swing_key(id), 0.25);
+        e.execute(SET, &json!({"clip": id.0})).unwrap();
+        assert_eq!(e.session().room_tone.unwrap().gain_db, 0.0);
+        e.execute("clip.effects_set", &json!({"clip": id.0, "params": {"gain": 6.0}})).unwrap();
+        e.execute("clip.clear", &json!({"clips": [id.0]})).unwrap();
+
+        let mut loaded = Session::from_json(&e.session().to_json().unwrap()).unwrap();
+        // Session files reference media. Relink the fixture's decoded audio on reopen.
+        let source = loaded.room_tone.unwrap().source;
+        loaded.pool.insert(source, Arc::clone(e.session().pool.get(source).unwrap()));
+        let mut e = Engine::new(loaded);
+        let range = Range::new(RATE, 6 * RATE);
+        let result = e.execute(FILL, &json!({"tracks": [t.0], "start": range.start, "end": range.end})).unwrap();
+        assert_eq!(result["gaps"], 2);
+        let tiles: Vec<_> = clips(&e, t).into_iter().filter(|c| c.id != ids[1]).collect();
+        assert_eq!(tiles.len(), 6);
+        assert!(e.undo());
+        assert_eq!(clips(&e, t).len(), 1);
+        assert!(tiles.iter().all(|c| ClipEffects::of(e.session(), c.id) == ClipEffects::default()));
+        assert!(e.redo());
+        e.execute("edit.room_tone_clear", &json!({})).unwrap();
+        let wet = soundcraft_mix::render_range(e.session(), range, 512);
+        for c in &tiles {
+            assert_eq!(c.gain_db, -12.0);
+            assert!(soundcraft_mix::clip_gain_bypassed(e.session(), c.id));
+            assert!(!e.session().edit.values.contains_key(&crate::clip_effects::step_swing_key(c.id)));
+            assert_eq!(e.session().edit.values[&format!("clip_fx.{}.eq.output_gain", c.id.0)], -3.0);
+        }
+        e.execute("clip.effects_bypass", &json!({"clips": tiles.iter().map(|c| c.id.0).collect::<Vec<_>>(), "value": true})).unwrap();
+        let dry = soundcraft_mix::render_range(e.session(), range, 512);
+        for c in &tiles {
+            // Even the last short tile has room for this window between its fades.
+            let at = (c.start - range.start) as usize + 600;
+            let power = |x: &[f32]| x[at..at + 128].iter().map(|v| v * v).sum::<f32>();
+            assert!(power(&dry[0]) > 0.0);
+            let db = 10.0 * (power(&wet[0]) / power(&dry[0])).log10();
+            assert!((db + 9.0).abs() < 0.1, "FX gain plus EQ at {} gave {db} dB", c.start);
+        }
+    }
+
+    #[test]
+    fn replacing_a_tone_on_the_same_file_replaces_its_bypasses_and_settings_together() {
+        let (mut e, t, ids) = engine(&[(0, RATE), (RATE, RATE)]);
+        e.execute("clip.gain", &json!({"clip": ids[0].0, "db": -3.0})).unwrap();
+        e.execute("clip.effects_set", &json!({"clip": ids[0].0, "params": {"gain": -6.0}})).unwrap();
+        e.execute("clip.effects_bypass", &json!({"clip": ids[0].0, "value": true})).unwrap();
+        let saved = ClipEffects::of(e.session(), ids[0]);
+        e.execute(SET, &json!({"clip": ids[0].0})).unwrap();
+        e.execute(SET, &json!({"clip": ids[1].0})).unwrap();
+        assert!(e.undo());
+        assert_eq!(ClipEffects::for_fill(e.session(), 1), Some((saved.clone(), -3.0)));
+        assert!(e.redo());
+        assert!(e.execute(SET, &json!({"clip": 9999})).is_err());
+        e.execute(FILL, &json!({"tracks": [t.0], "start": 2 * RATE, "end": 3 * RATE})).unwrap();
+        assert_eq!(ClipEffects::of(e.session(), clips(&e, t)[2].id), ClipEffects::default());
+        e.execute(SET, &json!({"clip": ids[0].0})).unwrap();
+        e.execute(FILL, &json!({"tracks": [t.0], "start": 3 * RATE, "end": 4 * RATE})).unwrap();
+        let tile = clips(&e, t)[3].id;
+        assert_eq!(ClipEffects::of(e.session(), tile), saved);
+        assert_eq!(clips(&e, t)[3].gain_db, -3.0);
+        e.execute("clip.effects_set", &json!({"clip": tile.0, "params": {"gain": 3.0}})).unwrap();
+        assert_eq!(ClipEffects::of(e.session(), ids[0]), saved);
+        assert_eq!(ClipEffects::for_fill(e.session(), 1), Some((saved, -3.0)));
+    }
+
+    #[test]
+    fn replacing_room_tone_changes_its_file_and_effects_without_touching_existing_tiles() {
+        let (mut e, track, ids) = engine(&[(0, RATE), (RATE, RATE)]);
+        let s = e.session_mut();
+        let first = s.find_clip(ids[0]).unwrap().1.source().unwrap();
+        let mut source = s.source(first).unwrap().clone();
+        source.id = SourceId(s.alloc());
+        source.name = "Another take".into();
+        source.path = "Another take.wav".into();
+        let second = source.id;
+        let audio = Arc::clone(s.pool.get(first).unwrap());
+        s.pool.insert(second, audio);
+        s.sources.push(source);
+        let clip = s.find_clip_mut(ids[1]).unwrap();
+        let ClipContent::Audio { source, .. } = &mut clip.content else { panic!("room tone needs audio") };
+        *source = second;
+
+        e.execute("clip.gain", &json!({"clip": ids[0].0, "db": -12.0})).unwrap();
+        e.execute("clip.effects_set", &json!({"clip": ids[0].0, "params": {"gain": -6.0}})).unwrap();
+        e.execute("clip.effects_bypass", &json!({"clip": ids[0].0, "value": true})).unwrap();
+        e.execute("clip.gain_bypass", &json!({"clip": ids[0].0, "value": true})).unwrap();
+        e.execute("clip.effects_set", &json!({"clip": ids[1].0, "params": {"gain": -9.0}})).unwrap();
+        let first_effects = ClipEffects::of(e.session(), ids[0]);
+        let second_effects = ClipEffects::of(e.session(), ids[1]);
+        e.execute(SET, &json!({"clip": ids[0].0})).unwrap();
+        e.execute(FILL, &json!({"tracks": [track.0], "start": 2 * RATE, "end": 3 * RATE})).unwrap();
+        e.execute(SET, &json!({"clip": ids[1].0})).unwrap();
+        e.execute(FILL, &json!({"tracks": [track.0], "start": 3 * RATE, "end": 4 * RATE})).unwrap();
+
+        let tiles = clips(&e, track);
+        assert_eq!(tiles.len(), 4);
+        assert_eq!(tiles[2].source(), Some(first));
+        assert_eq!(tiles[3].source(), Some(second));
+        assert_eq!(tiles[2].gain_db, -12.0);
+        assert_eq!(tiles[3].gain_db, 0.0);
+        assert_eq!(ClipEffects::of(e.session(), tiles[2].id), first_effects);
+        assert_eq!(ClipEffects::of(e.session(), tiles[3].id), second_effects);
+    }
+
+    #[test]
+    fn a_saved_bypassed_gain_that_cannot_fit_a_clip_is_refused_atomically() {
+        let (mut e, track, ids) = engine(&[(0, RATE)]);
+        e.execute("clip.gain", &json!({"clip": ids[0].0, "db": -12.0})).unwrap();
+        e.execute("clip.gain_bypass", &json!({"clip": ids[0].0, "value": true})).unwrap();
+        e.execute(SET, &json!({"clip": ids[0].0})).unwrap();
+        let saved = ClipEffects::for_fill(e.session(), 1);
+        assert!(saved.is_some());
+        assert!(!ClipEffects::capture_tone(e.session_mut(), ids[0], f32::NAN));
+        assert_eq!(ClipEffects::for_fill(e.session(), 1), saved);
+
+        // EditState stores f64 but the restored Clip stores f32.
+        let gain = f64::from(f32::MAX) * 2.0;
+        e.session_mut().edit.values.insert("room_tone.fx.bypassed_gain_db".into(), gain);
+        let before = e.session_arc();
+        let undo = e.undo_step();
+        let fill = json!({"tracks": [track.0], "start": RATE, "end": 2 * RATE});
+        assert!(e.execute(FILL, &fill).unwrap_err().to_string().contains("settings"));
+        assert!(Arc::ptr_eq(&before, &e.session_arc()));
+        assert_eq!(e.undo_step(), undo);
+    }
+
+    #[test]
+    fn effect_budget_counts_bypasses_and_all_tiles_before_changing_the_session() {
+        let (mut e, t, ids) = engine(&[(0, RATE), (8193 * RATE, RATE)]);
+        e.execute("clip.effects_set", &json!({"clip": ids[0].0, "params": {"gain": -6.0, "eq.output_gain": 3.0}})).unwrap();
+        e.execute("clip.gain", &json!({"clip": ids[0].0, "db": -12.0})).unwrap();
+        e.execute("clip.effects_bypass", &json!({"clip": ids[0].0, "value": true})).unwrap();
+        e.execute("clip.gain_bypass", &json!({"clip": ids[0].0, "value": true})).unwrap();
+        e.execute(SET, &json!({"clip": ids[0].0})).unwrap();
+        // Two parameters and both bypass settings fill the budget exactly.
+        assert!(ClipEffects::for_fill(e.session(), 16_384).is_some());
+        let before = e.session().to_json().unwrap();
+        let history = e.undo_step();
+        // Each gap fits on its own. Together they need 8192 + 8193 copies.
+        let fill = json!({"tracks": [t.0], "start": RATE, "end": 16_387 * RATE, "fade_ms": 0});
+        assert!(e.execute(FILL, &fill).unwrap_err().to_string().contains("settings"));
+        assert_eq!(e.session().to_json().unwrap(), before);
+        assert_eq!(e.undo_step(), history);
+
+        // A session can contain longer names than the command accepts. Refuse to
+        // multiply one of them, without losing the last valid snapshot.
+        let key = format!("clip_fx.{}.{}", ids[0].0, "x".repeat(257));
+        e.session_mut().edit.values.insert(key, 1.0);
+        let saved = ClipEffects::for_fill(e.session(), 1).unwrap();
+        assert!(e.execute(SET, &json!({"clip": ids[0].0})).is_err());
+        assert_eq!(ClipEffects::for_fill(e.session(), 1).unwrap(), saved);
     }
 
     #[test]
@@ -469,11 +637,14 @@ mod tests {
     #[test]
     fn clear_forgets_the_tone_but_keeps_the_fill() {
         let (mut e, t, ids) = engine(&[(0, RATE)]);
+        e.execute("clip.effects_set", &json!({"clip": ids[0].0, "params": {"gain": -6.0}})).unwrap();
         e.execute(SET, &json!({"clip": ids[0].0})).unwrap();
         e.execute(FILL, &json!({"start": 0, "end": 2 * RATE})).unwrap();
         e.execute("edit.room_tone_clear", &json!({})).unwrap();
         assert_eq!(e.session().room_tone, None);
         assert_eq!(e.execute("edit.room_tone", &json!({})).unwrap(), Value::Null);
+        assert!(!e.session().edit.values.keys().any(|key| key.starts_with("room_tone.fx.")));
+        assert_eq!(ClipEffects::of(e.session(), clips(&e, t)[1].id), ClipEffects::of(e.session(), ids[0]));
         assert_eq!(clips(&e, t).len(), 2);
     }
 

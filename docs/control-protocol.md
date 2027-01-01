@@ -244,6 +244,12 @@ Compressor (`compressor`) and the Expander/Gate (`expander_gate`) have skins. Wi
 plugins without one of their own, and without `skin` it only reads. It returns `{"plugin","skin","same_as_preferences"}`,
 or `{"skin"}` without `plugin`. The choice is saved with the settings, not in the session.
 
+`ui.plugin_display {"plugin":"compressor","display":"graph"}` sets what the display in every window of the Compressor
+(or the `expander_gate`) shows, in every skin: a `meter` of its gain reduction or a `graph` of level in against level out. `skin` goes back to what
+each skin shows by itself: the graph in Flat and Stock, the meter in Metal and Hardware. Without `display` it only reads.
+It returns `{"plugin","display","same_as_skin"}`. A right-click on the display, or Shift+F10 or Enter on it, offers the same. The
+choice is saved with the settings, not in the session, and never changes the sound.
+
 `view.scroll_into_view {"track":"Bass"}` (a track id or name; without it, the first selected
 track) brings the track to the top of the Edit window and the left of the Mix window, the same as
 Scroll Into View in the track name menu. A window not on screen catches up when it is next shown, unless the session is replaced or Undo or Redo takes the track away first; a window that has no row for the track (a video track in the Mix, a hidden track, one in a closed folder) keeps the request it already had. With `"reveal":true`, a hidden track, or one in a closed folder, is
@@ -328,6 +334,68 @@ opened is refused): when it
 turns out not to be audio, or damaged, the preview ends and the status line says why. A file kept
 online (OneDrive, iCloud) is downloaded by playing it; with `"download": false` (true or false, nothing else) it is left alone instead,
 as Auto Play does.
+
+## Measure a line loopback
+
+**Setup › Playback Engine › Measure loopback latency** measures the interval between
+delivering a test signal to the output callback and receiving it back at the input
+callback. The result includes device queues and driver timing. It is a diagnostic.
+SoundCraft already places takes using stream timing and Record offset. Applying the
+whole round trip again would count some delays twice.
+
+1. Stop playback and recording. Disarm tracks and turn off input monitoring, including
+   direct monitoring on the interface. Disconnect speakers and headphones. Turn off
+   phantom power. Connect one line output to a line input with a suitable cable.
+2. Select and open the intended devices. **Window › Tuner** keeps the input open
+   without arming a track. Keep it open while measuring. Use matching sample rates
+   from 44.1 to 192 kHz and stable buffers of 16 to 8,192 frames. Choose
+   individual devices with stable IDs. A fallback or aggregate device cannot
+   establish which physical channels a saved profile describes.
+3. Select the physical input and output channels, numbered from one. Check the
+   devices and levels. Confirm the cable and channels, then choose **Send three
+   test pulses at −30 dBFS**. The pulses go to the selected channel of the main
+   device, outside the session mix. No recording or file is made. Finish or
+   cancel the measurement before starting a take.
+4. Inspect the median in samples and milliseconds, the spread of the three
+   readings and the weakest signal match. The percentage measures similarity to
+   the sent signal. A fixed delay in delivering audio can shift all three readings
+   equally, even with a 100% match and zero spread.
+   Save the profile to replace this computer's last reading, or discard it.
+
+The input is kept in memory for about two seconds. A missing return, clipping,
+a second distinct match, inconsistent polarity or more than 1 ms of spread
+prevents saving. A quieter echo can still match the shape of the signal.
+Only readings from 0 to 400 ms are accepted. That covers an 8,192-frame
+buffer in each direction at 44.1 kHz.
+Peaks within two samples of the strongest match count as one return.
+A stream error, buffer change or a three-second timeout also stops the
+measurement. Recheck after changing clocks, cables or monitoring. A profile only
+matches the same systems, device IDs, rates, channel counts, selected channels
+and buffer configuration. It lives in the local settings, outside the song.
+It never changes recorded audio, Record offset, track timing or compensation.
+
+### Query or measure from an open window
+
+The open-window CLI and MCP can call `ui.audio_device`. The following query
+does not open a device or send sound.
+
+```sh
+soundcraft-cli app --port "$PORT" ui.audio_device '{"loopback":{"action":"status","input":1,"output":2}}'
+```
+
+A ready pair has a `route` and a null `unavailable`. Check the route with the
+operator. Only after physical setup and permission, pass that exact object as
+`route` in a `loopback` request with `action` set to `start` and `confirm` set to
+`true`. Poll `status` until `measuring` is false, then inspect `measurement` or
+`error`. The three `readings`, their median `samples` and their `spread` are in
+sample frames. `correlation` is the weakest absolute match from 0 to 1.
+`inverted` indicates a consistent polarity reversal. `profile_matches` compares
+the saved profile with the chosen device settings and channels.
+
+Send `{"loopback":{"action":"save"}}` to save the reading or
+`{"loopback":{"action":"cancel"}}` to stop or discard. A failed attempt leaves
+the saved profile intact. Each request is separate from device and offset edits.
+A headless engine has no open device pair.
 
 ## MIDI output
 
