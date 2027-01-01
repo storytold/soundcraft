@@ -7,7 +7,7 @@ use soundcraft_time::Range;
 fn replacing_session_resets_status_and_discards_old_transport_requests() {
     let mut engine = Engine::default();
     engine.transport = TransportStatus { playing: true, recording: true, position: 48_000, paused: false, paused_selection: None };
-    engine.execute("transport.play", &json!({"from": 96_000})).unwrap();
+    engine.execute("transport.play", &json!({})).unwrap();
     engine.execute("transport.record", &json!({})).unwrap();
     let mut session = Session::default();
     session.edit.selection = Range::point(12_000);
@@ -42,10 +42,10 @@ fn rewind_and_fast_forward_step_from_the_paused_playhead() {
     let mut engine = paused_at(1_440_000);
     assert_eq!(engine.session().edit.selection.start, 0);
     engine.execute("transport.fast_forward", &json!({"seconds": 1})).unwrap();
-    assert_eq!(engine.transport_requests, vec![TransportRequest::Locate(1_440_000 + 48_000)]);
+    assert_eq!(engine.transport_requests, vec![TransportRequest::Step(1_440_000 + 48_000)]);
     let mut engine = paused_at(1_440_000);
     engine.execute("transport.rewind", &json!({"seconds": 1})).unwrap();
-    assert_eq!(engine.transport_requests, vec![TransportRequest::Locate(1_440_000 - 48_000)]);
+    assert_eq!(engine.transport_requests, vec![TransportRequest::Step(1_440_000 - 48_000)]);
 }
 
 #[test]
@@ -63,13 +63,13 @@ fn next_and_previous_marker_step_from_the_paused_playhead() {
     }
     assert_eq!(engine.session().edit.selection.start, 0);
     engine.execute("markers.next", &json!({})).unwrap();
-    assert_eq!(engine.transport_requests, vec![TransportRequest::Locate(2_400_000)]);
+    assert_eq!(engine.transport_requests, vec![TransportRequest::Cue(2_400_000)]);
     let mut engine = paused_at(1_440_000);
     for at in [480_000, 2_400_000] {
         engine.execute("markers.add", &json!({"name": "M", "at": at})).unwrap();
     }
     engine.execute("markers.previous", &json!({})).unwrap();
-    assert_eq!(engine.transport_requests, vec![TransportRequest::Locate(480_000)]);
+    assert_eq!(engine.transport_requests, vec![TransportRequest::Cue(480_000)]);
 }
 
 #[test]
@@ -81,7 +81,7 @@ fn a_pause_ends_when_the_selection_changes() {
     assert!(!engine.is_paused());
     assert_eq!(engine.transport_position(), 96_000);
     engine.execute("transport.fast_forward", &json!({"seconds": 1})).unwrap();
-    assert_eq!(engine.transport_requests, vec![TransportRequest::Locate(96_000 + 48_000)]);
+    assert_eq!(engine.transport_requests, vec![TransportRequest::Step(96_000 + 48_000)]);
     assert_eq!(engine.execute("transport.status", &json!({})).unwrap()["paused"], json!(false));
 }
 

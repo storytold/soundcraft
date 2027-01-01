@@ -11,16 +11,22 @@ pub fn resolve(reported: Option<egui::Theme>, desktop: impl FnOnce() -> Option<e
 }
 
 /// The desktop's appearance, or `None` when it is unknown or this platform has no portal.
-/// Unit tests never ask the real desktop, so they do not depend on the machine's setting.
+/// Unit tests never ask the real desktop, so they do not depend on the machine's setting: they
+/// read [`tests::set_desktop`]'s stand-in, if any.
 pub fn desktop_theme(ctx: &egui::Context) -> Option<egui::Theme> {
     #[cfg(all(target_os = "linux", not(test)))]
     {
         linux::current(ctx)
     }
-    #[cfg(any(not(target_os = "linux"), test))]
+    #[cfg(all(not(target_os = "linux"), not(test)))]
     {
         let _ = ctx;
         None
+    }
+    #[cfg(test)]
+    {
+        let _ = ctx;
+        tests::DESKTOP.with_borrow_mut(|d| d.as_mut().and_then(|d| d()))
     }
 }
 
@@ -47,20 +53,25 @@ mod linux {
         decode(u32::from(state.load(Ordering::Relaxed)))
     }
 
-    fn portal_proxy() -> Option<zbus::blocking::Proxy<'static>> {
-        let conn = zbus::blocking::connection::Builder::session().ok()?.method_timeout(std::time::Duration::from_secs(2)).build().ok()?;
-        zbus::blocking::Proxy::new(&conn, "org.freedesktop.portal.Desktop", "/org/freedesktop/portal/desktop", "org.freedesktop.portal.Settings").ok()
+    async fn portal_proxy() -> Option<zbus::Proxy<'static>> {
+        let conn = zbus::connection::Builder::session().method_timeout(std::time::Duration::from_secs(2)).build().await.ok()?;
+        zbus::Proxy::new(&conn, "org.freedesktop.portal.Desktop", "/org/freedesktop/portal/desktop", "org.freedesktop.portal.Settings").await.ok()
     }
 
     fn watch(value: &AtomicU8, ctx: &egui::Context) {
-        let Some(proxy) = portal_proxy() else { return };
+        zbus::block_on(watch_portal(value, ctx));
+    }
+
+    async fn watch_portal(value: &AtomicU8, ctx: &egui::Context) {
+        use zbus::export::futures_core::Stream;
+        let Some(proxy) = portal_proxy().await else { return };
         // Subscribe before Read so a change during startup is queued rather than lost.
-        let Ok(signals) = proxy.receive_signal("SettingChanged") else { return };
-        let initial: Option<zbus::zvariant::OwnedValue> = proxy.call("Read", &(PORTAL_NAMESPACE, PORTAL_KEY)).ok();
+        let Ok(mut signals) = proxy.receive_signal("SettingChanged").await else { return };
+        let initial: Option<zbus::OwnedVariant> = proxy.call("Read", &(PORTAL_NAMESPACE, PORTAL_KEY)).await.ok();
         publish(value, ctx, initial.and_then(portal_code).and_then(decode));
-        // Blocks until the portal sends a signal: no polling.
-        for message in signals {
-            let Ok((namespace, key, changed)) = message.body().deserialize::<(String, String, zbus::zvariant::OwnedValue)>() else {
+        // Waits until the portal sends a signal: no polling.
+        while let Some(message) = std::future::poll_fn(|cx| std::pin::Pin::new(&mut signals).poll_next(cx)).await {
+            let Ok((namespace, key, changed)) = message.body().deserialize::<(String, String, zbus::OwnedVariant)>() else {
                 continue;
             };
             if namespace == PORTAL_NAMESPACE && key == PORTAL_KEY {
@@ -77,11 +88,11 @@ mod linux {
 
     /// The `u32` inside a portal value. `Settings.Read` answers a variant, and some portals nest
     /// another variant inside it.
-    fn portal_code(value: zbus::zvariant::OwnedValue) -> Option<u32> {
-        let mut value: zbus::zvariant::Value<'_> = value.into();
+    fn portal_code(value: zbus::OwnedVariant) -> Option<u32> {
+        let mut value: zbus::Variant<'_> = value.into();
         for _ in 0..4 {
             match value {
-                zbus::zvariant::Value::Value(inner) => value = *inner,
+                zbus::Variant::Variant(inner) => value = *inner,
                 other => return u32::try_from(other).ok(),
             }
         }
@@ -107,8 +118,20 @@ mod linux {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
+    use std::cell::RefCell;
+
+    type Desktop = Box<dyn FnMut() -> Option<egui::Theme>>;
+
+    thread_local! {
+        pub(super) static DESKTOP: RefCell<Option<Desktop>> = const { RefCell::new(None) };
+    }
+
+    /// Stands in for the desktop's setting on this thread: each read calls `desktop`.
+    pub(crate) fn set_desktop(desktop: Option<Desktop>) {
+        DESKTOP.with_borrow_mut(|d| *d = desktop);
+    }
 
     #[test]
     fn desktop_setting_is_used_only_when_egui_reports_nothing() {

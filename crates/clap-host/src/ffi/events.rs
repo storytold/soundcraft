@@ -1,10 +1,12 @@
 use super::{
-    CLAP_BEATTIME_FACTOR, CLAP_CORE_EVENT_SPACE_ID, CLAP_EVENT_MIDI, CLAP_EVENT_NOTE_OFF, CLAP_EVENT_NOTE_ON, CLAP_EVENT_PARAM_VALUE,
-    CLAP_EVENT_TRANSPORT, CLAP_SECTIME_FACTOR, CLAP_TRANSPORT_HAS_BEATS_TIMELINE, CLAP_TRANSPORT_HAS_SECONDS_TIMELINE, CLAP_TRANSPORT_HAS_TEMPO,
-    CLAP_TRANSPORT_HAS_TIME_SIGNATURE, CLAP_TRANSPORT_IS_PLAYING, CLAP_TRANSPORT_IS_RECORDING, MAX_STATE_BYTES, Transport, c_void, clap_event_header,
-    clap_event_midi, clap_event_note, clap_event_param_value, clap_event_transport, clap_input_events, clap_istream, clap_ostream,
-    clap_output_events,
+    CLAP_BEATTIME_FACTOR, CLAP_CORE_EVENT_SPACE_ID, CLAP_EVENT_MIDI, CLAP_EVENT_MIDI_SYSEX, CLAP_EVENT_NOTE_OFF, CLAP_EVENT_NOTE_ON,
+    CLAP_EVENT_PARAM_VALUE, CLAP_EVENT_TRANSPORT, CLAP_SECTIME_FACTOR, CLAP_TRANSPORT_HAS_BEATS_TIMELINE, CLAP_TRANSPORT_HAS_SECONDS_TIMELINE,
+    CLAP_TRANSPORT_HAS_TEMPO, CLAP_TRANSPORT_HAS_TIME_SIGNATURE, CLAP_TRANSPORT_IS_PLAYING, CLAP_TRANSPORT_IS_RECORDING, MAX_STATE_BYTES, Transport,
+    c_void, clap_event_header, clap_event_midi, clap_event_midi_sysex, clap_event_note, clap_event_param_value, clap_event_transport,
+    clap_input_events, clap_istream, clap_ostream, clap_output_events,
 };
+
+use soundcraft_dsp::{SysExQueue, SysExSpan};
 
 // ---- events --------------------------------------------------------------------------------
 
@@ -18,11 +20,13 @@ pub(crate) enum Event {
     },
     NoteOn {
         time: u32,
+        channel: u8,
         key: u8,
         velocity: f64,
     },
     NoteOff {
         time: u32,
+        channel: u8,
         key: u8,
     },
     /// A raw MIDI 1.0 message (for plugins whose note port speaks only MIDI).
@@ -30,17 +34,29 @@ pub(crate) enum Event {
         time: u32,
         data: [u8; 3],
     },
+    SysEx {
+        time: u32,
+        message: SysExSpan,
+    },
 }
 
 impl Event {
     pub fn time(&self) -> u32 {
         match *self {
-            Event::Param { time, .. } | Event::NoteOn { time, .. } | Event::NoteOff { time, .. } | Event::Midi { time, .. } => time,
+            Event::Param { time, .. }
+            | Event::NoteOn { time, .. }
+            | Event::NoteOff { time, .. }
+            | Event::Midi { time, .. }
+            | Event::SysEx { time, .. } => time,
         }
     }
     pub fn set_time(&mut self, t: u32) {
         match self {
-            Event::Param { time, .. } | Event::NoteOn { time, .. } | Event::NoteOff { time, .. } | Event::Midi { time, .. } => *time = t,
+            Event::Param { time, .. }
+            | Event::NoteOn { time, .. }
+            | Event::NoteOff { time, .. }
+            | Event::Midi { time, .. }
+            | Event::SysEx { time, .. } => *time = t,
         }
     }
 }
@@ -50,6 +66,8 @@ pub(super) enum RawEvent {
     Note(clap_event_note),
     Param(clap_event_param_value),
     Midi(clap_event_midi),
+    /// Its bytes are the [`SysExQueue`]'s.
+    SysEx(clap_event_midi_sysex),
 }
 
 impl RawEvent {
@@ -60,10 +78,11 @@ impl RawEvent {
             RawEvent::Note(e) => &e.header,
             RawEvent::Param(e) => &e.header,
             RawEvent::Midi(e) => &e.header,
+            RawEvent::SysEx(e) => &e.header,
         }
     }
 
-    pub(super) fn from_event(e: &Event, offset: u32) -> RawEvent {
+    pub(super) fn from_event(e: &Event, sysex: &SysExQueue, offset: u32) -> RawEvent {
         let header = |size: usize, type_: u16, time: u32| clap_event_header {
             size: u32::try_from(size).unwrap_or(u32::MAX),
             time: time.saturating_sub(offset),
@@ -82,24 +101,33 @@ impl RawEvent {
                 key: -1,
                 value,
             }),
-            Event::NoteOn { time, key, velocity } => RawEvent::Note(clap_event_note {
+            Event::NoteOn { time, channel, key, velocity } => RawEvent::Note(clap_event_note {
                 header: header(size_of::<clap_event_note>(), CLAP_EVENT_NOTE_ON, time),
                 note_id: -1,
                 port_index: 0,
-                channel: 0,
+                channel: i16::from(channel),
                 key: i16::from(key),
                 velocity,
             }),
-            Event::NoteOff { time, key } => RawEvent::Note(clap_event_note {
+            Event::NoteOff { time, channel, key } => RawEvent::Note(clap_event_note {
                 header: header(size_of::<clap_event_note>(), CLAP_EVENT_NOTE_OFF, time),
                 note_id: -1,
                 port_index: 0,
-                channel: 0,
+                channel: i16::from(channel),
                 key: i16::from(key),
                 velocity: 0.0,
             }),
             Event::Midi { time, data } => {
                 RawEvent::Midi(clap_event_midi { header: header(size_of::<clap_event_midi>(), CLAP_EVENT_MIDI, time), port_index: 0, data })
+            }
+            Event::SysEx { time, message } => {
+                let bytes = sysex.get(message);
+                RawEvent::SysEx(clap_event_midi_sysex {
+                    header: header(size_of::<clap_event_midi_sysex>(), CLAP_EVENT_MIDI_SYSEX, time),
+                    port_index: 0,
+                    buffer: bytes.as_ptr(),
+                    size: u32::try_from(bytes.len()).unwrap_or(0),
+                })
             }
         }
     }

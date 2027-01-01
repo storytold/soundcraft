@@ -13,13 +13,17 @@ fn harness(tracks: usize) -> Harness<'static, SoundApp> {
         engine.execute("track.new", &serde_json::json!({"count": tracks})).unwrap();
     }
     let app = SoundApp::new(engine, None, Services::default());
-    let mut h = Harness::builder().with_size(vec2(1400.0, 900.0)).with_step_dt(1.0 / 60.0).build_ui_state(
-        |ui, app: &mut SoundApp| {
-            app.logic(&ui.ctx().clone());
-            app.ui(ui);
-        },
-        app,
-    );
+    let mut h = Harness::builder()
+        .with_context_setup(soundcraft_ui_egui::framework::install_headless)
+        .with_size(vec2(1400.0, 900.0))
+        .with_step_dt(1.0 / 60.0)
+        .build_ui_state(
+            |ui, app: &mut SoundApp| {
+                app.logic(&ui.ctx().clone());
+                app.ui(ui);
+            },
+            app,
+        );
     h.run_steps(4);
     h
 }
@@ -77,4 +81,22 @@ fn the_new_tracks_name_field_is_wide_enough_to_read_a_name() {
     // The field's text run carries the same value as the field itself.
     let width = h.get(by().role(Role::TextInput).value("Audio")).rect().width();
     assert!(width >= 200.0, "the Name field is only {width}px wide");
+}
+
+#[test]
+fn enter_creates_the_track_after_picking_a_channel_format_with_the_mouse() {
+    let mut h = harness(0);
+    let app = h.state_mut();
+    assert!(app.dialogs.open_for_command(&app.engine, "track.new"));
+    h.run_steps(5);
+    h.get_by_role_and_label(Role::ComboBox, "Channel format").click();
+    h.run_steps(3);
+    h.get_by_role_and_label(Role::ListBoxOption, "Stereo").click();
+    h.run_steps(3);
+    assert!(!egui::Popup::is_any_open(&h.ctx));
+    h.key_press(egui::Key::Enter);
+    h.run_steps(3);
+    assert!(!egui::Popup::is_any_open(&h.ctx), "Enter reopened Channel format");
+    assert!(h.state().dialogs.open.is_none());
+    assert_eq!(h.state().engine.session().tracks.len(), 1);
 }
