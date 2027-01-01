@@ -10,6 +10,7 @@ use std::sync::OnceLock;
 pub use track_paths::{PathRef, PathView, feeds_output, path_view, tracks_using_path};
 
 mod aaf;
+pub(crate) mod afl_pfl;
 mod audio_midi;
 mod audiosuite;
 mod auto_rename;
@@ -19,7 +20,7 @@ mod clip_list;
 mod clip_more;
 mod edit;
 mod edit_more;
-mod event;
+pub(crate) mod event;
 pub(crate) mod event_more;
 mod file;
 pub mod folder_block;
@@ -28,11 +29,13 @@ pub(crate) mod impulse;
 mod impulse_library;
 mod insert_sections;
 mod instrument;
+mod key_names;
 #[cfg(any(unix, windows))]
 mod media;
 mod merge_strip;
 pub(crate) mod midi;
 pub(crate) mod midi_clipboard;
+mod midi_options;
 mod midi_overlaps;
 mod midi_range;
 mod midi_set;
@@ -40,6 +43,7 @@ mod mix;
 pub(crate) mod more_util;
 mod options;
 mod param_key;
+mod patterns;
 mod plugin_params;
 mod plugin_presets;
 mod plugin_state;
@@ -47,12 +51,14 @@ mod plugins;
 mod query;
 mod room_tone;
 pub(crate) mod sampler;
+mod send_new_track;
 mod setup_more;
 mod steps;
 mod strip_silence;
 mod surround;
 mod tab;
 pub(crate) mod track;
+mod track_bounce;
 pub(crate) mod track_more;
 mod track_paths;
 mod track_rename;
@@ -108,6 +114,7 @@ pub use event_more::{BEAT_ANALYSIS_MAX_MINUTES, MIDI_OFFSET_SECONDS, identify_st
 pub use file::{bounce_job, stems_job};
 pub(crate) use impulse_library::Run as ImpulseRun;
 pub use insert_sections::{INSERT_SECTIONS, InsertSection, SECTION_SLOTS};
+pub use key_names::midi_key_names;
 pub(crate) use midi::KEPT_BY_UNDO as MIDI_EDITOR_KEPT_BY_UNDO;
 pub(crate) use midi::reference_kept_by_undo as midi_reference_kept_by_undo;
 pub(crate) use midi::sort_edited_notes;
@@ -116,15 +123,21 @@ pub use midi::{
     midi_reference_tracks, scientific_note_name, session_key_at,
 };
 pub(crate) use midi::{scale_setting, set_scale_setting};
+pub(crate) use midi_options::{HELD_KEY as MIDI_HELD_CLIP, KEPT_BY_UNDO as MIDI_OPTIONS_KEPT_BY_UNDO, hold_clip};
+pub use midi_options::{MidiNoteColor, MidiNoteLength, MidiQuantize, midi_follows_track};
 pub use mix::{DEFAULT_GROUP_ATTRIBUTES, GROUP_ATTRIBUTES, GroupAttribute, group_members};
+pub use patterns::{Pattern, edited_midi_clip, open_midi_clip, patterns, selected_midi_clip};
 pub use query::name_holds;
 
 pub(crate) use edit::remember_selection;
-pub(crate) use mix::{LinkedMoves, current_value};
+pub(crate) use mix::{LinkedMoves, current_value, linked_inserts};
 pub use mix::{output_routes_to_track, route_to_track_destinations, route_to_track_refusal};
+pub(crate) use plugin_state::insert_mut;
 pub use strip_silence::strip_silence_scan;
 pub use tab::tab_stop_ahead;
-pub use track::{can_create_track, can_merge_to_stereo, duplicate_group_name, group_show_only_available, group_show_only_changes, groups_suspended};
+pub use track::{can_merge_to_stereo, duplicate_group_name, group_show_only_available, group_show_only_changes, groups_suspended};
+pub use track_bounce::{TrackBounceJob, track_bounce_job};
+pub use view::shows_sub_counter;
 
 pub type Run = fn(&mut Engine, &Value) -> Result<Value>;
 /// `Err(reason)` = disabled.
@@ -201,11 +214,13 @@ pub fn command_specs() -> &'static [CommandSpec] {
         v.extend(folder_block::specs());
         v.extend(view::specs());
         v.extend(track::specs());
+        v.extend(track_bounce::specs());
         v.extend(track_rename::specs());
         v.extend(clip::specs());
         v.extend(event::specs());
         v.extend(mix::specs());
         v.extend(options::specs());
+        v.extend(afl_pfl::specs());
         v.extend(transport::specs());
         v.extend(tab::specs());
         v.extend(query::specs());
@@ -215,10 +230,13 @@ pub fn command_specs() -> &'static [CommandSpec] {
         v.extend(audiosuite::specs());
         v.extend(audio_midi::specs());
         v.extend(midi::specs());
+        v.extend(midi_options::specs());
+        v.extend(patterns::specs());
         v.extend(midi_range::specs());
         v.extend(midi_clipboard::specs());
         v.extend(midi_overlaps::specs());
         v.extend(midi_set::specs());
+        v.extend(key_names::specs());
         v.extend(steps::specs());
         v.extend(view_more::specs());
         v.extend(track_more::specs());
@@ -242,6 +260,7 @@ pub fn command_specs() -> &'static [CommandSpec] {
         v.extend(video::specs());
         v.extend(zoom_toggle::specs());
         v.extend(strip_silence::specs());
+        v.extend(send_new_track::specs());
         v.extend(room_tone::specs());
         #[cfg(test)]
         v.extend(panic_probe::specs());
@@ -255,7 +274,7 @@ pub fn find_command(id: &str) -> Option<&'static CommandSpec> {
 
 /// Commands only the open desktop window runs, as it is their subject: this registry doesn't
 /// have them. The UI crate checks that it registers each one.
-pub const WINDOW_ONLY: &[&str] = &["window.plugin", "window.plugin_close", "window.plugin_keep"];
+pub const WINDOW_ONLY: &[&str] = &["window.plugin", "window.plugin_close", "window.plugin_keep", "window.plugin_ask_again"];
 
 /// Commands that start playback or recording. This registry has them, but all they do is ask the open
 /// window's audio engine to start.
@@ -327,6 +346,14 @@ pub(crate) fn not_automatable<'a>(track: &soundcraft_model::Track, param: &'a so
     let ins = soundcraft_model::TrackPlugins::plugin_at(track, *slot)?;
     let info = clap::plugin_info(&ins.plugin)?;
     (!info.param(param)?.automatable).then_some((info.name, param.as_str()))
+}
+
+/// Whether automation of `param` that comes from another track can't go on `track`: the plug-in there marks the
+/// parameter as not automatable, or it is kept switched off and nothing is automated there yet. A lane holds its first
+/// and last value, so the new one would need the value the parameter stands at, which isn't known then.
+pub(crate) fn takes_no_automation(track: &soundcraft_model::Track, param: &soundcraft_model::AutoParam) -> bool {
+    let empty = || track.lane(param).is_none_or(|l| l.points.is_empty());
+    not_automatable(track, param).is_some() || (empty() && clap::held_lane(track, param).is_some())
 }
 
 pub fn f64_or(p: &Value, key: &str, d: f64) -> f64 {

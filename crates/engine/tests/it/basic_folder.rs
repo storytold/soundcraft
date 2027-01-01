@@ -1,6 +1,6 @@
 //! A basic folder only groups tracks: a session holding one opens, plays its members through
-//! their own outputs and saves back at the format version that declares it. Creating one is not
-//! offered yet, so `track.new` refuses the kind.
+//! their own outputs and saves back at the format version that declares it. `track.new` makes one
+//! without the bus a routing folder gets.
 
 use serde_json::{Value, json};
 use soundcraft_engine::Engine;
@@ -88,21 +88,27 @@ fn moving_into_a_basic_folder_keeps_the_tracks_own_output() {
     assert_eq!((moved.folder, &moved.mixer.output), (Some(drums), &Route::Main));
 }
 
-/// `track.new` refuses a basic folder, by id or label, alone or in a row, and leaves the
-/// session and history untouched.
+/// `track.new` makes a basic folder, by id or in a row, that takes members without changing how
+/// they sound: it brings no bus, unlike a routing folder. One Undo removes it.
 #[test]
-fn track_new_refuses_a_basic_folder() {
-    for params in [
-        json!({"kind": "basic_folder"}),
-        json!({"kind": "Basic Folder Track", "count": 2}),
-        json!({"rows": [{"kind": "audio"}, {"kind": "basic_folder"}]}),
-    ] {
+fn track_new_makes_a_basic_folder_that_leaves_the_mix_alone() {
+    for params in [json!({"kind": "basic_folder", "name": "Drums"}), json!({"rows": [{"kind": "basic_folder", "name": "Drums"}]})] {
         let mut e = Engine::default();
-        let before = e.session().to_json().unwrap();
-        let err = e.execute("track.new", &params).unwrap_err().to_string();
-        assert!(err.contains("not supported"), "{params}: {err}");
-        assert_eq!(e.session().to_json().unwrap(), before, "{params}");
-        assert!(!e.can_undo(), "{params}");
+        let kick = dc_track(e.session_mut(), "Kick", 0.25);
+        let (alone, buses) = (peak(e.session()), e.session().busses.len());
+        let made = e.execute("track.new", &params).unwrap();
+        let drums = TrackId(made["tracks"][0].as_u64().unwrap());
+        let folder = e.session().track(drums).unwrap();
+        assert_eq!((folder.kind, folder.name.as_str(), &folder.mixer.input), (TrackKind::BasicFolder, "Drums", &Route::None), "{params}");
+        assert_eq!(e.session().busses.len(), buses, "{params}: no bus");
+
+        e.execute("track.move_to_folder", &json!({"folder": drums.0, "tracks": [kick.0]})).unwrap();
+        let member = e.session().track(kick).unwrap();
+        assert_eq!((member.folder, &member.mixer.output), (Some(drums), &Route::Main), "{params}");
+        assert!((peak(e.session()) - alone).abs() < 1e-6, "{params}: the member sounds as before");
+
+        assert!(e.undo() && e.undo(), "{params}: one step for the move, one for the folder");
+        assert!(e.session().track(drums).is_none(), "{params}: Undo removes the folder");
     }
 }
 
