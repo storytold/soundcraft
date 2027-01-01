@@ -94,7 +94,7 @@ fn setup_src_quality_sets_the_engine_quality_without_touching_the_session() {
 fn an_import_converts_at_the_quality_given() {
     let dir = fresh_dir("import");
     let wav = write(&dir, "bright.wav", &bright(8_820));
-    let at = |q| crate::io::decode_import(&wav, 48_000, q).unwrap().audio.buffer.channels.clone();
+    let at = |q| crate::io::decode_import(&wav, 48_000, q, u64::MAX).unwrap().audio.buffer.channels.clone();
     let (low, best) = (at(SrcQuality::Low), at(SrcQuality::Best));
     assert!(same(&low, &expected(&wav, SrcQuality::Low)));
     assert!(same(&best, &expected(&wav, SrcQuality::Best)));
@@ -117,9 +117,9 @@ fn a_streamed_import_converts_at_the_quality_given() {
     let large = crate::io::LargeImport { dir: dir.join("Audio Files"), owner_only: false, cancel: Default::default(), named: Default::default() };
     let mut streamed = Vec::new();
     for q in [SrcQuality::Low, SrcQuality::Best] {
-        let whole = crate::io::decode_import(&flac, 48_000, q).unwrap();
+        let whole = crate::io::decode_import(&flac, 48_000, q, u64::MAX).unwrap();
         let _limit = crate::io::ImportLimit::set(whole.frames() / 2);
-        let d = crate::io::decode_import_into(&flac, 48_000, q, Some(&large)).unwrap();
+        let d = crate::io::decode_import_into(&flac, 48_000, q, u64::MAX, Some(&large)).unwrap();
         assert!(soundcraft_mix::streamed(&d.audio).is_some(), "{q:?}: converted to a file");
         let played = soundcraft_mix::whole(&d.audio).unwrap().buffer.channels.clone();
         assert!(close(&played, &whole.audio.buffer.channels), "{q:?}: the file holds the in-memory import's samples");

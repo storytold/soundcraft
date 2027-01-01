@@ -343,6 +343,10 @@ where
     let (mut priority, give_back) = super::priority::AskOnce::new();
     #[cfg(all(windows, feature = "asio"))]
     let asio = device.id().is_ok_and(|id| id.host() == cpal::HostId::Asio);
+    #[cfg(all(windows, feature = "asio"))]
+    let record_clock = asio.then(|| Arc::clone(&out.fault.record_clock));
+    #[cfg(not(all(windows, feature = "asio")))]
+    let record_clock: Option<Arc<crate::record_clock::OutputClock>> = None;
     device.build_output_stream(
         config,
         move |data: &mut [T], info: &cpal::OutputCallbackInfo| {
@@ -351,6 +355,7 @@ where
             if asio {
                 failed.asio_frames.fetch_add((data.len() / frame) as u64, Ordering::Relaxed);
             }
+            let cycle = record_clock.as_ref().map(|clock| clock.cycle.fetch_add(1, std::sync::atomic::Ordering::Relaxed).wrapping_add(1));
             begin(data.len() / frame);
             #[cfg(not(target_arch = "wasm32"))]
             priority.ask(data.len() / frame, hz);
@@ -390,6 +395,13 @@ where
                 state.chunk_offset = index * (chunk / frame);
                 let Some(s) = scratch.get_mut(..out.len() / frame * width) else { return };
                 guarded_block(&failed, &guard, s, |d| state.fill_part(d, width, frames));
+                if state.started_now
+                    && let (Some(clock), Some(cycle)) = (&record_clock, cycle)
+                    && clock.first_play.read().is_none()
+                {
+                    let time = info.timestamp();
+                    clock.first_play.write(cycle, time.playback.duration_since(time.callback), frames);
+                }
                 share(s, width, out, frame, &feeds);
             }
             #[cfg(not(target_arch = "wasm32"))]

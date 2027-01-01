@@ -74,7 +74,7 @@ impl OpenRequest {
     pub fn new(e: &Engine, path: impl Into<PathBuf>) -> Self {
         // The rate is the session's, known once its file is read.
         let path = path.into();
-        let mut reader = SourceReader::new(e, 0);
+        let mut reader = SourceReader::new(e, 0, super::DecodedAudioUse::default());
         reader.overviews = Overviews::of_session(&path, e);
         Self { path, reader }
     }

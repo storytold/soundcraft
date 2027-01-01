@@ -20,6 +20,8 @@ pub mod appearance;
 mod batch_rename;
 pub mod bounce;
 pub mod channel_titles;
+#[cfg(not(target_arch = "wasm32"))]
+pub mod clip_export;
 pub mod control;
 mod controls;
 pub mod credits;
@@ -27,6 +29,7 @@ pub mod dialogs;
 pub mod docking;
 pub mod edit_window;
 mod export;
+mod fader;
 pub mod fonts;
 pub mod framework;
 mod freeze;
@@ -92,6 +95,7 @@ pub use panels::windows;
 
 mod app;
 mod capture;
+mod scan_overlay;
 mod services;
 mod solo_mute;
 mod state;
@@ -165,8 +169,6 @@ pub struct UiState {
     pub mix_views: Vec<String>,
     /// Edit window track-header columns: io, inserts_ae, sends_ae, comments, color.
     pub edit_views: Vec<String>,
-    /// How strongly Edit window tracks take on their colour, 0..1 (0: only the colour strip).
-    pub track_tint: f32,
     /// Open plugin windows (track, slot), kept and reusable alike.
     pub plugin_windows: Vec<(TrackId, usize)>,
     /// Which of `plugin_windows` is the reusable one: a plain click on another insert shows that
@@ -327,6 +329,8 @@ pub struct UiState {
     pub kept_look: Option<look::CustomLook>,
     /// How the windows of the built-in plugins look (`ui.plugin_skin`).
     pub plugin_skins: skin::PluginSkins,
+    /// The presets with a star in the plugin windows' lists, by plugin id.
+    pub preset_favorites: std::collections::BTreeMap<String, std::collections::BTreeSet<String>>,
     /// The main window's size (logical points) and maximized state, and the interface scale, as
     /// the desktop app last saw them; it restores them at launch.
     pub window_size: [f32; 2],
@@ -402,7 +406,6 @@ impl Default for UiState {
             narrow_mix: false,
             mix_views: vec!["inserts_ae".into(), "sends_ae".into(), "io".into(), "color".into()],
             edit_views: vec!["color".into()],
-            track_tint: 0.5,
             plugin_windows: Vec::new(),
             reusable_plugin_window: None,
             plugin_window_focus: plugin_windows::FocusRequests::default(),
@@ -486,6 +489,7 @@ impl Default for UiState {
             look_id: None,
             kept_look: None,
             plugin_skins: skin::PluginSkins::default(),
+            preset_favorites: std::collections::BTreeMap::new(),
             window_size: [1600.0, 1000.0],
             window_maximized: false,
             ui_scale: 1.0,
@@ -726,6 +730,18 @@ pub enum Gesture {
     },
 }
 
+/// What a Zoom drag (a [`Gesture::ZoomBox`]) keeps besides where it started: kept here, not in the public
+/// [`Gesture`], so that enum keeps its shape. Only read while the gesture is a `ZoomBox`, and set when one begins.
+#[derive(Debug, Clone, Copy, Default)]
+pub(crate) struct ZoomDrag {
+    /// A zoom-out drag (chosen by Alt at the press): it draws no box and zooms out on release.
+    pub(crate) out: bool,
+    /// The pointer's latest x, clamped to the timeline.
+    pub(crate) current: f32,
+    /// The top and bottom of the track the box is drawn over.
+    pub(crate) lane_y: [f32; 2],
+}
+
 /// One instrument parameter edited in the plugin's own editor, held until the gesture ends.
 ///
 /// `session_at_queue` is the value in the instrument's `params` map when this parameter was
@@ -800,12 +816,24 @@ type ArmInTest = Box<dyn FnOnce() -> Result<Vec<soundcraft_engine::io::Take>, St
 /// A punch whose transport stopped while its input still takes in what the output played up to the
 /// punch-out: the take is finished at `until` (app clock), as it would have been after waiting.
 struct TakeTail {
+    /// After the input stops, wait for post-roll to end before placing a large take.
+    defer: bool,
     until: web_time::Instant,
     /// The input frames the take must hold to cover the punch as it is placed, and how long past
     /// `until` the tail waits for them at most (see `SoundApp::poll_take_tail`).
     frames: Option<u64>,
     bound: web_time::Instant,
     end: TakeEnd,
+}
+
+/// A take an automatic punch-out has placed while its post-roll still plays: until the transport stops or goes
+/// elsewhere, Cancel Take takes it back.
+struct PostRollTake {
+    /// Its "Record" step, when it put anything in the session.
+    step: Option<u64>,
+    /// One take of this pass, to distinguish Undo from eviction of a live Record step.
+    number: Option<u64>,
+    files: Vec<std::path::PathBuf>,
 }
 
 /// How a record pass ended, as it was at that moment: a punch in its tail is finished on a later
@@ -1029,6 +1057,10 @@ pub struct SoundApp {
     /// Where the takes being recorded go, autosaved with the session so a crash can't lose them.
     /// After Stop, the plan of the takes in a Media Folder it couldn't read, for recovery to place.
     take_plan: Option<soundcraft_engine::io::Recording>,
+    /// The take on the pass in `take_plan` is placed by the ASIO output's callback clock the input shares, once measured.
+    record_alignment_pending: bool,
+    /// When a punch aligned by it stops waiting for the rest of its capture after playback ended.
+    punch_tail_deadline: Option<f64>,
     /// The output's dropout count ([`soundcraft_playback::Player::dropouts`]) when the record
     /// pass began, and whether the audio device skipped during the pass that ended last.
     pass_dropouts: u64,
@@ -1038,6 +1070,7 @@ pub struct SoundApp {
     arm_in_test: Option<ArmInTest>,
     /// A punch stopped but still taking in its tail (see `punch_tail`): finished on a later frame.
     take_tail: Option<TakeTail>,
+    post_roll_take: Option<PostRollTake>,
     /// The last Stop couldn't read a take back, and its status says what becomes of it.
     take_unread: bool,
     /// The status Stop (or the failure that ended the recording) left about that take: a later fault
@@ -1062,6 +1095,9 @@ pub struct SoundApp {
     /// the session's plugins, or both, which a session replacement should clear. A later command
     /// error, an explicit status or a replacement resets it.
     document_command_status: Option<String>,
+    /// The status text of the last Separate that left locked clips whole, so a later Separate that
+    /// leaves none can take it back while it is still shown.
+    separate_status: Option<String>,
     /// The status line at the last frame's [`Self::tell_plugin_trouble`], which puts what it says behind anything newer,
     /// and [`UiState::announcements`] then: a warning announced again in the same words is newer, too.
     status_seen: (String, u64),
@@ -1096,6 +1132,12 @@ pub struct SoundApp {
     pub leftovers: Vec<soundcraft_engine::autosave::Leftover>,
     /// Plugins an earlier run was inside when it ended unexpectedly, still to be shown.
     pub plugin_crash_notices: Vec<soundcraft_dsp::plugin_activity::Note>,
+    /// The session that was playing through installed plugins when an earlier run ended unexpectedly, until the person
+    /// has chosen how to go on. Every installed plugin is kept switched off meanwhile.
+    pub playback_crash: Option<String>,
+    /// What was last put on record about playback: whether audio was live, the document revision and the count of
+    /// plugins let go again (see `note_playback`).
+    playback_noted: (bool, u64, u64),
     /// Files given at launch or dropped on the window, opened once those notices were seen: a session among them may load the same
     /// plugin and crash again. A session being opened or asked about goes first, and drops them if it opens.
     /// Each with the roots it was given with, as in `Opening::after`.
@@ -1137,6 +1179,8 @@ pub struct SoundApp {
     /// peaks since the previous take. The only reader of the player's meters; windows read this.
     pub(crate) meter_snapshot: soundcraft_playback::MeterSnapshot,
     pub gesture: Option<Gesture>,
+    /// The live state of a Zoom drag, read only while `gesture` is a [`Gesture::ZoomBox`].
+    pub(crate) zoom_drag: ZoomDrag,
     /// Whether a fader gesture was last set in the separate Mix window's pass, not in the main window's. A touch that the
     /// system takes back there ends only a gesture of its own window.
     pub(crate) fader_gesture_in_mix: bool,
@@ -1223,6 +1267,9 @@ pub struct SoundApp {
     /// The pointer/keyboard state of the last known UI phase. A hidden logic-only tick must not act
     /// on the previous pass's stale input.
     pointer_down: bool,
+    /// An Edit track's volume readout held a press at the end of the last pass. A release and a press in one pass then leave the
+    /// undo step open for that readout, which commits the release position into it before ending it.
+    edit_volume_press: bool,
     wants_keyboard: bool,
     /// Where a dropped audio file becomes an IR Reverb's response: its window, track and slot (last frame's rects).
     pub impulse_drop_targets: Vec<(egui::Rect, TrackId, usize)>,
@@ -1261,6 +1308,10 @@ pub struct SoundApp {
     pending_shots: Vec<control::PendingShot>,
     /// Session identity for screenshot/request binding; changes when the open session is replaced.
     doc_epoch: u64,
+    /// What the plugin windows' top rows keep between frames.
+    pub(crate) plugin_header: panels::plugin_header::HeaderState,
+    /// Hosted plugins' own editors inside a plugin window.
+    pub(crate) plugin_docks: panels::plugin_dock::Docks,
     /// Fresh viewport geometry from the host's raw input, including hidden logic-only ticks.
     host_geometry: Option<control::CaptureGeometry>,
     /// Monotonic host clock for transport simulation and frame pacing (never the UI input time).
@@ -1406,6 +1457,9 @@ pub struct SoundApp {
     /// Tests stand in for an editor that shows host values: the corrections it was given.
     #[cfg(test)]
     editor_corrections: Option<Vec<(TrackId, usize, String, f32)>>,
+    /// The plugin parameters given their own value back, for tests.
+    #[cfg(test)]
+    given_own: Vec<(TrackId, usize, &'static str)>,
     pub frame_ms: f32,
     last_frame: Option<f64>,
     /// Plugin scans started from the native menu bar that have not finished (#2632).
@@ -1429,6 +1483,8 @@ pub struct SoundApp {
     pub(crate) stems: Option<bounce::StemsExport>,
     /// Audio files importing in the background (issue #597).
     pub imports: import::Imports,
+    #[cfg(not(target_arch = "wasm32"))]
+    clip_export: clip_export::ClipExportState,
     /// The command rendering audio in the background.
     pub work: work::Works,
     /// The session being read in the background, to open next.

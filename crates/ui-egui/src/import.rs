@@ -131,8 +131,9 @@ enum Worker {
     /// This queue, in the file's turn.
     Queue(std::sync::mpsc::Receiver<Result<Ready, String>>),
     /// The Edit window, while the file hovered over it, before it was dropped ([`Prepared::Decoding`]). It holds
-    /// the audio in memory and so refuses a file too long for that: when it fails, the file is read again in its
-    /// turn, as a picked file is, which converts such a file instead.
+    /// the audio in memory and so refuses a file too long for that, or for the room the session has for audio that
+    /// could play from disk: when it fails, the file is read again in its turn, as a picked file is, which converts
+    /// such a file instead.
     Hover(Decoding),
 }
 
@@ -171,6 +172,9 @@ struct Running {
     session: u64,
     /// Where it writes a file too long to hold in memory; none for a link or a Media Folder copy.
     converts_into: Option<std::path::PathBuf>,
+    /// How many samples the session could still hold when this queue's worker started reading
+    /// ([`soundcraft_engine::io::remaining_decoded_audio`]); 0 for a hover decode, which [`needs_reading`] judges.
+    room: u64,
     rx: Worker,
     /// Stops a conversion ([`soundcraft_engine::io::LargeImport::cancel`]).
     cancel: std::sync::Arc<std::sync::atomic::AtomicBool>,
@@ -362,8 +366,8 @@ pub(crate) fn place(app: &mut SoundApp, params: Value, prepared: Prepared) {
     let has_path = job.params.get("path").and_then(Value::as_str).is_some();
     let idle = !app.imports.busy();
     match prepared {
-        // Read again in its turn, which copies it into the session.
-        Prepared::Ready(decoded) if lacks_copy(app, &decoded) => app.imports.queue.push_back(job),
+        // Read again in its turn, which copies or converts it into the session.
+        Prepared::Ready(decoded) if needs_reading(app, &decoded) => app.imports.queue.push_back(job),
         Prepared::Ready(decoded) if idle => place_ready(app, job, *decoded),
         Prepared::Ready(decoded) => {
             job.ready = Some(decoded);
@@ -375,7 +379,8 @@ pub(crate) fn place(app: &mut SoundApp, params: Value, prepared: Prepared) {
             // stop early, is waited for before the next file is read.
             let name = file_name(job.params.get("path").and_then(Value::as_str).unwrap_or_default());
             let (session, cancel) = (app.engine.session_serial(), Default::default());
-            app.imports.running = Some(Running { job, name, rate, session, converts_into: None, rx: Worker::Hover(rx), cancel, cancelled: false });
+            app.imports.running =
+                Some(Running { job, name, rate, session, converts_into: None, room: 0, rx: Worker::Hover(rx), cancel, cancelled: false });
         }
         _ if cfg!(target_arch = "wasm32") || !has_path => {
             file_access::confine(job.roots.as_ref(), || run_now(app, job.kind, job.params));
@@ -384,10 +389,12 @@ pub(crate) fn place(app: &mut SoundApp, params: Value, prepared: Prepared) {
     }
 }
 
-/// Whether `decoded`, read while its file hovered, plays the original although the open session would have
-/// its own copy of a file that was picked: the original may be on a card about to be ejected.
-fn lacks_copy(app: &SoundApp, decoded: &soundcraft_engine::io::DecodedImport) -> bool {
-    decoded.lacks_copy(app.engine.path.is_some())
+/// Whether the file of `decoded`, read while it hovered, is to be read again in its turn, as a picked file is.
+/// Either it holds a long file in memory, or it plays the original although the open session would have its own
+/// copy of a picked file (the original may be on a card about to be ejected), or the session has filled up since
+/// and its audio would now take the memory kept for what can't play from disk.
+fn needs_reading(app: &SoundApp, decoded: &soundcraft_engine::io::DecodedImport) -> bool {
+    decoded.long_in_memory() || decoded.lacks_copy(app.engine.path.is_some()) || !decoded.fits_beside_disk(app.engine.session())
 }
 
 /// Places `job`'s file from its audio, decoded already.
@@ -424,8 +431,8 @@ pub fn step(app: &mut SoundApp, ctx: &egui::Context) {
             && let Some(mut job) = app.imports.queue.pop_front()
         {
             match job.ready.take() {
-                // The session was saved while this file waited: read it again in its turn, which copies it in.
-                Some(decoded) if !lacks_copy(app, &decoded) => place_ready(app, job, *decoded),
+                // Not when the session was saved or filled up while this file waited: it is then read again.
+                Some(decoded) if !needs_reading(app, &decoded) => place_ready(app, job, *decoded),
                 _ => {
                     spawn(app, job, ctx);
                     break;
@@ -481,13 +488,14 @@ fn spawn(app: &mut SoundApp, job: Queued, ctx: &egui::Context) {
         app.imports.spawned += 1;
     }
     let rate = app.engine.session().sample_rate.hz();
+    let room = soundcraft_engine::io::remaining_decoded_audio(app.engine.session());
     // Taken now: the worker converts at the quality set when the import started.
     let quality = app.engine.src_quality();
     let session = app.engine.session_serial();
-    // A file too long to hold in memory is converted into the session's media folder (#675).
+    // A long file that can't play from disk as it is gets converted into the session's media folder (#675).
     // When that folder can't be made, a file that fits in memory still imports; one that doesn't
     // is refused as too large, with the reason there is nowhere to convert it. A movie's soundtrack is
-    // converted the same way, and without the folder the movie comes in without a long one.
+    // converted the same way, and without the folder the movie comes in without one that doesn't fit.
     // An import linked, or copied into a Media Folder, is never converted.
     let into_media_folder = params.get("media_folder").is_some_and(Value::is_string);
     let (unsaved, no_folder) = if app.engine.path.is_some() || linking(params) || into_media_folder {
@@ -517,15 +525,20 @@ fn spawn(app: &mut SoundApp, job: Queued, ctx: &egui::Context) {
                 Kind::Audio => {
                     #[cfg(any(unix, windows))]
                     let decoded = match &media_folder {
-                        Some(folder) => soundcraft_engine::io::decode_into(&path, rate, quality, &folders, folder),
-                        None if link => soundcraft_engine::io::decode_link(&path, rate, quality, &folders),
-                        None => soundcraft_engine::io::decode_import_into(&path, rate, quality, large.as_ref()),
+                        Some(folder) => soundcraft_engine::io::decode_into(&path, rate, quality, room, &folders, folder),
+                        None if link => soundcraft_engine::io::decode_link(&path, rate, quality, room, &folders),
+                        None => soundcraft_engine::io::decode_import_into(&path, rate, quality, room, large.as_ref()),
                     };
                     #[cfg(not(any(unix, windows)))]
-                    let decoded = soundcraft_engine::io::decode_import_into(&path, rate, quality, large.as_ref());
-                    decoded.map(|d| Ready::Audio(Box::new(d)))
+                    let decoded = soundcraft_engine::io::decode_import_into(&path, rate, quality, room, large.as_ref());
+                    decoded.map(|d| {
+                        Ready::Audio(Box::new(match &no_folder {
+                            Some(why) => d.without_a_folder(why),
+                            None => d,
+                        }))
+                    })
                 }
-                Kind::Movie => soundcraft_engine::io::prepare_movie(&path, rate, quality, large.as_ref()).map(|m| {
+                Kind::Movie => soundcraft_engine::io::prepare_movie(&path, rate, quality, room, large.as_ref()).map(|m| {
                     Ready::Movie(Box::new(match &no_folder {
                         Some(why) => m.without_a_folder(why),
                         None => m,
@@ -543,7 +556,9 @@ fn spawn(app: &mut SoundApp, job: Queued, ctx: &egui::Context) {
     };
     match worker(work) {
         // No status line here: it may hold the previous file's failure, and the progress note names this file.
-        Ok(_) => app.imports.running = Some(Running { job, name, rate, session, converts_into, rx: Worker::Queue(rx), cancel, cancelled: false }),
+        Ok(_) => {
+            app.imports.running = Some(Running { job, name, rate, session, converts_into, room, rx: Worker::Queue(rx), cancel, cancelled: false })
+        }
         // No thread to spare. A movie is read on a worker or not at all: decoding its soundtrack here would hold
         // the window up.
         Err(why) if kind == Kind::Movie => {
@@ -603,20 +618,24 @@ fn finish(app: &mut SoundApp) {
         Err(std::sync::mpsc::TryRecvError::Empty) => return,
         Err(std::sync::mpsc::TryRecvError::Disconnected) => Err(format!("{}: the import stopped", r.name)),
     };
-    let Some(Running { job, rx, cancelled: false, .. }) = app.imports.running.take() else { return };
+    let Some(Running { job, rx, converts_into, room, cancelled: false, .. }) = app.imports.running.take() else { return };
     // Meant for a session that is no longer open: not placed in the one that is.
     if job.doc.is_some_and(|doc| doc != app.doc_epoch) {
         return;
     }
     // What the decode started while hovering could not do, reading the file in its turn may: a file too long
-    // for memory is converted there, and one that plays from disk is copied into a saved session. Its failure
-    // is the one that is shown.
+    // for memory, or long enough to play from disk, is converted there, and one that plays from disk is copied
+    // into a saved session. Its failure is the one that is shown. The session can also fill up while the queue
+    // reads a file in its turn: audio or a movie's soundtrack that would now take the memory kept for what can't
+    // play from disk is read again too, when there is a folder to convert it into.
+    let filled_up = || converts_into.is_some() && soundcraft_engine::io::remaining_decoded_audio(app.engine.session()) < room;
     let read_in_turn = match &done {
-        Ok(Ready::Audio(decoded)) => lacks_copy(app, decoded),
-        Ok(Ready::Movie(_)) => false,
-        Err(_) => true,
+        Ok(Ready::Audio(decoded)) if matches!(rx, Worker::Hover(_)) => needs_reading(app, decoded),
+        Ok(Ready::Audio(decoded)) => filled_up() && !decoded.fits_beside_disk(app.engine.session()),
+        Ok(Ready::Movie(movie)) => filled_up() && !movie.fits_beside_disk(app.engine.session()),
+        Err(_) => matches!(rx, Worker::Hover(_)),
     };
-    if read_in_turn && matches!(rx, Worker::Hover(_)) {
+    if read_in_turn {
         app.imports.queue.push_front(job);
         return;
     }
@@ -881,6 +900,7 @@ mod tests {
             rate: 48_000,
             session: app.engine.session_serial(),
             converts_into: None,
+            room: 0,
             rx: Worker::Queue(rx),
             cancel: Default::default(),
             cancelled: false,
@@ -940,7 +960,7 @@ mod tests {
             std::fs::create_dir(&folder).unwrap();
             app.run("session.save", json!({"path": folder.join("s.soundcraft")})).unwrap();
             let rate = app.engine.session().sample_rate.hz();
-            let decoded = soundcraft_engine::io::decode_import(wav, rate, soundcraft_engine::SrcQuality::Better).unwrap();
+            let decoded = soundcraft_engine::io::decode_import(wav, rate, soundcraft_engine::SrcQuality::Better, u64::MAX).unwrap();
             assert!(decoded.plays_original(), "long enough to play from disk");
             let prepared = if ready {
                 Prepared::Ready(Box::new(decoded))
@@ -974,14 +994,15 @@ mod tests {
         let first = tone_wav("queue-first.wav");
         let (tx, rx) = std::sync::mpsc::channel();
         place(&mut app, json!({"path": first, "at": 480}), Prepared::Decoding { rate, rx });
-        let decoded = soundcraft_engine::io::decode_import(long, rate, soundcraft_engine::SrcQuality::Better).unwrap();
+        let decoded = soundcraft_engine::io::decode_import(long, rate, soundcraft_engine::SrcQuality::Better, u64::MAX).unwrap();
         assert!(decoded.plays_original(), "long enough to play from disk");
         place(&mut app, json!({"path": long, "at": 48_000}), Prepared::Ready(Box::new(decoded)));
         assert_eq!(app.imports.queue.len(), 1, "it waits behind the file being read");
         let folder = dir.path().join("session");
         std::fs::create_dir(&folder).unwrap();
         app.run("session.save", json!({"path": folder.join("s.soundcraft")})).unwrap();
-        tx.send(soundcraft_engine::io::decode_import(&first, rate, soundcraft_engine::SrcQuality::Better).map_err(|e| e.to_string())).unwrap();
+        tx.send(soundcraft_engine::io::decode_import(&first, rate, soundcraft_engine::SrcQuality::Better, u64::MAX).map_err(|e| e.to_string()))
+            .unwrap();
         settle(&mut app, &ctx);
         assert_eq!(app.imports.spawned, 1, "read again in its turn");
         assert!(app.ui.status.starts_with("Imported long.wav"), "{}", app.ui.status);
@@ -1071,11 +1092,55 @@ mod tests {
         start(&mut app, json!({"path": tone_wav("after-cancel.wav")}));
         step(&mut app, &ctx);
         assert_eq!(app.imports.spawned, 0, "the next file waits for the cancelled decode to end");
-        tx.send(soundcraft_engine::io::decode_import(&wav, rate, soundcraft_engine::SrcQuality::Better).map_err(|e| e.to_string())).unwrap();
+        tx.send(soundcraft_engine::io::decode_import(&wav, rate, soundcraft_engine::SrcQuality::Better, u64::MAX).map_err(|e| e.to_string()))
+            .unwrap();
         settle(&mut app, &ctx);
         let s = app.engine.session();
         assert_eq!(s.sources.len(), 1, "only the file imported after the cancel");
         assert!(app.ui.status.starts_with("Imported after-cancel.wav"), "{}", app.ui.status);
+    }
+
+    /// A long file that can't play from disk as it is, is converted when it is dropped too, as when it is picked:
+    /// the decode started for its ghost holds it in memory.
+    #[cfg(any(unix, windows))]
+    #[test]
+    fn a_long_file_dropped_is_converted_as_a_picked_one_is() {
+        let ctx = egui::Context::default();
+        let dir = tempfile::tempdir().unwrap();
+        let buf = craft_audio::AudioBuffer { sample_rate: 44_100, channels: vec![vec![0.25; 9_000_000]] };
+        let flac = craft_audio::EncodeOptions::new(craft_audio::EncodeFormat::Flac);
+        let mut held = Vec::new();
+        for (name, options) in [("long.wav", craft_audio::EncodeOptions::default()), ("long.flac", flac)] {
+            let file = dir.path().join(name);
+            std::fs::write(&file, craft_audio::encode(&buf, &options).unwrap()).unwrap();
+            let file = file.to_str().unwrap();
+            for how in ["picked", "dropped, read while hovering", "dropped, still being read"] {
+                let mut app = SoundApp::new(soundcraft_engine::Engine::default(), None, Services::default());
+                let folder = dir.path().join(format!("{name} {how}"));
+                std::fs::create_dir(&folder).unwrap();
+                app.run("session.save", json!({"path": folder.join("s.soundcraft")})).unwrap();
+                let rate = app.engine.session().sample_rate.hz();
+                assert_eq!(rate, 48_000);
+                let hover = || soundcraft_engine::io::decode_import(file, rate, soundcraft_engine::SrcQuality::Better, u64::MAX).unwrap();
+                let prepared = match how {
+                    "picked" => Prepared::No,
+                    "dropped, read while hovering" => Prepared::Ready(Box::new(hover())),
+                    _ => {
+                        let (tx, rx) = std::sync::mpsc::channel();
+                        tx.send(Ok(hover())).unwrap();
+                        Prepared::Decoding { rate, rx }
+                    }
+                };
+                place(&mut app, json!({"path": file, "at": 480}), prepared);
+                settle(&mut app, &ctx);
+                assert!(app.ui.status.starts_with("Imported long."), "{}", app.ui.status);
+                let s = app.engine.session();
+                if soundcraft_mix::streamed(s.pool.get(s.sources[0].id).unwrap()).is_none() {
+                    held.push(format!("{name} {how}"));
+                }
+            }
+        }
+        assert!(held.is_empty(), "held in memory: {held:?}");
     }
 
     /// Files are placed in the order they were released: one whose audio is ready (decoded while it hovered) waits
@@ -1091,11 +1156,12 @@ mod tests {
         let (first, second) = (tone_wav("order-first.wav"), tone_wav("order-second.wav"));
         let (tx, rx) = std::sync::mpsc::channel();
         place(&mut app, json!({"path": first, "at": 480, "track": track.0, "new_tracks": false}), Prepared::Decoding { rate, rx });
-        let ready = soundcraft_engine::io::decode_import(&second, rate, soundcraft_engine::SrcQuality::Better).unwrap();
+        let ready = soundcraft_engine::io::decode_import(&second, rate, soundcraft_engine::SrcQuality::Better, u64::MAX).unwrap();
         place(&mut app, json!({"path": second, "at": 48_000, "track": track.0, "new_tracks": false}), Prepared::Ready(Box::new(ready)));
         assert!(app.engine.session().track(track).unwrap().clips().is_empty(), "the later drop is not placed ahead of the earlier one");
         assert_eq!(app.imports.queue.len(), 1);
-        tx.send(soundcraft_engine::io::decode_import(&first, rate, soundcraft_engine::SrcQuality::Better).map_err(|e| e.to_string())).unwrap();
+        tx.send(soundcraft_engine::io::decode_import(&first, rate, soundcraft_engine::SrcQuality::Better, u64::MAX).map_err(|e| e.to_string()))
+            .unwrap();
         settle(&mut app, &ctx);
         assert_eq!(app.imports.spawned, 0, "neither file was read again");
         let starts = |app: &SoundApp| app.engine.session().track(track).unwrap().clips().iter().map(|c| c.start).collect::<Vec<_>>();
@@ -1236,7 +1302,7 @@ mod tests {
         let ctx = egui::Context::default();
         let mut app = SoundApp::new(soundcraft_engine::Engine::default(), None, Services::default());
         let rate = app.engine.session().sample_rate.hz();
-        let decode = |path: &str| soundcraft_engine::io::decode_import(path, rate, soundcraft_engine::SrcQuality::Better).unwrap();
+        let decode = |path: &str| soundcraft_engine::io::decode_import(path, rate, soundcraft_engine::SrcQuality::Better, u64::MAX).unwrap();
         let (damaged, intact) = (damaged_flac("same-step-damaged.flac"), tone_wav("same-step-intact.wav"));
         let (tx, rx) = std::sync::mpsc::channel();
         place(&mut app, json!({"path": damaged}), Prepared::Decoding { rate, rx });
@@ -1268,8 +1334,9 @@ mod tests {
         let ctx = egui::Context::default();
         let mut app = SoundApp::new(soundcraft_engine::Engine::default(), None, Services::default());
         let rate = app.engine.session().sample_rate.hz();
-        let ready =
-            |path: &str| Prepared::Ready(Box::new(soundcraft_engine::io::decode_import(path, rate, soundcraft_engine::SrcQuality::Better).unwrap()));
+        let ready = |path: &str| {
+            Prepared::Ready(Box::new(soundcraft_engine::io::decode_import(path, rate, soundcraft_engine::SrcQuality::Better, u64::MAX).unwrap()))
+        };
         let (damaged, intact) = (damaged_flac("ready-damaged.flac"), tone_wav("ready-intact.wav"));
         place(&mut app, json!({"path": damaged}), ready(&damaged));
         assert!(app.ui.status.contains("ready-damaged.flac") && app.ui.status.contains("damaged"), "{}", app.ui.status);
@@ -1409,6 +1476,7 @@ mod tests {
             rate: 48_000,
             session: app.engine.session_serial(),
             converts_into: Some(folder.clone()),
+            room: 0,
             rx: Worker::Queue(rx),
             cancel: Default::default(),
             cancelled: false,
@@ -1550,7 +1618,7 @@ mod tests {
         start_video(&mut app, json!({"path": movie("before-drop.mp4", soundcraft_video::synth::h264_mp4(30, 10).unwrap())}));
         step(&mut app, &ctx);
         let wav = tone_wav("behind-movie.wav");
-        let ready = soundcraft_engine::io::decode_import(&wav, rate, soundcraft_engine::SrcQuality::Better).unwrap();
+        let ready = soundcraft_engine::io::decode_import(&wav, rate, soundcraft_engine::SrcQuality::Better, u64::MAX).unwrap();
         place(&mut app, json!({"path": wav, "at": 480, "track": track.0, "new_tracks": false}), Prepared::Ready(Box::new(ready)));
         let starts = |app: &SoundApp| app.engine.session().track(track).unwrap().clips().iter().map(|c| c.start).collect::<Vec<_>>();
         assert!(starts(&app).is_empty(), "the drop is not placed ahead of the movie");
@@ -1641,7 +1709,7 @@ mod tests {
         let mut app = SoundApp::new(soundcraft_engine::Engine::default(), None, Services::default());
         let mp4 = movie("changed.mp4", soundcraft_video::synth::h264_mp4(30, 10).unwrap());
         let rate = app.engine.session().sample_rate.hz();
-        let read = soundcraft_engine::io::prepare_movie(&mp4, rate, soundcraft_engine::SrcQuality::Better, None).unwrap();
+        let read = soundcraft_engine::io::prepare_movie(&mp4, rate, soundcraft_engine::SrcQuality::Better, u64::MAX, None).unwrap();
         std::fs::write(&mp4, soundcraft_video::synth::h264_mp4(60, 10).unwrap()).unwrap();
         let hand_over = |app: &mut SoundApp, tries: u8| {
             let (tx, rx) = std::sync::mpsc::channel();
@@ -1654,6 +1722,7 @@ mod tests {
                 rate,
                 session,
                 converts_into: None,
+                room: 0,
                 rx: Worker::Queue(rx),
                 cancel: Default::default(),
                 cancelled: false,
@@ -1694,7 +1763,7 @@ mod tests {
         std::os::unix::fs::symlink(&first, &link).unwrap();
         let path = link.to_string_lossy().into_owned();
         let rate = app.engine.session().sample_rate.hz();
-        let read = soundcraft_engine::io::prepare_movie(&path, rate, soundcraft_engine::SrcQuality::Better, None).unwrap();
+        let read = soundcraft_engine::io::prepare_movie(&path, rate, soundcraft_engine::SrcQuality::Better, u64::MAX, None).unwrap();
         std::fs::remove_file(&link).unwrap();
         std::os::unix::fs::symlink(&second, &link).unwrap();
         let (tx, rx) = std::sync::mpsc::channel();
@@ -1706,6 +1775,7 @@ mod tests {
             rate,
             session,
             converts_into: None,
+            room: 0,
             rx: Worker::Queue(rx),
             cancel: Default::default(),
             cancelled: false,
@@ -1846,7 +1916,8 @@ mod tests {
             queue(&mut app, kind, json!({"path": first}));
             let last = tone_wav("heard-last.wav");
             let decoded =
-                soundcraft_engine::io::decode_import(&last, app.engine.session().sample_rate.hz(), soundcraft_engine::SrcQuality::Better).unwrap();
+                soundcraft_engine::io::decode_import(&last, app.engine.session().sample_rate.hz(), soundcraft_engine::SrcQuality::Better, u64::MAX)
+                    .unwrap();
             place(&mut app, json!({"path": last, "at": 480}), Prepared::Ready(Box::new(decoded)));
             // What the live region holds when the window is drawn after each step.
             let mut heard: Vec<String> = Vec::new();

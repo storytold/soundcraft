@@ -1,12 +1,14 @@
+use soundcraft_dsp::Dock;
 use std::collections::HashSet;
 use std::ffi::{c_char, c_void};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::{Mutex, OnceLock, PoisonError};
 use x11rb::connection::Connection;
 use x11rb::properties::WmSizeHints;
 use x11rb::protocol::Event;
+use x11rb::protocol::shape::{ConnectionExt as _, SK, SO};
 use x11rb::protocol::xproto::{
-    AtomEnum, ConfigureWindowAux, ConnectionExt as _, CreateWindowAux, EventMask, PropMode, StackMode, Window, WindowClass,
+    AtomEnum, ClipOrdering, ConfigureWindowAux, ConnectionExt as _, CreateWindowAux, EventMask, PropMode, Rectangle, StackMode, Window, WindowClass,
 };
 use x11rb::rust_connection::RustConnection;
 use x11rb::wrapper::ConnectionExt as _;
@@ -104,6 +106,8 @@ fn dims(w: f64, h: f64) -> (u16, u16) {
 pub struct HostWindow {
     id: Window,
     shown: AtomicBool,
+    /// The window of SoundCraft's it is in, or 0.
+    parent: AtomicU32,
 }
 
 impl HostWindow {
@@ -126,7 +130,7 @@ impl HostWindow {
         // A round trip, so the window exists before the plugin (on its own connection)
         // embeds into it.
         x.conn.get_input_focus().map_err(|e| err(&e))?.reply().map_err(|e| err(&e))?;
-        Ok(HostWindow { id, shown: AtomicBool::new(false) })
+        Ok(HostWindow { id, shown: AtomicBool::new(false), parent: AtomicU32::new(0) })
     }
 
     /// The window id (for the plug frame's resizes).
@@ -169,6 +173,55 @@ impl HostWindow {
         self.shown.load(Ordering::Relaxed) && !x.closed().contains(&self.id)
     }
 
+    /// Puts the window inside a window of SoundCraft's, or moves it there. False when that can't be done.
+    pub fn dock(&self, dock: &Dock) -> bool {
+        let Some(x) = x().filter(|_| on_main_thread()) else { return false };
+        let Ok(parent) = Window::try_from(dock.window) else { return false };
+        let (left, top) = (dock.x.clamp(0, 16_384) as i16, dock.y.clamp(0, 16_384) as i16);
+        if self.parent.load(Ordering::Relaxed) == parent {
+            let _ = x.conn.configure_window(self.id, &ConfigureWindowAux::new().x(dock.x).y(dock.y));
+        } else {
+            // Never shown before, so no window manager holds it.
+            let moved = x.conn.reparent_window(self.id, parent, left, top).is_ok_and(|asked| asked.check().is_ok());
+            if !moved {
+                return false;
+            }
+            if let Ok(owner) = Window::try_from(dock.owner) {
+                let _ = x.conn.change_property32(PropMode::REPLACE, parent, AtomEnum::WM_TRANSIENT_FOR, AtomEnum::WINDOW, &[owner]);
+            }
+            self.parent.store(parent, Ordering::Relaxed);
+        }
+        let _ = x.conn.shape_mask(SO::SET, SK::BOUNDING, self.id, 0, 0, x11rb::NONE);
+        let part = |&[left, top, right, bottom]: &[i32; 4]| Rectangle {
+            x: left.clamp(0, 16_384) as i16,
+            y: top.clamp(0, 16_384) as i16,
+            width: (right - left.max(0)).clamp(0, 16_384) as u16,
+            height: (bottom - top.max(0)).clamp(0, 16_384) as u16,
+        };
+        let covered: Vec<_> = dock.covered.iter().map(part).collect();
+        if !covered.is_empty() {
+            let _ = x.conn.shape_rectangles(SO::SUBTRACT, SK::BOUNDING, ClipOrdering::UNSORTED, self.id, 0, 0, &covered);
+        }
+        let _ = x.conn.flush();
+        true
+    }
+
+    /// The docked window's size.
+    pub fn docked(&self) -> Option<(u32, u32)> {
+        let x = x().filter(|_| on_main_thread() && self.parent.load(Ordering::Relaxed) != 0)?;
+        let size = x.conn.get_geometry(self.id).ok()?.reply().ok()?;
+        Some((size.width.into(), size.height.into()))
+    }
+
+    /// Takes a docked window out again, hidden: the window it is in may go away before the plugin let go
+    /// of this one, and would take it along.
+    pub fn undock(&self) {
+        let Some(x) = x().filter(|_| on_main_thread() && self.parent.swap(0, Ordering::Relaxed) != 0) else { return };
+        let _ = x.conn.unmap_window(self.id);
+        let _ = x.conn.reparent_window(self.id, x.root, 0, 0);
+        let _ = x.conn.flush();
+    }
+
     pub fn close(self) {
         let Some(x) = x().filter(|_| on_main_thread()) else { return };
         x.closed().remove(&self.id);
@@ -176,6 +229,9 @@ impl HostWindow {
         let _ = x.conn.flush();
     }
 }
+
+/// User resizes aren't negotiated on this system yet (see `set_resizable`).
+pub fn offer_size(_window: *mut c_void, _w: f64, _h: f64) {}
 
 /// Per-frame service (#1447): only Windows starves editor timers/paints while repaints run.
 pub fn service(_window: *mut c_void) {}
