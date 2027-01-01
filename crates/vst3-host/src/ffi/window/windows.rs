@@ -1190,6 +1190,18 @@ fn pump_timers() {
     }
 }
 
+/// Hides every top-level window of the calling thread: the app's own window and any plugin editor
+/// windows. Used at exit, so the windows vanish at once while plugins are still being unloaded.
+pub(crate) fn hide_thread_windows() {
+    unsafe extern "system" fn hide(hwnd: HWND, _: LPARAM) -> i32 {
+        // SAFETY: `hwnd` is a window handle Windows just handed to this callback.
+        unsafe { ShowWindow(hwnd, SW_HIDE) };
+        1
+    }
+    // SAFETY: the callback only hides the windows it is given and does not outlive the call.
+    unsafe { EnumThreadWindows(GetCurrentThreadId(), Some(hide), 0) };
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -2002,16 +2014,4 @@ mod tests {
             .join()
             .expect("join");
     }
-}
-
-/// Hides every top-level window of the calling thread: the app's own window and any plugin editor
-/// windows. Used at exit, so the windows vanish at once while plugins are still being unloaded.
-pub(crate) fn hide_thread_windows() {
-    unsafe extern "system" fn hide(hwnd: HWND, _: LPARAM) -> i32 {
-        // SAFETY: `hwnd` is a window handle Windows just handed to this callback.
-        unsafe { ShowWindow(hwnd, SW_HIDE) };
-        1
-    }
-    // SAFETY: the callback only hides the windows it is given and does not outlive the call.
-    unsafe { EnumThreadWindows(GetCurrentThreadId(), Some(hide), 0) };
 }
