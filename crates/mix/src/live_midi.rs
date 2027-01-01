@@ -886,9 +886,11 @@ impl LiveNotes {
 
     /// Send the instrument the controller values of the live sources that are left, after its
     /// controllers were reset to what the clips say: in the order they arrived, so that a
-    /// controller several sources set ends at the newest of their values.
-    pub(crate) fn resend_controllers(&self, inst: &mut dyn Plugin) {
+    /// controller several sources set ends at the newest of their values. They are on top again, until the clips set that
+    /// controller once more.
+    pub(crate) fn resend_controllers(&mut self, inst: &mut dyn Plugin) {
         self.resend(inst, |_| true);
+        self.ctrls.iter_mut().for_each(|c| c.replaced = false);
     }
 
     /// The same after the clips' controllers were sent again at a moved offset, without a reset. The values that the

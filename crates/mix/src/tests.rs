@@ -2190,6 +2190,28 @@ fn a_moved_offset_sends_only_the_live_controllers_the_clips_have_not_replaced() 
     }
 }
 
+/// When a live source goes away, the values of the others go on top of the clips' again. An offset that moves after that
+/// leaves them there, also one that a clip had replaced before.
+#[test]
+fn a_moved_offset_keeps_the_live_controller_put_back_on_top_when_another_source_went_away() {
+    // The clip's bend sounds at sample 750, after the live one.
+    let s = one_midi_clip(&[(60, 10, 400)], &[(30, CtrlKind::PitchBend, 4096)]);
+    let heard = heard_from(s, "clap:test.wire", 2 * 512, |pos, s, eng| {
+        s.tracks[0].mixer.input_monitor = true;
+        if pos == 0 {
+            eng.midi.push(LiveMidi { offset: 0, port: 0, status: 0xE0, data1: 0, data2: 90 });
+            eng.midi.push(LiveMidi { offset: 0, port: 1, status: 0xB0, data1: 1, data2: 50 });
+        }
+        eng.midi_lost = if pos == 2 * 512 { midi_port_bit(1) } else { 0 };
+        if pos == 3 * 512 {
+            set_offset(s, -10.0);
+        }
+    });
+    let last_bend = |until: i64| heard.iter().rfind(|(pos, message)| *pos <= until && message[0] == 0xE0).map(|(_, message)| *message);
+    assert_eq!(last_bend(2 * 512), Some([0xE0, 0, 90]), "the other source went away: {heard:?}");
+    assert_eq!(last_bend(i64::MAX), Some([0xE0, 0, 90]), "the offset moved: {heard:?}");
+}
+
 /// A pedal down that playback sends after a one-sample note of its sample comes after a reset on that sample too, where
 /// the offset moves past both and where a seek sends them again.
 #[test]
