@@ -5695,6 +5695,14 @@ mod tests {
             app.engine.transport_requests.push(TransportRequest::ResetSession);
             app.handle_transport(0.0);
             assert_eq!(app.recorder.is_some(), first, "opened first: {first}");
+            // The input kept is checked against the system default input again at the next record
+            // or monitor, as the one that opens anew is the default of that moment.
+            app.default_input_unchecked = false;
+            app.default_input_tuner_checked = true;
+            app.engine.transport_requests.push(TransportRequest::ResetSession);
+            app.handle_transport(0.0);
+            assert_eq!(app.default_input_unchecked, first, "opened first: {first}");
+            assert_eq!(app.default_input_tuner_checked, !first, "opened first: {first}");
         }
     }
 

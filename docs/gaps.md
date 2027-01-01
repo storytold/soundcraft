@@ -190,7 +190,13 @@ When you close a gap, delete its entry (or shrink it) in the same PR, and bump t
   the output's driver, as for a later input, not the host's default input. The tuner listens to
   that input and leaves it open when it closes (UFX: the same 1154 after the tuner opened and
   closed); the check of an input opened first against the system default input, due at the first
-  record or monitor, is not used up by the tuner. The automatic reopen after a device reset asks for the rate the
+  record or monitor, is not used up by the tuner, and New, Open and Close Session, which keep that
+  input, make the check due again. An input opened first that nothing uses (no record, monitor or
+  tuner) does not put "delivers only silence" on the status line. In the opt-in `asio` build that
+  input shares the output's callback clock, and stamps the first block of a take with the cycle the
+  output is about to start (it runs first in each cycle), so a take on one ASIO device is placed by
+  the shared cycle as with a later input; not yet measured with the input opened first. The
+  automatic reopen after a device reset asks for the rate the
   device runs at now, for the input too. On the UFX, with another copy of the app changing the rate
   to 44.1 kHz and back, each automatic reopen opened the input first at the new rate, and the round
   trip was 1154 again afterwards.

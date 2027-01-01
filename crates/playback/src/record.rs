@@ -218,6 +218,10 @@ struct Shared {
     reroutes: AtomicU64,
     /// The ASIO output's callback clock, when the input shares its driver (see [`Recorder::placement_offset`]).
     clock: Option<Arc<crate::record_clock::OutputClock>>,
+    /// Whether the input's callback runs before the output's in each device cycle (an input opened
+    /// first), so the output's count has not yet risen to the cycle the input belongs to (see
+    /// [`crate::record_clock::cycle_of_input`]).
+    before_output: bool,
     /// The output clock's cycle and the input latency at the take's first captured block, on a shared ASIO clock.
     first_block: crate::record_clock::Stamp,
     frames_captured: TakeCount,
@@ -273,6 +277,7 @@ impl Shared {
             fault,
             failed,
             clock: None,
+            before_output: false,
             first_block: Default::default(),
             frames_captured: TakeCount::default(),
             input_latency: Default::default(),
@@ -705,7 +710,8 @@ where
                     && sh.first_block.read().is_none()
                 {
                     let time = info.timestamp();
-                    sh.first_block.write(clock.cycle.load(Ordering::Relaxed), time.callback.duration_since(time.capture), data.len() / frame);
+                    let cycle = crate::record_clock::cycle_of_input(clock.cycle.load(Ordering::Relaxed), sh.before_output);
+                    sh.first_block.write(cycle, time.callback.duration_since(time.capture), data.len() / frame);
                 }
                 let latency = sh.capture_latency();
                 let into = frames as f64 / rate;
@@ -851,11 +857,14 @@ pub(crate) fn input_config(device: &cpal::Device, audio: &crate::AudioConfig) ->
 
 /// A started input stream on `device` with its capture ring and monitor, at the chosen buffer size
 /// first and, if the device refuses it or will not start with it, its default by size when that is
-/// known, then cpal's default (`devices::buffer_attempts`).
+/// known, then cpal's default (`devices::buffer_attempts`). `clock`: the callback clock of the
+/// ASIO output this input runs before in each device cycle (an input opened first, see
+/// [`Recorder::open_first`]), which places its takes like one that opens after the output.
 fn open_input(
     device: &cpal::Device,
     audio: &crate::AudioConfig,
     cfg: &cpal::SupportedStreamConfig,
+    clock: Option<Arc<crate::record_clock::OutputClock>>,
 ) -> Result<(cpal::Stream, Arc<Shared>, Arc<InputRing>, cpal::StreamConfig), String> {
     use cpal::traits::StreamTrait;
     let format = cfg.sample_format();
@@ -863,7 +872,8 @@ fn open_input(
     let want = crate::devices::runnable_buffer(device, audio.buffer_size, config.sample_rate);
     config.buffer_size = crate::devices::buffer_size(want, cfg.buffer_size());
     let channels = usize::from(config.channels).max(1);
-    let shared = Arc::new(Shared::new(ring_for(config.sample_rate, channels), channels, config.sample_rate));
+    let before_output = clock.is_some();
+    let shared = Arc::new(Shared { clock, before_output, ..Shared::new(ring_for(config.sample_rate, channels), channels, config.sample_rate) });
     // The monitor ring is sized for the stream's callbacks before the stream starts; when the
     // host picks the buffer size, for the largest one Setup offers.
     let monitor_for = |buffer: cpal::BufferSize| {
@@ -935,7 +945,7 @@ impl Recorder {
     /// that is there has no fallback. The error is the first device's.
     pub fn open_with(audio: &crate::AudioConfig) -> Result<Recorder, String> {
         let (candidates, is_default, expected) = crate::devices::candidates(audio, false);
-        Recorder::open_from(audio, candidates, is_default, expected)
+        Recorder::open_from(audio, candidates, is_default, expected, None)
     }
 
     /// Open the input on `device` alone at `rate`, for the input that opens before the output on
@@ -943,10 +953,18 @@ impl Recorder {
     /// so that the output's open does not change the device's rate under it (on Core Audio that
     /// invalidates the input as soon as it opened). An input that does not offer `rate` is not
     /// opened first (see `input_first_rate`): it opens on the first record or monitor, as on two
-    /// devices.
-    pub(crate) fn open_first(audio: &crate::AudioConfig, device: &cpal::Device, rate: u32) -> Result<Recorder, String> {
+    /// devices. `clock`: the callback clock of the ASIO output about to open on `device`, which
+    /// the input shares as [`Recorder::open_synced`]'s does. The input's callback runs before the
+    /// output's in each cycle, so it stamps a take's first block with the cycle the output is
+    /// about to start ([`crate::record_clock::cycle_of_input`]).
+    pub(crate) fn open_first(
+        audio: &crate::AudioConfig,
+        device: &cpal::Device,
+        rate: u32,
+        clock: Option<Arc<crate::record_clock::OutputClock>>,
+    ) -> Result<Recorder, String> {
         let audio = crate::AudioConfig { sample_rate: Some(rate), ..audio.clone() };
-        let mut r = Recorder::open_from(&audio, std::iter::once(device.clone()), false, 1)?;
+        let mut r = Recorder::open_from(&audio, std::iter::once(device.clone()), false, 1, clock)?;
         r.opened_first = true;
         Ok(r)
     }
@@ -957,6 +975,7 @@ impl Recorder {
         candidates: impl Iterator<Item = cpal::Device>,
         is_default: bool,
         expected: usize,
+        clock: Option<Arc<crate::record_clock::OutputClock>>,
     ) -> Result<Recorder, String> {
         let (i, device, ((stream, shared, monitor, config), buffer_range)) = crate::stream::first_open(
             candidates,
@@ -966,7 +985,7 @@ impl Recorder {
                 })
             },
             |device, cfg| {
-                let opened = open_input(device, audio, cfg);
+                let opened = open_input(device, audio, cfg, clock.clone());
                 opened.map(|opened| (opened, crate::devices::buffer_range(cfg.buffer_size()))).inspect_err(|e| {
                     log::warn!("cannot start audio input {}: {e}", crate::devices::device_name(device).unwrap_or_default());
                 })

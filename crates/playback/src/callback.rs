@@ -11,6 +11,15 @@ use soundcraft_mix::{LiveMidi, MAX_CHANNELS, Parts, PartsMaker, PreparedSendSess
 use soundcraft_model::{ChannelFormat, TrackKind, TrackPlugins};
 use std::sync::{Mutex, MutexGuard, TryLockError, Weak};
 
+impl Fault {
+    /// The state of an ASIO output that runs on `record_clock`, the callback clock an input opened
+    /// before it already shares.
+    #[cfg(all(windows, feature = "asio"))]
+    pub(crate) fn with_record_clock(record_clock: std::sync::Arc<crate::record_clock::OutputClock>) -> Fault {
+        Fault { record_clock, ..Fault::default() }
+    }
+}
+
 /// How the audio output is doing, for the UI.
 #[derive(Default)]
 pub(crate) struct Fault {

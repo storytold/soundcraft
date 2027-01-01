@@ -225,10 +225,17 @@ impl SoundApp {
     /// New, Open or Close Session: the old capture ends with its document. An input opened first
     /// with the output keeps its stream: reopened now it would open after the output and monitor a
     /// device cycle late (see `Player::with_input`). Any other input closes, and opens on the next
-    /// record or monitor.
+    /// record or monitor, as the system default input of that moment. The kept input is checked
+    /// against the system default input again at the next record or monitor (see
+    /// [`Self::recheck_default_input`]), as the one that opens anew would be: another microphone
+    /// may have been chosen in the system settings since it opened or was last checked.
     pub(super) fn close_input_for_new_document(&mut self) {
         match &mut self.recorder {
-            Some(r) if r.opened_first => r.discard_takes(),
+            Some(r) if r.opened_first => {
+                r.discard_takes();
+                self.default_input_unchecked = true;
+                self.default_input_tuner_checked = false;
+            }
             _ => {
                 self.recorder = None;
                 self.recorder_failed = false;
@@ -775,6 +782,17 @@ impl SoundApp {
         if recording {
             self.say_again_once_placed(&what, reconnect);
         }
+    }
+
+    /// Whether the input is one opened first with the output that nothing uses: no take is written
+    /// or finished, no track is armed or monitored, and the tuner is not shown.
+    fn input_unused(&self) -> bool {
+        let Some(r) = self.recorder.as_ref().filter(|r| r.opened_first) else { return false };
+        !self.engine.transport.recording
+            && !r.holds_take()
+            && self.take_tail.is_none()
+            && !wants_audio_input(self.engine.session())
+            && !self.ui.show_tuner
     }
 
     /// Whether a lost input is closed without a word (see [`Self::input_failed`]): it opened first
@@ -1463,7 +1481,12 @@ impl SoundApp {
             }
             InputSignal::Silent => {
                 let channels = r.channels;
-                self.input_silent(here, channels);
+                // An input opened first at launch that nothing uses yet says nothing: a playback-only
+                // user has asked for no input, and zeros are all a microphone macOS does not let the
+                // app use delivers. It speaks once a record, a monitor or the tuner uses it.
+                if !self.input_unused() {
+                    self.input_silent(here, channels);
+                }
             }
         }
         self.watch_recorded_inputs();
@@ -3452,6 +3475,31 @@ mod signal_tests {
         app.watch_signal();
         assert_eq!(app.ui.status, "");
         assert_eq!(app.signal.heard, Some(OpenInput { system: app.ui.audio.system.clone(), device: DEV.into(), rate: dead }));
+    }
+
+    /// An input opened first with the output, at launch, is open whether or not anything uses it:
+    /// zeros from it say nothing to a user who only plays back, until a record or the tuner uses it.
+    #[test]
+    fn an_input_opened_first_that_nothing_uses_says_nothing_about_silence() {
+        let mut app = app();
+        let mut r = zeros(48_000, 1.0);
+        r.opened_first = true;
+        app.recorder = Some(r);
+        app.watch_signal();
+        assert_eq!(app.ui.status, "", "nothing uses the input");
+        app.ui.show_tuner = true;
+        app.watch_signal();
+        assert!(app.ui.status.contains("delivers only silence"), "the tuner uses it: {}", app.ui.status);
+        // Recording uses it too, and an input that opened later is always said.
+        for (first, recording, said) in [(true, true, true), (false, false, true)] {
+            let mut other = super::SoundApp::new(soundcraft_engine::Engine::default(), None, crate::services::Services::default());
+            let mut r = zeros(48_000, 1.0);
+            r.opened_first = first;
+            other.recorder = Some(r);
+            other.engine.transport.recording = recording;
+            other.watch_signal();
+            assert_eq!(other.ui.status.contains("delivers only silence"), said, "opened first: {first}, recording: {recording}");
+        }
     }
 
     /// Low Latency Monitoring can add its note after a silence status, as when the output moves to

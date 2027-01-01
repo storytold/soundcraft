@@ -2353,9 +2353,16 @@ fn open_first_input<I>(at: u32, offers: impl Fn(u32) -> bool, settle: impl FnOnc
 /// opens first on (see [`devices::open_in_order`]), open the input at the rate the output is about
 /// to open at (`want`: the session's, `want_ch`: the main mix's width), after the device has been
 /// switched to that rate ([`settle_output_rate`]). An input left at Default under ASIO is the
-/// output's device ([`devices::input_follows_output`]). `Some` when the two are one device, else
-/// `None`.
-fn open_input_first(host: &cpal::Host, cfg: &AudioConfig, want: u32, want_ch: u16) -> Option<InputFirst> {
+/// output's device ([`devices::input_follows_output`]). `clock`: the callback clock of the ASIO
+/// output about to open, which the input shares (see [`record::Recorder::open_first`]). `Some` when
+/// the two are one device, else `None`.
+fn open_input_first(
+    host: &cpal::Host,
+    cfg: &AudioConfig,
+    want: u32,
+    want_ch: u16,
+    clock: Option<Arc<record_clock::OutputClock>>,
+) -> Option<InputFirst> {
     let name = host.id().name();
     let find = |output| devices::chosen_or_default(host, cfg, output);
     // The rates the output tries: the chosen one, then the session's.
@@ -2373,7 +2380,7 @@ fn open_input_first(host: &cpal::Host, cfg: &AudioConfig, want: u32, want_ch: u1
             |rate| record::offers_input_rate(input, rate),
             || settle_output_rate(output, &picked, &device_name, &read),
             |rate| {
-                record::Recorder::open_first(cfg, input, rate)
+                record::Recorder::open_first(cfg, input, rate, clock)
                     .inspect(|r| log::info!("audio input opened first with the output: {} @ {rate} Hz", r.device_name))
                     .inspect_err(|e| log::info!("audio input not opened with the output: {e}"))
                     .ok()
@@ -2474,7 +2481,14 @@ fn try_output(session: &Arc<Session>, cfg: &AudioConfig, keep_device_rate: bool,
     // What the output asks for; the input opened first asks for the same, so that it opens at the
     // rate the output opens at, also on a reopen after a reset.
     let (asked, rate, opens_first) = open_requests(cfg, want, present, input_first);
-    let first = if opens_first { open_input_first(&host, &asked, rate, want_ch) } else { None };
+    // Under ASIO the output's callback clock exists before either stream does: the input opened
+    // first shares it, and the first output stream built runs on it (a later attempt has its own,
+    // for an input opened first is closed again then, see `input_survives_output_open`).
+    #[cfg(all(windows, feature = "asio"))]
+    let first_clock: Option<Arc<record_clock::OutputClock>> = (host_name == "ASIO").then(Arc::default);
+    #[cfg(not(all(windows, feature = "asio")))]
+    let first_clock: Option<Arc<record_clock::OutputClock>> = None;
+    let first = if opens_first { open_input_first(&host, &asked, rate, want_ch, first_clock.clone()) } else { None };
     let (first_device, mut input, mut configured) = match first {
         Some(InputFirst { device, input, configured }) => (Some(device), input, configured),
         None => (None, None, None),
@@ -2543,6 +2557,12 @@ fn try_output(session: &Arc<Session>, cfg: &AudioConfig, keep_device_rate: bool,
                     let (gtx, grx) = channel();
                     let (back, returned) = mpsc::channel();
                     let state = ReturnedOnDrop::new(AudioState::new(rx, Arc::clone(&shared), Arc::clone(session), f64::from(rate), gtx), back);
+                    #[cfg(all(windows, feature = "asio"))]
+                    let fault = Arc::new(match &first_clock {
+                        Some(clock) if builds.get() == 1 => Fault::with_record_clock(Arc::clone(clock)),
+                        _ => Fault::default(),
+                    });
+                    #[cfg(not(all(windows, feature = "asio")))]
                     let fault = Arc::new(Fault::default());
                     let load = Arc::new(load::LoadMeter::new(Some(host_name)));
                     let out = Output {
