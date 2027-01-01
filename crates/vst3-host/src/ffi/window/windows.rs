@@ -1,6 +1,6 @@
 use super::sizer::{ViewSizer, sizing_rect};
 use std::cell::RefCell;
-use std::ffi::{c_char, c_void};
+use std::ffi::{CStr, c_void};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, OnceLock};
 use windows_sys::Win32::Foundation::{
@@ -29,7 +29,7 @@ use windows_sys::Win32::UI::WindowsAndMessaging::{
 };
 use windows_sys::core::{PCWSTR, w};
 
-pub const PLATFORM_TYPE: Option<*const c_char> = Some(vst3::Steinberg::kPlatformTypeHWND);
+pub const PLATFORM_TYPE: Option<&CStr> = Some(c"HWND");
 
 /// The thread the host registered as its UI thread. A thread name is not identity: any worker
 /// can be called "main", while plugin callbacks documented as UI-thread calls must not follow it.

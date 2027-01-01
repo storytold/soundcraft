@@ -1,6 +1,6 @@
-use std::ffi::{c_char, c_void};
+use std::ffi::{CStr, c_void};
 
-pub const PLATFORM_TYPE: Option<*const c_char> = None;
+pub const PLATFORM_TYPE: Option<&CStr> = None;
 
 /// The thread the host registered as its UI thread. A thread name is not identity: any worker
 /// can be called "main", while plugin callbacks documented as UI-thread calls must not follow it.
