@@ -1098,6 +1098,25 @@ fn refreshed_draft(mut draft: AudioConfig, old: &AudioConfig, new: AudioConfig) 
     draft
 }
 
+/// The window's edits in `draft`, which started from the choice `from`, while that is still the
+/// choice in use (`current`), or is kept as `current` since (`kept`: an Apply whose output answered
+/// late, see `SoundApp::settle_choice`). `None` when a change made elsewhere took its place.
+fn running_draft(
+    from: &AudioConfig,
+    draft: &AudioConfig,
+    current: &AudioConfig,
+    kept: Option<&(AudioConfig, AudioConfig)>,
+    systems: &[AudioSystem],
+) -> Option<AudioConfig> {
+    // With the ids of devices that were listed since (the output had not answered before).
+    let draft = draft.with_ids(systems);
+    if from == current {
+        return Some(draft);
+    }
+    let own = kept.is_some_and(|(applied, kept)| applied == from && kept == current);
+    own.then(|| refreshed_draft(draft, &from.with_ids(systems), current.with_ids(systems)))
+}
+
 /// What "Default" opens on `sys` when that is none of the devices it lists: PipeWire follows the
 /// desktop's default and JACK connects to the system ports. `None` when it opens nothing.
 fn default_route(sys: Option<&AudioSystem>, output: bool) -> Option<String> {
@@ -1126,17 +1145,17 @@ fn offering<'a>(sys: &'a AudioSystem, output: Option<&str>) -> Option<&'a Device
     chosen_device(&sys.outputs, output).or_else(|| sys.outputs.first().filter(|_| sys.id == "jack"))
 }
 
-/// Whether an input left at Default opens on the output's device: under ASIO it does
-/// (`Player::open_input`), since only one ASIO driver can be loaded at a time.
-fn input_default_is_output(system: Option<&AudioSystem>) -> bool {
-    system.is_some_and(|s| s.name.eq_ignore_ascii_case("ASIO"))
+/// Whether an input left at Default opens on the output's device: with an output on ASIO it does
+/// (`Player::open_input`), since only one ASIO driver can be loaded at a time. `output` is the
+/// system the output opens on.
+fn input_default_is_output(output: Option<&AudioSystem>) -> bool {
+    output.is_some_and(|s| s.name.eq_ignore_ascii_case("ASIO"))
 }
 
 /// The Default entry of a device picker: what Default opens by name ([`default_entry`]), or "same
 /// as output" when the default input opens on the output's device.
 fn default_device_label(systems: &[AudioSystem], draft: &AudioConfig, output: bool) -> String {
-    let without_input = AudioConfig { input: None, ..draft.clone() };
-    if !output && input_default_is_output(chosen_system(systems, &without_input, false)) {
+    if !output && input_default_is_output(chosen_system(systems, draft, true)) {
         return crate::localization::text("Default (same as output)").to_string();
     }
     crate::localized_format!("Default ({default})", default = default_entry(systems, draft, output))
@@ -1400,16 +1419,14 @@ fn playback_engine_with_systems(app: &mut SoundApp, ctx: &egui::Context, systems
     // (Reference Guide p. 109). This window is not: a change made elsewhere wins, and when it
     // replaces unapplied edits the window and the status line say so.
     let mut draft = match ctx.data(|d| d.get_temp::<(AudioConfig, AudioConfig)>(draft_id)) {
-        // With the ids of devices that were listed since (the output had not answered before).
-        Some((from, draft)) if from == app.ui.audio => draft.with_ids(&systems),
-        Some((from, draft)) => {
+        Some((from, draft)) => running_draft(&from, &draft, &app.ui.audio, app.kept_choice.as_ref(), &systems).unwrap_or_else(|| {
             if draft != from.with_ids(&systems) && draft != baseline {
                 let note = crate::localization::text(REPLACED_EDITS);
                 app.ui.say_for_sure(note.to_string());
                 ctx.data_mut(|d| d.insert_temp(replaced_id, true));
             }
             baseline.clone()
-        }
+        }),
         None => baseline.clone(),
     };
     let mut refresh = false;
@@ -2363,6 +2380,17 @@ mod device_label_tests {
         // The output picker keeps naming its default device under ASIO too.
         assert!(default_device_label(&[asio], &AudioConfig::default(), true).contains("Speakers"));
     }
+
+    /// The two directions can be on different systems: it is the output's driver that is shared.
+    #[test]
+    fn the_default_input_is_the_outputs_when_the_output_is_on_asio() {
+        let systems = [system("WASAPI"), system("ASIO")];
+        let label = |system: &str, output: &str| {
+            default_device_label(&systems, &AudioConfig { system: Some(system.into()), output: Some(output.into()), ..Default::default() }, false)
+        };
+        assert!(!label("wasapi", "asio:Speakers").contains("Microphone"));
+        assert!(label("asio", "wasapi:Speakers").contains("Microphone"), "nothing to share: the output is not on ASIO");
+    }
 }
 
 #[cfg(test)]
@@ -2503,6 +2531,20 @@ mod playback_engine_tests {
             let chosen = AudioConfig { output: Some("alsa:pipewire".into()), ..before.clone() };
             assert_eq!(refreshed_draft(chosen.clone(), before, after.clone()), chosen);
         }
+    }
+
+    /// The output answered an Apply late, and the choice was kept with its audio system then: that
+    /// read as a change made elsewhere, and threw away what was edited while waiting.
+    #[test]
+    fn edits_made_while_an_applied_output_was_slow_go_on_once_it_is_kept() {
+        let applied = AudioConfig { output: Some("jack-ports:Scarlett".into()), ..Default::default() };
+        let kept = AudioConfig { system: Some("jack".into()), ..applied.clone() };
+        let edited = AudioConfig { buffer_size: Some(256), ..applied.clone() };
+        let own = (applied.clone(), kept.clone());
+        let running = |current: &AudioConfig| running_draft(&applied, &edited, current, Some(&own), &[]);
+        assert_eq!(running(&applied), Some(edited.clone()), "not answered yet");
+        assert_eq!(running(&kept), Some(AudioConfig { buffer_size: Some(256), ..kept.clone() }));
+        assert_eq!(running(&AudioConfig { buffer_size: Some(1024), ..kept.clone() }), None, "a change made elsewhere still wins");
     }
 
     /// Preferences from before devices had ids hold a name. The draft starts from the id, so

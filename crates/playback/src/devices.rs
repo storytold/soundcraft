@@ -122,11 +122,14 @@ impl AudioConfig {
     fn kept_under(self, before: &AudioConfig, forced: Option<&str>, opened: &str, device_id: &str) -> AudioConfig {
         use crate::host::{Direction, JACK_PORTS, host_key, kept_device, pick, system_of};
         let choice = self.clone();
+        // A name given along with another system than JACK is meant for a device of that one.
+        let system = |cfg: &AudioConfig| cfg.system.as_deref().and_then(host_key);
+        let elsewhere = system(&choice) != system(before) && system(&choice).is_some_and(|system| system != "jack");
         // Only what was chosen now: the name of the other direction may mean another interface by now.
         let device = |direction| {
             let chosen = choice.device_for(direction);
             let named = chosen.is_some_and(|device| system_of(device).is_none());
-            if chosen == before.device_for(direction) {
+            if chosen == before.device_for(direction) || elsewhere {
                 chosen.map(str::to_string)
             } else if named && direction == Direction::Output && device_id.starts_with(JACK_PORTS) {
                 // The interface the output was wired to: looked up again, its name could mean another.
@@ -144,11 +147,8 @@ impl AudioConfig {
             Direction::Output if opened.is_some() => opened.clone(),
             _ => pick(&choice, direction).map(|host| host.id().to_string()),
         };
-        // An interface given by name is kept by its id, and brings along the system its id does. Not
-        // when another system was chosen with it: the name is meant for that one.
-        let system = |cfg: &AudioConfig| cfg.system.as_deref().and_then(host_key);
-        let chosen = if system(&self) == system(before) { by_id(self) } else { self };
-        by_id(chosen.kept_with(before, forced, |direction| serving(direction).as_deref() == Some(forced)))
+        // An interface given by name brings along the system its id does.
+        by_id(self).kept_with(before, forced, |direction| serving(direction).as_deref() == Some(forced))
     }
 
     /// This choice with the system it was made on, when it replaces `before` while `forced` wins
@@ -1617,6 +1617,17 @@ mod tests {
         for picked in [by_id.clone(), by_name] {
             assert_eq!(picked.kept_under(&alsa, Some("jack"), "JACK", wired), by_id);
         }
+    }
+
+    /// Kept by the id of the JACK interface that opened for it, a name given along with another
+    /// system opened JACK in the next run, not the system that was chosen.
+    #[test]
+    fn a_name_given_along_with_another_system_is_kept_for_that_system() {
+        let named = |system: &str| AudioConfig { system: Some(system.into()), output: Some("Scarlett".into()), ..Default::default() };
+        let before = AudioConfig { system: Some("pipewire".into()), ..Default::default() };
+        let kept = |choice: AudioConfig| choice.kept_under(&before, Some("jack"), "JACK", "jack-ports:Scarlett 2i2 USB");
+        assert_eq!(kept(named("alsa")), named("alsa"));
+        assert_eq!(kept(named("jack")).output.as_deref(), Some("jack-ports:Scarlett 2i2 USB"), "JACK was chosen with it");
     }
 
     #[test]

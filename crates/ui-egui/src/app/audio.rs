@@ -205,7 +205,8 @@ impl SoundApp {
         if let Some((before, applied)) = self.unsettled_choice.take()
             && applied == self.ui.audio
         {
-            self.ui.audio = applied.kept_with_its_system(&before, system, device_id);
+            self.ui.audio = applied.clone().kept_with_its_system(&before, system, device_id);
+            self.kept_choice = Some((applied, self.ui.audio.clone()));
         }
     }
 

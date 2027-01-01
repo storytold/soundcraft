@@ -94,6 +94,7 @@ impl SoundApp {
             loss_said: None,
             output_wait_said: false,
             unsettled_choice: None,
+            kept_choice: None,
             audio_problem: None,
             presses_after_panels: Vec::new(),
             before_first_frame: true,
