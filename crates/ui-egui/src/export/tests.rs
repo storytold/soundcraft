@@ -702,6 +702,29 @@ fn stems_keep_the_render_warning_when_plugin_settings_cannot_be_read() {
 }
 
 #[test]
+fn stems_name_the_plugins_that_are_not_asked_for_their_settings() {
+    let dir = Folder::new();
+    let (mut app, track) = fixture();
+    // (as a plugin that never answered leaves it when the states are read)
+    app.unasked.push("Gain on Vox".into());
+    let (reply, answer) = std::sync::mpsc::channel();
+    crate::bounce::start_stems(&mut app, &json!({"dir":dir.path("stems"),"start":0,"end":32}), reply).unwrap();
+    finish_background_bounce(&mut app);
+    let result = answer.try_recv().unwrap()["result"].clone();
+    let said = result["unread_plugin_settings"].as_str().unwrap_or_default();
+    assert!(said.contains("Gain on Vox"), "{result}");
+    assert_eq!(app.ui.status.matches("Gain on Vox").count(), 1, "{}", app.ui.status);
+    assert!(app.unasked.is_empty());
+    // Inactive: nothing is rendered, and the reply still says it.
+    app.engine.execute("track.make_inactive", &json!({"tracks":[track.0],"inactive":true})).unwrap();
+    app.unasked.push("Gain on Vox".into());
+    let (reply, answer) = std::sync::mpsc::channel();
+    crate::bounce::start_stems(&mut app, &json!({"dir":dir.path("none"),"start":0,"end":32}), reply).unwrap();
+    let result = answer.try_recv().unwrap()["result"].clone();
+    assert!(result["unread_plugin_settings"].as_str().is_some_and(|said| said.contains("Gain on Vox")), "{result}");
+}
+
+#[test]
 fn stems_report_the_track_name_at_start_even_after_undo() {
     let dir = Folder::new();
     let (mut app, track) = fixture();

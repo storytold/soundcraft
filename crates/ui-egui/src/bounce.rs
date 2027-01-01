@@ -73,6 +73,10 @@ pub(crate) struct StemsExport {
     /// Share the render's snapshot so Undo cannot change the names in the reply.
     session: std::sync::Arc<soundcraft_model::Session>,
     unread: Vec<(soundcraft_model::TrackId, usize)>,
+    /// What to say about the plugins that weren't asked for their settings, taken when the stems began.
+    unasked: Option<String>,
+    /// The status line when they began: what it says then is not the stems'.
+    status_before: String,
     /// Answered once every stem is written, or the bounce stopped.
     reply: std::sync::mpsc::Sender<Value>,
     /// The folders the request may use, in force again for every stem.
@@ -100,18 +104,22 @@ pub(crate) fn start_stems(app: &mut SoundApp, params: &Value, reply: std::sync::
     app.settle_take_tail();
     app.finish_waiting_pass();
     app.take_editor_edits_for_export();
+    let status_before = app.ui.status.clone();
     let (engine, unread) = app.export_engine_checked();
+    let unasked = app.unasked_settings_status();
     let first = soundcraft_engine::cmd::stems_job(&engine, params).and_then(|mut stems| Ok((stems.next_stem()?, stems)));
     match first {
         Ok((Some(job), stems)) => {
             app.bounce = Some(job.with_background_publication());
-            app.stems = Some(StemsExport { stems, session: engine.session_arc(), unread, reply, roots: file_access::current() });
+            let session = engine.session_arc();
+            app.stems = Some(StemsExport { stems, session, unread, unasked, status_before, reply, roots: file_access::current() });
         }
         // Every track is inactive, or muted and sends nothing the mix still plays.
         Ok((None, stems)) => {
             let mut done = stems.reply();
             explain_what_is_missing(app, BOUNCE_STEMS_ID, &done);
             app.report_settings_not_saved(BOUNCE_STEMS_ID, &unread, &mut done);
+            tell_stems_unasked(app, unasked, &status_before, &mut done);
             let _ = reply.send(crate::control::ok(done));
         }
         Err(error) => {
@@ -121,6 +129,19 @@ pub(crate) fn start_stems(app: &mut SoundApp, params: &Value, reply: std::sync::
         }
     }
     Ok(())
+}
+
+/// Adds to the status line and to the `reply` of stems the plugins that weren't asked for their settings: they were
+/// rendered with the last ones known. Said last, after what the stems themselves said: the status line was `before` it.
+fn tell_stems_unasked(app: &mut SoundApp, old: Option<String>, before: &str, reply: &mut Value) {
+    let Some(old) = old else { return };
+    let said = if app.ui.status == before || app.ui.status.is_empty() { old.clone() } else { format!("{} {old}", app.ui.status) };
+    app.ui.say(said);
+    // The next stems clear it again while it is still on the line.
+    app.stems_note = Some((app.ui.announcements, app.ui.status.clone()));
+    if let Some(reply) = reply.as_object_mut() {
+        reply.insert("unread_plugin_settings".into(), Value::from(old));
+    }
 }
 
 /// Stops the running bounce and says why. Stems already written stay.
@@ -152,6 +173,7 @@ fn stem_done(app: &mut SoundApp, mut export: StemsExport, path: std::path::PathB
             let mut reply = export.stems.reply();
             explain_what_is_missing(app, BOUNCE_STEMS_ID, &reply);
             app.report_settings_from(BOUNCE_STEMS_ID, &export.session, &export.unread, &mut reply);
+            tell_stems_unasked(app, export.unasked.take(), &export.status_before, &mut reply);
             let _ = export.reply.send(crate::control::ok(reply));
             Ok(true)
         }

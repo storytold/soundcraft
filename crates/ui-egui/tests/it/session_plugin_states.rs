@@ -704,6 +704,7 @@ fn an_unread_plugin_outside_the_file_causes_no_save_warning() {
     for (id, params) in [
         ("track.save_preset", json!({"path": dir.path().join("Vox.json"), "tracks": ["Vox", "Keys"]})),
         ("file.export_selected_tracks_as_session", json!({"path": dir.path().join("Vox.scraft")})),
+        ("track.commit", json!({"tracks": ["Vox"]})),
     ] {
         let reply = app.run(id, params).unwrap();
         assert!(reply.get("unread_plugins").is_none() && reply.get("warning").is_none(), "{id}: {reply}");

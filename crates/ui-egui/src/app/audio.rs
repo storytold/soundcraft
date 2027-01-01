@@ -879,9 +879,9 @@ impl SoundApp {
         reply["unread_plugins"] = plugins.collect();
         // What the save itself had to leave out comes first, there and on the status line.
         let before = reply["warning"].as_str().map(str::to_owned);
-        // Keep the localized render warnings for stems, including sentence breaks,
+        // Keep the localized render warnings of a render, including sentence breaks,
         // when adding the warning about unread settings to the status line.
-        let rendered = if stems { crate::bounce::render_warning(id, reply) } else { None };
+        let rendered = crate::bounce::render_warning(id, reply);
         let prior = rendered.or_else(|| before.as_deref().map(crate::localization::error_text));
         let said = prior.into_iter().chain([said]).collect::<Vec<_>>().join(" ");
         // Replies are in English whatever the interface's language.
@@ -899,9 +899,11 @@ impl SoundApp {
         }
     }
 
-    /// Resolve names while the session being bounced is still current.
+    /// Resolve names while the session being bounced is still current. A plugin that isn't asked any more is named by
+    /// [`Self::tell_unasked_settings`] and its counterparts, not here.
     pub(crate) fn bounce_settings_warning(&self, unread: &[(soundcraft_model::TrackId, usize)]) -> Option<String> {
-        unread_settings_status(&named_plugins(self.engine.session(), unread))
+        let unread: Vec<_> = unread.iter().copied().filter(|slot| !self.is_unanswering(*slot)).collect();
+        unread_settings_status(&named_plugins(self.engine.session(), &unread))
     }
 
     /// The state each plugin slot of the session holds now.
