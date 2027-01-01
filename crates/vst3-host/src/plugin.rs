@@ -1137,6 +1137,7 @@ impl Plugin for Vst3Plugin {
             && let Some(message) = self.sysex.push(message)
         {
             self.push_note(NoteEvent::SysEx { time: u32::try_from(offset).unwrap_or(u32::MAX), message });
+            self.midi_moved.sysex();
         }
     }
 

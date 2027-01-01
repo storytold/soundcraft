@@ -671,6 +671,7 @@ impl Plugin for ClapPlugin {
             && let Some(message) = self.sysex.push(message)
         {
             self.push(Event::SysEx { time: u32::try_from(offset).unwrap_or(u32::MAX), message });
+            self.midi_moved.sysex();
         }
     }
 

@@ -401,8 +401,9 @@ impl Plugin for AuPlugin {
     fn sysex(&mut self, offset: usize, message: &mut dyn Iterator<Item = &[u8]>) {
         if self.takes_midi
             && let Some(message) = self.sysex.push(message)
+            && self.push_event(MidiEvent { time: u32::try_from(offset).unwrap_or(u32::MAX), message: Message::SysEx(message) })
         {
-            self.push_event(MidiEvent { time: u32::try_from(offset).unwrap_or(u32::MAX), message: Message::SysEx(message) });
+            self.midi_moved.sysex();
         }
     }
 
@@ -683,5 +684,27 @@ mod tests {
         }
         assert_eq!(got.iter().map(|(_, message)| message[1]).collect::<Vec<_>>(), (1..=40).collect::<Vec<_>>());
         assert!(got.iter().all(|(at, message)| *at <= u32::from(message[1]) * 10), "{got:?}");
+    }
+
+    /// A SysEx message can set any of the unit's parameters: it may hold a whole patch.
+    #[test]
+    fn a_sysex_message_can_move_any_parameter() {
+        static ONE: ParamInfo = ParamInfo {
+            id: "0",
+            name: "One",
+            min: 0.0,
+            max: 1.0,
+            default: 0.0,
+            unit: Unit::Percent,
+            taper: Taper::Linear,
+            choices: &[],
+            automatable: true,
+        };
+        static INFO: PluginInfo = PluginInfo { id: "au:test.moved", params: std::slice::from_ref(&ONE), ..SILENT };
+        let mut p = AuPlugin::new(crate::ffi::test_unit::instance(), &INFO, false, true);
+        p.prepare(48_000.0, 512, 2);
+        assert!(!p.moved_by_midi(0));
+        p.sysex(0, &mut [&[0xF0, 1, 0xF7][..]].into_iter());
+        assert!(p.moved_by_midi(0));
     }
 }

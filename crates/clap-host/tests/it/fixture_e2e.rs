@@ -575,3 +575,16 @@ fn a_sysex_message_reaches_the_plugin_in_order() {
     p.process(&mut io, 64);
     assert!((io[0][63] - 64.0 / 127.0).abs() < 1e-6, "a message from before the reset arrived");
 }
+
+/// A SysEx message can set any of the plugin's parameters: it may hold a whole patch.
+#[test]
+fn a_sysex_message_can_move_any_parameter() {
+    fixture_dir();
+    let mut p = soundcraft_clap_host::create(SYNTH).unwrap();
+    p.prepare(48_000.0, 64, 2);
+    let volume = p.info().params.iter().position(|i| i.id == "12").unwrap();
+    p.sysex(0, &mut [&[0xF0, 0x7D, 64, 0xF7][..]].into_iter());
+    assert!(p.moved_by_midi(volume));
+    assert!(p.set_param("12", 1.0));
+    assert!(!p.moved_by_midi(volume), "the host set it since");
+}
