@@ -298,8 +298,15 @@ pub const WINDOW_ONLY: &[&str] = &[
 
 /// Commands that start playback or recording. This registry has them, but all they do is ask the open
 /// window's audio engine to start.
-const STARTS_TRANSPORT: &[&str] =
-    &["transport.play", "transport.toggle", "transport.record", "transport.half_speed", "transport.play_selection", "edit.play_timeline"];
+const STARTS_TRANSPORT: &[&str] = &[
+    "transport.play",
+    "transport.toggle",
+    "transport.record",
+    "transport.record_ready",
+    "transport.half_speed",
+    "transport.play_selection",
+    "edit.play_timeline",
+];
 
 /// Whether `id` does nothing without the open window: one of [`WINDOW_ONLY`], or a command that starts
 /// playback or recording. A caller without the window (the CLI, headless MCP) says so instead of calling

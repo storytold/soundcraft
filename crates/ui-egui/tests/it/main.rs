@@ -144,6 +144,7 @@ mod pre_post_roll;
 mod pro_tools_keys;
 mod rebind_shortcuts;
 mod record_hint;
+mod record_ready;
 mod refusals_heard;
 mod rename_dialog;
 mod route_modifiers;
