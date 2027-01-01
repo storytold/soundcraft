@@ -1,14 +1,15 @@
 //! The window of a dynamics plugin: its levels in and out and its gain reduction beside what it does to them. Each
 //! plugin gives the layout its own controls ([`Layout`]); the places and the drawing are the same for all.
 
-use egui::{Align2, FontId, Pos2, Rect, Sense, Shape, Stroke, Vec2, pos2, vec2};
+use egui::{Align2, FontId, Pos2, Rect, Response, Sense, Shape, Stroke, Vec2, pos2, vec2};
 use soundcraft_dsp::PluginInfo;
 
 use super::plugin_controls::{INSET, Panel, Row, Values, level_bar, level_color, level_node, level_text, minus};
 use super::plugins::ParamAt;
 use super::{SoundApp, Tokens, Ui, bold, mono, regular};
 use crate::localization::text;
-use crate::skin::{self, Skin};
+use crate::skin::{self, Display, Skin};
+use crate::widgets::focus_ring;
 
 /// The width the panels need.
 const WIDTH: f32 = 780.0;
@@ -32,7 +33,7 @@ struct Layout {
     reduction: &'static [f32],
     threshold: &'static str,
     options: Options,
-    display: Display,
+    display: Drawing,
     /// Without one the display reaches to the window's edge.
     side_chain: Option<SideChain>,
     title: &'static str,
@@ -57,7 +58,7 @@ enum Options {
 type Value<'a> = &'a dyn Fn(&str) -> f32;
 
 /// What the plugin does to the sound, as a drawing.
-enum Display {
+enum Drawing {
     /// The level a steady sound of a level leaves at, dB.
     Levels {
         out: fn(f32, Value<'_>) -> f32,
@@ -121,7 +122,7 @@ const COMPRESSOR: Layout = Layout {
     reduction: &[0.0, -5.0, -10.0, -15.0, -20.0],
     threshold: "threshold",
     options: Options::Knobs(["lookahead", "mix"], "limiter"),
-    display: Display::Levels {
+    display: Drawing::Levels {
         out: |level, value| soundcraft_dsp::compressed_level_db(level, value),
         says: |value| {
             let level = soundcraft_dsp::compressed_level_db(0.0, value);
@@ -150,7 +151,7 @@ const GATE: Layout = Layout {
     reduction: &[0.0, -20.0, -40.0, -60.0, -80.0],
     threshold: "threshold",
     options: Options::Switches(&[("lookahead", 98.0)]),
-    display: Display::Levels {
+    display: Drawing::Levels {
         out: |level, value| soundcraft_dsp::gated_level_db(level, value),
         says: |value| {
             // A level the gate turns down, whatever the threshold is.
@@ -176,7 +177,7 @@ const DE_ESSER: Layout = Layout {
     reduction: &[0.0, -10.0, -20.0, -30.0, -40.0],
     threshold: "threshold",
     options: Options::Switches(&[("hf_only", 70.0), ("listen", 134.0)]),
-    display: Display::Frequencies { change: |hz, gr, value| soundcraft_dsp::de_essed_db(hz, gr, value), freq: "freq", range: "range" },
+    display: Drawing::Frequencies { change: |hz, gr, value| soundcraft_dsp::de_essed_db(hz, gr, value), freq: "freq", range: "range" },
     side_chain: None,
     title: "De-Esser",
     knobs: &[[capped("freq", GREEN), plain("range"), capped("threshold", THRESHOLD)]],
@@ -192,8 +193,18 @@ pub(super) fn window(plugin: &str) -> Option<(Vec2, skin::Window)> {
     layout(plugin).map(|l| (l.size() + vec2(18.0, 84.0), l.skin))
 }
 
-/// The controls of the plugin at `at`, in place of the parameter list. False, and nothing drawn, for one without this
-/// layout.
+/// Whether the display of `plugin` shows a meter or a graph of its levels, as its menu picks.
+pub(super) fn has_display(plugin: &str) -> bool {
+    layout(plugin).is_some_and(|l| matches!(l.display, Drawing::Levels { .. }))
+}
+
+/// Whether the window of the plugin at `at` shows these controls.
+pub(super) fn shows(at: &ParamAt<'_>) -> bool {
+    !at.instrument && layout(at.plugin).is_some()
+}
+
+/// The controls of the plugin at `at`, in place of the parameter list. While the display's menu is open, gives the layer
+/// it is on.
 pub(super) fn dynamics_panel(
     app: &mut SoundApp,
     ui: &mut Ui,
@@ -201,9 +212,9 @@ pub(super) fn dynamics_panel(
     info: &'static PluginInfo,
     params: &Values,
     skin: Option<&Skin>,
-) -> bool {
-    let Some(layout) = layout(at.plugin).filter(|_| !at.instrument) else { return false };
-    egui::ScrollArea::both().show(ui, |ui| {
+) -> Option<egui::LayerId> {
+    let layout = layout(at.plugin)?;
+    let shown = egui::ScrollArea::both().show(ui, |ui| {
         let (all, _) = ui.allocate_exact_size(vec2(ui.available_width().max(WIDTH), layout.size().y), Sense::hover());
         let part = |left: f32, top: f32, right: f32, bottom: f32| Rect::from_min_max(pos2(left, top), pos2(right, bottom));
         let options = all.left() + LEVELS + GAP;
@@ -231,13 +242,7 @@ pub(super) fn dynamics_panel(
         panel.rect = options;
         panel.options(ui, layout);
         panel.rect = display;
-        match skin {
-            Some(skin) if !skin.flat => panel.needle(ui, layout, skin),
-            _ => match &layout.display {
-                Display::Levels { out, says } => panel.level_curve(ui, layout.threshold, *out, *says),
-                Display::Frequencies { change, freq, range } => panel.frequencies(ui, *change, [freq, range]),
-            },
-        }
+        let menu = panel.display(ui, layout);
         if let Some((chain, rect)) = chain {
             panel.rect = rect;
             panel.titled(ui, "Side-chain");
@@ -248,8 +253,9 @@ pub(super) fn dynamics_panel(
         }
         panel.rect = main;
         panel.main(ui, layout);
+        menu
     });
-    true
+    shown.inner
 }
 
 impl Panel<'_> {
@@ -353,23 +359,64 @@ impl Panel<'_> {
         (self.lit, self.color) = (true, t.text);
     }
 
-    /// The ground of a drawing.
-    fn display(&self, p: &egui::Painter) {
+    /// The meter or the graph, as picked in its menu. Gives the layer the menu is on while it is open.
+    fn display(&mut self, ui: &mut Ui, layout: &Layout) -> Option<egui::LayerId> {
+        let Drawing::Levels { out, says } = &layout.display else {
+            self.frequencies_or_needle(ui, layout);
+            return None;
+        };
+        // One control whatever it shows, so the focus stays on it when that changes.
+        let resp = ui.interact(self.rect, ui.scope_id().with("display"), Sense::click());
+        if resp.gained_focus() {
+            resp.scroll_to_me(None);
+        }
+        match self.app.ui.plugin_skins.display(self.at.plugin) {
+            Display::Meter => self.needle(ui, &resp, layout),
+            Display::Graph => match self.skin.filter(|skin| !skin.flat) {
+                Some(skin) => {
+                    skin.frame(ui.painter(), self.rect);
+                    let glass = self.rect.shrink(skin::GLASS_FRAME);
+                    skin.display(|| self.level_curve(ui, &resp, glass, layout.threshold, *out, *says));
+                    skin.glare(ui.painter(), glass, true);
+                }
+                None => self.level_curve(ui, &resp, self.rect, layout.threshold, *out, *says),
+            },
+        }
+        if resp.has_focus() {
+            focus_ring(ui.painter(), self.rect);
+        }
+        skin::display_menu(self.app, &resp, self.at.plugin)
+    }
+
+    /// What is taken off by frequency, or in the looks with pictures the needle.
+    fn frequencies_or_needle(&self, ui: &mut Ui, layout: &Layout) {
+        let resp = ui.interact(self.rect, ui.scope_id().with("display"), Sense::hover());
+        match &layout.display {
+            Drawing::Frequencies { change, freq, range } if self.skin.is_none_or(|skin| skin.flat) => {
+                self.frequencies(ui, &resp, *change, [freq, range]);
+            }
+            _ => self.needle(ui, &resp, layout),
+        }
+    }
+
+    /// The ground of a drawing in `area`.
+    fn ground(&self, p: &egui::Painter, area: Rect) {
         let t = Tokens::current();
         let edge = if self.skin.is_some() { Stroke::NONE } else { Stroke::new(1.0, t.border) };
-        p.rect(self.rect, 4.0, t.slot_bg, edge, egui::StrokeKind::Inside);
+        p.rect(area, 4.0, t.slot_bg, edge, egui::StrokeKind::Inside);
     }
 
     /// What the plugin does to a level: across what goes in, up what comes out.
-    fn level_curve(&self, ui: &mut Ui, threshold: &str, out: fn(f32, Value<'_>) -> f32, says: fn(Value<'_>) -> String) {
+    fn level_curve(&self, ui: &Ui, resp: &Response, area: Rect, threshold: &str, out: fn(f32, Value<'_>) -> f32, says: fn(Value<'_>) -> String) {
         let t = Tokens::current();
-        let id = ui.scope_id().with("curve");
-        let resp = ui.interact(self.rect, id, Sense::hover());
         let value = |id: &str| self.value(id);
         resp.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Image, true, text("Output level by input level")));
         ui.ctx().accesskit_node_builder(resp.id, |node| node.set_value(says(&value)));
         let p = ui.painter();
-        self.display(p);
+        self.ground(p, area);
+        if let Some(skin) = self.skin {
+            skin.glare(p, area, false);
+        }
         let plot = Rect::from_min_max(self.rect.min + vec2(36.0, 14.0), self.rect.max - vec2(14.0, 26.0));
         let x = |db: f32| egui::remap(db, FLOOR..=0.0, plot.x_range());
         let y = |db: f32| egui::remap(db.max(FLOOR), FLOOR..=0.0, plot.bottom()..=plot.top());
@@ -383,25 +430,26 @@ impl Panel<'_> {
         }
         p.extend(Shape::dashed_line(&[plot.left_bottom(), plot.right_top()], Stroke::new(1.0, t.text_dim), 3.0, 4.0));
         let steps = 120u8;
-        let threshold = self.value(threshold).clamp(FLOOR, 0.0);
+        // One below the scale has no line.
+        let threshold = Some(self.value(threshold).min(0.0)).filter(|db| *db >= FLOOR);
         // The bend stands exactly at the threshold.
-        let mut levels: Vec<f32> = (0..=steps).map(|i| egui::lerp(FLOOR..=0.0, f32::from(i) / f32::from(steps))).chain([threshold]).collect();
+        let mut levels: Vec<f32> = (0..=steps).map(|i| egui::lerp(FLOOR..=0.0, f32::from(i) / f32::from(steps))).chain(threshold).collect();
         levels.sort_by(f32::total_cmp);
         // What leaves below the scale isn't drawn.
         let silent = levels.iter().take_while(|db| out(**db, &value) <= FLOOR).count().saturating_sub(1);
         let line = levels.into_iter().skip(silent).map(|db| pos2(x(db), y(out(db, &value))));
-        let threshold = x(threshold);
-        let blue = Stroke::new(1.6, t.eq_bands[THRESHOLD]);
-        p.extend(Shape::dashed_line(&[pos2(threshold, plot.top()), pos2(threshold, plot.bottom())], blue, 5.0, 3.0));
+        if let Some(x) = threshold.map(x) {
+            let blue = Stroke::new(1.6, t.eq_bands[THRESHOLD]);
+            p.extend(Shape::dashed_line(&[pos2(x, plot.top()), pos2(x, plot.bottom())], blue, 5.0, 3.0));
+        }
         p.add(Shape::line(line.collect(), Stroke::new(2.4, t.text)));
     }
 
     /// What each frequency loses now, and at most.
-    fn frequencies(&self, ui: &mut Ui, change: fn(f32, f32, Value<'_>) -> f32, [freq, range]: [&str; 2]) {
+    fn frequencies(&self, ui: &Ui, resp: &Response, change: fn(f32, f32, Value<'_>) -> f32, [freq, range]: [&str; 2]) {
         const DEEPEST: f32 = -40.0;
         const MARKS: [(f32, &str); 6] = [(500.0, "500"), (1e3, "1 k"), (2e3, "2 k"), (5e3, "5 k"), (1e4, "10 k"), (2e4, "20 k")];
         let t = Tokens::current();
-        let resp = ui.interact(self.rect, ui.scope_id().with("curve"), Sense::hover());
         let value = |id: &str| self.value(id);
         let (now, most) = (self.reduction(), value(range));
         resp.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Image, true, text("Level taken off by frequency")));
@@ -409,7 +457,7 @@ impl Panel<'_> {
             node.set_value(crate::localized_format!("{now} dB now, {most} dB at most", now = format!("{now:.1}"), most = format!("{most:.1}")))
         });
         let p = ui.painter();
-        self.display(p);
+        self.ground(p, self.rect);
         let plot = Rect::from_min_max(self.rect.min + vec2(36.0, 18.0), self.rect.max - vec2(18.0, 26.0));
         let x = |hz: f32| egui::remap((hz / 500.0).log(40.0), 0.0..=1.0, plot.x_range());
         let y = |db: f32| egui::remap_clamp(db, DEEPEST..=0.0, plot.bottom()..=plot.top());
@@ -445,15 +493,14 @@ impl Panel<'_> {
     }
 
     /// How much is taken off, as a needle on a scale.
-    fn needle(&self, ui: &mut Ui, layout: &Layout, skin: &Skin) {
+    fn needle(&self, ui: &Ui, resp: &Response, layout: &Layout) {
         let db = self.reduction();
-        let resp = ui.interact(self.rect, ui.scope_id().with("needle"), Sense::hover());
         resp.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Image, true, text("Gain reduction")));
         let number = format!("{:.1} dB", if db > 0.0 { -db } else { 0.0 });
         ui.ctx().accesskit_node_builder(resp.id, |node| node.set_value(number.as_str()));
         // It has a little weight, so it swings to a level instead of jumping there.
         let shown = ui.ctx().animate_value_with_time(resp.id, db, 0.12);
-        skin.needle(ui.painter(), layout.skin, self.rect, shown, [text("Gain reduction"), &number]);
+        skin::needle(ui.painter(), self.skin, layout.skin, self.rect, shown, [text("Gain reduction"), &number]);
     }
 
     /// What this plugin takes off now, dB, as its number shows it.

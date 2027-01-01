@@ -11,6 +11,9 @@ use soundcraft_ui_egui::{ControlRequest, Services, SoundApp};
 use std::path::{Path, PathBuf};
 use std::sync::{Mutex, MutexGuard, PoisonError};
 
+#[path = "../../clap-host/tests/common/mod.rs"]
+mod clap_fixture;
+
 /// One test at a time: a child process another test starts (fontconfig's `fc-match`) holds copies
 /// of this process's open files until it execs, so a released autosave lock can still look taken.
 fn one_at_a_time() -> MutexGuard<'static, ()> {
@@ -127,6 +130,9 @@ fn saving_with_missing_audio_announces_the_retained_folder_once() {
     let audio = craft_audio::AudioBuffer { sample_rate: 48_000, channels: vec![vec![0.0; 480]] };
     io::add_source(e.session_mut(), "Vocal", audio, None, soundcraft_model::FileFormat::Wav);
     io::save_session(&mut e, project.to_str().unwrap()).unwrap();
+    // With the same time as the autosave, the project counts as saved after it and nothing is offered.
+    let then = std::time::SystemTime::now() - std::time::Duration::from_secs(1);
+    std::fs::File::options().write(true).open(&project).unwrap().set_modified(then).unwrap();
     let writer = Autosaver::new(root.clone());
     writer.write(e.session_arc(), e.path.clone(), None);
     writer.flush().unwrap();
@@ -816,16 +822,43 @@ fn a_held_enter_answers_one_question_only() {
     let _one = one_at_a_time();
     let (dir, _, mut h) = launch_with_a_leftover("recovery-held");
     offer_another(&mut h, &dir);
-    let enter = |repeat| egui::Event::Key { key: egui::Key::Enter, physical_key: None, pressed: true, repeat, modifiers: egui::Modifiers::NONE };
-    h.event(enter(false));
+    let enter = egui::Event::Key { key: egui::Key::Enter, physical_key: None, pressed: true, repeat: false, modifiers: egui::Modifiers::NONE };
+    h.event(enter.clone());
     h.run_steps(3);
     assert_eq!(h.state().leftovers.len(), 1, "Enter answers the question it was pressed for");
     for _ in 0..4 {
-        h.event(enter(true));
+        h.event(enter.clone());
         h.run_steps(1);
     }
     assert_eq!(h.state().leftovers.len(), 1, "its repeats don't answer the next one");
     let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// The confirmation's button takes the place and the focus of Discard: the repeats of the key held there don't press it.
+#[test]
+fn a_key_held_on_discard_deletes_nothing() {
+    let _one = one_at_a_time();
+    for key in [egui::Key::Enter, egui::Key::Space] {
+        let (dir, root, mut h) = launch_with_a_leftover("recovery-held-discard");
+        // Desktop windows send every held press with `repeat: false`; only a press after a release is fresh.
+        let key_event = |pressed| egui::Event::Key { key, physical_key: None, pressed, repeat: false, modifiers: egui::Modifiers::NONE };
+        h.get_by_label("Discard").focus();
+        h.run_steps(2);
+        h.event(key_event(true));
+        h.run_steps(3);
+        assert!(h.get_by_label("Delete all recovery versions").is_focused(), "{key:?} asks");
+        for _ in 0..4 {
+            h.event(key_event(true));
+            h.run_steps(1);
+        }
+        assert_eq!(leftovers(&root).len(), 1, "a held {key:?} deletes nothing");
+        h.event(key_event(false));
+        h.run_steps(1);
+        h.event(key_event(true));
+        h.run_steps(3);
+        assert!(leftovers(&root).is_empty(), "a second {key:?} answers");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }
 
 #[test]
@@ -985,7 +1018,166 @@ fn the_plugin_that_was_running_at_a_crash_is_named_before_recovery_is_offered() 
     assert!(h.query_by_label_contains("Bad Delay").is_none() && h.query_by_label("Recover").is_some());
     assert_eq!(h.state().engine.path, Some(song.to_string_lossy().into_owned()));
     let told = h.state_mut().run("plugins.last_crash", json!({})).unwrap();
-    assert_eq!(told["plugins"], json!([{"plugin": "Bad Reverb", "format": "VST3", "action": "open_window"}]), "still told to automation");
+    assert_eq!(
+        told["plugins"],
+        json!([{"plugin": "Bad Reverb", "format": "VST3", "action": "open_window", "switched_off": false}]),
+        "still told to automation"
+    );
+    drop(h);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// The session that held the crashed plugin opens again with that plugin switched off, by name, and keeps its settings.
+#[test]
+fn a_session_opens_with_the_crashed_plugin_switched_off_and_its_settings_kept() {
+    use soundcraft_dsp::plugin_activity::{Action, Note, hold, is_held};
+    const GAIN: &str = "clap:org.soundcraft.test.gain";
+    let _one = one_at_a_time();
+    clap_fixture::fixture_dir();
+    let dir = folder("recovery-held");
+    let song = dir.join("Song.scraft");
+    let state: Vec<u8> = [0.25_f64, 0.0].into_iter().flat_map(f64::to_le_bytes).collect();
+    let kept = |app: &SoundApp| app.engine.session().tracks[0].mixer.inserts[0].as_ref().and_then(soundcraft_model::Insert::state_bytes);
+    let mut first = launch(&dir.join("Autosave"));
+    first.run("track.new", json!({"name": "Vocal"})).unwrap();
+    let mut insert = soundcraft_model::Insert::new(GAIN);
+    insert.set_state_bytes(&state);
+    first.engine.session_mut().tracks[0].mixer.inserts[0] = Some(insert);
+    first.run("session.save_as", json!({"path": song})).unwrap();
+    drop(first);
+
+    let note = Note { plugin: "Fixture Gain".into(), format: "CLAP".into(), action: Action::RestoreState };
+    hold(std::slice::from_ref(&note));
+    let player = soundcraft_playback::Player::new(soundcraft_engine::Engine::default().session_arc());
+    let mut app = SoundApp::new(soundcraft_engine::Engine::default(), Some(player), Services::default());
+    app.engine.plugin_crashes = vec![note.clone()];
+    app.plugin_crash_notices = vec![note];
+    app.run("session.open", json!({"path": song})).unwrap();
+    app.run("window.mix", json!({})).unwrap();
+    let mut h =
+        Harness::builder().with_context_setup(soundcraft_ui_egui::framework::install_headless).with_size(vec2(1600.0, 1000.0)).build_ui_state(
+            |ui, app: &mut SoundApp| {
+                app.logic(&ui.ctx().clone());
+                app.ui(ui);
+            },
+            app,
+        );
+    h.run_steps(3);
+    assert!(h.state().player().unwrap().capture_states().is_empty(), "not loaded");
+    let slot = |h: &Harness<'_, SoundApp>| h.get_by_label("Insert A for Vocal").value().unwrap_or_default();
+    assert!(slot(&h).contains("Fixture Gain") && slot(&h).contains("switched off"), "{}", slot(&h));
+    let id = h.state().engine.session().tracks[0].id.0;
+    h.get_by_label("Insert A for Vocal").click();
+    h.run_steps(2);
+    let said = &h.state().ui.announcement;
+    assert!(said.contains("Fixture Gain is switched off"), "a screen reader hears why no window opens: {said}");
+    let refused = h.state_mut().run("window.plugin", json!({"track": id, "slot": 0})).unwrap_err();
+    assert!(refused.contains("Fixture Gain") && refused.contains("switched off"), "{refused}");
+    for (command, at) in [("automation.set_point", json!({"at": 0})), ("automation.write_range", json!({"start": 0, "end": 100}))] {
+        let mut point = json!({"track": id, "param": "plugin:a:Gain", "value": 1.0});
+        point.as_object_mut().unwrap().extend(at.as_object().unwrap().clone());
+        let refused = h.state_mut().run(command, point).unwrap_err();
+        assert!(refused.contains("plugins.load_again"), "a value its range isn't known for: {refused}");
+    }
+    let bounce = json!({"path": dir.join("Mix.wav"), "end": 4800, "replace": true});
+    assert_eq!(h.state_mut().run("file.bounce_mix", bounce.clone()).unwrap()["left_out"], json!(["Fixture Gain"]));
+    h.state_mut().run("session.save", json!({})).unwrap();
+    let mut again = launch(&dir.join("Autosave"));
+    again.run("session.open", json!({"path": song})).unwrap();
+    assert_eq!(kept(&again), Some(state.clone()), "saved without the plugin, with its settings");
+
+    h.get_by_label("Load It Anyway").click();
+    h.run_steps(3);
+    assert!(!is_held("CLAP", "Fixture Gain") && h.state().plugin_crash_notices.is_empty());
+    assert_eq!(h.state().player().unwrap().capture_states().first().map(|(_, _, s)| s.clone()), Some(state));
+    assert!(!slot(&h).contains("switched off"));
+    assert!(h.state_mut().run("file.bounce_mix", bounce).unwrap().get("left_out").is_none());
+    assert!(h.state_mut().run("plugins.load_again", json!({"plugin": "Fixture Gain", "format": "CLAP"})).is_err());
+    drop(h);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// With an instrument switched off after a crash, Commit asks first, since the new track is silent, and Write to
+/// All Enabled leaves the instrument's automation alone: the value it stands at isn't known.
+#[test]
+fn a_switched_off_instrument_is_not_committed_unasked_nor_written_over() {
+    use soundcraft_dsp::plugin_activity::{Action, Note, hold, release};
+    const SYNTH: &str = "clap:org.soundcraft.test.synth";
+    let _one = one_at_a_time();
+    clap_fixture::fixture_dir();
+    let dir = folder("recovery-commit");
+    std::fs::create_dir_all(&dir).unwrap();
+    let mut app = SoundApp::new(soundcraft_engine::Engine::default(), None, Services::default());
+    // A Commit that takes longer goes on in the background, with the new track made some frames later.
+    app.work.wait = std::time::Duration::from_secs(60);
+    let id = app.run("track.new", json!({"kind": "instrument", "name": "Keys"})).unwrap()["tracks"][0].as_u64().unwrap();
+    app.engine.session_mut().tracks[0].instrument = Some(soundcraft_model::Insert::new(SYNTH));
+    let clip = app.run("midi.new_clip", json!({"track": id, "start": 0, "end": 48_000})).unwrap()["clip"].clone();
+    app.run("midi.note_add", json!({"clip": clip, "pitch": 60, "start_ticks": 0, "length_ticks": 480})).unwrap();
+    app.run("automation.set_point", json!({"track": id, "param": "plugin:instrument:Volume", "at": 0, "value": 0.5})).unwrap();
+    app.run("automation.set_point", json!({"track": id, "param": "plugin:instrument:Volume", "at": 24_000, "value": 0.7})).unwrap();
+    let lane = |app: &SoundApp| {
+        let lanes = &app.engine.session().tracks[0].automation;
+        lanes.iter().find(|l| matches!(l.param, soundcraft_model::AutoParam::Plugin { .. })).unwrap().clone()
+    };
+    let before = lane(&app);
+    app.run("edit.select", json!({"tracks": [id], "start": 0, "end": 48_000})).unwrap();
+
+    hold(&[Note { plugin: "Fixture Synth".into(), format: "CLAP".into(), action: Action::Load }]);
+    for all in ["automation.write_to_all", "edit.automation_trim_to_all", "edit.automation_glide_to_all"] {
+        app.ui.status.clear();
+        assert_eq!(app.run(all, json!({"start": 1000, "end": 40_000})).unwrap()["left_out"], json!(["Fixture Synth"]), "{all}");
+        assert!(app.ui.status.contains("automation of Fixture Synth stays"), "{all}: {}", app.ui.status);
+        assert_eq!(lane(&app), before, "{all}");
+    }
+    let mut h =
+        Harness::builder().with_context_setup(soundcraft_ui_egui::framework::install_headless).with_size(vec2(1600.0, 1000.0)).build_ui_state(
+            |ui, app: &mut SoundApp| {
+                app.logic(&ui.ctx().clone());
+                app.ui(ui);
+            },
+            app,
+        );
+    let commit = |h: &mut Harness<'_, SoundApp>| {
+        h.key_press_modifiers(egui::Modifiers::ALT | egui::Modifiers::SHIFT, egui::Key::C);
+        h.run_steps(3);
+    };
+    let tracks = |h: &Harness<'_, SoundApp>| h.state().engine.session().tracks.len();
+    commit(&mut h);
+    assert_eq!(tracks(&h), 1, "nothing before the answer");
+    let asked = "“Fixture Synth” is switched off because SoundCraft closed unexpectedly while using it. Committing “Keys” gives you a silent track";
+    assert!(h.query_by_label_contains(asked).is_some());
+    h.key_press(egui::Key::Escape);
+    h.run_steps(3);
+    assert!(h.query_by_label("Commit Anyway").is_none() && tracks(&h) == 1);
+    commit(&mut h);
+    h.get_by_label("Commit Anyway").click();
+    h.run_steps(3);
+    assert_eq!(tracks(&h), 2);
+    let without = "Rendered without Fixture Synth, switched off after a crash.";
+    assert_eq!(h.state().ui.status, without);
+    h.state_mut().run("edit.undo", json!({})).unwrap();
+    soundcraft_ui_egui::bounce::start(h.state_mut(), &json!({"path": dir.join("Mix.wav"), "end": 4800, "replace": true}));
+    for _ in 0..500 {
+        h.run_steps(1);
+        if h.state().bounce.is_none() {
+            break;
+        }
+    }
+    let status = &h.state().ui.status;
+    assert!(status.starts_with(&format!("{without} Bounced ")), "what is missing comes first: {status}");
+    assert_eq!(h.state_mut().run("track.commit", json!({"tracks": [id]})).unwrap()["left_out"], json!(["Fixture Synth"]));
+    h.state_mut().run("edit.undo", json!({})).unwrap();
+
+    assert!(release("CLAP", "Fixture Synth"));
+    h.state_mut().run("edit.select", json!({"tracks": [id], "start": 0, "end": 48_000})).unwrap();
+    commit(&mut h);
+    let started = std::time::Instant::now();
+    while h.state().work.busy() {
+        h.step();
+        assert!(started.elapsed() < std::time::Duration::from_secs(60), "{}", h.state().ui.status);
+    }
+    assert_eq!(tracks(&h), 2, "nothing to ask with the instrument loaded");
     drop(h);
     let _ = std::fs::remove_dir_all(&dir);
 }
@@ -1001,6 +1193,193 @@ fn a_session_opened_before_the_crash_notice_is_closed_stays_open() {
     assert!(app.open_after_crash_notice.is_empty());
     drop(app);
     let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// A switched-off plugin that is bypassed, or on an inactive track, would not be heard anyway: nothing asks or warns.
+#[test]
+fn a_switched_off_plugin_that_plays_no_part_is_not_missed() {
+    use soundcraft_dsp::plugin_activity::{Action, Note, hold, release};
+    let _one = one_at_a_time();
+    clap_fixture::fixture_dir();
+    let dir = folder("recovery-bypassed");
+    std::fs::create_dir_all(&dir).unwrap();
+    let mut app = SoundApp::new(soundcraft_engine::Engine::default(), None, Services::default());
+    let id = app.run("track.new", json!({"name": "Vocal"})).unwrap()["tracks"][0].as_u64().unwrap();
+    app.engine.session_mut().tracks[0].mixer.inserts[0] = Some(soundcraft_model::Insert::new("clap:org.soundcraft.test.gain"));
+    hold(&[Note { plugin: "Fixture Gain".into(), format: "CLAP".into(), action: Action::Load }]);
+    // (bypassed, insert active, track inactive, missed)
+    for (bypass, active, inactive, missed) in
+        [(false, true, false, true), (true, true, false, false), (false, false, false, false), (false, true, true, false)]
+    {
+        let track = &mut app.engine.session_mut().tracks[0];
+        track.inactive = inactive;
+        let insert = track.mixer.inserts[0].as_mut().unwrap();
+        (insert.bypass, insert.active) = (bypass, active);
+        let case = format!("bypass {bypass}, active {active}, track inactive {inactive}");
+        assert_eq!(app.dialogs.open_commit(&app.engine, "track.commit", vec![soundcraft_model::TrackId(id)]), missed, "{case}");
+        let reply = app.run("file.bounce_mix", json!({"path": dir.join("Mix.wav"), "end": 4800, "replace": true})).unwrap();
+        assert_eq!(reply.get("left_out").is_some(), missed, "{case}");
+    }
+    release("CLAP", "Fixture Gain");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// A bounce names the switched-off plugins of the tracks heard in it, as they were when it began.
+#[test]
+fn a_bounce_names_only_the_switched_off_plugins_it_is_without() {
+    use soundcraft_dsp::plugin_activity::{Action, Note, hold, release};
+    // A plugin of its own: once loaded, one stays known, and the other tests here start with theirs switched off.
+    let _one = one_at_a_time();
+    clap_fixture::fixture_dir();
+    let dir = folder("recovery-heard");
+    std::fs::create_dir_all(&dir).unwrap();
+    let mut app = SoundApp::new(soundcraft_engine::Engine::default(), None, Services::default());
+    app.run("mix.new_bus", json!({"name": "Sub"})).unwrap();
+    app.run("track.new", json!({"name": "Vocal"})).unwrap();
+    app.run("track.new", json!({"name": "Drums"})).unwrap();
+    app.run("track.output", json!({"tracks": ["Drums"], "output": "Sub"})).unwrap();
+    app.engine.session_mut().tracks[0].mixer.inserts[0] = Some(soundcraft_model::Insert::new("clap:org.soundcraft.test.mono_in"));
+    hold(&[Note { plugin: "Fixture Mono In".into(), format: "CLAP".into(), action: Action::Load }]);
+    let path = dir.join("Mix.wav");
+    let left_out = |app: &mut SoundApp, source: &str| {
+        app.run("file.bounce_mix", json!({"path": path, "source": source, "end": 4800, "replace": true})).unwrap().get("left_out").cloned()
+    };
+    assert_eq!(left_out(&mut app, "main"), Some(json!(["Fixture Mono In"])));
+    assert_eq!(left_out(&mut app, "Sub"), None, "only Drums is in it");
+    let stems = |app: &mut SoundApp| app.run("file.bounce_stems", json!({"dir": dir, "end": 4800})).unwrap().get("left_out").cloned();
+    assert_eq!(stems(&mut app), Some(json!(["Fixture Mono In"])));
+    app.engine.session_mut().tracks[0].mixer.mute = true;
+    assert_eq!(left_out(&mut app, "main"), None, "its track is muted");
+    assert_eq!(stems(&mut app), None, "a muted track has no stem");
+    app.engine.session_mut().tracks[0].mixer.mute = false;
+
+    // The song and the plugin change while the bounce runs.
+    assert!(soundcraft_ui_egui::bounce::start(&mut app, &json!({"path": path, "end": 4800, "replace": true})));
+    app.engine.session_mut().tracks[0].mixer.inserts[0] = None;
+    release("CLAP", "Fixture Mono In");
+    let ctx = egui::Context::default();
+    for _ in 0..500 {
+        soundcraft_ui_egui::bounce::step(&mut app, &ctx);
+        if app.bounce.is_none() {
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(5));
+    }
+    assert!(app.ui.status.starts_with("Rendered without Fixture Mono In"), "{}", app.ui.status);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// A plugin let go again while a bounce runs stays out of that file, as its message says: not in only the second pass
+/// of a normalized one, whose level the first pass measured without it.
+#[test]
+fn a_plugin_let_go_during_a_bounce_stays_out_of_all_of_it() {
+    use soundcraft_dsp::plugin_activity::{Action, Note, hold, release};
+    use soundcraft_model::{AutoParam, Clip, Insert, SourceAudio, SourceId};
+    let _one = one_at_a_time();
+    clap_fixture::fixture_dir();
+    let dir = folder("recovery-let-go");
+    let mut e = soundcraft_engine::Engine::default();
+    e.execute("track.new", &json!({"name": "Vocal"})).unwrap();
+    let s = e.session_mut();
+    let audio = craft_audio::AudioBuffer { sample_rate: 48_000, channels: vec![vec![0.25; 48_000]] };
+    s.pool.insert(SourceId(77), std::sync::Arc::new(SourceAudio::new(audio)));
+    let clip = s.new_clip_id();
+    s.tracks[0].playlist_mut().unwrap().clips.push(Clip::audio(clip, "dc", SourceId(77), 0, 0, 48_000));
+    let bounce = |e: &soundcraft_engine::Engine, normalize: bool, passes_first: f32| {
+        hold(&[Note { plugin: "Fixture Mono In".into(), format: "CLAP".into(), action: Action::Load }]);
+        let params = json!({"path": dir.join("Mix.wav"), "end": 48_000, "bit_depth": "32f", "normalize": normalize, "replace": true});
+        let mut job = soundcraft_engine::cmd::bounce_job(e, &params).unwrap();
+        while job.progress() < passes_first {
+            assert!(job.step(|| false).unwrap().is_none());
+        }
+        assert!(release("CLAP", "Fixture Mono In"));
+        loop {
+            if let Some(done) = job.step(|| true).unwrap() {
+                break done;
+            }
+        }
+    };
+    let without = [false, true].map(|normalize| bounce(&e, normalize, 0.0).peak_db);
+    // Four times louder through the plugin.
+    let s = e.session_mut();
+    s.tracks[0].mixer.inserts[0] = Some(Insert::new("clap:org.soundcraft.test.mono_in"));
+    s.tracks[0].lane_mut(&AutoParam::Plugin { slot: 0, param: "7".into() }).set_point(0, 4.0);
+    for (normalize, passes_first) in [(false, 0.0), (true, 0.0), (true, 0.5)] {
+        let done = bounce(&e, normalize, passes_first);
+        assert!(done.left_out.contains("Fixture Mono In"), "normalize {normalize}, let go at {passes_first}");
+        let louder = done.peak_db - without[usize::from(normalize)];
+        assert!(louder.abs() < 0.1, "normalize {normalize}, let go at {passes_first}: {louder} dB louder");
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// Stems render one after another, over many frames: a plugin let go again between two of them is in none, so they still
+/// fit together, and the answer names it.
+#[test]
+fn a_plugin_let_go_between_two_stems_stays_out_of_all_of_them() {
+    use soundcraft_dsp::plugin_activity::{Action, Note, hold, release};
+    use soundcraft_model::{AutoParam, Clip, Insert, SourceAudio, SourceId};
+    let _one = one_at_a_time();
+    clap_fixture::fixture_dir();
+    let dir = folder("recovery-stems-let-go");
+    let mut e = soundcraft_engine::Engine::default();
+    let s = e.session_mut();
+    let audio = craft_audio::AudioBuffer { sample_rate: 48_000, channels: vec![vec![0.1; 4_800]] };
+    s.pool.insert(SourceId(77), std::sync::Arc::new(SourceAudio::new(audio)));
+    for name in ["One", "Two"] {
+        let id = s.add_track(soundcraft_model::TrackKind::Audio, soundcraft_model::ChannelFormat::Mono, Some(name));
+        let clip = Clip::audio(s.new_clip_id(), "dc", SourceId(77), 0, 0, 4_800);
+        let t = s.track_mut(id).unwrap();
+        t.playlist_mut().unwrap().clips.push(clip);
+        // Four times louder through the plugin.
+        t.mixer.inserts[0] = Some(Insert::new("clap:org.soundcraft.test.mono_in"));
+        t.lane_mut(&AutoParam::Plugin { slot: 0, param: "7".into() }).set_point(0, 4.0);
+    }
+    hold(&[Note { plugin: "Fixture Mono In".into(), format: "CLAP".into(), action: Action::Load }]);
+    let mut stems = soundcraft_engine::cmd::stems_job(&e, &json!({"dir": dir, "end": 4_800, "bit_depth": "32f"})).unwrap();
+    let mut peaks = Vec::new();
+    while let Some(job) = stems.next_stem().unwrap() {
+        let path = job.path().to_path_buf();
+        let done = job.run().unwrap();
+        peaks.push(done.peak_db);
+        assert!(done.left_out.contains("Fixture Mono In"), "{}", path.display());
+        stems.finish_stem(path, done);
+        if peaks.len() == 1 {
+            assert!(release("CLAP", "Fixture Mono In"));
+        }
+    }
+    assert_eq!(peaks.len(), 2);
+    assert!((peaks[0] - peaks[1]).abs() < 0.1, "{peaks:?}");
+    assert_eq!(stems.reply()["left_out"], json!(["Fixture Mono In"]));
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// Trim to Current and Glide to Current leave a switched-off plugin's automation alone, like the All Enabled ones.
+#[test]
+fn trim_and_glide_to_current_leave_a_switched_off_plugins_automation() {
+    use soundcraft_dsp::plugin_activity::{Action, Note, hold, release};
+    let _one = one_at_a_time();
+    clap_fixture::fixture_dir();
+    let mut app = SoundApp::new(soundcraft_engine::Engine::default(), None, Services::default());
+    let id = app.run("track.new", json!({"name": "Vocal"})).unwrap()["tracks"][0].as_u64().unwrap();
+    // Held before anything asks about the plugin, as at a launch after a crash.
+    hold(&[Note { plugin: "Fixture Gain".into(), format: "CLAP".into(), action: Action::Load }]);
+    let gain = soundcraft_model::AutoParam::Plugin { slot: 0, param: "1".into() };
+    let track = &mut app.engine.session_mut().tracks[0];
+    track.mixer.inserts[0] = Some(soundcraft_model::Insert::new("clap:org.soundcraft.test.gain"));
+    for (at, value) in [(0, 1.5), (24_000, 1.7)] {
+        track.lane_mut(&gain).set_point(at, value);
+    }
+    app.run("track.view", json!({"track": id, "view": "plugin:a:1"})).unwrap();
+    let mut after = Vec::new();
+    for current in ["edit.automation_trim_to_current", "edit.automation_glide_to_current"] {
+        let before = app.engine.session_arc();
+        let _ = app.run(current, json!({"tracks": [id], "start": 1000, "end": 40_000}));
+        after.push(app.engine.session().tracks[0].lane(&gain).unwrap().value_at(30_000, -1.0));
+        *app.engine.session_mut() = (*before).clone();
+    }
+    release("CLAP", "Fixture Gain");
+    assert_eq!(after, [1.7, 1.7], "after Trim and after Glide");
 }
 
 /// Recover used to delete the note about an unfinished recording when it couldn't read it, without
@@ -1027,6 +1406,7 @@ fn a_recording_note_that_can_not_be_read_is_kept_and_reported() {
             rate: 48_000,
             takes: vec![take],
             new_playlists: false,
+            placed: Vec::new(),
         };
         let writer = autosave::Autosaver::new(root.clone());
         // Save As moved the session while this take was recording.
@@ -1143,6 +1523,7 @@ fn recovering_with_an_offline_media_folder_keeps_the_take_across_save_as() {
         rate: 48_000,
         takes: vec![Take { track, path: take, channels: 1, bus: false }],
         new_playlists: false,
+        placed: Vec::new(),
     };
     let writer = Autosaver::new(root.clone());
     writer.write(first.engine.session_arc(), None, Some(pending));
@@ -1229,4 +1610,29 @@ fn the_delete_confirmation_leaves_session_keys_alone_after_work_begins() {
         drop(h);
         let _ = std::fs::remove_dir_all(&dir);
     }
+}
+
+#[test]
+fn recovery_prompt_session_line_can_be_selected_and_copied() {
+    let _one = one_at_a_time();
+    let (dir, _, mut h) = launch_with_a_leftover("recovery-copy");
+    let rect = h.get_by_label_contains("“Song” has").rect();
+    let start = egui::pos2(rect.left() + 1.0, rect.center().y);
+    let end = egui::pos2((start.x + 80.0).min(rect.right() - 1.0), rect.center().y);
+    h.event(egui::Event::PointerMoved(start));
+    h.event(egui::Event::PointerButton { pos: start, button: egui::PointerButton::Primary, pressed: true, modifiers: egui::Modifiers::NONE });
+    h.step();
+    h.event(egui::Event::PointerMoved(end));
+    h.step();
+    h.event(egui::Event::PointerButton { pos: end, button: egui::PointerButton::Primary, pressed: false, modifiers: egui::Modifiers::NONE });
+    h.step();
+    h.event(egui::Event::Copy);
+    h.step();
+    let copied = h.output().platform_output.commands.iter().find_map(|c| match c {
+        egui::OutputCommand::CopyText(text) => Some(text.as_str()),
+        _ => None,
+    });
+    assert!(copied.is_some_and(|t| t.contains("Song")), "recovery prompt should copy session name, got {copied:?}");
+    drop(h);
+    let _ = std::fs::remove_dir_all(&dir);
 }

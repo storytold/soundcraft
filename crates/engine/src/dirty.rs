@@ -6,6 +6,7 @@ use soundcraft_model::{EditState, Mixer, Session, Track};
 pub(super) fn same_document(saved: &Session, doc: &Session) -> bool {
     document_values(saved, &saved.edit) == document_values(doc, &saved.edit)
         && settings(&saved.edit).eq(settings(&doc.edit))
+        && flags(&saved.edit).eq(flags(&doc.edit))
         && saved.tracks.len() == doc.tracks.len()
         && saved.tracks.iter().zip(&doc.tracks).all(|(saved, doc)| track_values(saved) == track_values(doc))
 }
@@ -20,6 +21,12 @@ fn is_navigation_value(name: &str) -> bool {
 /// vertical zoom.
 fn settings(edit: &EditState) -> impl Iterator<Item = (&String, &f64)> {
     edit.values.iter().filter(|(name, _)| !is_navigation_value(name))
+}
+
+/// Borrow the settings that are on. That a plugin's state holds the values stored with it is not one: it says something
+/// about them, and changes nothing.
+fn flags(edit: &EditState) -> impl Iterator<Item = &String> {
+    edit.flags.iter().filter(|name| !name.starts_with(soundcraft_mix::SETTLED_FLAG))
 }
 
 /// Borrow persistent session fields; track fields are compared separately.
@@ -161,8 +168,8 @@ fn edit_values<'a>(edit: &'a EditState, navigation: &'a EditState) -> impl Parti
         delay_compensation,
         keyboard_focus,
         timeline_selection: _,
-        flags,
-        // `settings` borrows these.
+        // `settings` and `flags` borrow these.
+        flags: _,
         values: _,
     } = edit;
     // Borrow the saved navigation on both sides instead of overwriting a document clone.
@@ -218,7 +225,6 @@ fn edit_values<'a>(edit: &'a EditState, navigation: &'a EditState) -> impl Parti
             delay_compensation,
             keyboard_focus,
             &navigation.timeline_selection,
-            flags,
         ),
     )
 }

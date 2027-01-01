@@ -377,7 +377,11 @@ impl KeyFilter {
         } else if self.freq.settling() {
             if self.keep == 0 {
                 self.keep = KEY_GLIDE_STEP;
-                self.freq.advance(KEY_GLIDE_STEP);
+                if self.freq.is_still_for(KEY_GLIDE_STEP) {
+                    self.freq.snap();
+                } else {
+                    self.freq.advance(KEY_GLIDE_STEP);
+                }
                 self.design();
             }
             self.keep -= 1;
@@ -1171,6 +1175,22 @@ mod tests {
                 let drawn = compressed_level_db(level, |id| c.param(id).unwrap());
                 assert!((out - drawn).abs() < 0.2, "limiter {limiter}, {level} dB: {out} against {drawn}");
             }
+        }
+    }
+
+    /// Rounding can keep the glide short of its end for good: the filters would then be designed anew all the time.
+    #[test]
+    fn a_side_chain_filters_glide_ends() {
+        for (sr, to) in [(44_100.0, 20.0), (48_000.0, 20.0), (48_000.0, 12_345.0), (192_000.0, 300.0)] {
+            let mut f = KeyFilter::new(FilterType::LowPass);
+            f.prepare(sr, 1);
+            f.set(8_000.0);
+            f.follow(1);
+            f.set(to);
+            for _ in 0..sr as usize {
+                f.follow(1);
+            }
+            assert!(!f.freq.settling(), "to {to} Hz at {sr} Hz");
         }
     }
 

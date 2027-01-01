@@ -273,10 +273,56 @@ pub fn close_button(ui: &mut Ui, label: &'static str) -> Response {
     craft_ui::buttons::IconButton::new(craft_behavior::IconId::new("close")).label(crate::localization::text(label)).show(ui).response
 }
 
+/// The rendered size of [`close_button`] in `ui`, for aligning fixed-height list rows and columns.
+pub(crate) fn close_button_size(ui: &Ui) -> egui::Vec2 {
+    use craft_ui::contract::Show as _;
+    craft_ui::buttons::IconButton::new(craft_behavior::IconId::new("close")).measure_in(ui, craft_behavior::Proposal::Ideal)
+}
+
+/// A long list in `area` that builds only the rows in sight, each `height` high. `add` draws a row and says whether the
+/// keyboard focus or a drag is in it. That row and its neighbors are built out of sight too: Tab goes on through the
+/// whole list, and scrolling doesn't take a field away while something is typed there or its value is dragged.
+pub(crate) fn long_list(ui: &mut Ui, area: egui::ScrollArea, height: f32, count: usize, mut add: impl FnMut(&mut Ui, usize) -> bool) {
+    let gap = ui.spacing().item_spacing.y;
+    area.show_viewport(ui, |ui, view| {
+        ui.set_height(((height + gap) * count as f32 - gap).max(0.0));
+        let key = ui.scope_id().with("focused_rows");
+        let first = (view.min.y / (height + gap)).floor().max(0.0) as usize;
+        let last = ((view.max.y / (height + gap)).ceil().max(0.0) as usize + 1).min(count);
+        let mut rows: Vec<usize> = (first.min(last)..last).collect();
+        // Two while the focus moves: the row that loses it is built once more, to take over what was typed.
+        for row in ui.data(|d| d.get_temp::<Vec<usize>>(key)).unwrap_or_default() {
+            rows.extend(row.saturating_sub(1)..(row + 2).min(count));
+        }
+        rows.sort_unstable();
+        rows.dedup();
+        let list = ui.max_rect();
+        let mut focused = Vec::new();
+        for row in rows {
+            let place = Rect::from_min_size(pos2(list.left(), list.top() + row as f32 * (height + gap)), vec2(list.width(), height));
+            // An id of its own: which rows are built must not change those of the others.
+            let builder = egui::UiBuilder::new().scope_id(ui.scope_id().with(row)).max_rect(place);
+            if ui.scope_builder(builder, |ui| add(ui, row)).inner {
+                focused.push(row);
+            }
+        }
+        ui.data_mut(|d| if focused.is_empty() { d.remove::<Vec<usize>>(key) } else { _ = d.insert_temp(key, focused) });
+    });
+}
+
+/// A control the keyboard moves to is scrolled into view, sideways too. Says whether it has the focus, also while
+/// another app is in front: a field in a [`long_list`] keeps what was typed until the focus moves on.
+pub(crate) fn follow_focus(resp: &Response) -> bool {
+    if resp.gained_focus() {
+        resp.scroll_to_me(None);
+    }
+    resp.ctx.memory(|m| m.has_focus(resp.id))
+}
+
 /// The button that carries out a dialog (OK, Recover): the accent, with text that reads on it.
-pub(crate) fn primary_button(label: &str) -> egui::Button<'static> {
+pub(crate) fn primary_button(label: &str) -> crate::controls::Action {
     let t = Tokens::current();
-    egui::Button::new(egui::RichText::new(label).strong().color(t.on_selection)).fill(t.accent)
+    crate::controls::Action::new(egui::RichText::new(label).strong().color(t.on_selection)).fill(t.accent)
 }
 
 /// Lay out a track name with an italic face when its signal path is inactive.
@@ -1291,11 +1337,33 @@ pub fn checkbox(ui: &mut Ui, on: &mut bool, label: &str) -> Response {
     checkbox_enabled(ui, true, on, label)
 }
 
+/// A [`checkbox`] whose caption is painted in `color` when `Some`, using a scoped Craft theme so the box, hit target,
+/// keyboard focus and accessibility stay Craft's own (used for Preferences search highlights).
+pub fn checkbox_colored(ui: &mut Ui, on: &mut bool, label: &str, color: Option<Color32>) -> Response {
+    let Some(color) = color else {
+        return checkbox(ui, on, label);
+    };
+    use craft_ui::contract::{Bind, Gap, Props as _, Show as _, ShowContainer as _, ThemeScope};
+    let scope = ThemeScope::new().theme(crate::theme::theme_with_text_color(color));
+    let mut response = None;
+    let shown = craft_ui::layout_components::Row::new().gap(Gap::None).theme(scope).show(ui, |ui, _| {
+        response = Some(craft_ui::choice::Checkbox::new(Bind::bound(on)).label(label.to_owned()).show(ui).response);
+    });
+    response.unwrap_or(shown.output)
+}
+
 /// A [`checkbox`] that is disabled unless `enabled`, in the caller's own `Ui`, so a drag from its neighbours still
 /// reaches it (and passes over it without changing it while disabled).
 pub fn checkbox_enabled(ui: &mut Ui, enabled: bool, on: &mut bool, label: &str) -> Response {
     use craft_ui::contract::{Bind, Props as _, Show as _};
-    craft_ui::choice::Checkbox::new(Bind::bound(on)).label(label.to_owned()).enabled(enabled).show(ui).response
+    let check = craft_ui::choice::Checkbox::new(Bind::bound(on)).label(label.to_owned()).enabled(enabled);
+    // A menu column justifies its children. Give each checkbox a natural-width row
+    // so Craft lays out both the box and its label, including in scrolling menus.
+    if egui::containers::menu::is_in_menu(ui) && !ui.layout().main_dir().is_horizontal() {
+        ui.horizontal(|ui| check.show(ui).response).inner
+    } else {
+        check.show(ui).response
+    }
 }
 
 #[cfg(test)]
@@ -1819,9 +1887,15 @@ pub fn context_menu_by_key(resp: &Response) -> bool {
 }
 
 /// `Ui::menu_button` for a menu with a text field in it: a click inside leaves the menu open, so the field can be typed
-/// in. Its items close it themselves (`Ui::close`).
+/// in. Its items close it themselves (`Ui::close`). While a Craft popup opened from that field (its right-click edit
+/// menu) is up, clicks outside this popup's rect are ignored so rows extending past its edge run without closing it.
 pub fn menu_with_a_field<R>(ui: &mut egui::Ui, label: &str, items: impl FnOnce(&mut egui::Ui) -> R) -> egui::InnerResponse<Option<R>> {
-    let stays = egui::containers::menu::MenuConfig::new().close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside);
+    let close = if crate::framework::craft_popup_open(ui.ctx()) {
+        egui::PopupCloseBehavior::IgnoreClicks
+    } else {
+        egui::PopupCloseBehavior::CloseOnClickOutside
+    };
+    let stays = egui::containers::menu::MenuConfig::new().close_behavior(close);
     let (response, menu) = egui::containers::menu::MenuButton::new(label).config(stays).ui(ui, items);
     egui::InnerResponse::new(menu.map(|menu| menu.inner), response)
 }
@@ -1833,8 +1907,17 @@ pub(crate) fn menu_field_has_keys(field: &egui::Response) {
     let pass = menu_pass(ctx);
     let drawn = ctx.data_mut(|d| d.get_temp_mut_or_default::<Option<(egui::ViewportId, u64)>>(field.id.with("drawn")).replace(pass));
     let opens = !drawn.is_some_and(|drawn| drawn_last_pass(ctx, drawn));
-    if (opens || ctx.memory(|m| m.focused()).is_none()) && !ctx.input(|i| i.key_pressed(egui::Key::Escape)) {
-        field.request_focus();
+    if opens {
+        // An Enter still down from opening the menu is not the user's Enter in the field: [`entered`] waits for its release.
+        let down = enter_is_down(ctx);
+        ctx.data_mut(|d| d.insert_temp(field.id.with("enter_held_since_open"), down));
+    }
+    // Escape closes the menu and Tab / Shift+Tab move on to its other items (`controls::Input`): neither takes the keys
+    // back to the field.
+    let leaving = ctx.input(|i| i.key_pressed(egui::Key::Escape) || i.key_pressed(egui::Key::Tab))
+        || craft_ui::runtime::keys::pass_events(ctx).iter().any(|(_, e)| matches!(e, egui::Event::Key { key: egui::Key::Tab, pressed: true, .. }));
+    if (opens || ctx.memory(|m| m.focused()).is_none()) && !leaving {
+        crate::controls::take_input_focus(field);
     }
 }
 
@@ -1842,7 +1925,29 @@ pub(crate) fn menu_field_has_keys(field: &egui::Response) {
 /// held down from opening the menu doesn't.
 pub(crate) fn entered(field: &egui::Response) -> bool {
     let enter = |e: &egui::Event| matches!(e, egui::Event::Key { key: egui::Key::Enter, pressed: true, repeat: false, .. });
-    field.lost_focus() && field.ctx.input(|i| i.events.iter().any(enter))
+    let held = enter_is_down(&field.ctx);
+    let still = held && field.ctx.data(|d| d.get_temp::<bool>(field.id.with("enter_held_since_open"))).unwrap_or(false);
+    if !held {
+        field.ctx.data_mut(|d| d.remove_temp::<bool>(field.id.with("enter_held_since_open")));
+    }
+    !still
+        && ((field.lost_focus() && field.ctx.input(|i| i.events.iter().any(enter)))
+            || (crate::controls::input_submitted(field) && fresh_press(&field.ctx, |key, _| key == egui::Key::Enter)))
+}
+
+/// Whether this pass has a press of a key `wanted` says yes to that is not a repeat: neither flagged so, nor of a key
+/// Craft's key stage saw pressed again with no release since the last press, which is how a held key arrives when the
+/// platform does not flag it. Reads the stage's record because a press it routes to a focused control is gone from the
+/// raw input.
+pub(crate) fn fresh_press(ctx: &egui::Context, wanted: impl Fn(egui::Key, egui::Modifiers) -> bool) -> bool {
+    craft_ui::runtime::keys::pass_events(ctx).iter().any(|(place, e)| {
+        matches!(e, egui::Event::Key { key, pressed: true, repeat: false, modifiers, .. } if wanted(*key, *modifiers))
+            && craft_ui::runtime::keys::key_repeat_at(ctx, *place) != Some(true)
+    })
+}
+
+fn enter_is_down(ctx: &egui::Context) -> bool {
+    ctx.input(|i| i.key_down(egui::Key::Enter)) || craft_ui::runtime::keys::key_down(ctx, craft_keymap::Key::Enter)
 }
 
 /// The pass that draws a menu with a name field in it, for [`drawn_last_pass`]. Each viewport counts its own passes.

@@ -93,6 +93,7 @@ pub use path_pdc::PreparedPathPdc;
 mod priority;
 mod routing;
 mod send_automation;
+mod settled;
 pub use send_automation::PreparedSendSession;
 #[cfg(not(target_arch = "wasm32"))]
 mod stream;
@@ -127,7 +128,10 @@ pub use live_midi::{
     MONITOR_ARMED_INPUT, MidiPorts, midi_port_bit, midi_thru, monitors_armed_input,
 };
 pub use meter::{InsertLevels, Late, Loudness, StripMeter};
-pub use midi::{ClipEvent, chase_events, clip_events, delayed_tick, midi_offset, rtp_delay};
+pub use midi::{
+    ClipEvent, MOST_RING_SECS, chase_events, clip_events, delayed_tick, end_note_at, midi_offset, notes_end, notes_ringing_at, notes_ringing_up_to,
+    rtp_delay,
+};
 use midi::{sync_impulse, sync_sample};
 pub use offline::{
     Alignment, ClipsRender, MAX_RENDER_SAMPLES, PreFader, PreFaderRender, RangeRender, fold_down_stereo, render_bus, render_clips, render_one_clip,
@@ -146,10 +150,11 @@ use routing::{FolderSolo, active_vca, any_solo, processing_order, solo_muted_tra
 pub use routing::{
     can_play_bus, feeds_itself, hears_audio_input, midi_output_muted, plays_its_bus, plays_live_input, reads_bus, returns_behind, solo_mutes,
 };
+pub use settled::{LiveValues, SETTLED_FLAG, note_settled, settled_flag, settled_flags, settled_values};
 pub use stream::disk_trouble;
 pub use stream::playback_reading;
 #[cfg(not(target_arch = "wasm32"))]
-pub use stream::{MAX_STREAM_CHANNELS, Scan, can_stream, open_streamed_audio, open_streamed_kept, open_streamed_mono};
+pub use stream::{MAX_STREAM_CHANNELS, Scan, can_stream, open_streamed_audio, open_streamed_kept, open_streamed_mono, open_streamed_mono_until};
 pub use stream::{
     OVERVIEW_FRAMES, STREAM_BLOCK, STREAM_CACHE_BLOCKS, STREAM_CACHE_MAX, STREAM_CACHE_MIN, StreamedAudio, cue_streams, hand_over, open_streamed,
     open_streamed_until, prime_streams, read_failures, read_failures_by_source, read_failures_in, read_failures_since, registry_misses,
@@ -705,6 +710,17 @@ impl MixEngine {
         self.synced = (usize::MAX, usize::MAX, usize::MAX);
     }
 
+    /// Sends a plugin its own value of a parameter the session no longer stores. A plugin whose
+    /// window shares its values with this instance can have one that was set and undone before the
+    /// next block, so no session this engine rendered held it. Does not allocate.
+    pub fn give_own(&mut self, track: TrackId, slot: usize, id: &str) {
+        let Some(strip) = self.strips.get_mut(&track) else { return };
+        let live = if slot == INSTRUMENT_SLOT { strip.instrument.as_mut() } else { strip.plugins.get_mut(slot).and_then(Option::as_mut) };
+        if let Some(live) = live {
+            strip::give_own(live, id);
+        }
+    }
+
     /// Sends the value `s` stores for a parameter to its plugin again in the next block. A plugin that
     /// changed it by itself may not have it any more, though the session didn't change. Does not
     /// allocate.
@@ -868,7 +884,7 @@ impl MixEngine {
                     i.retried = true;
                 }
             }
-            s.held.fill(0);
+            s.held.clear();
             s.chase = true;
             s.forget_faders();
             s.live.clear();
@@ -1139,6 +1155,7 @@ impl MixEngine {
             mb,
             external: self.external,
             offline: self.offline,
+            session: s,
             adopt: &mut self.adopt,
             unload: &self.unload,
             retired: &mut self.retired,
@@ -1244,7 +1261,7 @@ impl MixEngine {
                 cx.offered.hand_back_sample(strip.sample_source.take());
                 // The notes sounding went with the old instance: the new one is struck with the
                 // clip notes held where it starts, and given their controllers, as after a seek.
-                strip.held.fill(0);
+                strip.held.clear();
                 strip.chase = true;
             }
             sync_sample(t.id, strip, want, s, cx.offered);
@@ -1685,7 +1702,7 @@ impl MixEngine {
                     if let Some(i) = &mut st.instrument {
                         i.plugin.all_notes_off();
                     }
-                    st.held.fill(0);
+                    st.held.clear();
                     st.chase = true;
                     st.live.clear();
                     st.forget_faders();

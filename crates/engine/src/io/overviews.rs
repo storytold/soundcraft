@@ -105,6 +105,12 @@ impl Overviews {
         Some(Overviews { dir, media: e.media_folders.clone(), cleaned: Arc::default() })
     }
 
+    /// These, for the session file at `session` instead.
+    pub(crate) fn beside(self, session: &Path) -> Option<Overviews> {
+        let dir = std::path::absolute(session).ok()?.parent()?.to_path_buf();
+        Some(Overviews { dir, ..self })
+    }
+
     /// The peak file of the audio file at `audio`. It is named after the audio file's place in
     /// the session's folder, so a session moved or copied with its media keeps its overviews;
     /// for a take elsewhere, after its whole path.
@@ -306,7 +312,8 @@ fn write(file: &OverviewFile, built: &BuiltOverview) -> Result<()> {
     for tmp in super::temp_names(path) {
         let Some(part) = super::create_new_file(&tmp)? else { continue };
         let mut out = std::io::BufWriter::new(part);
-        let written = built.write_to(&mut out).and_then(|()| out.into_inner().map_err(std::io::IntoInnerError::into_error)?.sync_all());
+        let written =
+            built.write_to(&mut out).and_then(|()| craft_atomic::sync_file(&out.into_inner().map_err(std::io::IntoInnerError::into_error)?));
         // Writing a long take's takes a while: a Media Folder may have been set meanwhile.
         let written = written.and_then(|()| refused());
         return super::replace_with(&tmp, path, written);

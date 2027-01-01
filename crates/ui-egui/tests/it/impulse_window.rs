@@ -59,6 +59,17 @@ fn loaded(h: &Harness<'_, SoundApp>, t: TrackId) -> Option<String> {
 }
 
 #[test]
+fn space_with_load_focused_plays_without_opening_the_file_chooser() {
+    let services = Services { pick_open: Some(Box::new(|_, _| panic!("Space opened the file chooser"))), ..Services::default() };
+    let (mut h, _) = harness_with(services);
+    h.get_by_label("Load Impulse Response…").focus();
+    h.run_steps(2);
+    h.key_press(egui::Key::Space);
+    h.run_steps(3);
+    assert!(h.state().is_playing());
+}
+
+#[test]
 fn the_window_loads_a_picked_response_names_it_and_clears_it() {
     let dir = std::env::temp_dir().join(format!("sc-impulse-window-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&dir);
@@ -76,6 +87,17 @@ fn the_window_loads_a_picked_response_names_it_and_clears_it() {
     let _ = h.get_by_label("stone hall · 0.50 s · stereo · 48.0 kHz");
     // The reverb's own controls are below it.
     assert!(h.query_all_by_label("Pre-Delay").next().is_some());
+
+    // Space is playback even on a focused Clear. A click still clears the response.
+    h.get_by_label("Clear Impulse Response").focus();
+    h.run_steps(2);
+    h.key_press(egui::Key::Space);
+    h.run_steps(3);
+    assert!(h.state().is_playing());
+    assert_eq!(loaded(&h, kick).as_deref(), Some("stone hall"));
+    h.key_press(egui::Key::Space);
+    h.run_steps(3);
+    assert!(!h.state().is_playing());
 
     h.get_by_label("Clear Impulse Response").click();
     h.run_steps(3);
@@ -203,4 +225,29 @@ fn next_and_previous_load_the_neighbour() {
     soundcraft_ui_egui::panels::windows::recall_configuration(h.state_mut(), &layout).unwrap();
     assert_eq!((h.state().ui.impulse_folder.as_str(), Path::new(&folder)), (folder.as_str(), dir.as_path()));
     let _ = std::fs::remove_dir_all(dir);
+}
+
+#[test]
+fn impulse_response_line_can_be_selected_and_copied_while_keeping_live_region() {
+    let (mut h, _) = harness(None);
+    let expected = "No impulse response: the track passes unchanged";
+    let line = h.get_by_label(expected);
+    assert_eq!(line.accesskit_node().live(), egui::accesskit::Live::Polite, "response line keeps its polite live region");
+    let rect = line.rect();
+    let start = egui::pos2(rect.left() + 2.0, rect.center().y);
+    let end = egui::pos2((start.x + 80.0).min(rect.right() - 2.0), rect.center().y);
+    h.event(Event::PointerMoved(start));
+    h.event(Event::PointerButton { pos: start, button: egui::PointerButton::Primary, pressed: true, modifiers: egui::Modifiers::NONE });
+    h.step();
+    h.event(Event::PointerMoved(end));
+    h.step();
+    h.event(Event::PointerButton { pos: end, button: egui::PointerButton::Primary, pressed: false, modifiers: egui::Modifiers::NONE });
+    h.step();
+    h.event(Event::Copy);
+    h.step();
+    let copied = h.output().platform_output.commands.iter().find_map(|c| match c {
+        egui::OutputCommand::CopyText(text) => Some(text.as_str()),
+        _ => None,
+    });
+    assert!(copied.is_some_and(|t| !t.is_empty() && expected.contains(t)), "impulse response line should copy selected text, got {copied:?}");
 }

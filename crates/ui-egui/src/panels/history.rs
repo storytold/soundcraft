@@ -70,7 +70,7 @@ pub(crate) fn undo_history(app: &mut SoundApp, ui: &mut Ui) {
         _ => None,
     });
     if redo.is_some() {
-        ui.add(egui::Label::new(line));
+        ui.add(crate::controls::Caption::new(line).truncate());
     }
     if let Some(i) = picked {
         app.undo_back_to(i);
