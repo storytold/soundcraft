@@ -422,6 +422,7 @@ impl SoundApp {
         if fresh {
             self.retro.begin(from, looped.filter(|l| soundcraft_playback::loops(*l)));
         }
+        self.note_playback(true);
         let mut play = None;
         let started = if let Some(p) = &self.player {
             play = p.play_numbered(from, end, looped);
