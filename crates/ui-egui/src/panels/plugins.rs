@@ -938,7 +938,10 @@ fn preset_menu(
     let room = (ui.ctx().content_rect().height() - 110.0).max(40.0);
     egui::ScrollArea::vertical().max_height(room).min_scrolled_height(40.0).show(ui, |ui| {
         for n in &names {
-            if ui.button(n).clicked() {
+            let entry = ui.button(n);
+            // A button that gets the focus by key may be out of sight in the scrolled list.
+            crate::mix_window::keep_in_view(&entry);
+            if entry.clicked() {
                 if let Ok(file) = preset_file(&dir, n, false)
                     && let Ok(text) = std::fs::read_to_string(file)
                     && let Ok(v) = serde_json::from_str::<serde_json::Value>(&text)

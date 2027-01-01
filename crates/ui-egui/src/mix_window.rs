@@ -220,8 +220,8 @@ pub(super) fn scrolled_menu(ui: &mut Ui, add: impl FnOnce(&mut Ui)) {
     egui::ScrollArea::vertical().id_salt("destinations").max_height(max_h).show(ui, add);
 }
 
-/// Scrolls an entry of a [`scrolled_menu`] into view when the keyboard moves to it.
-pub(super) fn keep_in_view(entry: &egui::Response) {
+/// Scrolls an entry of a [`scrolled_menu`], or of any other scrolled list, into view when the keyboard moves to it.
+pub(crate) fn keep_in_view(entry: &egui::Response) {
     if entry.gained_focus() {
         entry.scroll_to_me(None);
     }
