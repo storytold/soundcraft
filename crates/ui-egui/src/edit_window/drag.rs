@@ -263,11 +263,17 @@ fn follow_pointer(app: &mut SoundApp, ctx: &egui::Context, p: Pos2, held: bool) 
                 *tracks = s.tracks.iter().map(|t| t.id).filter(|t| wanted.contains(&t.0)).collect();
             }
         }
-        Some(Gesture::Comp { from_x, from, to, resize_offset, .. }) => {
+        Some(Gesture::Comp { from_x, from, to, previewed, resize_offset, .. }) if held || !*previewed => {
+            // Only a drag that had no held update needs to resolve its range on release.
+            *previewed = held;
             let away = |x: f32| (p.x - x).abs() > ctx.options(|o| o.input_options.max_click_dist);
             *from_x = from_x.filter(|x| !away(*x));
             // The view may have scrolled or zoomed since the press.
-            *to = (from_x.is_none() && away(x_of(&s, tl, *from))).then(|| snap(&s, at.saturating_add(resize_offset.unwrap_or(0)).max(0)));
+            *to = (from_x.is_none() && away(x_of(&s, tl, *from))).then(|| {
+                let offset = resize_offset.unwrap_or(0);
+                let edge = from.saturating_add(offset);
+                comp_drag_snap(&s, at.saturating_add(offset).max(0), Some(edge), ctx.input(|i| i.modifiers))
+            });
         }
         Some(Gesture::MoveClips(drag)) => steer_clips(drag, ctx, &s, app.engine.revision, to_track, at),
         Some(Gesture::Block(_)) => {}
@@ -488,6 +494,21 @@ fn write_stroke(app: &mut SoundApp, track: TrackId, param: &str, points: &[(Samp
             return;
         }
     }
+}
+
+/// Comping can bypass the grid with physical Control or the usual Cmd/Ctrl modifier.
+pub(super) fn comp_drag_snap(s: &Session, at: Samples, edge: Option<Samples>, modifiers: egui::Modifiers) -> Samples {
+    if modifiers.ctrl || modifiers.command {
+        return at;
+    }
+    if s.edit.edit_mode != EditMode::GridRelative {
+        return snap(s, at);
+    }
+    // Relative Grid keeps the moving edge's offset from the preceding line, as clip moves do.
+    let Some(edge) = edge else { return at };
+    let line = s.grid_line_at_or_before_excluding(edge, &[]);
+    let offset = edge.saturating_sub(line);
+    s.snap_to_grid(at.saturating_sub(offset)).saturating_add(offset).max(0)
 }
 
 /// Grid snapping while dragging; holding Cmd/Ctrl swaps Grid and Slip.

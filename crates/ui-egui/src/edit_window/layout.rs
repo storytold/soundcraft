@@ -113,9 +113,9 @@ pub struct EditLayout {
     /// Also suppress lane gestures on the release or cancellation frame.
     #[serde(skip)]
     pub(super) middle_pan_frame: bool,
-    /// The view, with `scroll_y`, in which a button held on the timeline went down.
+    /// The view and modifiers when a button held on the timeline went down.
     #[serde(skip)]
-    pub(crate) press_view: Option<(ZoomState, f32)>,
+    pub(crate) press_view: Option<(ZoomState, f32, egui::Modifiers)>,
     /// After Playback: where the view and the playhead were at a stop, until the view shows the playhead.
     #[serde(skip)]
     pub(crate) stopped: Option<(Samples, Samples)>,
@@ -174,14 +174,24 @@ impl EditLayout {
         let pressed = ui.input(|i| i.pointer.press_origin().filter(|_| i.pointer.any_pressed()));
         let on_top = |p: Pos2| ui.clip_rect().contains(p) && ui.ctx().layer_id_at(p).is_none_or(|layer| layer == ui.layer_id());
         if pressed.is_some_and(|p| area.contains(p) && on_top(p)) {
-            self.press_view = Some((s.edit.zoom, self.scroll_y));
+            let modifiers = ui.input(|i| {
+                i.events
+                    .iter()
+                    .rev()
+                    .find_map(|event| match event {
+                        egui::Event::PointerButton { pos, pressed: true, modifiers, .. } if Some(*pos) == pressed => Some(*modifiers),
+                        _ => None,
+                    })
+                    .unwrap_or(i.modifiers)
+            });
+            self.press_view = Some((s.edit.zoom, self.scroll_y, modifiers));
         }
     }
 
     /// The session in the view of the press, and how far the tracks have gone up since: the view may change before the drag begins.
     pub(super) fn at_press(&self, engine: &Engine) -> (Arc<Session>, f32) {
         let mut s = engine.session_arc();
-        let Some((zoom, scroll_y)) = self.press_view else { return (s, 0.0) };
+        let Some((zoom, scroll_y, _)) = self.press_view else { return (s, 0.0) };
         if zoom != s.edit.zoom {
             Arc::make_mut(&mut s).edit.zoom = zoom;
         }

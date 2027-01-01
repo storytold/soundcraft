@@ -3,9 +3,9 @@ use super::clips::{
     ClipCut, ClipLane, ClipSelection, GridLines, clip_cuts, clip_rect, draw_clip, draw_live_midi_take, draw_live_take, draw_strip_silence,
     trim_lane_preview,
 };
-use super::drag::move_lane_preview;
+use super::drag::{comp_drag_snap, move_lane_preview};
 use super::header::{header_column, insert_list_columns, track_header};
-use super::input::{lane_interaction, snap};
+use super::input::lane_interaction;
 use super::layout::{Column, LANE_H, STRIP_W, is_insert_column, lane_rect, sample_at, x_of};
 use super::track_markers::{marker_lane, marker_lane_height};
 use super::{
@@ -748,7 +748,7 @@ pub(crate) fn step_focused_take(app: &mut SoundApp, ctx: &egui::Context, up: boo
 fn dim_unused_take(painter: &egui::Painter, lane: Rect, background: egui::Color32, clear: impl Iterator<Item = (f32, f32)>) {
     let mut clear: Vec<_> = clear.collect();
     clear.sort_by(|left, right| left.0.total_cmp(&right.0));
-    let veil = egui::Color32::from_rgba_unmultiplied(background.r(), background.g(), background.b(), 100);
+    let veil = egui::Color32::from_rgba_unmultiplied(background.r(), background.g(), background.b(), 150);
     let mut left = lane.min.x;
     for (start, end) in clear.into_iter().chain(std::iter::once((lane.max.x, lane.max.x))) {
         let right = start.clamp(lane.min.x, lane.max.x);
@@ -885,6 +885,12 @@ fn playlist_lanes(app: &mut SoundApp, ui: &mut Ui, track: &Track, header: Rect, 
         if drags && resp.hovered() {
             ui.ctx().set_cursor_icon(egui::CursorIcon::Text);
         }
+        let press_modifiers = app.edit_layout.press_view.map_or_else(|| ui.input(|i| i.modifiers), |(_, _, modifiers)| modifiers);
+        // macOS may report a Control-primary press as a secondary press.
+        let control_click = ui.ctx().os().is_mac() && press_modifiers.ctrl;
+        let starts_comp = |response: &egui::Response| {
+            response.drag_started_by(egui::PointerButton::Primary) || control_click && response.drag_started_by(egui::PointerButton::Secondary)
+        };
         let mut resize = None;
         if let (Some(range), Some((left, right))) = (selected, span) {
             // Keep both handle hit areas usable when the selection is narrower than the handles.
@@ -902,23 +908,34 @@ fn playlist_lanes(app: &mut SoundApp, ui: &mut Ui, track: &Track, header: Rect, 
                 let handle = ui.interact(hit, id.with(name), sense).on_hover_cursor(egui::CursorIcon::ResizeHorizontal);
                 handle.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Slider, ui.is_enabled(), crate::localization::text(name)));
                 painter.rect(grip, 2.0, t.selection_edge_inner, Stroke::new(1.0, t.selection_edge), egui::StrokeKind::Inside);
-                if handle.drag_started_by(egui::PointerButton::Primary) {
+                if starts_comp(&handle) {
                     resize = Some((edge, anchor));
                 } else if handle.clicked_by(egui::PointerButton::Primary) {
                     focus_after_click = Some(i);
                 }
             }
         }
-        if (resize.is_some() || drags && resp.drag_started_by(egui::PointerButton::Primary))
+        if (resize.is_some() || drags && starts_comp(&resp))
             && let Some(p) = ui.input(|i| i.pointer.press_origin())
         {
             let from = sample_at(&app.edit_layout.at_press(&app.engine).0, tl, p.x).max(0);
             request_take_focus(app, ui.ctx(), id);
             let main = track.active_playlist;
             let clips = pl.clips.iter().map(|c| c.id).collect();
-            let anchor = resize.map_or_else(|| snap(&s, from), |(_, anchor)| anchor);
+            let anchor = resize.map_or_else(|| comp_drag_snap(&s, from, None, press_modifiers), |(_, anchor)| anchor);
             let resize_offset = resize.map(|(edge, _)| edge.saturating_sub(from));
-            app.gesture = Some(Gesture::Comp { track: track.id, main, playlist: i, clips, from_x: Some(p.x), from, anchor, to: None, resize_offset });
+            app.gesture = Some(Gesture::Comp {
+                track: track.id,
+                main,
+                playlist: i,
+                clips,
+                from_x: Some(p.x),
+                from,
+                anchor,
+                to: None,
+                previewed: false,
+                resize_offset,
+            });
         }
         let primary = resp.clicked_by(egui::PointerButton::Primary);
         if primary || resp.clicked() {

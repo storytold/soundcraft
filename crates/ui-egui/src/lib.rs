@@ -633,6 +633,8 @@ pub enum Gesture {
         from: Samples,
         anchor: Samples,
         to: Option<Samples>,
+        /// The current range has already been computed in a held frame, even if it is empty.
+        previewed: bool,
         /// Handle-to-pointer offset while resizing the comp range.
         resize_offset: Option<Samples>,
     },
@@ -919,7 +921,6 @@ pub struct SoundApp {
     selection_cued: bool,
     /// A donor clip identifies each track's auditioned playlist, for the playback view only.
     auditioning_takes: std::collections::BTreeMap<TrackId, soundcraft_model::ClipId>,
-    audition_playback: bool,
     /// [`soundcraft_engine::playback_range`] when the record pass started. One changed by the end of the pass (a
     /// drag in the track area) counts as moved: Stop leaves it there too.
     record_selection: Option<Range>,

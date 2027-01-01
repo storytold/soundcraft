@@ -6310,6 +6310,78 @@ fn a_drag_across_a_take_puts_that_part_in_the_main_playlist() {
 }
 
 #[test]
+fn playlist_comp_control_keeps_a_free_range_when_released_with_the_mouse() {
+    let (mut h, lane) = a_take("grid", "smart");
+    h.ctx.set_os(egui::os::OperatingSystem::Mac);
+    let (s, tl, before) = (h.state().engine.session_arc(), timeline(&h), main_playlist(&h));
+    let sample = |x: f32| sample_at(&s, tl, x);
+    let off_grid = |x: f32| (0..40).map(|n| x + n as f32).find(|&x| s.snap_to_grid(sample(x)) != sample(x)).unwrap();
+    let from = pos2(off_grid(tl.min.x + 110.0), lane.center().y);
+    let to = pos2(off_grid(tl.min.x + 430.0), lane.center().y);
+    let ctrl = egui::Modifiers::CTRL;
+    let none = egui::Modifiers::NONE;
+    let secondary = egui::PointerButton::Secondary;
+    let preview = |h: &Harness<SoundApp>| super::tracks::shown_selection(h.state(), &s, &s.tracks[0]);
+    h.hover_at(from);
+    h.event(egui::Event::ModifiersChanged(ctrl));
+    h.event(egui::Event::PointerButton { pos: from, button: secondary, pressed: true, modifiers: ctrl });
+    h.hover_at(to);
+    h.run_steps(5);
+    let free = Range::new(sample(from.x), sample(to.x));
+    assert_eq!(preview(&h), Some(free));
+    h.event(egui::Event::ModifiersChanged(none));
+    h.run_steps(2);
+    assert_eq!(preview(&h), Some(Range::new(free.start, s.snap_to_grid(free.end))));
+    h.event(egui::Event::ModifiersChanged(ctrl));
+    h.run_steps(2);
+    assert_eq!(preview(&h), Some(free));
+    let release = egui::Event::PointerButton { pos: to, button: secondary, pressed: false, modifiers: none };
+    let raw = egui::RawInput { events: vec![egui::Event::ModifiersChanged(none), release], ..Default::default() };
+    let ctx = h.ctx.clone();
+    let _ = ctx.run_ui(raw, |ui| drive_drag(h.state_mut(), ui.ctx()));
+    assert_eq!(h.state().engine.session().edit.selection, free);
+    assert_eq!(main_playlist(&h), with_the_take_in(free, before[0].2));
+}
+
+#[test]
+fn playlist_comp_control_bypasses_relative_grid_on_either_handle() {
+    for left in [true, false] {
+        let (mut h, lane) = a_take("relative_grid", "smart");
+        let (s, tl) = (h.state().engine.session_arc(), timeline(&h));
+        let track = s.tracks[0].id;
+        let part = Range::new(sample_at(&s, tl, tl.min.x + 180.0), sample_at(&s, tl, tl.min.x + 350.0));
+        h.state_mut().run("edit.select", json!({"tracks": [track.0], "start": part.start, "end": part.end, "exact": true})).unwrap();
+        super::tracks::select_take(h.state_mut(), track, 1, part);
+        h.run_steps(2);
+
+        let (edge, anchor, direction) = if left { (part.start, part.end, -1.0) } else { (part.end, part.start, 1.0) };
+        let from = pos2(x_of(&s, tl, edge) + 2.0, lane.center().y);
+        let samples = |p: Pos2| sample_at(&s, tl, p.x);
+        let offset = edge - s.grid_line_at_or_before_excluding(edge, &[]);
+        let to = (80..120)
+            .map(|dx| from + vec2(direction * dx as f32, 0.0))
+            .find(|&p| {
+                let at = edge + samples(p) - samples(from);
+                s.snap_to_grid(at - offset) != at - offset
+            })
+            .unwrap();
+        let free = edge + samples(to) - samples(from);
+        let snapped = s.snap_to_grid(free - offset) + offset;
+        let range = |at| Range::new(anchor.min(at), anchor.max(at));
+        let preview = |h: &Harness<SoundApp>| super::tracks::shown_selection(h.state(), &s, &s.tracks[0]);
+        hold_drag(&mut h, from, to);
+        h.run_steps(2);
+        assert_eq!(preview(&h), Some(range(snapped)));
+        h.event(egui::Event::ModifiersChanged(egui::Modifiers::CTRL));
+        h.run_steps(2);
+        assert_eq!(preview(&h), Some(range(free)));
+        h.drop_at(to);
+        h.run_steps(2);
+        assert_eq!(h.state().engine.session().edit.selection, range(free));
+    }
+}
+
+#[test]
 fn a_cancelled_drag_a_slow_press_another_button_and_another_tool_leave_everything_alone() {
     let (mut h, lane) = a_take("grid", "selector");
     let main = h.state().engine.session().tracks[0].clips()[0].id.0;

@@ -333,7 +333,7 @@ impl SoundApp {
 
     /// Reads what plays at `from`, and at the start of the loop, from disk before playback starts there. It can take
     /// seconds with many files on a slow disk, so what was just changed, a mute for one, is heard before that.
-    fn cue_disk(&mut self, from: Samples, looped: Option<Range>) {
+    fn cue_disk(&mut self, from: Samples, looped: Option<Range>, for_recording: bool) {
         // A start on a lost output is refused ([`Self::start_cued`]): nothing is read for it.
         if self.player.as_ref().is_none_or(soundcraft_playback::Player::lost) {
             return;
@@ -342,7 +342,9 @@ impl SoundApp {
         // settings a plugin refuses taken back at once. The output can fail before the frame gets there.
         self.update_player_session();
         // One round for both places: a second call would replace the first one's cues.
-        let playing = self.session_to_play();
+        // Recording starts on Main. Its early disk read can precede a refused arm, so the
+        // audition choice itself is cleared only when the pass actually begins.
+        let playing = if for_recording { self.engine.session_arc() } else { self.session_to_play() };
         match looped {
             Some(l) => soundcraft_mix::cue_streams(&playing, &[from, l.start]),
             None => soundcraft_mix::cue_streams(&playing, &[from]),
@@ -359,7 +361,7 @@ impl SoundApp {
         // A punch in its tail is placed first, so that its take is read too.
         self.settle_take_tail();
         self.finish_waiting_pass();
-        self.cue_disk(from, looped);
+        self.cue_disk(from, looped, false);
         self.start_cued(from, end, looped);
     }
 
@@ -425,7 +427,6 @@ impl SoundApp {
         // The loop as the audio engine takes it: a range too short to loop is played once.
         self.play_loop = looped.filter(|l| soundcraft_playback::loops(*l));
         self.play_end = end;
-        self.audition_playback = false;
         self.engine.transport.playing = true;
         // Playing is acting on what the status line said about the audio devices: MIDI news may replace it again.
         self.audio_problem = None;
@@ -513,8 +514,7 @@ impl SoundApp {
         };
         // A selection moved or made during the record pass is where the transport goes after it.
         let cued = std::mem::take(&mut self.selection_cued);
-        let preview = std::mem::take(&mut self.audition_playback) || !self.auditioning_takes.is_empty();
-        let follows = follow_insertion && !cued && !preview;
+        let follows = follow_insertion && !cued;
         if follows {
             let at = self.engine.transport.position;
             let edit = &self.engine.session().edit;
@@ -725,7 +725,7 @@ impl SoundApp {
         if !self.is_playing() {
             let pass = self.pass_from_stop(asked);
             let began = web_time::Instant::now();
-            self.cue_disk(pass.from, pass.looped);
+            self.cue_disk(pass.from, pass.looped, true);
             if began.elapsed() > SHORT_READ {
                 // The new start goes in before the queue is emptied, or a callback in between could still
                 // write what was played during the read into the take.
@@ -746,7 +746,6 @@ impl SoundApp {
             self.auditioning_takes.clear();
             self.update_player_session();
         }
-        self.audition_playback = false;
         self.lost_shown = 0;
         self.pass_dropouts = self.player.as_ref().map_or(0, soundcraft_playback::Player::dropouts);
         self.punch_reached = false;
@@ -2481,31 +2480,27 @@ impl SoundApp {
         }
         let s = self.engine.session();
         let t = s.track(track).ok_or_else(|| crate::localization::text("The track is no longer available.").to_owned())?;
-        if self.auditioned_playlist(t) == Some(index) {
+        let active = self.auditioned_playlist(t) != Some(index);
+        if active {
+            let playlist = t
+                .playlists
+                .get(index)
+                .filter(|_| index != t.active_playlist)
+                .ok_or_else(|| crate::localization::text("Choose an alternate playlist.").to_owned())?;
+            let clip = playlist
+                .clips
+                .first()
+                .filter(|clip| clip.start.max(0) < playlist.end())
+                .ok_or_else(|| crate::localization::text("This take has no clips to audition.").to_owned())?;
+            self.auditioning_takes.insert(track, clip.id);
+        } else {
             self.auditioning_takes.remove(&track);
-            self.player_due = true;
-            return Ok(false);
         }
-        let playlist = t
-            .playlists
-            .get(index)
-            .filter(|_| index != t.active_playlist)
-            .ok_or_else(|| crate::localization::text("Choose an alternate playlist.").to_owned())?;
-        let clip = playlist.clips.first().ok_or_else(|| crate::localization::text("This take has no clips to audition.").to_owned())?;
-        let start = clip.start.max(0);
-        let end = playlist.end();
-        if start >= end {
-            return Err(crate::localization::text("This take has no clips to audition.").into());
-        }
-        self.auditioning_takes.insert(track, clip.id);
         self.player_due = true;
         if self.playback_running() {
-            self.cue_disk(self.position(), self.play_loop);
-        } else {
-            self.start_play(start, Some(end), None);
-            self.audition_playback = self.is_playing();
+            self.cue_disk(self.position(), self.play_loop, false);
         }
-        Ok(true)
+        Ok(active)
     }
 
     /// Play from the timeline selection (the edit selection while the two are linked), honouring loop playback and
@@ -2877,7 +2872,6 @@ impl SoundApp {
                     self.selection_cued = false;
                     self.record_selection = None;
                     self.auditioning_takes.clear();
-                    self.audition_playback = false;
                     self.edit_layout.comp_selection = None;
                     self.gesture = None;
                     self.touched.clear();
@@ -6196,6 +6190,73 @@ mod tests {
 
     fn app() -> SoundApp {
         SoundApp::new(soundcraft_engine::Engine::default(), None, crate::Services::default())
+    }
+
+    #[test]
+    fn playlist_audition_is_a_per_track_solo_that_follows_the_transport() {
+        let mut app = app();
+        for name in ["Vocal", "Backing"] {
+            app.run("track.new", json!({"name": name, "format": "mono"})).unwrap();
+        }
+        let s = app.engine.session_mut();
+        let track = s.tracks[0].id;
+        let backing = s.tracks[1].id;
+        for (id, names) in [(track, &["Main", "Take 1", "Take 2"][..]), (backing, &["Backing"][..])] {
+            for (index, &name) in names.iter().enumerate() {
+                let clip = soundcraft_model::Clip::audio(s.new_clip_id(), name, soundcraft_model::SourceId(0), 0, 0, 192_000);
+                let t = s.track_mut(id).unwrap();
+                if index == 0 {
+                    t.playlists[0].clips.push(clip);
+                } else {
+                    t.playlists.push(soundcraft_model::Playlist { name: name.into(), clips: vec![clip] });
+                }
+            }
+        }
+        let looped = Range::new(24_000, 96_000);
+        app.run("edit.select", json!({"start": looped.start, "end": looped.end, "exact": true})).unwrap();
+        app.engine.session_mut().edit.loop_playback = true;
+        app.handle_transport(0.0);
+        let before = app.engine.transport.position;
+        let revision = app.engine.revision;
+        assert_eq!(app.audition_take(track, 1), Ok(true));
+        assert!(!app.is_playing());
+        assert_eq!(app.engine.transport.position, before);
+        assert_eq!(app.engine.revision, revision);
+
+        app.run("transport.play", json!({})).unwrap();
+        app.handle_transport(0.25);
+        let pos = app.position();
+        assert!(pos > looped.start && pos < looped.end);
+        let play = app.session_to_play();
+        assert_eq!(play.track(track).unwrap().clips()[0].name, "Take 1");
+        assert_eq!(play.track(backing).unwrap().clips()[0].name, "Backing");
+
+        assert_eq!(app.audition_take(track, 2), Ok(true));
+        assert_eq!((app.is_playing(), app.position(), app.play_loop), (true, pos, Some(looped)));
+        assert_eq!(app.session_to_play().track(track).unwrap().clips()[0].name, "Take 2");
+        assert_eq!(app.audition_take(track, 2), Ok(false));
+        assert_eq!((app.is_playing(), app.position(), app.play_loop), (true, pos, Some(looped)));
+        assert_eq!(app.session_to_play().track(track).unwrap().clips()[0].name, "Main");
+        assert_eq!(app.audition_take(track, 1), Ok(true));
+
+        for request in [TransportRequest::Pause, TransportRequest::Stop] {
+            app.engine.transport_requests.push(request);
+            app.handle_transport(0.0);
+            assert!(!app.is_playing());
+            let pos = app.engine.transport.position;
+            assert_eq!(app.session_to_play().track(track).unwrap().clips()[0].name, "Take 1");
+            assert_eq!(app.audition_take(track, 2), Ok(true));
+            assert_eq!((app.is_playing(), app.engine.transport.position), (false, pos));
+            assert_eq!(app.audition_take(track, 1), Ok(true));
+            app.run("transport.play", json!({})).unwrap();
+            app.handle_transport(0.0);
+            assert!(app.is_playing());
+        }
+
+        assert_eq!(app.engine.session().track(track).unwrap().clips()[0].name, "Main");
+        app.begin_recording(Vec::new(), None);
+        assert!(app.auditioning_takes.is_empty());
+        assert!(app.audition_take(track, 1).is_err());
     }
 
     #[test]

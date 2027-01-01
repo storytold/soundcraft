@@ -74,7 +74,6 @@ impl SoundApp {
             punch: None,
             selection_cued: false,
             auditioning_takes: Default::default(),
-            audition_playback: false,
             record_selection: None,
             midi_punch: None,
             pass_moved: false,
