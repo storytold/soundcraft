@@ -903,7 +903,7 @@ fn load_take(path: &Path, hz: u32, load: TakeLoad) -> Result<(Arc<SourceAudio>, 
     // (a file that can't be streamed, or opened, is decoded: that reports what is wrong with it)
     if load.stream
         && crate::file_access::check_read(path).is_ok()
-        && let Ok(Some(audio)) = super::session::stream_file(path, hz, None)
+        && let Ok(Some(audio)) = super::session::stream_file(path, hz, super::session::stream_min_samples(), None)
     {
         return Ok((audio, false));
     }
@@ -1436,7 +1436,7 @@ fn place_loop_takes(
 /// stream and may be read.
 fn streamed_take(path: &Path, hz: u32) -> Option<Arc<SourceAudio>> {
     crate::file_access::check_read(path).ok()?;
-    super::session::stream_file(path, hz, None).ok().flatten()
+    super::session::stream_file(path, hz, super::session::stream_min_samples(), None).ok().flatten()
 }
 
 /// What [`publish_loop_take`] writes: file `part` of take `number` of the one recorded as `wave`, named `name`.

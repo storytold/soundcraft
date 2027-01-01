@@ -218,6 +218,11 @@ fn load(e: &mut Engine, p: &Value) -> Result<Value> {
         }
         ins.set_state_bytes(&state);
         ins.preset.clone_from(&preset);
+        // The preset holds the new ones: they are not to be sent on top of it.
+        let s = e.session_mut();
+        if let Some(flag) = soundcraft_mix::settled_flag(s, track, index, |id| tried.plugin.param(id)) {
+            soundcraft_mix::note_settled(s, &flag);
+        }
         e.replace_plugin_state(track, index);
     }
     let slot = if index == soundcraft_mix::INSTRUMENT_SLOT { json!("instrument") } else { json!(index) };

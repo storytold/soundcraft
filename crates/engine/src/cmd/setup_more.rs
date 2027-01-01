@@ -23,7 +23,15 @@ const MIDI_FILTER_KINDS: [&str; 8] = ["notes", "pitch_bend", "mono_aftertouch", 
 
 pub fn specs() -> Vec<CommandSpec> {
     vec![
-        option!("options.destructive_punch", "DestructivePunch", "options.destructive_punch"),
+        cmd!(noundo "options.destructive_punch", "DestructivePunch", ["Options"], None, "{value?: bool} (toggles when omitted) — one Record mode at a time: on turns the others off", always, |e, p| {
+            // As `toggle_flag` does: only a missing `value` toggles; any other non-boolean changes nothing.
+            if p.get("value").is_some_and(|v| !v.is_boolean()) {
+                return Err(bad("options.destructive_punch", "value must be true or false, or left out to toggle"));
+            }
+            let mut r = super::options::record_mode(e, p, "destructive_punch")?;
+            r["flag"] = json!("options.destructive_punch");
+            Ok(r)
+        }),
         option!("options.transport_online", "Transport Online", "options.transport_online"),
         option!(unused "options.dynamic_transport", "Dynamic Transport", "options.dynamic_transport"),
         option!(
@@ -950,11 +958,13 @@ fn import_session_data_here(e: &mut Engine, p: &Value) -> Result<Value> {
     // What a plugin plays (a Sampler's sample, an IR Reverb's impulse response) is session audio too.
     let samples: Vec<SourceId> = picked.iter().flat_map(crate::plugin_sources).collect();
     needed.extend(samples.iter().copied());
-    needed.sort_by_key(|x| (!samples.contains(x), x.0));
-    needed.dedup();
     let sr = e.session().sample_rate.hz();
+    // What can't play from disk goes before what can, as when a session opens.
+    let may_stream = |x: SourceId| other.source(x).is_some_and(|src| crate::io::may_stream(src, sr));
+    needed.sort_by_key(|x| (!samples.contains(x), may_stream(*x), x.0));
+    needed.dedup();
     let original = crate::io::backup_original(Path::new(&path), &other).unwrap_or_else(|| Path::new(&path).to_path_buf());
-    let mut reader = crate::io::SourceReader::new(e, sr);
+    let mut reader = crate::io::SourceReader::new(e, sr, crate::io::DecodedAudioUse::from_session(e.session()));
     let s = e.session_mut();
     let mut map: std::collections::BTreeMap<u64, SourceId> = Default::default();
     let mut missing = Vec::new();
@@ -996,6 +1006,7 @@ fn import_session_data_here(e: &mut Engine, p: &Value) -> Result<Value> {
     for mut tr in picked {
         let donor_id = std::mem::replace(&mut tr.id, TrackId(s.alloc()));
         s.edit.values.extend(midi_settings_of_copy(&other.edit, donor_id, tr.id, rate));
+        s.edit.flags.extend(soundcraft_mix::settled_flags(&other, donor_id));
         s.edit.flags.extend(super::key_names::key_names_of_copy(&other.edit, donor_id, tr.id));
         // The MIDI output lives in the donor's edit flags under its track id, not in the track.
         let midi_output = soundcraft_model::MidiOutput::of(&other.edit, donor_id);
@@ -1100,6 +1111,7 @@ fn import_session_data_here(e: &mut Engine, p: &Value) -> Result<Value> {
     }
     import_groups(s, &other, links.iter().zip(&out).map(|((donor, ..), id)| (donor.0, *id)));
     s.edit.selected_tracks = out.clone();
+    e.new_plugin_instances(&out);
     Ok(json!({"tracks": out, "sources": map.len() + movies.len(), "missing": missing}))
 }
 

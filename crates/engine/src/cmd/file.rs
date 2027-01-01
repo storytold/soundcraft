@@ -174,7 +174,9 @@ pub fn specs() -> Vec<CommandSpec> {
                     crate::OfferedMovie::None => {
                         // As in `decode_for`: a session never saved has no folder here to convert a long soundtrack into.
                         let large = crate::io::LargeImport::for_session(e, None);
-                        let movie = crate::io::prepare_movie(&path, e.session().sample_rate.hz(), e.src_quality(), large.as_ref())?;
+                        let (rate, quality) = (e.session().sample_rate.hz(), e.src_quality());
+                        let room = crate::io::remaining_decoded_audio(e.session());
+                        let movie = crate::io::prepare_movie(&path, rate, quality, room, large.as_ref())?;
                         crate::io::place_movie(e, &path, movie, at)
                     }
                 }
@@ -687,14 +689,15 @@ fn with_warning(mut result: Value, why: &[String]) -> Value {
 /// The audio of `path`, read for `to`.
 fn decode_for(e: &Engine, path: &str, to: ImportTo<'_>) -> Result<crate::io::DecodedImport> {
     let (rate, quality) = (e.session().sample_rate.hz(), e.src_quality());
+    let room = crate::io::remaining_decoded_audio(e.session());
     match to {
         // A file too long to hold in memory is converted into the saved session's folder; a
         // session never saved has none here, so such a file is refused as before.
-        ImportTo::Session => crate::io::decode_import_into(path, rate, quality, crate::io::LargeImport::for_session(e, None).as_ref()),
+        ImportTo::Session => crate::io::decode_import_into(path, rate, quality, room, crate::io::LargeImport::for_session(e, None).as_ref()),
         #[cfg(any(unix, windows))]
-        ImportTo::Link => crate::io::decode_link(path, rate, quality, &e.media_catalog),
+        ImportTo::Link => crate::io::decode_link(path, rate, quality, room, &e.media_catalog),
         #[cfg(any(unix, windows))]
-        ImportTo::MediaFolder(folder) => crate::io::decode_into(path, rate, quality, &e.media_catalog, folder),
+        ImportTo::MediaFolder(folder) => crate::io::decode_into(path, rate, quality, room, &e.media_catalog, folder),
         #[cfg(not(any(unix, windows)))]
         _ => Err(bad("file.import_audio", "the browser has no files to link")),
     }
@@ -788,9 +791,14 @@ fn import_audio(e: &mut Engine, p: &Value) -> Result<Value> {
         // Audio the app decoded on a worker thread (`Engine::offer_import`) is only placed here;
         // the path is checked the same way either way.
         crate::file_access::check_read(file).map_err(crate::EngineError::Io)?;
+        // The session may hold more by now than it did when that began: then it is read again.
         let d = match e.take_import(file, to) {
-            Some(d) => d,
-            None => decode_for(e, path, to)?,
+            Some(d) if d.fits(e.session()) => d,
+            // (dropped before the file is read again, so its audio is not held twice)
+            stale => {
+                let no_folder = stale.and_then(|d| d.no_folder);
+                decode_for(e, path, to).map_err(|err| crate::io::why_unconverted(err, no_folder.as_deref()))?
+            }
         };
         if to == ImportTo::Link
             && let Some(why) = d.link.as_ref().and_then(|l| l.refusal(e.path.as_deref()))

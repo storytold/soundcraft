@@ -210,7 +210,7 @@ fn midi_output_submenu(app: &mut SoundApp, ui: &mut Ui, id: TrackId) {
     let config = egui::containers::menu::MenuConfig::new().close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside);
     let (button, open) = egui::containers::menu::SubMenuButton::new(label).config(config).ui(ui, |ui| midi_output_menu(app, ui, id));
     ui.ctx().accesskit_node_builder(button.id, |node| node.set_expanded(open.is_some()));
-    ui.separator();
+    ui.rule();
 }
 
 /// The MIDI output menu of a MIDI or instrument track: no output, or one port and one of its 16
@@ -254,7 +254,7 @@ pub(crate) fn midi_output_menu(app: &mut SoundApp, ui: &mut Ui, id: TrackId) {
         }
         _ => {}
     }
-    ui.separator();
+    ui.rule();
     ui.strong(crate::localization::text("Channel"));
     // Channels other tracks already play to on this port.
     let used: Vec<u8> = soundcraft_model::MidiOutput::all(&session.edit)
