@@ -1173,32 +1173,59 @@ impl SoundApp {
 
     /// Says which plugins save command `id` wrote with older settings, because the current ones of those in `unread`
     /// could not be read: on the status line, where screen readers hear it, and in the command's `reply`
-    /// (`unread_plugins`, and a sentence in `warning`). Does nothing for other commands. Those that aren't asked at all are
-    /// left to [`Self::tell_unasked_settings`].
+    /// (`unread_plugins`, and a sentence in `warning`). Call only after a settings capture. Those that aren't asked at
+    /// all are left to [`Self::tell_unasked_settings`].
     pub(crate) fn report_settings_not_saved(&mut self, id: &str, unread: &[(soundcraft_model::TrackId, usize)], reply: &mut serde_json::Value) {
-        if !id.starts_with("session.save") {
-            return;
+        self.report_settings_from(id, &self.engine.session_arc(), unread, reply);
+    }
+
+    /// Resolve unread slots against the session used by the save or render.
+    pub(crate) fn report_settings_from(
+        &mut self,
+        id: &str,
+        session: &soundcraft_model::Session,
+        unread: &[(soundcraft_model::TrackId, usize)],
+        reply: &mut serde_json::Value,
+    ) {
+        let stems = id == soundcraft_engine::io::BOUNCE_STEMS_ID;
+        if stems && self.stems_note.take().is_some_and(|(number, note)| number == self.ui.announcements && note == self.ui.status) {
+            self.ui.status.clear();
         }
         // The note of a save before this one is out of date once the session file has the settings.
         if matches!(id, "session.save" | "session.save_as") && self.save_note.take().is_some_and(|note| note == self.ui.status) {
             self.ui.status.clear();
         }
         let unread: Vec<_> = unread.iter().copied().filter(|slot| !self.is_unanswering(*slot)).collect();
-        let session = self.engine.session();
         let Some(said) = unread_settings_status(&named_plugins(session, &unread)) else { return };
         let plugins = plugins_in(session, &unread).into_iter().map(|(plugin, track)| serde_json::json!({"plugin": plugin, "track": track}));
         reply["unread_plugins"] = plugins.collect();
         // What the save itself had to leave out comes first, there and on the status line.
         let before = reply["warning"].as_str().map(str::to_owned);
-        let said = before.iter().map(|why| crate::localization::error_text(why)).chain([said]).collect::<Vec<_>>().join(" ");
+        // Keep the localized render warnings of a render, including sentence breaks,
+        // when adding the warning about unread settings to the status line.
+        let rendered = crate::bounce::render_warning(id, reply);
+        let prior = rendered.or_else(|| before.as_deref().map(crate::localization::error_text));
+        let said = prior.into_iter().chain([said]).collect::<Vec<_>>().join(" ");
         // Replies are in English whatever the interface's language.
         let english = {
             let _english = crate::localization::enter(crate::localization::Language::English);
             unread_settings_status(&named_plugins(session, &unread))
         };
         reply["warning"] = before.into_iter().chain(english).collect::<Vec<_>>().join("\n").into();
-        self.save_note = Some(said.clone());
+        if id.starts_with("session.save") {
+            self.save_note = Some(said.clone());
+        }
         self.ui.say(said);
+        if stems {
+            self.stems_note = Some((self.ui.announcements, self.ui.status.clone()));
+        }
+    }
+
+    /// Resolve names while the session being bounced is still current. A plugin that isn't asked any more is named by
+    /// [`Self::tell_unasked_settings`] and its counterparts, not here.
+    pub(crate) fn bounce_settings_warning(&self, unread: &[(soundcraft_model::TrackId, usize)]) -> Option<String> {
+        let unread: Vec<_> = unread.iter().copied().filter(|slot| !self.is_unanswering(*slot)).collect();
+        unread_settings_status(&named_plugins(self.engine.session(), &unread))
     }
 
     /// The state each plugin slot of the session holds now.
@@ -2082,6 +2109,23 @@ mod tests {
         feed_inserts(&mut d, Some(&reading), 0b10, 0.05);
         assert!(d.insert_gr[1] < closed[1], "the gate opened");
         assert_eq!(d.insert_gr[0], closed[0], "a compressor shows the most it took off");
+    }
+
+    #[test]
+    fn unread_settings_are_reported_for_renders_and_presets() {
+        let mut app = crate::SoundApp::new(soundcraft_engine::Engine::default(), None, crate::Services::default());
+        app.run("track.new", serde_json::json!({"name": "Vox"})).unwrap();
+        let vox = app.engine.session().tracks.last().unwrap().id;
+        app.run("mix.insert", serde_json::json!({"track": vox.0, "slot": 0, "plugin": "compressor"})).unwrap();
+        let slots = [(vox, 0)];
+        let warning = app.bounce_settings_warning(&slots).unwrap();
+        for id in ["track.commit", "track.save_preset", "track.bounce", "file.bounce_mix", soundcraft_engine::io::BOUNCE_STEMS_ID] {
+            let mut reply = serde_json::json!({});
+            app.report_settings_not_saved(id, &slots, &mut reply);
+            assert_eq!(reply["unread_plugins"][0]["track"], "Vox", "{id}");
+            assert_eq!(app.ui.status, warning);
+            assert!(app.save_note.is_none());
+        }
     }
 
     #[test]

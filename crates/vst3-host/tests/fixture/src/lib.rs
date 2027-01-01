@@ -245,6 +245,8 @@ fn is_message(message: *mut IMessage, id: &std::ffi::CStr) -> bool {
 }
 
 struct GainProcessor {
+    /// Reject the first block at the test rate without consuming its parameters.
+    refuse_next: AtomicBool,
     /// Normalized gain (plain = 2 × normalized).
     gain: AtomicU64,
     /// Normalized mode (C = 1.0).
@@ -414,6 +416,7 @@ impl IAudioProcessorTrait for GainProcessor {
         let s = unsafe { &*setup };
         assert_eq!(s.symbolicSampleSize, SymbolicSampleSizes_::kSample32 as i32);
         assert!(s.maxSamplesPerBlock > 0 && s.sampleRate > 0.0);
+        self.refuse_next.store(s.sampleRate == 123_456.0, Ordering::Relaxed);
         kResultOk
     }
     unsafe fn setProcessing(&self, state: TBool) -> tresult {
@@ -423,6 +426,9 @@ impl IAudioProcessorTrait for GainProcessor {
     unsafe fn process(&self, data: *mut ProcessData) -> tresult {
         let d = unsafe { &*data };
         assert!(!d.processContext.is_null());
+        if self.refuse_next.swap(false, Ordering::Relaxed) {
+            return kResultFalse;
+        }
         // The gain at the start of the block, then each of its points, in queue order.
         let mut gains = vec![(0, f64::from_bits(self.gain.load(Ordering::Relaxed)))];
         if let Some(changes) = unsafe { ComRef::from_raw(d.inputParameterChanges) } {
@@ -1905,6 +1911,7 @@ impl IPluginFactoryTrait for Factory {
             None
         } else if cid == GAIN_CID {
             ComWrapper::new(GainProcessor {
+                refuse_next: AtomicBool::new(false),
                 gain: AtomicU64::new(0.25f64.to_bits()),
                 mode: AtomicU64::new(0f64.to_bits()),
                 arrangement: AtomicU64::new(SpeakerArr::kStereo),

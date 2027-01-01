@@ -310,6 +310,36 @@ pub enum ParamAdmission {
     Rejected,
 }
 
+/// Values to return to after automation. Allocated with the state reader on the control thread.
+/// The mixer publishes a finite value before the first lane write and clears it on release.
+#[derive(Clone, Default)]
+pub struct AutomationBases {
+    values: std::sync::Arc<[std::sync::atomic::AtomicU32]>,
+    /// How many times a value was published or cleared, so a hold that began and ended between two
+    /// looks still shows (wrapping).
+    changes: std::sync::Arc<std::sync::atomic::AtomicU32>,
+}
+
+impl AutomationBases {
+    pub fn new(count: usize) -> Self {
+        Self { values: (0..count).map(|_| std::sync::atomic::AtomicU32::new(f32::NAN.to_bits())).collect(), changes: Default::default() }
+    }
+    pub fn set(&self, index: usize, base: Option<f32>) {
+        if let Some(value) = self.values.get(index) {
+            value.store(base.unwrap_or(f32::NAN).to_bits(), std::sync::atomic::Ordering::Release);
+            self.changes.fetch_add(1, std::sync::atomic::Ordering::Release);
+        }
+    }
+    pub fn get(&self, index: usize) -> Option<f32> {
+        let value = f32::from_bits(self.values.get(index)?.load(std::sync::atomic::Ordering::Acquire));
+        value.is_finite().then_some(value)
+    }
+    /// Changes so far: the same number before and after a read means no hold began or ended between.
+    pub fn changes(&self) -> u32 {
+        self.changes.load(std::sync::atomic::Ordering::Acquire)
+    }
+}
+
 /// A realtime audio processor or instrument.
 ///
 /// Contract: `process` never allocates or panics. It processes `min(frames, io[c].len())` frames
@@ -320,6 +350,17 @@ pub enum ParamAdmission {
 /// after one `set_transport` and one set of note events for the whole block: a built-in
 /// instrument keeps the events past `frames` for the calls after it.
 pub trait Plugin: Send {
+    /// Shared only with this instance's state reader, when it has one.
+    fn automation_bases(&mut self) -> Option<&mut AutomationBases> {
+        None
+    }
+    /// Publish before driving a lane. Queued hosts may defer clearing until the
+    /// plugin has consumed the value restoring its own setting.
+    fn publish_automation_base(&mut self, index: usize, value: Option<f32>) {
+        if let Some(bases) = self.automation_bases() {
+            bases.set(index, value);
+        }
+    }
     fn info(&self) -> &'static PluginInfo;
     fn prepare(&mut self, sample_rate: f32, max_block: usize, channels: usize);
     /// Whether the last `prepare` left it able to play. A hosted plugin that didn't start, or not with this many
@@ -364,6 +405,11 @@ pub trait Plugin: Send {
     fn admit_param(&mut self, id: &str, value: f32) -> ParamAdmission {
         if self.set_param(id, value) { ParamAdmission::Accepted } else { ParamAdmission::Rejected }
     }
+    /// Can a state capture rely on the last silent processing block? A queued host
+    /// that retains targets on a failed process must also check its queue.
+    fn restored_params_applied(&self) -> bool {
+        self.is_ready()
+    }
     /// Whether the plugin has every value given to `set_param`: a hosted one gets them with the
     /// next block it processes. Called on the audio thread.
     fn has_params_set(&self) -> bool {
@@ -374,7 +420,6 @@ pub trait Plugin: Send {
     fn moved_by_midi(&self, _index: usize) -> bool {
         false
     }
-
     /// [`Plugin::admit_param`] for the value the session stored for the parameter, when the plugin
     /// is first given its stored parameters. A plugin may skip a value that is its own untouched
     /// default: a stored value is not a choice. Values that are chosen now (an edit, a reset or
@@ -672,6 +717,13 @@ pub struct EditorImage {
 pub trait PluginStateReader: Send {
     /// What [`Plugin::save_state`] would return; `None` once the instance is gone.
     fn save_state(&mut self) -> Option<Vec<u8>>;
+    /// As [`Self::save_state`]: where the mixer holds a parameter under a lane the insert doesn't store, the state
+    /// holds the value to return to, not the lane's. A reader that can't tell, or can't make that, gives what
+    /// [`Self::save_state`] gives. It can take long (it may make another instance), so it doesn't belong on the
+    /// window's thread. `None` when the instance is gone or a hold began or ended while it read.
+    fn save_base_state(&mut self) -> Option<Vec<u8>> {
+        self.save_state()
+    }
 }
 
 impl<F: FnMut() -> Option<Vec<u8>> + Send> PluginStateReader for F {

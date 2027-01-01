@@ -30,6 +30,7 @@ enum Message {
 /// strings; values are the unit's own values, with names and ranges in `info().params`.
 pub struct AuPlugin {
     inst: Instance,
+    bases: soundcraft_dsp::AutomationBases,
     info: &'static PluginInfo,
     /// Audio Unit id of each `info.params` entry (same order).
     ids: Vec<u32>,
@@ -75,6 +76,7 @@ impl AuPlugin {
         let values = read.iter().zip(info.params).map(|(r, p)| r.unwrap_or(p.default)).collect();
         AuPlugin {
             inst,
+            bases: Default::default(),
             info,
             host_set: vec![false; ids.len()],
             midi_moved: MidiMoved::new(ids.len()),
@@ -151,6 +153,10 @@ impl AuPlugin {
 }
 
 impl Plugin for AuPlugin {
+    fn automation_bases(&mut self) -> Option<&mut soundcraft_dsp::AutomationBases> {
+        Some(&mut self.bases)
+    }
+
     fn info(&self) -> &'static PluginInfo {
         self.info
     }

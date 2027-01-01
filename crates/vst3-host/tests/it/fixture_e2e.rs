@@ -1408,6 +1408,92 @@ fn reactivate_flushes_internal_state_while_state_survives_without_it() {
     set_fixture_echo_memory(false);
 }
 
+fn gain_with_automation() -> (soundcraft_vst3_host::Vst3Plugin, usize, soundcraft_dsp::AutomationBases) {
+    let mut p = fixture_gain();
+    let index = p.info().params.iter().position(|x| x.id == "7").unwrap();
+    let bases = soundcraft_dsp::AutomationBases::new(p.info().params.len());
+    *p.automation_bases().unwrap() = bases.clone();
+    assert_eq!(block(&mut p), 0.5);
+    p.publish_automation_base(index, Some(0.5));
+    assert!(p.set_param("7", 1.5));
+    assert_eq!(block(&mut p), 1.5);
+    (p, index, bases)
+}
+
+/// A state read can fall between queueing the return to the plugin's own value and rendering it.
+#[test]
+fn a_vst3_release_stays_published_until_the_component_has_it() {
+    let (mut p, index, bases) = gain_with_automation();
+    let mut reader = p.state_reader().unwrap();
+    assert!(p.set_param("7", 0.5));
+    p.publish_automation_base(index, None);
+
+    let mut copy = fixture_gain();
+    assert!(copy.load_state(&reader.save_state().unwrap()));
+    assert_eq!(block(&mut copy), 1.5, "the component still saves the driven value");
+    assert_eq!(bases.get(index), Some(0.5));
+    assert_eq!(block(&mut p), 0.5);
+    assert_eq!(bases.get(index), None);
+    assert!(p.set_param("7", 0.75));
+    assert_eq!(block(&mut p), 0.75);
+    assert!(copy.load_state(&reader.save_state().unwrap()));
+    assert_eq!(block(&mut copy), 0.75);
+}
+
+#[test]
+fn a_vst3_restore_refused_by_the_processor_waits_for_that_parameter_again() {
+    let (mut p, index, bases) = gain_with_automation();
+    // This fixture rate rejects the first process call, leaving the component active.
+    p.prepare(123_456.0, 256, 2);
+    assert!(p.is_ready());
+    assert!(p.set_param("7", 0.5));
+    p.publish_automation_base(index, None);
+    block(&mut p);
+    assert!(!p.restored_params_applied());
+    assert_eq!(block(&mut p), 1.5);
+    assert!(!p.restored_params_applied());
+    assert!(p.set_param("3", 1.0), "an unrelated edit");
+    assert_eq!(block(&mut p), 1.5);
+    assert_eq!(bases.get(index), Some(0.5));
+    assert!(p.set_param("7", 0.5));
+    assert_eq!(block(&mut p), 0.5);
+    assert!(p.restored_params_applied());
+    assert_eq!(bases.get(index), None);
+}
+
+#[test]
+fn a_vst3_hold_can_start_again_before_its_previous_release_plays() {
+    let (mut p, index, bases) = gain_with_automation();
+    assert!(p.set_param("7", 0.5));
+    p.publish_automation_base(index, None);
+    p.publish_automation_base(index, Some(0.5));
+    assert!(p.set_param("7", 1.25));
+    assert_eq!(block(&mut p), 1.25);
+    assert_eq!(bases.get(index), Some(0.5));
+}
+
+#[test]
+fn a_vst3_release_can_finish_with_an_editor_flush_or_a_state_load() {
+    for load in [false, true] {
+        let (mut p, index, bases) = gain_with_automation();
+        assert!(p.set_param("7", 0.5));
+        p.publish_automation_base(index, None);
+        assert_eq!(bases.get(index), Some(0.5));
+        if load {
+            let mut other = fixture_gain();
+            assert!(other.set_param("7", 1.8));
+            assert_eq!(block(&mut other), 1.8);
+            assert!(p.load_state(&other.state_reader().unwrap().save_state().unwrap()));
+        } else {
+            let mut editor = p.editor().unwrap();
+            editor.pass_on("7", 1.8);
+            p.flush_edits();
+        }
+        assert_eq!(bases.get(index), None);
+        assert_eq!(block(&mut p), 1.8);
+    }
+}
+
 /// A SysEx message plays at its place, after a note-off and before a note given at the same sample, and one that waits is
 /// gone after a reset.
 #[test]
