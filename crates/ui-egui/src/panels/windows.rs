@@ -1418,8 +1418,10 @@ fn playback_engine_with_systems(app: &mut SoundApp, ctx: &egui::Context, systems
     // Pro Tools' Playback Engine is modal, so nothing else changes the device under its edits
     // (Reference Guide p. 109). This window is not: a change made elsewhere wins, and when it
     // replaces unapplied edits the window and the status line say so.
+    // Used up here, draft or not: a later change between the same two choices is one made elsewhere.
+    let kept = app.kept_choice.take();
     let mut draft = match ctx.data(|d| d.get_temp::<(AudioConfig, AudioConfig)>(draft_id)) {
-        Some((from, draft)) => running_draft(&from, &draft, &app.ui.audio, app.kept_choice.as_ref(), &systems).unwrap_or_else(|| {
+        Some((from, draft)) => running_draft(&from, &draft, &app.ui.audio, kept.as_ref(), &systems).unwrap_or_else(|| {
             if draft != from.with_ids(&systems) && draft != baseline {
                 let note = crate::localization::text(REPLACED_EDITS);
                 app.ui.say_for_sure(note.to_string());

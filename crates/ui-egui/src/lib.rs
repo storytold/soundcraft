@@ -998,7 +998,7 @@ pub struct SoundApp {
     /// the new one is kept with its audio system (see `SoundApp::settle_choice`).
     unsettled_choice: Option<(soundcraft_playback::AudioConfig, soundcraft_playback::AudioConfig)>,
     /// The choice the last Apply made, and as it was kept then: the change is the app's own, so
-    /// edits made in the Playback Engine window since go on.
+    /// edits made in the Playback Engine window since go on. The window takes it when it is drawn.
     kept_choice: Option<(soundcraft_playback::AudioConfig, soundcraft_playback::AudioConfig)>,
     /// What the status line was told when the audio output or input device stopped or did not
     /// open, and whether it says that a recording stopped, until the user acts on it: the devices
