@@ -1,6 +1,7 @@
 //! Mod Delay's window: from left to right the input, the left side's delay, modulation and mix, the same for the right
 //! side, and the output.
 
+use crate::controls::EditorUi as _;
 use egui::{Align2, Color32, Painter, Pos2, Rect, Sense, Shape, Stroke, UiBuilder, Vec2, pos2, vec2};
 use soundcraft_dsp::{ParamInfo, PluginInfo};
 use soundcraft_model::{TrackId, TrackKind};
@@ -320,14 +321,17 @@ impl Panel<'_> {
         let shown = p.choices.get(now).copied().unwrap_or("?");
         // The window draws the value as it does the ones beside it.
         list.set_opacity(0.0);
-        let list = egui::ComboBox::from_id_salt(("delay meter", self.at.tid.0, self.at.slot)).width(rect.width()).selected_text(shown).show_ui(
-            &mut list,
-            |ui| {
-                for (i, choice) in p.choices.iter().enumerate() {
-                    ui.selectable_value(&mut picked, i, *choice);
-                }
-            },
-        );
+        let list = egui::ComboBox::from_id_salt(("delay meter", self.at.tid.0, self.at.slot))
+            .width(rect.width())
+            .popup_style(crate::controls::list_style(ui))
+            .selected_text(shown)
+            .show_ui(&mut list, |ui| {
+                crate::controls::list_rows(ui, |ui| {
+                    for (i, choice) in p.choices.iter().enumerate() {
+                        ui.choose(&mut picked, i, *choice);
+                    }
+                });
+            });
         self.show_value(ui, rect, &shown.replace('/', " / "));
         ui.ctx().accesskit_node_builder(list.response.id, |node| node.set_label(text(p.name)));
         if list.response.has_focus() || list.response.hovered() {

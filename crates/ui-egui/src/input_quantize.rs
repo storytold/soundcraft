@@ -42,9 +42,9 @@ fn settings(app: &mut SoundApp, ui: &mut Ui) -> (egui::Response, egui::Response,
     if switch.changed() {
         let _ = app.run(COMMAND, json!({"enabled": on}));
     }
-    let list = crate::widgets::value_box(egui::ComboBox::from_label(crate::localization::text("Grid"))).selected_text(&grid).show_ui(ui, |ui| {
+    let list = crate::controls::Picker::from_label(crate::localization::text("Grid")).selected_text(grid.as_str()).show_ui(ui, |ui| {
         for (name, _) in GRIDS {
-            if ui.selectable_label(grid == name, name).clicked() {
+            if ui.choice(grid == name, name).clicked() {
                 let _ = app.run(COMMAND, json!({"grid": name}));
             }
         }

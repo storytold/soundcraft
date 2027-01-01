@@ -1,6 +1,7 @@
 //! The New Track dialog a send's "new track..." opens: one track, fed by the send through a new bus
 //! of the same name (`mix.send_new_track`).
 
+use crate::controls::EditorUi as _;
 use egui::Ui;
 use serde_json::{Value, json};
 use soundcraft_model::{ChannelFormat, TrackId, TrackKind};
@@ -56,20 +57,20 @@ impl SendToNewTrack {
     pub(crate) fn show(&mut self, ui: &mut Ui, enter: bool) -> Option<Value> {
         ui.horizontal(|ui| {
             ui.label(crate::localization::text("Create 1 new"));
-            egui::ComboBox::from_id_salt("snt_fmt")
+            crate::controls::Picker::new("snt_fmt")
                 .selected_text(crate::localization::text(&self.format))
                 .show_ui(ui, |ui| {
                     for f in ChannelFormat::ALL {
-                        ui.selectable_value(&mut self.format, f.label().to_string(), crate::localization::text(f.label()));
+                        ui.choose(&mut self.format, f.label().to_string(), crate::localization::text(f.label()));
                     }
                 })
                 .response
                 .accessible_name(crate::localization::text("Channel format"));
-            egui::ComboBox::from_id_salt("snt_kind")
+            crate::controls::Picker::new("snt_kind")
                 .selected_text(crate::localization::text(TrackKind::from_id(&self.kind).map_or("Aux Input", |k| k.label())))
                 .show_ui(ui, |ui| {
                     for k in KINDS {
-                        if ui.selectable_label(self.kind == k.id(), crate::localization::text(k.label())).clicked() {
+                        if ui.choice(self.kind == k.id(), crate::localization::text(k.label())).clicked() {
                             super::new_tracks::set_new_track_kind(&mut self.kind, &mut self.name, k);
                         }
                     }
@@ -77,11 +78,11 @@ impl SendToNewTrack {
                 .response
                 .accessible_name(crate::localization::text("Track kind"));
             ui.label(crate::localization::text("in"));
-            egui::ComboBox::from_id_salt("snt_tb")
+            crate::controls::Picker::new("snt_tb")
                 .selected_text(crate::localization::text(if self.timebase == "ticks" { "Ticks" } else { "Samples" }))
                 .show_ui(ui, |ui| {
-                    ui.selectable_value(&mut self.timebase, "samples".to_string(), crate::localization::text("Samples"));
-                    ui.selectable_value(&mut self.timebase, "ticks".to_string(), crate::localization::text("Ticks"));
+                    ui.choose(&mut self.timebase, "samples".to_string(), crate::localization::text("Samples"));
+                    ui.choose(&mut self.timebase, "ticks".to_string(), crate::localization::text("Ticks"));
                 })
                 .response
                 .accessible_name(crate::localization::text("Timebase"));

@@ -1936,6 +1936,12 @@ pub(crate) fn control_edge(v: &egui::Visuals) -> Color32 {
     v.panel_fill.lerp_to_gamma(ink, hi)
 }
 
+/// Whether a drop-down field in the dark theme shows by its dark well alone, without an outline. Custom panels can be
+/// as dark as the well; the field keeps its outline there.
+pub(crate) fn well_stands_out(v: &egui::Visuals) -> bool {
+    v.dark_mode && [v.panel_fill, v.window_fill].into_iter().all(|bg| contrast_ratio(v.extreme_bg_color, bg) >= 1.1)
+}
+
 /// The outline of the text field or colour swatch that has the keyboard: egui's own colour where it can be [`seen`], but
 /// wider than the outline at rest, which it would hardly differ from in Light.
 pub(crate) fn focus_edge(v: &egui::Visuals) -> egui::Stroke {
@@ -3423,7 +3429,8 @@ mod tests {
     }
 
     /// Craft's Picker, Number and Input controls paint a visible 3:1 outline at rest in both built-in palettes and
-    /// with custom Panel colours (dark, light, mid-tone and tinted).
+    /// with custom Panel colours (dark, light, mid-tone and tinted). A Picker in Dark has none where its well is
+    /// darker than the panels around it.
     #[test]
     fn craft_picker_and_number_outlines_stand_out_on_default_and_custom_panels() {
         fn stroke_in(shapes: &[egui::epaint::ClippedShape], rect: egui::Rect) -> Option<Color32> {
@@ -3482,7 +3489,18 @@ mod tests {
             }
             let t = Tokens::current();
             for (name, rect) in [("Picker", rects[0]), ("Number", rects[1]), ("Input", rects[2])] {
-                let edge = stroke_in(&shapes, rect).unwrap_or_else(|| panic!("{name} has no outline ({theme_mode:?}, panel={panel_hex:?})"));
+                // The Picker paints its field over Craft's, so only its last shape there shows.
+                let last = shapes.iter().rposition(|c| matches!(&c.shape, egui::Shape::Rect(r) if r.rect == rect));
+                let from = if name == "Picker" { last.expect("the Picker's field") } else { 0 };
+                let edge = stroke_in(&shapes[from..], rect);
+                if name == "Picker" && edge.is_none() && theme_mode == ThemeMode::Dark {
+                    for bg in [t.panel_bg, t.panel_bg2] {
+                        assert!(contrast_ratio(t.slot_bg, bg) >= 1.1, "a Picker without an outline is lost on {bg:?} (panel={panel_hex:?})");
+                    }
+                    continue;
+                }
+                assert!(name != "Picker" || theme_mode != ThemeMode::Dark || panel_hex.is_some(), "Dark's own Picker has no outline");
+                let edge = edge.unwrap_or_else(|| panic!("{name} has no outline ({theme_mode:?}, panel={panel_hex:?})"));
                 for (where_, bg) in [("panel", t.panel_bg), ("window", t.panel_bg2), ("well", t.slot_bg)] {
                     let ratio = contrast_ratio(composite(edge, bg), bg);
                     assert!(ratio >= 3.0, "{name} outline {edge:?} on {where_} {bg:?} is {ratio:.2}:1 ({theme_mode:?}, panel={panel_hex:?})");

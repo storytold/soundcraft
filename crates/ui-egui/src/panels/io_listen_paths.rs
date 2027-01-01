@@ -2,6 +2,7 @@
 //! line of a Solo Mode change. The mixer side is `soundcraft_mix::listen`.
 
 use crate::SoundApp;
+use crate::controls::EditorUi as _;
 use egui::vec2;
 use serde_json::{Value, json};
 use soundcraft_mix::{LISTEN_LEVEL_RANGE_DB, ListenMode};
@@ -19,12 +20,12 @@ pub(crate) fn afl_pfl_path_row(app: &mut SoundApp, ui: &mut egui::Ui, channels: 
     ui.horizontal(|ui| {
         let label = ui.label(crate::localization::text("AFL/PFL Path"));
         let combo =
-            egui::ComboBox::from_id_salt("afl_pfl_path").selected_text(current.and_then(shown).unwrap_or_else(|| none.clone())).show_ui(ui, |ui| {
-                if ui.selectable_label(current.is_none(), &none).clicked() && current.is_some() {
+            crate::controls::Picker::new("afl_pfl_path").selected_text(current.and_then(shown).unwrap_or_else(|| none.clone())).show_ui(ui, |ui| {
+                if ui.choice(current.is_none(), &none).clicked() && current.is_some() {
                     choice = Some(Value::Null);
                 }
                 for (i, (name, _)) in paths.iter().enumerate() {
-                    if ui.selectable_label(current == Some(i), shown(i).unwrap_or_default()).clicked() && current != Some(i) {
+                    if ui.choice(current == Some(i), shown(i).unwrap_or_default()).clicked() && current != Some(i) {
                         choice = Some(json!(name));
                     }
                 }

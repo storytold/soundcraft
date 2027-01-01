@@ -41,6 +41,54 @@ fn selected_picker_row_has_an_outline_only_while_focused() {
     }
 }
 
+/// The focus starts on the current choice however the list opens, but is drawn there only once a key is pressed.
+#[test]
+fn a_list_opened_with_the_pointer_marks_the_focused_row_from_the_first_key() {
+    let mut h = clickable_controls(false);
+    h.run_steps(3);
+    h.get_by_role(Role::ComboBox).click();
+    h.run_steps(4);
+    let marked = |h: &Harness<'_, ()>, name: &str| {
+        let row = h.get_by_role_and_label(Role::ListBoxOption, name);
+        assert!(row.is_focused(), "{name} has the focus");
+        let rect = row.rect();
+        h.output().shapes.iter().any(|s| matches!(&s.shape, egui::Shape::Rect(face) if face.rect == rect && face.stroke.width > 0.0))
+    };
+    assert!(!marked(&h, "Current option"));
+    h.key_press(Key::ArrowDown);
+    h.run_steps(3);
+    assert!(marked(&h, "Other option"));
+}
+
+/// The list opens with its current choice over the field, scrolled to it if need be, and inside the window.
+#[test]
+fn a_list_opens_with_the_current_choice_over_the_field() {
+    for (rows, chosen, space) in [(3, 0, 200.), (3, 2, 200.), (64, 0, 300.), (64, 30, 300.), (64, 63, 300.), (3, 2, 0.), (3, 0, 570.)] {
+        let mut h = Harness::builder().with_context_setup(crate::framework::install_headless).with_size(egui::vec2(360., 600.)).build_ui(move |ui| {
+            ui.add_space(space);
+            Picker::from_label("Marker").selected_text("Chosen").show_ui(ui, |ui| {
+                for row in 0..rows {
+                    ui.choice(row == chosen, format!("Option {row}"));
+                }
+            });
+        });
+        h.run_steps(3);
+        let field = h.get_by_role(Role::ComboBox).rect();
+        h.get_by_role(Role::ComboBox).click();
+        h.run_steps(3);
+        let case = format!("{chosen} of {rows}, {space} down");
+        let row = h.get_by_role_and_label(Role::ListBoxOption, &format!("Option {chosen}")).rect();
+        if space > 0. && space < 500. {
+            assert!((row.center().y - field.center().y).abs() <= 1., "{case}: {row:?} over {field:?}");
+        }
+        let last = h.get_by_role_and_label(Role::ListBoxOption, &format!("Option {}", if rows == 3 { 2 } else { chosen })).rect();
+        assert!(row.top() >= 0. && last.bottom() <= 600., "{case}: in the window");
+        h.run_steps(20);
+        let later = h.get_by_role_and_label(Role::ListBoxOption, &format!("Option {chosen}")).rect();
+        assert_eq!(later, row, "{case}: it stays put");
+    }
+}
+
 #[test]
 fn assistive_click_opens_a_list_below_the_viewport() {
     let mut h = clickable_controls(true);
