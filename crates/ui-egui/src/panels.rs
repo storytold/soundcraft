@@ -24,6 +24,8 @@ mod list_search;
 pub(crate) mod lost_output;
 mod memory;
 mod plugin_controls;
+pub(crate) mod plugin_dock;
+pub(crate) mod plugin_header;
 mod plugin_view;
 mod plugins;
 pub(crate) use plugins::{

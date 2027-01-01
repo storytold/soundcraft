@@ -355,7 +355,7 @@ fn a_plugin_preset_folder_that_cannot_be_read_is_named_in_its_menu() {
     let hats = app.engine.session().track_by_name("Hats").unwrap().id;
     app.ui.plugin_windows.push((hats, 0));
     let mut h = harness(app);
-    h.get_by_label("Presets").click();
+    h.get_by_label("Factory Default, Presets").click();
     h.run_steps(3);
     assert!(h.query_by_label_contains("Couldn't read").is_some());
     drop(locked);
@@ -421,13 +421,14 @@ fn a_plugin_preset_saved_from_its_menu_is_listed_when_it_opens_again() {
     let hats = app.engine.session().track_by_name("Hats").unwrap().id;
     app.ui.plugin_windows.push((hats, 0));
     let mut h = harness(app);
-    h.get_by_label("Presets").click();
+    // The window's Save button opens the menu with the name field; the menu's own Save is the lower one.
+    h.query_all_by_role_and_label(Role::Button, "Save").min_by(|a, b| a.rect().top().total_cmp(&b.rect().top())).unwrap().click();
     h.run_steps(3);
-    h.get_by_label("Save").click();
+    h.query_all_by_role_and_label(Role::Button, "Save").max_by(|a, b| a.rect().top().total_cmp(&b.rect().top())).unwrap().click();
     h.run_steps(3);
     let status = h.state().ui.status.clone();
     let name = status.strip_prefix("Saved preset ").unwrap_or_else(|| panic!("{status}")).to_string();
-    h.get_by_label("Presets").click();
+    h.get_by_label(&format!("{name}, Presets")).click();
     h.run_steps(3);
     assert!(h.query_by_role_and_label(Role::Button, &name).is_some(), "{name} is listed");
     let _ = std::fs::remove_dir_all(&presets);

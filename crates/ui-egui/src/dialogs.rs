@@ -3980,7 +3980,7 @@ mod tests {
         e.session_mut().track_mut(keys).unwrap().instrument = playing("sampler");
         assert_eq!(ask(&e), "Remove 3 clips and 1 file from the session? This plugin loses the audio it plays: Sampler on Keys.");
         e.session_mut().track_mut(verb).unwrap().mixer.inserts[4] = playing("ir_reverb");
-        assert!(ask(&e).ends_with(" These plugins lose the audio they play: Sampler on Keys, IR Reverb on Verb."), "{}", ask(&e));
+        assert!(ask(&e).ends_with(" These plugins lose the audio they play: Sampler on Keys, Convolution Reverb on Verb."), "{}", ask(&e));
     }
 
     #[test]

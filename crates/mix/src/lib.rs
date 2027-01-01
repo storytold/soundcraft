@@ -41,7 +41,7 @@
 //!   creates third-party plugins itself, synchronously, restores their stored state before the
 //!   first `process`, and drops retired instances at the end of `sync`.
 //!
-//! A built-in insert that plays an impulse response (the IR Reverb with a response loaded, see
+//! A built-in insert that plays an impulse response (the Convolution Reverb with a response loaded, see
 //! [`made_outside`]) is kept off the audio thread the same way, because working a response out
 //! takes far longer than an audio block: the host makes it with [`create_spec_instance`], which
 //! loads the response, and `sync` adopts it. Offline, `sync` loads the response itself.
@@ -110,8 +110,8 @@ use automation::{
 };
 pub use clips::{clip_gain_bypassed, without_bypassed_gain};
 pub use freeze::{
-    FreezeError, FreezeRender, can_freeze, feeds as freeze_feeds, frozen_source, has_render, plays_render, same_freeze, set_frozen_late,
-    set_frozen_source,
+    FreezeError, FreezeRender, MAX_TAIL_SECS, can_freeze, feeds as freeze_feeds, frozen_source, has_render, plays_render, same_freeze,
+    set_frozen_late, set_frozen_source,
 };
 pub use instances::{
     INSTRUMENT_SLOT, InstanceSpec, NewInstance, PluginFailures, PreparedInstance, TryWaiting, create_instance, create_spec_instance,
@@ -1818,6 +1818,17 @@ impl MixEngine {
         true
     }
 
+    fn track_pdc_latency(&self, pdc: bool, work: &[(usize, Strip)]) -> usize {
+        if !pdc {
+            return 0;
+        }
+        let latency = work.iter().map(|(_, st)| st.latency.max(st.held_latency)).max().unwrap_or(0);
+        // Even when an insert uses up all the parallel wait, Commit's primary
+        // output still waits for the signal through its slower return.
+        let waited = if self.least.commit_wait == 0 { latency } else { latency.saturating_add(self.least.commit_wait).min(strip::MAX_LATENCY) };
+        waited.max(self.least.tracks)
+    }
+
     /// Delay compensation for the independent strips (`work`), then route them back into the engine.
     fn compensate_delay(&mut self, s: &Session, work: &mut Vec<(usize, Strip)>, blk: Block, prepared: Option<&[send_automation::TrackValidity]>) {
         let frames = blk.frames;
@@ -1834,7 +1845,7 @@ impl MixEngine {
                 }
             }
         }
-        let lmax_t = if pdc { work.iter().map(|(_, st)| st.latency.max(st.held_latency)).max().unwrap_or(0).max(self.least.tracks) } else { 0 };
+        let lmax_t = self.track_pdc_latency(pdc, work);
         // An inactive return isn't rendered: its strip keeps the latency it had last, which nothing waits for.
         let returns = self.strips.iter().filter(|(id, _)| s.track(**id).is_some_and(|t| is_live(t) && self.plays_bus(s, t)));
         let lmax_a = if pdc { returns.map(|(_, st)| st.latency.max(st.held_latency)).max().unwrap_or(0).max(self.least.auxes) } else { 0 };
@@ -2038,7 +2049,7 @@ impl MixEngine {
                                 *levels = InsertLevels { before, after: meter::insert_peaks(&strip.buf, frames) };
                             }
                             age = age.delayed(ran.latency);
-                            strip.readings.note_reduction(i, ran.gain_reduction_db);
+                            strip.readings.note_reduction(i, ran.gain_reduction_db, ran.least_reduction_db);
                         }
                     }
                 }
@@ -2295,7 +2306,8 @@ impl MixEngine {
     /// aux, the earliest of those. Each aux on the way adds the aux's alignment with the other
     /// auxes for what it plays after its fader (its output and post-fader sends), but only its own
     /// latency for a pre-fader send, which is tapped before the alignment. A way through an aux
-    /// returns a different (wet) signal later, so it never moves the dry copy. Passes until
+    /// returns a different (wet) signal later, so it never moves the dry copy. A track that can't
+    /// hear its input has no time: nothing asks for it, and only auxes are on the way. Passes until
     /// nothing changes, at most one per track; no allocation.
     fn find_on_main(&mut self, s: &Session) {
         let mut at = std::mem::take(&mut self.on_main);
@@ -2336,15 +2348,15 @@ impl MixEngine {
         let silenced = |i: usize, t: &Track| {
             heed_silence && (t.mixer.mute || self.solo_muted.get(i).copied().unwrap_or(false) || active_vca(s, t).is_some_and(|vca| vca.mixer.mute))
         };
+        let counts = |t: &Track| is_live(t) && (is_aux(t) || strip::may_hear_input(s, t));
         for (i, (at, t)) in at.iter_mut().zip(&s.tracks).enumerate() {
-            *at =
-                if is_live(t) { audible_routes(s, t, silenced(i, t)).filter(|(r, _)| main_like(r)).map(|(_, pre)| own(t, pre)).min() } else { None };
+            *at = if counts(t) { audible_routes(s, t, silenced(i, t)).filter(|(r, _)| main_like(r)).map(|(_, pre)| own(t, pre)).min() } else { None };
         }
         for _ in 0..s.tracks.len() {
             let mut changed = false;
             for i in 0..at.len().min(s.tracks.len()) {
                 // A track that plays on the main mix directly keeps its own time.
-                let Some(t) = s.tracks.get(i).filter(|t| is_live(t) && !audible_routes(s, t, silenced(i, t)).any(|(r, _)| main_like(r))) else {
+                let Some(t) = s.tracks.get(i).filter(|t| counts(t) && !audible_routes(s, t, silenced(i, t)).any(|(r, _)| main_like(r))) else {
                     continue;
                 };
                 let via = audible_routes(s, t, silenced(i, t))

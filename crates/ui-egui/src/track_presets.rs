@@ -182,7 +182,7 @@ fn recall_menu(app: &mut SoundApp, ui: &mut egui::Ui, tracks: &[u64]) {
 }
 
 /// The status line after a Save or Recall Track Preset: the audio a preset went without (the
-/// Sampler's sample, an IR Reverb's impulse response), so it doesn't look complete, then what the
+/// Sampler's sample, a Convolution Reverb's impulse response), so it doesn't look complete, then what the
 /// recall did about its sends' buses (`recall_note`). None when there is nothing to say.
 pub(crate) fn result_note(result: &serde_json::Value) -> Option<String> {
     let without_audio = result["incomplete_samples"].is_array() || result["missing_samples"].is_array();

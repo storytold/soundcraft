@@ -34,7 +34,7 @@ const MAX_OMF_BYTES: u64 = 1 << 30;
 /// out of the document without a warning (storytold/craft-libs#7189), so the import names it.
 const MAX_OMF_SOURCE_BYTES: u64 = 16 << 20;
 
-/// A WAV or MXF recording outside the AAF, or why it can't be used.
+/// A WAV, AIFF or MXF recording outside the AAF, or why it can't be used.
 type Linked = std::result::Result<soundcraft_interchange::Media, String>;
 
 /// Where the embedded audio comes from: an AAF read by seeking, or an OMF read whole.
@@ -175,7 +175,7 @@ impl Media {
     fn cost(&self, source: usize, frames: u64, sr: u32) -> Option<u64> {
         match self.linked(source) {
             Some(file) if file.missing || self.takes_nothing(source) => Some(0),
-            Some(file) => super::held_cost(frames, file.channels, file.sample_rate != sr),
+            Some(file) => super::held_cost(file, frames, file.sample_rate != sr),
             None => frames.checked_mul(self.document().sources[source].channels.into()),
         }
     }
@@ -530,7 +530,8 @@ fn link<'a>(
         }
         if file.file_reference.is_none() {
             file.path = crate::io::media_file_path(&file.path, &folder)?;
-            if !file.missing {
+            // The AIFF decoder already limits the reported length to the frames present.
+            if !file.missing && !file.aiff {
                 crate::io::check_whole_wav(Path::new(&file.path))?;
             }
         } else if file.sample_rate != rate {
@@ -591,8 +592,9 @@ fn link<'a>(
 struct Storage {
     embedded: usize,
     wav: usize,
+    aiff: usize,
     mxf: usize,
-    /// How many of the WAV and MXF clips have a file that isn't there.
+    /// How many of the linked clips have a file that isn't there.
     offline: usize,
 }
 
@@ -604,6 +606,8 @@ impl Storage {
             match reader.linked(i) {
                 None => out.embedded += 1,
                 Some(file) if file.file_reference.is_some() => out.mxf += 1,
+                Some(file) if file.aiff => out.aiff += 1,
+                Some(file) if file.missing => {}
                 Some(_) => out.wav += 1,
             }
             out.offline += usize::from(offline.contains(&i));
@@ -612,11 +616,21 @@ impl Storage {
     }
 
     fn json(&self) -> Value {
-        json!({"embedded": self.embedded, "wav": self.wav, "mxf": self.mxf, "offline": self.offline})
+        let mut storage = json!({"embedded": self.embedded, "wav": self.wav, "mxf": self.mxf, "offline": self.offline});
+        if self.aiff > 0 {
+            storage["aiff"] = json!(self.aiff);
+        }
+        storage
     }
 
     fn note(&self, track: &str) -> String {
-        let kinds = [(self.embedded, "inside the AAF"), (self.wav, "in WAV files"), (self.mxf, "in MXF recordings"), (self.offline, "offline")];
+        let kinds = [
+            (self.embedded, "inside the AAF"),
+            (self.wav, "in WAV files"),
+            (self.aiff, "in AIFF files"),
+            (self.mxf, "in MXF recordings"),
+            (self.offline, "offline"),
+        ];
         let parts: Vec<_> = kinds.iter().filter(|(n, _)| *n > 0).map(|(n, place)| format!("{n} {place}")).collect();
         format!("Clips of {track}: {}", parts.join(", "))
     }
@@ -755,8 +769,16 @@ pub(super) fn analyze(engine: &Engine, path: &str, dir: &str, id: Option<&str>) 
     omissions(c, true, &mut opened.warnings);
     let linked = used.iter().filter(|&&i| opened.preview.linked(i).is_some_and(|f| f.file_reference.is_some())).count();
     let format = if matches!(opened.preview, Media::Omf { .. }) { "omf" } else { "aaf" };
+    let mut plan = json!({"embedded_aaf":opened.token});
+    // A mixed import resolves only the selected files again. Remember which headers we
+    // actually saw, so a replacement with the same dimensions cannot change containers.
+    for &i in &used {
+        if let Some(file) = opened.preview.linked(i).filter(|f| !f.missing && f.file_reference.is_none()) {
+            plan["pcm_aiff"][i.to_string()] = json!(file.aiff);
+        }
+    }
     Ok(Analysis::Embedded(
-        json!({"plan":{"embedded_aaf":opened.token},"format":format,"name":s.name,"sample_rate":c.sample_rate,"frame_rate":s.frame_rate.label(),"timecode_start":s.timecode_start,
+        json!({"plan":plan,"format":format,"name":s.name,"sample_rate":c.sample_rate,"frame_rate":s.frame_rate.label(),"timecode_start":s.timecode_start,
         "linked":linked,"separate_files":mixed,"start_timecode":s.format_position(0,TimeFormat::Timecode),"tracks":tracks,"sources":used.len(),"markers":c.markers.len(),"warnings":opened.warnings}),
     ))
 }
@@ -973,6 +995,16 @@ pub(super) fn import(engine: &Engine, token: &Value, params: &Value) -> Result<(
     let selected = selection(params, c.tracks.iter().filter(|t| t.kind == CKind::Sound).count())?;
     let mut found = Vec::new();
     let files = link(engine, &opened, c.sample_rate, c.tracks.iter().filter(|t| t.kind == CKind::Sound), |t| selected.contains(&t), dir, &mut found)?;
+    for (&i, found) in &files {
+        if let Ok(file) = found
+            && !file.missing
+            && file.file_reference.is_none()
+            && let Some(aiff) = params["plan"]["pcm_aiff"].get(i.to_string())
+            && aiff.as_bool() != Some(file.aiff)
+        {
+            return Err(bad(format!("media changed since analysis: {}", file.path)));
+        }
+    }
     let mixed = !files.is_empty();
     set_files(&mut opened, files);
     // Whether an MXF recording is there shows when it is read, which counts it then.
@@ -1035,7 +1067,7 @@ pub(super) fn import(engine: &Engine, token: &Value, params: &Value) -> Result<(
                     continue;
                 };
                 if file.missing || preview.takes_nothing(index) {
-                    let cost = super::held_cost(src.frames, file.channels, file.sample_rate != rate);
+                    let cost = super::held_cost(file, src.frames, file.sample_rate != rate);
                     held = add_held(held, cost)?;
                 }
                 incoming.pool.insert(id, audio);
@@ -1260,7 +1292,11 @@ impl Builder<'_> {
             channels,
             frames,
             sample_rate: self.session.sample_rate.hz(),
-            format: if file.is_some_and(|f| f.file_reference.is_some()) { FileFormat::Mxf } else { FileFormat::Wav },
+            format: match file {
+                Some(f) if f.file_reference.is_some() => FileFormat::Mxf,
+                Some(f) if f.aiff => FileFormat::Aiff,
+                _ => FileFormat::Wav,
+            },
             media_identity: file.and_then(|f| f.file_reference.clone()),
             original_media_identity: None,
             reference: Default::default(),

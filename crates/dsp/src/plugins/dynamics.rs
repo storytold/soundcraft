@@ -428,6 +428,7 @@ pub struct ExpanderGate {
     hold: usize,
     hold_left: usize,
     gr_meter: f32,
+    least_meter: f32,
 }
 
 impl Default for ExpanderGate {
@@ -456,6 +457,7 @@ impl ExpanderGate {
             hold: 0,
             hold_left: 0,
             gr_meter: 0.0,
+            least_meter: 0.0,
         };
         g.update();
         g
@@ -527,6 +529,7 @@ impl Plugin for ExpanderGate {
         self.gr = 0.0;
         self.hold_left = 0;
         self.gr_meter = 0.0;
+        self.least_meter = 0.0;
         self.resume();
     }
 
@@ -545,7 +548,7 @@ impl Plugin for ExpanderGate {
         let (hf, lf) = (self.key_way(HF_ON, HF_TYPE), self.key_way(LF_ON, LF_TYPE));
         let (ahead, listen) = (usize::from(self.p.on(LOOKAHEAD)), usize::from(self.p.on(SC_LISTEN)));
         let look = self.look;
-        let mut max_gr = 0.0f32;
+        let (mut max_gr, mut least_gr) = (0.0f32, f32::INFINITY);
         for n in 0..frames {
             self.hf.follow(hf);
             self.lf.follow(lf);
@@ -563,6 +566,7 @@ impl Plugin for ExpanderGate {
             }
             let gr = self.tick(level);
             max_gr = max_gr.max(gr);
+            least_gr = least_gr.min(gr);
             let g = db_to_gain(-gr);
             let (ahead, listen) = (self.ahead, self.listen);
             for (b, [sound, heard]) in io.iter_mut().zip(&self.delay).take(ch) {
@@ -577,6 +581,7 @@ impl Plugin for ExpanderGate {
             }
         }
         self.gr_meter = max_gr;
+        self.least_meter = least_gr.min(max_gr);
     }
 
     fn latency(&self) -> usize {
@@ -589,6 +594,10 @@ impl Plugin for ExpanderGate {
 
     fn gain_reduction_db(&self) -> f32 {
         self.gr_meter
+    }
+
+    fn least_gain_reduction_db(&self) -> f32 {
+        self.least_meter
     }
 }
 
