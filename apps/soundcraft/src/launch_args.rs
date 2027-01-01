@@ -28,7 +28,7 @@ pub(crate) struct LaunchArgs {
     /// Don't open an audio device
     #[arg(long)]
     pub(crate) no_audio: bool,
-    /// The audio system for this run: the built-in one (alsa, coreaudio, wasapi) or one this build adds (jack, pipewire, asio); auto takes the first that has a device. Wins over the one chosen in Setup > Playback Engine
+    /// The audio system for this run: the built-in one (alsa, coreaudio, wasapi) or one this build adds (jack, pipewire, asio); a named one wins over the one chosen in Setup > Playback Engine. auto leaves that choice in charge, or the first system that has a device when none is chosen
     #[arg(long, value_name = "ID", env = crate::env::AUDIO_HOST)]
     pub(crate) audio_host: Option<String>,
     /// Don't look for an update at the start, nor say what the last one came to

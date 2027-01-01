@@ -965,10 +965,12 @@ impl Player {
     /// An open that is still running when its player is replaced keeps running, and closes what it
     /// opened when it ends. On ASIO, where a process holds one driver, an open of another driver
     /// started meanwhile can therefore fail to find its device and leave the silent clock, until
-    /// Reconnect is used again. Opens do not wait for one another, or a stuck one (the case this is
-    /// for) would hold up every later one, until [`MAX_STUCK_OPENS`] are in `stuck`. The player then
-    /// runs the silent clock without having started `open`: [`Player::output_answered`] starts it
-    /// when one of those ends, and drops it with the player if that is replaced first.
+    /// Reconnect is used again. So can one on JACK that is wired to an interface: with the earlier
+    /// stream still there, the two cannot be told apart. Opens do not wait for one another, or a
+    /// stuck one (the case this is for) would hold up every later one, until [`MAX_STUCK_OPENS`] are
+    /// in `stuck`. The player then runs the silent clock without having started `open`:
+    /// [`Player::output_answered`] starts it when one of those ends, and drops it with the player if
+    /// that is replaced first.
     #[cfg(not(target_arch = "wasm32"))]
     fn open_within(session: Arc<Session>, limit: std::time::Duration, stuck: &StuckOpens, open: impl FnOnce() -> Tried + Send + 'static) -> Player {
         if !stuck.has_room() {
@@ -2409,7 +2411,7 @@ fn try_output(session: &Arc<Session>, cfg: &AudioConfig, keep_device_rate: bool)
     if i >= expected && is_default {
         log::warn!("the default audio output did not open; playing through {name} instead");
     }
-    if record::fell_back(is_default, cfg.output.is_some(), i, expected) {
+    if record::fell_back(route.wired.is_some(), is_default, cfg.output.is_some(), i, expected) {
         // Playback may continue on a substitute. Never send a test pulse to it.
         shared.probe.interrupt(true);
     }

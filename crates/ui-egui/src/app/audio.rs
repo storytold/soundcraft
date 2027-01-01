@@ -161,6 +161,12 @@ impl SoundApp {
         }
         // The take still taking in its tail needs the input it records from.
         self.settle_take_tail();
+        // What an earlier Apply chose whose output has not answered yet is still to be kept too.
+        let before = match self.unsettled_choice.take() {
+            Some((earlier, applied)) if applied == self.ui.audio => earlier,
+            _ => before.clone(),
+        };
+        self.unsettled_choice = Some((before, cfg.clone()));
         self.ui.audio = cfg;
         // A user's open ends the guard against a device that keeps resetting (`reopen_after_reset`).
         self.auto_reopened = None;
@@ -174,11 +180,7 @@ impl SoundApp {
         self.recorder_failed = false;
         self.signal_measured_anew();
         let player = self.reopen_player(false);
-        // Not while the output has not answered: the audio system may be stuck, and this asks it.
-        if !player.output_pending() {
-            let system = player.audio_system.as_deref().unwrap_or_default();
-            self.ui.audio = std::mem::take(&mut self.ui.audio).kept_with_its_system(before, system, &player.device_id);
-        }
+        self.settle_choice(&player);
         player.locate(at);
         self.set_player(Some(player));
         self.output_wait_said = false;
@@ -187,6 +189,24 @@ impl SoundApp {
         // A stall of the device chosen now is a first one.
         self.stall = None;
         Ok(())
+    }
+
+    /// Keep the choice of the last Apply with its audio system, now that `player` was opened with
+    /// it. Not while its output has not answered: the audio system may be stuck, and this asks it.
+    fn settle_choice(&mut self, player: &Player) {
+        if !player.output_pending() {
+            self.keep_choice(player.audio_system.as_deref().unwrap_or_default(), &player.device_id);
+        }
+    }
+
+    /// [`Self::settle_choice`] for an output opened on `system` as `device_id`, both empty for none.
+    /// A choice that was changed since (`ui.set`) is not the one the output opened with: it stays.
+    fn keep_choice(&mut self, system: &str, device_id: &str) {
+        if let Some((before, applied)) = self.unsettled_choice.take()
+            && applied == self.ui.audio
+        {
+            self.ui.audio = applied.kept_with_its_system(&before, system, device_id);
+        }
     }
 
     /// Open the input device once (for recording, input monitoring and the tuner) and feed the player. When a
@@ -755,6 +775,7 @@ impl SoundApp {
         self.recorder_failed = false;
         self.signal_measured_anew();
         let player = self.reopen_player(after_reset);
+        self.settle_choice(&player);
         self.set_player(Some(player));
         self.output_wait_said = false;
         self.sync_live_audio();
@@ -834,9 +855,11 @@ impl SoundApp {
         let Some(player) = p.late_output(self.engine.session_arc(), self.engine.state_generations()) else {
             if !p.output_pending() {
                 self.ui.say(output_cannot_open().into());
+                self.keep_choice("", "");
             }
             return;
         };
+        self.settle_choice(&player);
         self.restore_refused_plugin_states(&player, &before, &polled, &captured);
         let at = self.position();
         if self.is_playing() {
@@ -2463,6 +2486,37 @@ mod audio_input_tests {
             std::thread::sleep(std::time::Duration::from_millis(5));
         }
         assert!(!app.player.as_ref().unwrap().output_pending(), "the output has answered");
+    }
+
+    /// A device chosen with an Apply whose output took longer than the time limit to open was saved
+    /// as it was given, without its audio system: the next run could open another one.
+    #[test]
+    fn a_choice_whose_output_answers_late_is_kept_like_one_that_opens_at_once() {
+        use soundcraft_playback::AudioConfig;
+        let output = |device: &str| AudioConfig { output: Some(device.into()), ..AudioConfig::default() };
+        let applied = || Some((AudioConfig::default(), output("Scarlett")));
+        for opens in [true, false] {
+            let engine = soundcraft_engine::Engine::default();
+            let (answer, answered) = std::sync::mpsc::channel();
+            let player = soundcraft_playback::Player::waiting_for_output(engine.session_arc(), answered);
+            let mut app = crate::SoundApp::new(engine, None, crate::Services::default());
+            (app.ui.audio, app.unsettled_choice) = (output("Scarlett"), applied());
+            app.settle_choice(&player);
+            assert!(app.unsettled_choice.is_some(), "not before the output has answered");
+            app.player = Some(player);
+            answer.send(opens).unwrap();
+            wait_for_output(&mut app);
+            assert!(app.unsettled_choice.is_none(), "settled once it has, whether it opens ({opens}) or not");
+        }
+        let wired = "jack-ports:Scarlett 2i2 USB";
+        let mut app = crate::SoundApp::new(soundcraft_engine::Engine::default(), None, crate::Services::default());
+        (app.ui.audio, app.unsettled_choice) = (output("Scarlett"), applied());
+        app.keep_choice("JACK", wired);
+        assert_eq!(app.ui.audio, output(wired));
+        // Another choice made meanwhile is not the one that opened.
+        (app.ui.audio, app.unsettled_choice) = (output("Babyface"), applied());
+        app.keep_choice("JACK", wired);
+        assert_eq!(app.ui.audio, output("Babyface"));
     }
 
     /// The output a failed shared ASIO capture took down can take longer than the time limit to

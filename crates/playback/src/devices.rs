@@ -116,6 +116,10 @@ impl AudioConfig {
     /// ([`DeviceInfo::id`]), both empty for none.
     #[must_use]
     pub fn kept_with_its_system(self, before: &AudioConfig, opened: &str, device_id: &str) -> AudioConfig {
+        self.kept_under(before, crate::host::forced_host().as_deref(), opened, device_id)
+    }
+
+    fn kept_under(self, before: &AudioConfig, forced: Option<&str>, opened: &str, device_id: &str) -> AudioConfig {
         use crate::host::{Direction, JACK_PORTS, host_key, kept_device, pick, system_of};
         let choice = self.clone();
         // Only what was chosen now: the name of the other direction may mean another interface by now.
@@ -131,15 +135,20 @@ impl AudioConfig {
                 kept_device(direction, &choice)
             }
         };
-        let by_id = |kept: AudioConfig| AudioConfig { output: device(Direction::Output), input: device(Direction::Input), ..kept };
-        let Some(forced) = crate::host::forced_host() else { return by_id(self) };
+        let (output, input) = (device(Direction::Output), device(Direction::Input));
+        let by_id = |kept: AudioConfig| AudioConfig { output: output.clone(), input: input.clone(), ..kept };
+        let Some(forced) = forced else { return by_id(self) };
         // The open output is the best witness: an ASIO driver in use hides the others.
         let opened = host_key(opened);
         let serving = |direction| match direction {
             Direction::Output if opened.is_some() => opened.clone(),
             _ => pick(&choice, direction).map(|host| host.id().to_string()),
         };
-        by_id(self.kept_with(before, &forced, |direction| serving(direction).as_deref() == Some(forced.as_str())))
+        // An interface given by name is kept by its id, and brings along the system its id does. Not
+        // when another system was chosen with it: the name is meant for that one.
+        let system = |cfg: &AudioConfig| cfg.system.as_deref().and_then(host_key);
+        let chosen = if system(&self) == system(before) { by_id(self) } else { self };
+        by_id(chosen.kept_with(before, forced, |direction| serving(direction).as_deref() == Some(forced)))
     }
 
     /// This choice with the system it was made on, when it replaces `before` while `forced` wins
@@ -1596,6 +1605,18 @@ mod tests {
         assert_eq!(output("Scarlett").kept_with_its_system(&before, "JACK", wired), output(wired));
         let buffer = AudioConfig { buffer_size: Some(256), ..output("Scarlett") };
         assert_eq!(buffer.clone().kept_with_its_system(&output("Scarlett"), "JACK", wired), buffer, "nobody chose a device");
+    }
+
+    /// Given by name, a JACK output took the saved system away from the input, which is left at
+    /// Default: the next run then recorded from another system than the same output given by id.
+    #[test]
+    fn a_jack_output_given_by_name_keeps_the_system_its_id_keeps() {
+        let (alsa, wired) = (AudioConfig { system: Some("alsa".into()), ..Default::default() }, "jack-ports:Scarlett 2i2 USB");
+        let by_id = AudioConfig { output: Some(wired.into()), ..alsa.clone() };
+        let by_name = AudioConfig { output: Some("Scarlett".into()), ..alsa.clone() };
+        for picked in [by_id.clone(), by_name] {
+            assert_eq!(picked.kept_under(&alsa, Some("jack"), "JACK", wired), by_id);
+        }
     }
 
     #[test]

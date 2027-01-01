@@ -1454,7 +1454,7 @@ fn playback_engine_with_systems(app: &mut SoundApp, ctx: &egui::Context, systems
             device_combo(ui, "pe-out", "Output device", &mut draft.output, sys.map_or(&[][..], |s| &s.outputs), &default);
             ui.end_row();
             if let Some(sys) = sys {
-                super::more_outputs::choice(app, ui, &mut draft, sys);
+                super::more_outputs::choice(app, ui, &mut draft, &baseline, sys);
             }
             ui.caption(crate::localization::text("Input device"));
             let default = default_device_label(&systems, &draft, false);

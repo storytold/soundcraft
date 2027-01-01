@@ -957,8 +957,10 @@ fn open_input(
 /// Whether candidate `i` from [`crate::devices::candidates`] substitutes for the
 /// chosen device. A missing named device can fall back to the system default.
 /// A host with no default has `expected` 0, so even its first device is a fallback.
-pub(super) fn fell_back(is_default: bool, chosen: bool, i: usize, expected: usize) -> bool {
-    is_default && (chosen || i >= expected)
+/// A stream that is `wired` to the chosen JACK interface is on that one, also when the interface
+/// came back only after the candidates were looked up.
+pub(super) fn fell_back(wired: bool, is_default: bool, chosen: bool, i: usize, expected: usize) -> bool {
+    !wired && is_default && (chosen || i >= expected)
 }
 
 impl Recorder {
@@ -1003,7 +1005,9 @@ impl Recorder {
         let name = crate::devices::device_name(&device).unwrap_or_else(|| "Input".into());
         // Named only now: an interface that was plugged in meanwhile is wired too.
         let name = crate::host::stream_name(name, input, None);
-        let fell_back = fell_back(is_default, input.is_some(), i, expected);
+        let device_id = crate::host::stream_id(&device, input);
+        let wired = device_id.starts_with(crate::host::JACK_PORTS);
+        let fell_back = fell_back(wired, is_default, input.is_some(), i, expected);
         if fell_back {
             let expected = if input.is_some() { "the chosen audio input" } else { "the default audio input" };
             log::warn!("{expected} did not open; recording from {name} instead");
@@ -1015,9 +1019,8 @@ impl Recorder {
             cpal::BufferSize::Default => None,
         };
         crate::devices::keep_opened(&device, false, is_default && i < expected);
-        let device_id = crate::host::stream_id(&device, input);
         // A JACK stream that is wired to an interface is on that one only.
-        if !device_id.starts_with(crate::host::JACK_PORTS) && !crate::devices::one_device(&device) {
+        if !wired && !crate::devices::one_device(&device) {
             // The same ID may denote a different physical input on the next open.
             shared.probe.interrupt(true);
         }
@@ -2283,14 +2286,16 @@ mod tests {
     #[test]
     fn an_input_is_a_fallback_unless_it_is_the_one_expected() {
         // The default opens first: nothing to say. A fallback opened after it: say it.
-        assert!(!fell_back(true, false, 0, 1));
-        assert!(fell_back(true, false, 1, 1));
+        assert!(!fell_back(false, true, false, 0, 1));
+        assert!(fell_back(false, true, false, 1, 1));
         // No default on the host: the first fallback is at place 0 and still not the default.
-        assert!(fell_back(true, false, 0, 0));
+        assert!(fell_back(false, true, false, 0, 0));
         // A chosen input that is there is the only candidate; one that isn't means the default opens.
-        assert!(!fell_back(false, true, 0, 1));
-        assert!(fell_back(true, true, 0, 1));
-        assert!(fell_back(true, true, 0, 0));
+        assert!(!fell_back(false, false, true, 0, 1));
+        assert!(fell_back(false, true, true, 0, 1));
+        assert!(fell_back(false, true, true, 0, 0));
+        // A JACK interface that was not there at the lookup, and was when the stream was wired.
+        assert!(!fell_back(true, true, true, 0, 1));
     }
 
     fn recorder(shared: &Arc<Shared>) -> Recorder {

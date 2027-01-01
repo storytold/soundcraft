@@ -37,7 +37,7 @@ fn next(draft: &AudioConfig, main: u16, devices: &[DeviceInfo], device: &DeviceI
 }
 
 /// The rows below Output device: a row for each further device, and one to add another.
-pub(super) fn choice(app: &SoundApp, ui: &mut egui::Ui, draft: &mut AudioConfig, sys: &AudioSystem) {
+pub(super) fn choice(app: &SoundApp, ui: &mut egui::Ui, draft: &mut AudioConfig, saved: &AudioConfig, sys: &AudioSystem) {
     if !extra::supported(&sys.name) {
         return;
     }
@@ -73,7 +73,7 @@ pub(super) fn choice(app: &SoundApp, ui: &mut egui::Ui, draft: &mut AudioConfig,
         return;
     }
     // The open device's outputs; those that the system lists for one that is not open yet.
-    let same = draft.output == app.ui.audio.output && draft.system == app.ui.audio.system;
+    let same = draft.output == saved.output && draft.system == saved.system;
     let open = app.player().filter(|p| !p.silent && same).map(|p| p.main_device_channels);
     let mix = u16::try_from(soundcraft_mix::main_channels(app.engine.session())).unwrap_or(2);
     let main = open.or_else(|| main_device(draft, sys).map(|d| d.opened_outputs(mix))).unwrap_or(2);
