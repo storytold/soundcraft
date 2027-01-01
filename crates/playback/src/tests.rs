@@ -1352,6 +1352,35 @@ fn a_callback_after_a_half_speed_stop_publishes_no_full_speed_stamp() {
     assert_eq!(st.shared.heard.heard_at(64.0, 48_000.0), before, "the half-speed stamps still tell the pass");
 }
 
+/// A playback is stopped and a record pass is begun from another position (a pass from stop that
+/// waited through Play), the three requests read by one callback: the pass is stamped at the
+/// position it starts from, not where the playback had got to.
+#[test]
+fn a_pass_begun_behind_a_stop_of_a_playback_is_stamped_at_its_own_start() {
+    use std::time::{Duration, Instant};
+    let (mut st, tx) = audio_output_state_and_commands(soundcraft_model::ChannelFormat::Stereo, vec![vec![0.0; 480_000]; 2]);
+    st.shared.output_latency.observe(Some(Duration::from_micros(6_750)), 480, 48_000);
+    tx.send(Cmd::Play { id: 0, from: 100_000, end: None, looped: None }).unwrap();
+    let t0 = Instant::now();
+    let at = |k: u32| t0 + Duration::from_micros(u64::from(k) * 16_000 / 3);
+    for k in 0..4 {
+        st.callback_at = Some(at(k));
+        st.fill(&mut [0.0; 512], 2);
+    }
+    assert!(st.shared.position.load(Ordering::Relaxed) > 100_000, "the playback runs");
+    // `Player::stop`, then the pass from its start: `set_recording(true)` and the play.
+    tx.send(Cmd::Stop).unwrap();
+    st.shared.heard.begin_record();
+    tx.send(Cmd::Recording(true, 0)).unwrap();
+    tx.send(Cmd::Play { id: 0, from: 384_000, end: None, looped: None }).unwrap();
+    for k in 4..8 {
+        st.callback_at = Some(at(k));
+        st.fill(&mut [0.0; 512], 2);
+    }
+    let (begun, _) = st.shared.heard.take_start_stamps(None, None, 48_000.0).expect("the pass is stamped");
+    assert_eq!(begun.sample, 384_000.0, "stamped at its start, not where the playback had got to");
+}
+
 /// A stream marked lost keeps its last output report for timing (an ASIO driver can report an
 /// error and play on): the stamps still include it, as the audio does, so a take they time keeps
 /// its device timing; only the shown figures go.
@@ -6525,6 +6554,306 @@ fn a_note_played_before_the_transport_stop_is_in_the_take_when_the_end_of_the_pa
     assert_eq!(feed.stopped_at(pass), Some(1024), "the key is inside the range that ends at the stop");
 }
 
+/// A pass punched in on the fly: what is played from the Record press on is placed where the
+/// player heard it, before the playhead of the callback that first reads the pass, which is where
+/// the audio takes start. The audio thread says where the player was hearing as Record was
+/// pressed, and the MIDI take starts there: a short note played right after the press is inside
+/// it, where it was played.
+#[test]
+fn a_note_played_right_after_a_punch_on_the_fly_is_inside_the_midi_take() {
+    // (when Record is pressed, the key press, its release, the next callback), in microseconds:
+    // all at once (the audio thread places them a frame before its playhead), or 2 and 4 ms
+    // after the press with the callback 10 ms after it.
+    for (press, on, off, callback) in [(30_000, 30_000, 30_000, 30_000), (30_000, 32_000, 34_000, 40_000)] {
+        let (mut st, tx, feed, ..) = keyboard_session();
+        tx.send(Cmd::Play { id: 0, from: 100_000, end: None, looped: None }).unwrap();
+        let mut out = vec![0.0f32; 2048];
+        feed.set_clock(0);
+        st.fill(&mut out, 2);
+        st.fill(&mut out, 2);
+        // Where the audio takes of a punch now start: the audio engine's playhead.
+        let punch = st.shared.position.load(Ordering::Relaxed);
+        assert_eq!(punch, 102_048);
+        feed.set_clock(press);
+        feed.begin_pass();
+        tx.send(Cmd::Recording(true, 0)).unwrap();
+        assert_eq!(feed.heard_at_begin(), None, "not known before the audio thread reads the pass");
+        feed.set_clock(on);
+        feed.receive(0, &[0x90, 60, 100]);
+        feed.set_clock(off);
+        feed.receive(0, &[0x80, 60, 0]);
+        feed.set_clock(callback);
+        st.fill(&mut out, 2);
+        let mut rec = Vec::new();
+        feed.take_recorded(&mut rec);
+        let at: Vec<(u8, Samples)> = rec.iter().map(|e| (e.status, e.at)).collect();
+        // 48 frames a millisecond, and never at the playhead itself.
+        let heard = |t: i64| (punch - (callback - t) * 48 / 1_000).min(punch - 1);
+        assert_eq!(at, [(0x90, heard(on)), (0x80, heard(off))], "where the player heard them, before the punch-in");
+        let start = feed.heard_at_begin().expect("the audio thread says where the pass began");
+        assert_eq!(start, heard(press), "where the player was hearing as Record was pressed");
+        assert!(at.iter().all(|(_, a)| *a >= start), "the note is inside the MIDI take: {at:?} from {start}");
+        // A later callback does not move it, and the next pass has its own.
+        feed.set_clock(callback + 30_000);
+        st.fill(&mut out, 2);
+        assert_eq!(feed.heard_at_begin(), Some(start));
+        feed.begin_pass();
+        assert_eq!(feed.heard_at_begin(), None, "the next pass is not known yet");
+    }
+}
+
+/// A pass punched in on the fly, and a later callback that places a note played right after the
+/// press with a longer output latency, or that runs late (its events look older): the note is not
+/// placed before where the player was hearing as Record was pressed, where the MIDI take starts.
+/// A Locate back during the pass is heard from the new place, before that.
+#[test]
+fn a_note_played_after_a_punch_on_the_fly_is_not_placed_before_the_press() {
+    // (the output latency of the later callback in frames, its clock in microseconds)
+    for (latency, late) in [(1920, 41_000), (0, 70_000)] {
+        let (mut st, tx, feed, ..) = keyboard_session();
+        tx.send(Cmd::Play { id: 0, from: 100_000, end: None, looped: None }).unwrap();
+        let mut out = vec![0.0f32; 2048];
+        feed.set_clock(0);
+        st.fill(&mut out, 2);
+        st.fill(&mut out, 2);
+        feed.set_clock(39_000);
+        feed.begin_pass();
+        tx.send(Cmd::Recording(true, 0)).unwrap();
+        feed.set_clock(40_000);
+        st.fill(&mut out, 2);
+        let start = feed.heard_at_begin().expect("the audio thread says where the pass began");
+        // A key 0.5 ms after that callback, read by the next one.
+        feed.set_clock(40_500);
+        feed.receive(0, &[0x90, 60, 100]);
+        feed.receive(0, &[0x80, 60, 0]);
+        st.shared.output_latency.observe(Some(std::time::Duration::from_secs_f64(f64::from(latency) / 48_000.0)), 1024, 48_000);
+        feed.set_clock(late);
+        st.fill(&mut out, 2);
+        let mut rec = Vec::new();
+        feed.take_recorded(&mut rec);
+        assert_eq!(rec.len(), 2, "latency {latency}: {rec:?}");
+        assert!(rec.iter().all(|e| e.at >= start), "latency {latency}: the note is inside the MIDI take: {rec:?} from {start}");
+        // A Locate back: what is played next is placed where it is heard.
+        tx.send(Cmd::Locate(50_000)).unwrap();
+        st.fill(&mut out, 2);
+        feed.set_clock(late + 30_000);
+        feed.receive(0, &[0x90, 62, 100]);
+        feed.set_clock(late + 30_500);
+        st.fill(&mut out, 2);
+        feed.take_recorded(&mut rec);
+        let last = rec.last().map(|e| (e.data1, e.at));
+        assert!(last.is_some_and(|(key, at)| key == 62 && at < start), "latency {latency}: after the Locate: {last:?} (start {start})");
+    }
+}
+
+/// A punch on the fly whose first callback runs 100 ms late: the time since the press is 100 ms,
+/// but playback went on only one callback meanwhile. The MIDI take does not start 100 ms back
+/// (where it would clear what lies there): it starts no earlier than where the player was hearing
+/// at the callback before the press, and a key played before the late callback is inside it.
+#[test]
+fn a_late_first_callback_of_a_punch_does_not_start_its_midi_take_earlier_than_was_heard() {
+    // Also in loop playback, in the round being heard.
+    for looped in [None, Some(Range::new(0, 480_000))] {
+        let (mut st, tx, feed, ..) = keyboard_session();
+        tx.send(Cmd::Play { id: 0, from: 100_000, end: None, looped }).unwrap();
+        // Callbacks of 512 frames, 10 667 us apart.
+        let mut out = vec![0.0f32; 1024];
+        for k in 0..3 {
+            feed.set_clock(k * 10_667);
+            st.fill(&mut out, 2);
+        }
+        let read = st.shared.position.load(Ordering::Relaxed);
+        // Record a little after the last callback; the next one runs 100 ms late.
+        feed.set_clock(25_000);
+        feed.begin_pass();
+        tx.send(Cmd::Recording(true, 0)).unwrap();
+        feed.set_clock(110_000);
+        feed.receive(0, &[0x90, 60, 100]);
+        feed.set_clock(125_000);
+        st.fill(&mut out, 2);
+        let start = feed.heard_at_begin().expect("the start is written down");
+        assert!(
+            start >= read - 512,
+            "{looped:?}: the take starts where the player was hearing at the last callback at the earliest: {start}, read {read}"
+        );
+        let mut rec = Vec::new();
+        feed.take_recorded(&mut rec);
+        let key = rec.iter().find(|e| e.status == 0x90).map(|e| e.at);
+        assert!(key.is_some_and(|at| at >= start && at < read + 512), "{looped:?}: the key is inside the take: {key:?} from {start}");
+    }
+}
+
+/// Keys played after a punch on the fly whose Locate the audio thread has not read yet, and
+/// before the callback that reads both: the callback takes them in before it reads the commands,
+/// with the playhead from before the move. The UI begins such a pass at the Locate
+/// (`begin_pass_from`), so they go to where playback goes, the MIDI take's start, and none is left
+/// before that start, where the take would drop it. Once the pass runs, keys go where they are
+/// heard again. Also when a callback took the Locate just before the pass was begun.
+#[test]
+fn keys_played_before_the_callback_that_reads_a_locate_and_a_punch_go_to_the_locate() {
+    for (from, to, locate_read_first) in [(100_000, 480_000, false), (480_000, 479_800, false), (100_000, 480_000, true)] {
+        let what = format!("{from} -> {to}, Locate read first: {locate_read_first}");
+        let (mut st, tx, feed, ..) = keyboard_session();
+        st.shared.output_latency.observe(Some(std::time::Duration::from_micros(10_000)), 480, 48_000);
+        tx.send(Cmd::Play { id: 0, from, end: None, looped: None }).unwrap();
+        let mut out = vec![0.0f32; 2048];
+        feed.set_clock(0);
+        st.fill(&mut out, 2);
+        st.fill(&mut out, 2);
+        feed.set_clock(40_000);
+        tx.send(Cmd::Locate(to)).unwrap();
+        if locate_read_first {
+            st.fill(&mut out, 2);
+        }
+        feed.begin_pass_from(to);
+        feed.set_clock(41_000);
+        feed.receive(0, &[0x90, 60, 100]);
+        feed.set_clock(42_000);
+        feed.receive(0, &[0x80, 60, 0]);
+        tx.send(Cmd::Recording(true, 0)).unwrap();
+        feed.set_clock(43_000);
+        st.fill(&mut out, 2);
+        assert_eq!(feed.heard_at_begin(), Some(to), "{what}: the MIDI take starts at the Locate");
+        // A key played once the pass runs.
+        feed.set_clock(60_000);
+        feed.receive(0, &[0x90, 62, 100]);
+        feed.set_clock(66_000);
+        st.fill(&mut out, 2);
+        let mut rec = Vec::new();
+        feed.take_recorded(&mut rec);
+        let at = |status, key| rec.iter().find(|e| e.status == status && e.data1 == key).map(|e| e.at);
+        assert_eq!((at(0x90, 60), at(0x80, 60)), (Some(to), Some(to)), "{what}: the keys before the callback are at the take start");
+        let later = at(0x90, 62);
+        assert!(later.is_some_and(|at| at > to), "{what}: a key played as the pass runs goes where it was heard: {later:?}");
+    }
+}
+
+/// A SysEx message played after a punch on the fly whose Locate the audio thread has not read
+/// yet goes to the Locate with the notes played there, inside the MIDI take that starts there: it
+/// is not placed at the old playhead, before the take, where the take would drop it.
+#[test]
+fn a_sysex_played_before_the_callback_that_reads_a_locate_and_a_punch_goes_to_the_locate() {
+    let (mut st, tx, feed, ..) = keyboard_session();
+    tx.send(Cmd::Play { id: 0, from: 100_000, end: None, looped: None }).unwrap();
+    let mut out = vec![0.0f32; 2048];
+    feed.set_clock(0);
+    st.fill(&mut out, 2);
+    st.fill(&mut out, 2);
+    feed.set_clock(40_000);
+    tx.send(Cmd::Locate(99_800)).unwrap();
+    feed.begin_pass_from(99_800);
+    let xg_on = [0xF0, 0x43, 0x10, 0x4C, 0x00, 0x00, 0x7E, 0x00, 0xF7];
+    feed.set_clock(41_000);
+    feed.receive(0, &xg_on);
+    feed.receive(0, &[0x90, 60, 100]);
+    tx.send(Cmd::Recording(true, 0)).unwrap();
+    feed.set_clock(43_000);
+    st.fill(&mut out, 2);
+    let (mut rec, mut sysex) = (Vec::new(), midi::RecordedSysex::default());
+    feed.take_recorded_sysex(&mut rec, &mut sysex);
+    let at = |status| rec.iter().find(|e| e.status == status).map(|e| e.at);
+    assert_eq!((at(midi::RecordedMidi::SYSEX), at(0x90)), (Some(99_800), Some(99_800)), "{rec:?}");
+    assert_eq!(feed.heard_at_begin(), Some(99_800));
+    assert_eq!(sysex.messages, [xg_on.to_vec()]);
+}
+
+/// A Locate (or a Play) and a punch on the fly sent before one and the same callback: the
+/// callback takes the MIDI in before it reads them, with the playhead from before the move. The
+/// pass was begun as the transport was sent to the new place, and its MIDI take starts there, not
+/// at the old playhead (forward, it would start before the place and wipe what is in between;
+/// back, it would start after the stop, and nothing would be recorded). A note played next is in
+/// the take, where it was heard. At the end of a loop, the move goes to the loop start.
+#[test]
+fn a_locate_and_a_punch_on_the_fly_read_by_one_callback_start_the_midi_take_at_the_locate() {
+    // (where it plays, the loop, the move, where the take starts)
+    let locate = |at| Cmd::Locate(at);
+    let play = |at| Cmd::Play { id: 0, from: at, end: None, looped: None };
+    let looped = Range::new(48_000, 96_000);
+    let cases: [(Samples, Option<Range>, Cmd, &str, Samples); 5] = [
+        (100_000, None, locate(480_000), "Locate 480_000", 480_000),
+        (480_000, None, locate(48_000), "Locate 48_000", 48_000),
+        (480_000, None, play(10_000), "Play 10_000", 10_000),
+        (60_000, Some(looped), locate(96_000), "Locate the loop end", 48_000),
+        (60_000, Some(looped), locate(70_000), "Locate 70_000 in the loop", 70_000),
+    ];
+    for (from, looped, moved, name, start) in cases {
+        let what = format!("{from} -> {name}");
+        let (mut st, tx, feed, ..) = keyboard_session();
+        tx.send(Cmd::Play { id: 0, from, end: None, looped }).unwrap();
+        let mut out = vec![0.0f32; 2048];
+        feed.set_clock(0);
+        st.fill(&mut out, 2);
+        st.fill(&mut out, 2);
+        // In one UI frame: the move, then Record.
+        feed.set_clock(40_000);
+        tx.send(moved).unwrap();
+        feed.begin_pass();
+        tx.send(Cmd::Recording(true, 0)).unwrap();
+        feed.set_clock(45_000);
+        st.fill(&mut out, 2);
+        assert_eq!(feed.heard_at_begin(), Some(start), "{what}: the MIDI take starts at the move");
+        // A key, read by the next callback: heard after the move.
+        feed.set_clock(50_000);
+        feed.receive(0, &[0x90, 60, 100]);
+        feed.set_clock(66_000);
+        st.fill(&mut out, 2);
+        assert_eq!(feed.heard_at_begin(), Some(start), "{what}: a later callback does not move it");
+        let mut rec = Vec::new();
+        feed.take_recorded(&mut rec);
+        let key = rec.iter().find(|e| e.status == 0x90).map(|e| e.at);
+        assert!(key.is_some_and(|at| at >= start && at < start + 4096), "{what}: the note is in the take: {key:?} from {start}");
+    }
+}
+
+/// A 48 kHz session on a 44.1 kHz device: a callback of 512 device frames plays about 557 session
+/// frames, and the render runs ahead of that in blocks of up to 512, so part of a rendered block
+/// is still to be played when the callback ends. The playhead the UI reads (and a punch on the fly
+/// arms at) is the session frame the next callback plays first, not how far the render got: after
+/// each callback it is the start plus the session frames played so far, to within a frame.
+#[test]
+fn the_playhead_at_another_device_rate_is_the_next_frame_out_not_the_render() {
+    let (mut st, tx, ..) = keyboard_session();
+    st.device_rate = 44_100.0;
+    let from = 100_000;
+    tx.send(Cmd::Play { id: 0, from, end: None, looped: None }).unwrap();
+    let mut out = vec![0.0f32; 2 * 512];
+    for k in 1..=40_i64 {
+        st.fill(&mut out, 2);
+        let played = (k * 512 * 48_000) as f64 / 44_100.0;
+        let at = st.shared.position.load(Ordering::Relaxed);
+        assert!(((from as f64 + played) - at as f64).abs() <= 1.0, "callback {k}: the playhead {at}, played to {}", from as f64 + played);
+    }
+}
+
+/// A device buffer of 1024 frames renders two blocks of 512 in one callback. A punch on the fly
+/// whose input is armed while the second block renders reads the playhead the callback started
+/// at, as one armed during the first block does: both start with the input block that comes after
+/// this callback, so both are placed at the same place. Stored per block, the playhead read
+/// during the second block was 512 frames on, and that take was placed 512 frames late.
+#[test]
+fn a_punch_on_the_fly_during_a_callback_of_1024_frames_starts_at_the_callbacks_playhead() {
+    let (mut st, tx, ..) = keyboard_session();
+    let shared = Arc::clone(&st.shared);
+    tx.send(Cmd::Play { id: 0, from: 100_000, end: None, looped: None }).unwrap();
+    let mut out = vec![0.0f32; 2 * 1024];
+    st.fill(&mut out, 2);
+    st.fill(&mut out, 2);
+    let start = shared.position.load(Ordering::Relaxed);
+    let armed = Arc::new(Mutex::new(Vec::new()));
+    let (ui, at) = (Arc::clone(&shared), Arc::clone(&armed));
+    st.each_block = Some(Box::new(move || {
+        let files = record::TakeFiles { create_parent: false, samples: u64::MAX, part: |p, _| p.to_path_buf(), header: |_, _, _, _| Ok(Vec::new()) };
+        let mut r = record::Recorder::without_device(48_000, 1);
+        let got = r.arm(Vec::new(), files, &|| ui.position.load(Ordering::Relaxed));
+        r.finish();
+        at.lock().unwrap().push(got);
+    }));
+    st.fill(&mut out, 2);
+    st.each_block = None;
+    assert_eq!(*armed.lock().unwrap(), [Ok(record::Armed::At(start)), Ok(record::Armed::At(start))], "both blocks of the callback");
+    assert_eq!(shared.position.load(Ordering::Relaxed), start + 1024, "the next callback starts 1024 frames on");
+}
+
 #[test]
 fn what_is_played_after_record_is_in_the_take_before_the_audio_thread_hears_of_the_pass() {
     let (mut st, tx, feed, ..) = keyboard_session();
@@ -6779,6 +7108,27 @@ fn a_session_at_another_sample_rate_is_rendered_at_that_rate_from_the_callback_t
     tx.send(Cmd::Play { id: 0, from: 0, end: None, looped: None }).unwrap();
     st.fill(&mut out, 2);
     assert_eq!(st.shared.position.load(Ordering::Relaxed), 2048, "1024 device frames");
+}
+
+/// A callback larger than one block renders several: the playhead the UI reads is the one from
+/// before the callback until it is over, not one from between its blocks.
+#[test]
+fn the_playhead_the_ui_reads_does_not_change_between_the_blocks_of_one_callback() {
+    let (mut st, tx, ..) = keyboard_session();
+    tx.send(Cmd::Play { id: 0, from: 100_000, end: None, looped: None }).unwrap();
+    let mut out = vec![0.0f32; 2 * 2 * BLOCK];
+    st.fill(&mut out, 2);
+    let start = st.shared.position.load(Ordering::Relaxed);
+    assert!(start > 100_000, "the callback played");
+    let (shared, seen) = (Arc::clone(&st.shared), Arc::new(Mutex::new(Vec::new())));
+    let log = Arc::clone(&seen);
+    st.each_block = Some(Box::new(move || log.lock().unwrap().push(shared.position.load(Ordering::Relaxed))));
+    st.fill(&mut out, 2);
+    st.each_block = None;
+    let seen = seen.lock().unwrap();
+    assert!(seen.len() >= 2, "the callback rendered several blocks: {seen:?}");
+    assert!(seen.iter().all(|&p| p == start), "the playhead stood still during the callback: {seen:?} from {start}");
+    assert!(st.shared.position.load(Ordering::Relaxed) > start, "and it moved when the callback was over");
 }
 
 #[test]
@@ -10927,7 +11277,7 @@ fn a_late_click_recorded_by_another_device_lands_on_itself() {
         };
         let mut recorder = record::Recorder::without_device(48_000, 1);
         recorder.follow(Some((Arc::clone(&st.shared.output_latency.clock), 48_000)));
-        recorder.arm(vec![(TrackId(1), vec![0], path.clone())], files).unwrap();
+        recorder.arm(vec![(TrackId(1), vec![0], path.clone())], files, &|| 0).unwrap();
         let input = recorder.test_input();
         // The input takes a frame of the cable every `step` frames of the output.
         let step = 1.0 / (1.0 + ppm * 1e-6);

@@ -132,7 +132,7 @@ impl Loopback {
         let mut state = AudioState::new(rx, shared.clone(), engine.session_arc(), hz, channel().0);
         let mut recorder = Recorder::without_device(rate, 1);
         let files = TakeFiles { create_parent: true, samples: u64::MAX, part: io::take_part, header: io::take_header };
-        recorder.arm(vec![(target, vec![0], path.clone())], files).unwrap();
+        recorder.arm(vec![(target, vec![0], path.clone())], files, &|| 0).unwrap();
         shared.heard.begin_record();
         tx.send(Cmd::Recording(true, 0)).unwrap();
         tx.send(Cmd::Play { id: 0, from: from as i64, end: None, looped }).unwrap();

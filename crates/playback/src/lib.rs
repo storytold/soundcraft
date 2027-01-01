@@ -2064,6 +2064,12 @@ impl Player {
         self.asked.position().unwrap_or_else(|| self.shared.position.load(Ordering::Relaxed))
     }
 
+    /// Where a Play or Locate goes that the audio callback has not taken yet; `None` when there is
+    /// none (the playhead is where the callback put it).
+    pub fn moving_to(&self) -> Option<Samples> {
+        self.asked.position()
+    }
+
     /// Whether the transport plays, or was asked to, while the audio callback has not taken that yet.
     pub fn is_playing(&self) -> bool {
         // A failed engine takes no command any more.

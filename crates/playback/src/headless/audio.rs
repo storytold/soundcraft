@@ -102,7 +102,7 @@ pub(super) fn record(devices: &Devices, e: &mut Engine, id: &str, seconds: f64) 
         part: io::take_part,
         header: io::take_header,
     };
-    input.arm(inputs.collect(), files).map_err(EngineError::Io)?;
+    input.arm(inputs.collect(), files, &|| start).map_err(EngineError::Io)?;
     player.set_recording(true);
     player.set_punch(pass.punch);
     let dropouts = player.dropouts();

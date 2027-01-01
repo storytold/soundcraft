@@ -159,11 +159,18 @@ fn finite(x: f32) -> f32 {
     if x.is_finite() { x } else { 0.0 }
 }
 
+/// How often the input is armed again when the audio engine's playhead keeps moving as it is.
+const ARM_TRIES: usize = 8;
+
 /// No channel is tuned (see [`Recorder::tune`]).
 const NOT_TUNING: usize = usize::MAX;
 
 struct Shared {
     armed: AtomicBool,
+    /// Set while a take is disarmed and an input callback that took it as armed may still be
+    /// bringing its block into the ring: the take writer goes on until it is cleared, so its last
+    /// read of the ring has that block (see [`Recorder::disarm`]).
+    ending: AtomicBool,
     ring: CaptureRing,
     /// Samples lost while the ring was full.
     dropped: AtomicUsize,
@@ -211,6 +218,17 @@ struct Shared {
     following: AtomicBool,
     /// Frames in the input's latest callback (see [`Recorder::input_period`]).
     period: AtomicU64,
+    /// Counts up as the input callback starts and as it ends: odd while it runs.
+    inside: AtomicU64,
+    /// Times a disarming looked for an input callback still running ([`Self::await_callback`]).
+    #[cfg(test)]
+    awaited: AtomicUsize,
+    /// The take writer has read the ring for the last time.
+    #[cfg(test)]
+    written: AtomicBool,
+    /// How long [`Self::await_callback`] waits, in milliseconds, when not the usual 20.
+    #[cfg(test)]
+    callback_wait: AtomicU64,
     /// The device channel the tuner hears, [`NOT_TUNING`] for none, and its sound not yet taken.
     tuning: AtomicUsize,
     tuned: Mutex<std::collections::VecDeque<f32>>,
@@ -265,6 +283,7 @@ impl Shared {
         let (beats, fault, failed) = (AtomicU64::new(0), AtomicU8::new(0), Mutex::new(None));
         Shared {
             armed: AtomicBool::new(false),
+            ending: AtomicBool::new(false),
             ring,
             dropped: AtomicUsize::new(0),
             sent: AtomicUsize::new(0),
@@ -293,6 +312,13 @@ impl Shared {
             frames: AtomicU64::new(0),
             watched: (0..channels.max(1)).map(|_| AtomicBool::new(false)).collect(),
             last_heard: (0..channels.max(1)).map(|_| AtomicU64::new(0)).collect(),
+            inside: AtomicU64::new(0),
+            #[cfg(test)]
+            awaited: AtomicUsize::new(0),
+            #[cfg(test)]
+            written: AtomicBool::new(false),
+            #[cfg(test)]
+            callback_wait: AtomicU64::new(20),
         }
     }
 
@@ -421,9 +447,83 @@ impl Shared {
     /// nothing more.
     fn guarded(&self, work: impl FnOnce()) {
         self.beats.fetch_add(1, Ordering::Relaxed);
+        // In one order with the arming's `armed` and `inside` (see `Self::await_callback`).
+        self.inside.fetch_add(1, Ordering::SeqCst);
         if self.fault.load(Ordering::Relaxed) != BROKEN && std::panic::catch_unwind(std::panic::AssertUnwindSafe(work)).is_err() {
             self.fault.store(BROKEN, Ordering::Relaxed);
         }
+        self.inside.fetch_add(1, Ordering::SeqCst);
+    }
+
+    /// After the input was disarmed: wait (a little while at most) for an input callback that
+    /// may have taken it as armed to end, so that what it took in is in the ring. The count of
+    /// that callback (`inside`) when it is still running. A callback that starts after the
+    /// disarming takes the input as unarmed: `armed`, and `inside` as the callback counts itself
+    /// in, are in one order (`SeqCst`) with the disarming and this read.
+    fn await_callback(&self) -> Option<u64> {
+        #[cfg(test)]
+        self.awaited.fetch_add(1, Ordering::Relaxed);
+        let running = self.inside.load(Ordering::SeqCst);
+        let start = Instant::now();
+        #[cfg(not(test))]
+        let wait = Duration::from_millis(20);
+        #[cfg(test)]
+        let wait = Duration::from_millis(self.callback_wait.load(Ordering::Relaxed));
+        while running % 2 == 1 && self.inside.load(Ordering::SeqCst) == running {
+            if start.elapsed() >= wait {
+                return Some(running);
+            }
+            std::hint::spin_loop();
+        }
+        None
+    }
+
+    /// Whether the input callback counted `stalled` by [`Self::await_callback`] has ended.
+    fn callback_ended(&self, stalled: u64) -> bool {
+        self.inside.load(Ordering::SeqCst) != stalled
+    }
+
+    /// Arm the input while the audio engine's playhead (`playhead`) stands still, and return
+    /// where it stood: the take's first sample is from there. When a callback of the audio
+    /// engine moved it meanwhile, the arming may have come before that callback or after it, and
+    /// the take would be placed a buffer late or early: disarm, let go of what the input took in
+    /// meanwhile, and arm again. An input callback that took the input as armed and does not end
+    /// would hand its block on into the next arming's take: the input stays unarmed, and the
+    /// count of that callback is returned instead, to arm again once it has ended.
+    fn arm_still(&self, playhead: &dyn Fn() -> i64) -> Result<i64, u64> {
+        for _ in 0..ARM_TRIES {
+            let before = playhead();
+            self.start_capture();
+            let at = playhead();
+            if at == before {
+                return Ok(at);
+            }
+            self.armed.store(false, Ordering::SeqCst);
+            if let Some(stalled) = self.await_callback() {
+                return Err(stalled);
+            }
+            log::info!("recording: the playhead moved from {before} to {at} as the input was armed; armed again");
+        }
+        self.start_capture();
+        Ok(playhead())
+    }
+
+    /// Arm the input for a take that starts now: without what the ring holds, and with no first
+    /// capture, frame taken in, input sent or skip yet (an earlier try's are not this take's).
+    fn start_capture(&self) {
+        self.ring.tail.store(self.ring.head.load(Ordering::Acquire), Ordering::Release);
+        self.sent.store(0, Ordering::Relaxed);
+        self.skipped.store(false, Ordering::Relaxed);
+        self.clear_first_capture();
+        self.taken.store(0, Ordering::Release);
+        self.first_block.clear();
+        self.frames_captured.restart();
+        if let Some(clock) = &self.clock {
+            clock.first_play.clear();
+        }
+        self.left_out.store(0, Ordering::Release);
+        self.followed.store(0, Ordering::Release);
+        self.armed.store(true, Ordering::SeqCst);
     }
 
     /// The input callback's work while armed for one block of `frame`-sample frames: capture it
@@ -439,7 +539,7 @@ impl Shared {
         self.period.store((block.len() / frame) as u64, Ordering::Relaxed);
         self.guarded(|| {
             self.listen(block, frame);
-            if self.armed.load(Ordering::Acquire) {
+            if self.armed.load(Ordering::SeqCst) {
                 self.take_in(block, frame, &mut 0);
             }
         });
@@ -599,6 +699,36 @@ pub struct Recorder {
     silent_in_take: Vec<usize>,
     /// The device channels each track's take records, as armed (see [`Recorder::take_inputs`]).
     take_inputs: Vec<(TrackId, Vec<usize>)>,
+    /// Takes waiting to be armed ([`Recorder::arm`] said [`Armed::Waiting`]).
+    arming: Option<Arming>,
+    /// The count of an input callback that took the input as armed and had not ended when it was
+    /// disarmed (as an arming tried again, or as a take ended): no arming arms the input before it
+    /// has ended, also after the takes that waited for it were given up.
+    stalled: Option<u64>,
+    /// The take was ended while an input callback that took it as armed was still running, after
+    /// the wait for it ([`Recorder::disarm`]): that callback's block is not in it, which
+    /// [`Self::finish`] reports.
+    cut_short: bool,
+}
+
+/// What [`Recorder::arm`] and [`Recorder::retry_arm`] did.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Armed {
+    /// Recording: the takes start where the audio engine's playhead stood.
+    At(i64),
+    /// An input callback of an earlier arming still runs: the input stays unarmed, the take files
+    /// stay open, and [`Recorder::retry_arm`] arms it once that callback has ended.
+    Waiting,
+}
+
+/// How long arming waits at most for an input callback of an earlier arming to end, before
+/// recording fails. A callback found ended on a later try arms the input then.
+pub const ARM_WAIT: Duration = Duration::from_millis(500);
+
+/// Takes whose arming waits, since `since`, for an input callback to end (`Recorder::stalled`).
+struct Arming {
+    takes: Vec<TakeWriter>,
+    since: Instant,
 }
 
 /// One input callback's samples (`data`, interleaved, in the device's sample type), which came at
@@ -634,7 +764,7 @@ fn receive_input<T>(
         mon.push(s);
         // Read before `armed`: a take armed after this read has a new tag.
         let take = sh.clock.as_ref().map(|_| sh.frames_captured.take());
-        if sh.armed.load(Ordering::Acquire) {
+        if sh.armed.load(Ordering::SeqCst) {
             first(index * chunk / frame);
             sh.take_in(s, frame, owed);
             if let Some(take) = take {
@@ -982,6 +1112,9 @@ impl Recorder {
             seen,
             silent_in_take: Vec::new(),
             take_inputs: Vec::new(),
+            arming: None,
+            stalled: None,
+            cut_short: false,
             speed: 1.0,
         })
     }
@@ -1011,6 +1144,9 @@ impl Recorder {
             seen: (0, Instant::now()),
             silent_in_take: Vec::new(),
             take_inputs: Vec::new(),
+            arming: None,
+            stalled: None,
+            cut_short: false,
         }
     }
 
@@ -1100,6 +1236,9 @@ impl Recorder {
             seen,
             silent_in_take: Vec::new(),
             take_inputs: Vec::new(),
+            arming: None,
+            stalled: None,
+            cut_short: false,
             speed: 1.0,
             output: None,
         })
@@ -1181,36 +1320,68 @@ impl Recorder {
     }
 
     /// Create each take's file and start recording into them: a track's take records the given
-    /// input channels into a new file, and into further files as `files` says.
-    pub fn arm(&mut self, takes: Vec<(TrackId, Vec<usize>, PathBuf)>, files: TakeFiles) -> Result<(), String> {
-        if self.writer.is_some() {
+    /// input channels into a new file, and into further files as `files` says. Returns where the
+    /// audio engine's playhead (`playhead`) stood as the input was armed: the takes start there.
+    /// When an input callback of an earlier try still runs, the takes wait for it
+    /// ([`Armed::Waiting`]): call [`Self::retry_arm`] again later (the next UI frame).
+    pub fn arm(&mut self, takes: Vec<(TrackId, Vec<usize>, PathBuf)>, files: TakeFiles, playhead: &dyn Fn() -> i64) -> Result<Armed, String> {
+        if self.writer.is_some() || self.arming.is_some() {
             return Err("already recording".into());
         }
         self.shared.probe.check_arm()?;
         let rate = self.take_rate();
         let takes = takes.into_iter().map(|(id, inputs, path)| TakeWriter::create(id, inputs, path, rate, files)).collect::<Result<Vec<_>, _>>()?;
-        let live = takes.iter().map(|t| (t.id, Arc::clone(&t.made), Arc::clone(&t.live))).collect();
+        self.silent_in_take.clear();
+        *self.shared.failed.lock().unwrap_or_else(PoisonError::into_inner) = None;
+        self.try_arm(takes, Instant::now(), playhead)
+    }
+
+    /// Arm the takes waiting since [`Self::arm`] said [`Armed::Waiting`], once the input callback
+    /// they wait for has ended. When it still runs [`ARM_WAIT`] after [`Self::arm`], they are
+    /// given up: their files are removed and recording fails.
+    pub fn retry_arm(&mut self, playhead: &dyn Fn() -> i64) -> Result<Armed, String> {
+        let Some(a) = self.arming.take() else { return Err("no recording is waiting to start".into()) };
+        self.try_arm(a.takes, a.since, playhead)
+    }
+
+    /// Give up the takes waiting to be armed, and remove their files. The input callback they
+    /// waited for, if it still runs, holds off the next arming as well.
+    pub fn cancel_arm(&mut self) {
+        if let Some(a) = self.arming.take() {
+            give_up(a.takes);
+        }
+    }
+
+    fn try_arm(&mut self, takes: Vec<TakeWriter>, since: Instant, playhead: &dyn Fn() -> i64) -> Result<Armed, String> {
+        if self.stalled.is_some_and(|s| self.shared.callback_ended(s)) {
+            self.stalled = None;
+        }
+        let output = self.output.clone().filter(|(_, rate)| *rate > 0 && self.sample_rate > 0);
+        self.shared.following.store(output.is_some(), Ordering::Release);
+        let armed = match self.stalled {
+            Some(_) => None,
+            None => match self.shared.arm_still(playhead) {
+                Ok(at) => Some(at),
+                Err(stalled) => {
+                    log::info!("recording: an input callback of an earlier arming still runs; arming waits for it");
+                    self.stalled = Some(stalled);
+                    None
+                }
+            },
+        };
+        let Some(at) = armed else {
+            if since.elapsed() >= ARM_WAIT {
+                return Err(give_up(takes));
+            }
+            self.arming = Some(Arming { takes, since });
+            return Ok(Armed::Waiting);
+        };
+        // The takes record from here: their channels' silence counts from now, not from the Record
+        // press a wait may have followed.
         self.take_inputs = takes.iter().map(|t| (t.id, t.inputs.clone())).collect();
         let recorded: Vec<usize> = takes.iter().flat_map(|t| t.inputs.iter().copied()).collect();
         self.shared.watch(&recorded);
-        self.silent_in_take.clear();
-        let ring = &self.shared.ring;
-        ring.tail.store(ring.head.load(Ordering::Acquire), Ordering::Release);
-        *self.shared.failed.lock().unwrap_or_else(PoisonError::into_inner) = None;
-        self.shared.sent.store(0, Ordering::Relaxed);
-        self.shared.skipped.store(false, Ordering::Relaxed);
-        self.shared.clear_first_capture();
-        self.shared.taken.store(0, Ordering::Release);
-        self.shared.first_block.clear();
-        self.shared.frames_captured.restart();
-        if let Some(clock) = &self.shared.clock {
-            clock.first_play.clear();
-        }
-        self.shared.left_out.store(0, Ordering::Release);
-        self.shared.followed.store(0, Ordering::Release);
-        let output = self.output.clone().filter(|(_, rate)| *rate > 0 && self.sample_rate > 0);
-        self.shared.following.store(output.is_some(), Ordering::Release);
-        self.shared.armed.store(true, Ordering::Release);
+        let live = takes.iter().map(|t| (t.id, Arc::clone(&t.made), Arc::clone(&t.live))).collect();
         let (shared, channels) = (Arc::clone(&self.shared), self.channels);
         let follower = output.map(|output| {
             let used = (0..channels).filter(|c| takes.iter().any(|t| t.inputs.contains(c))).collect();
@@ -1219,12 +1390,12 @@ impl Recorder {
         match std::thread::Builder::new().name("take writer".into()).spawn(move || write_takes(&shared, takes, channels, follower)) {
             Ok(w) => self.writer = Some((w, live)),
             Err(e) => {
-                self.shared.armed.store(false, Ordering::Release);
+                self.disarm();
                 self.shared.watch(&[]);
                 return Err(e.to_string());
             }
         }
-        Ok(())
+        Ok(Armed::At(at))
     }
 
     /// What the take recording onto `track` holds so far.
@@ -1331,6 +1502,9 @@ impl Recorder {
             seen: (0, Instant::now()),
             silent_in_take: Vec::new(),
             take_inputs: Vec::new(),
+            arming: None,
+            stalled: None,
+            cut_short: false,
         }
     }
 
@@ -1422,6 +1596,9 @@ impl Recorder {
             take_inputs: Vec::new(),
             speed: 1.0,
             seen: (0, Instant::now()),
+            arming: None,
+            stalled: None,
+            cut_short: false,
         }
     }
 
@@ -1430,6 +1607,14 @@ impl Recorder {
     #[doc(hidden)]
     pub fn feed(&self, block: &[f32]) {
         self.shared.deliver(block, self.channels);
+    }
+
+    /// For tests driving the app with a [`Recorder::without_device`]: an input callback starts, or
+    /// ends, as the input stream counts it. One started and not ended yet is held up: an arming
+    /// that would take its block waits for it.
+    #[doc(hidden)]
+    pub fn input_callback_for_test(&self) {
+        self.shared.inside.fetch_add(1, Ordering::SeqCst);
     }
 
     /// [`Recorder::feed`] for another thread, or a closure, while this recorder is held elsewhere.
@@ -1451,13 +1636,38 @@ impl Recorder {
     }
 
     /// Stops taking in input from now on, without ending the take: the writer finishes what was
-    /// already captured and [`Self::finish`] returns the files. Harmless when not recording.
-    pub fn stop_capture(&self) {
-        self.shared.armed.store(false, Ordering::Release);
+    /// already captured and [`Self::finish`] returns the files. Harmless when not recording. An
+    /// input callback still running that took the input as armed holds off the next arming
+    /// ([`Self::disarm`]).
+    pub fn stop_capture(&mut self) {
+        self.disarm();
+    }
+
+    /// Disarm the input. An input callback that took it as armed and does not end within a little
+    /// while ([`Shared::await_callback`]) still holds its block: it is kept in `stalled`, so the
+    /// next arming waits for it. Nothing is waited for when the input was not armed.
+    ///
+    /// Stopping the input is apart from the take writer's last read of the ring: the writer goes on
+    /// (`ending`) until the callback that took the input as armed has ended, and so has brought its
+    /// block into the ring, or the wait for it is over. A take ended without that block says so
+    /// ([`Self::finish`]).
+    fn disarm(&mut self) {
+        // Before `armed` (one order, `SeqCst`): a writer that sees the input unarmed sees this too.
+        self.shared.ending.store(true, Ordering::SeqCst);
+        if self.shared.armed.swap(false, Ordering::SeqCst)
+            && let Some(stalled) = self.shared.await_callback()
+        {
+            log::info!("recording: an input callback still runs as the take ends; the next arming waits for it");
+            self.stalled = Some(stalled);
+            self.cut_short |= self.writer.as_ref().is_some_and(|(_, takes)| !takes.is_empty());
+        }
+        // What the callback brought into the ring is there for the writer from here on.
+        self.shared.ending.store(false, Ordering::SeqCst);
     }
 
     pub fn finish(&mut self) -> Takes {
-        self.stop_capture();
+        self.cancel_arm();
+        self.disarm();
         self.shared.watch(&[]);
         let ((takes, problem), silent) = self.writer.take().map_or_else(Default::default, |(writer, takes)| {
             // Without the writer's answer, hand over every file it made for each take: their headers
@@ -1474,11 +1684,16 @@ impl Recorder {
         });
         // `problem` says it: a failure in the last moment isn't reported a second time.
         *self.shared.failed.lock().unwrap_or_else(PoisonError::into_inner) = None;
+        let cut = std::mem::take(&mut self.cut_short).then(|| {
+            let ms = self.shared.period.load(Ordering::Relaxed).saturating_mul(1000) / u64::from(self.sample_rate.max(1));
+            let what = if ms > 0 { format!("up to {ms} ms of input") } else { "the last block of input".into() };
+            format!("{what} at the end of the take may be missing: the audio input did not finish its last callback in time")
+        });
         self.silent_in_take = silent.into_iter().filter(|&channel| channel < self.channels).collect();
         let lost = self.shared.dropped.swap(0, Ordering::Relaxed) / self.channels.max(1);
         let slow =
             (lost > 0).then(|| format!("{} ms of input lost: the disk was too slow", lost.saturating_mul(1000) / self.sample_rate.max(1) as usize));
-        (takes, problem.or(slow))
+        (takes, problem.or(cut).or(slow))
     }
 
     /// Number of samples to place a take earlier when it started on one shared ASIO clock; a
@@ -1528,13 +1743,23 @@ impl Drop for Recorder {
     }
 }
 
+/// Remove the files of takes that never recorded; what to tell the user.
+fn give_up(takes: Vec<TakeWriter>) -> String {
+    // Each file is closed first (Windows removes no open file).
+    for path in takes.into_iter().map(|t| t.path) {
+        let _ = std::fs::remove_file(path);
+    }
+    "the audio input did not finish a callback in time to start recording".into()
+}
+
 /// Write the armed takes until the recording stops. Returns them, and the device channels that
 /// recorded only exact zeros into every take that records them and holds frames (sorted, each
 /// once).
 fn write_takes(shared: &Shared, mut takes: Vec<TakeWriter>, channels: usize, mut follower: Option<Follower>) -> (Takes, Vec<usize>) {
     let (mut block, mut header_written, mut reported) = (Vec::new(), Instant::now(), false);
     loop {
-        let stopping = !shared.armed.load(Ordering::Acquire);
+        // The input is unarmed and no callback that took it as armed is still bringing its block in.
+        let stopping = !shared.armed.load(Ordering::SeqCst) && !shared.ending.load(Ordering::SeqCst);
         // The ring holds interleaved samples and a pop can end mid-frame: write whole frames and
         // keep the remainder for the next pop, so channels never shift.
         shared.ring.pop_all(&mut block);
@@ -1553,6 +1778,8 @@ fn write_takes(shared: &Shared, mut takes: Vec<TakeWriter>, channels: usize, mut
             reported = true;
         }
         if stopping {
+            #[cfg(test)]
+            shared.written.store(true, Ordering::SeqCst);
             break;
         }
         if header_written.elapsed() >= Duration::from_secs(1) {
@@ -2072,13 +2299,31 @@ mod tests {
     fn a_new_take_forgets_the_skip_of_the_one_before() {
         let shared = Arc::new(Shared::new(CaptureRing::new(64), 1, 0));
         let mut r = recorder(&shared);
-        r.arm(Vec::new(), ONE_FILE).unwrap();
+        assert_eq!(r.arm(Vec::new(), ONE_FILE, &|| 0), Ok(Armed::At(0)));
         shared.capture(&[0.5; 4], &mut 0);
         shared.note_error(&cpal::Error::with_message(cpal::ErrorKind::Xrun, "test"), 4);
         r.finish();
         assert!(r.skipped(), "still known once the take is finished");
-        r.arm(Vec::new(), ONE_FILE).unwrap();
+        assert_eq!(r.arm(Vec::new(), ONE_FILE, &|| 0), Ok(Armed::At(0)));
         assert!(!r.skipped());
+        r.finish();
+    }
+
+    /// A take that waited for a held-up callback forgets the skip of the one before once it is
+    /// armed on the retry, as one armed at once does.
+    #[test]
+    fn a_take_armed_after_a_wait_forgets_the_skip_of_the_one_before() {
+        let shared = Arc::new(Shared::new(CaptureRing::new(64), 1, 0));
+        let mut r = recorder(&shared);
+        assert_eq!(r.arm(Vec::new(), ONE_FILE, &|| 0), Ok(Armed::At(0)));
+        shared.capture(&[0.5; 4], &mut 0);
+        shared.note_error(&cpal::Error::with_message(cpal::ErrorKind::Xrun, "test"), 4);
+        r.finish();
+        assert!(r.skipped());
+        assert_eq!(r.arm(Vec::new(), ONE_FILE, &held_up(&shared)), Ok(Armed::Waiting));
+        shared.inside.fetch_add(1, Ordering::SeqCst);
+        assert_eq!(r.retry_arm(&|| 0), Ok(Armed::At(0)));
+        assert!(!r.skipped(), "armed on the retry: the skip before is forgotten");
         r.finish();
     }
 
@@ -2223,6 +2468,9 @@ mod tests {
             seen: (0, Instant::now()),
             silent_in_take: Vec::new(),
             take_inputs: Vec::new(),
+            arming: None,
+            stalled: None,
+            cut_short: false,
         }
     }
 
@@ -2308,7 +2556,7 @@ mod tests {
             (TrackId(2), vec![2], dir.join(format!("In3_{n:02}.wav"))),
             (TrackId(3), vec![NO_INPUT], dir.join(format!("None_{n:02}.wav"))),
         ];
-        r.arm(takes, ONE_FILE).unwrap();
+        r.arm(takes, ONE_FILE, &|| 0).unwrap();
     }
 
     const NO_INPUT: usize = usize::MAX;
@@ -2435,6 +2683,299 @@ mod tests {
         }
     }
 
+    /// A callback of the audio engine that moves the playhead while the input is armed leaves it
+    /// unknown whether the take starts before that callback or after it: the input is armed
+    /// again, without what it took in meanwhile, and the take starts at the playhead it was armed
+    /// at.
+    #[test]
+    fn the_input_is_armed_again_when_the_playhead_moves_as_it_is_armed() {
+        let shared = Arc::new(Shared::new(CaptureRing::new(1 << 12), 1, 0));
+        let mut r = recorder(&shared);
+        let reads = std::cell::Cell::new(0);
+        let sh = Arc::clone(&shared);
+        let playhead = || {
+            reads.set(reads.get() + 1);
+            if reads.get() == 2 {
+                // A callback of the audio engine, and an input callback beside it, as the input is armed.
+                sh.guarded(|| sh.capture(&[0.5; 256], &mut 0));
+            }
+            if reads.get() == 1 { 102_048 } else { 102_304 }
+        };
+        assert_eq!(r.arm(Vec::new(), ONE_FILE, &playhead), Ok(Armed::At(102_304)), "the playhead it was armed at");
+        assert_eq!(reads.get(), 4, "armed twice");
+        assert!(shared.armed.load(Ordering::Acquire));
+        assert_eq!(shared.ring.tail.load(Ordering::Acquire), shared.ring.head.load(Ordering::Acquire), "nothing from the first arming");
+        // A playhead that stands still is armed at once.
+        r.finish();
+        reads.set(10);
+        assert_eq!(r.arm(Vec::new(), ONE_FILE, &|| 5_000), Ok(Armed::At(5_000)));
+        r.finish();
+    }
+
+    /// An input callback that took the input as armed and does not end while it is armed again
+    /// would hand its block on later, into the new take, which would start that block early. The
+    /// input stays unarmed and the take waits, its file open; once that callback has ended, the
+    /// input is armed, and the take starts clean, without that block, where the playhead stood
+    /// then.
+    #[test]
+    fn a_take_waits_for_a_callback_of_the_first_arming_that_still_runs() {
+        let shared = Arc::new(Shared::new(CaptureRing::new(1 << 12), 1, 0));
+        let mut r = recorder(&shared);
+        let path = std::env::temp_dir().join(format!("soundcraft-held-callback-{}.wav", std::process::id()));
+        let _ = std::fs::remove_file(&path);
+        let armed = r.arm(vec![(TrackId(1), vec![0], path.clone())], ONE_FILE, &held_up(&shared));
+        assert_eq!(armed, Ok(Armed::Waiting), "the take waits");
+        assert!(!shared.armed.load(Ordering::SeqCst), "the input stays unarmed");
+        assert!(r.writer.is_none());
+        assert!(path.exists(), "the take file stays");
+        // Still running: the take waits on.
+        assert_eq!(r.retry_arm(&|| 5_000), Ok(Armed::Waiting));
+        assert!(!shared.armed.load(Ordering::SeqCst));
+        // The held callback hands its block on and ends.
+        shared.capture(&[0.5; 256], &mut 0);
+        shared.inside.fetch_add(1, Ordering::SeqCst);
+        assert_eq!(r.retry_arm(&|| 5_000), Ok(Armed::At(5_000)), "armed where the playhead stands now");
+        assert!(shared.armed.load(Ordering::SeqCst));
+        let (takes, problem) = r.finish();
+        assert_eq!((takes, problem), (Vec::new(), None), "nothing from the held callback is in the take");
+        assert!(!path.exists());
+    }
+
+    /// A callback of the first arming that runs on past [`ARM_WAIT`]: recording fails, and the take
+    /// file is gone. A Stop while the take waits gives it up too.
+    #[test]
+    fn a_take_that_waits_too_long_for_a_callback_is_given_up() {
+        let shared = Arc::new(Shared::new(CaptureRing::new(1 << 12), 1, 0));
+        let mut r = recorder(&shared);
+        let path = std::env::temp_dir().join(format!("soundcraft-held-too-long-{}.wav", std::process::id()));
+        let _ = std::fs::remove_file(&path);
+        assert_eq!(r.arm(vec![(TrackId(1), vec![0], path.clone())], ONE_FILE, &held_up(&shared)), Ok(Armed::Waiting));
+        if let Some(a) = &mut r.arming {
+            a.since = Instant::now().checked_sub(ARM_WAIT).unwrap_or(a.since);
+        }
+        assert!(r.retry_arm(&|| 5_000).is_err(), "recording fails");
+        assert!(!shared.armed.load(Ordering::SeqCst));
+        assert!(r.arming.is_none() && r.writer.is_none());
+        assert!(!path.exists(), "no take file is left");
+        // The held callback ends; another is held up as the input is armed again, and then a Stop.
+        shared.inside.fetch_add(1, Ordering::SeqCst);
+        assert_eq!(r.arm(vec![(TrackId(1), vec![0], path.clone())], ONE_FILE, &held_up(&shared)), Ok(Armed::Waiting));
+        assert!(path.exists());
+        assert_eq!(r.finish(), (Vec::new(), None));
+        assert!(!path.exists() && r.arming.is_none(), "a Stop gives the waiting take up");
+        shared.inside.fetch_add(1, Ordering::SeqCst);
+        assert_eq!(r.arm(Vec::new(), ONE_FILE, &|| 7_000), Ok(Armed::At(7_000)), "arms again after");
+        r.finish();
+    }
+
+    /// A callback held up past a take that was given up (Record or Stop pressed again, or the
+    /// wait ran out) still holds its block: the next arming waits for it too, so that block never
+    /// starts the next take early.
+    #[test]
+    fn a_callback_still_held_up_after_a_take_was_given_up_holds_off_the_next_arming() {
+        for way in ["cancel", "finish", "timeout"] {
+            let shared = Arc::new(Shared::new(CaptureRing::new(1 << 12), 1, 0));
+            let mut r = recorder(&shared);
+            assert_eq!(r.arm(Vec::new(), ONE_FILE, &held_up(&shared)), Ok(Armed::Waiting), "{way}");
+            match way {
+                "cancel" => r.cancel_arm(),
+                "finish" => assert_eq!(r.finish(), (Vec::new(), None)),
+                _ => {
+                    if let Some(a) = &mut r.arming {
+                        a.since = Instant::now().checked_sub(ARM_WAIT).unwrap_or(a.since);
+                    }
+                    assert!(r.retry_arm(&|| 5_000).is_err(), "{way}");
+                }
+            }
+            assert!(r.arming.is_none(), "{way}");
+            // Armed again with the playhead standing still, while the held callback still runs.
+            assert_eq!(r.arm(Vec::new(), ONE_FILE, &|| 7_000), Ok(Armed::Waiting), "{way}: the next take waits");
+            assert!(!shared.armed.load(Ordering::SeqCst), "{way}: the input stays unarmed");
+            assert_eq!(r.retry_arm(&|| 7_000), Ok(Armed::Waiting), "{way}");
+            // The held callback hands its block on and ends; then the input is armed, clean.
+            shared.capture(&[0.5; 256], &mut 0);
+            shared.inside.fetch_add(1, Ordering::SeqCst);
+            assert_eq!(r.retry_arm(&|| 7_000), Ok(Armed::At(7_000)), "{way}");
+            assert_eq!(shared.ring.tail.load(Ordering::Acquire), shared.ring.head.load(Ordering::Acquire), "{way}: nothing held is kept");
+            r.finish();
+        }
+    }
+
+    /// An input callback that starts while a take records, takes the input as armed and is still
+    /// held up when the take ends (punched out) holds its block: the next arming (punched in
+    /// again at once, the playhead standing still) waits for it, so that block never starts the
+    /// next take early. A second finish, with nothing armed, waits for nothing.
+    #[test]
+    fn a_callback_held_up_across_the_end_of_a_take_holds_off_the_next_arming() {
+        let shared = Arc::new(Shared::new(CaptureRing::new(1 << 12), 1, 0));
+        let mut r = recorder(&shared);
+        let path = std::env::temp_dir().join(format!("soundcraft-held-across-finish-{}.wav", std::process::id()));
+        let next = path.with_extension("next.wav");
+        let _ = (std::fs::remove_file(&path), std::fs::remove_file(&next));
+        assert_eq!(r.arm(vec![(TrackId(1), vec![0], path.clone())], ONE_FILE, &|| 5_000), Ok(Armed::At(5_000)));
+        // A callback starts, takes the input as armed and is held up.
+        shared.inside.fetch_add(1, Ordering::SeqCst);
+        assert!(shared.armed.load(Ordering::SeqCst));
+        let (done, cut) = r.finish();
+        assert!(done.is_empty());
+        assert!(cut.is_some_and(|c| c.contains("missing")), "the take ended without that block");
+        assert!(!shared.armed.load(Ordering::SeqCst));
+        let waits = shared.awaited.load(Ordering::Relaxed);
+        assert_eq!(r.finish(), (Vec::new(), None), "a second finish");
+        assert_eq!(shared.awaited.load(Ordering::Relaxed), waits, "a second finish waits for nothing");
+        assert_eq!(r.arm(vec![(TrackId(1), vec![0], next.clone())], ONE_FILE, &|| 7_000), Ok(Armed::Waiting), "the next take waits");
+        assert!(!shared.armed.load(Ordering::SeqCst), "the input stays unarmed");
+        assert_eq!(r.retry_arm(&|| 7_000), Ok(Armed::Waiting));
+        // The held callback hands its block on and ends; then the input is armed, clean.
+        shared.capture(&[0.5; 256], &mut 0);
+        shared.inside.fetch_add(1, Ordering::SeqCst);
+        assert_eq!(r.retry_arm(&|| 7_000), Ok(Armed::At(7_000)));
+        assert_eq!(shared.ring.tail.load(Ordering::Acquire), shared.ring.head.load(Ordering::Acquire), "nothing held is kept");
+        assert_eq!(r.finish(), (Vec::new(), None), "nothing from the held callback is in the next take");
+        assert!(!next.exists());
+    }
+
+    /// The app ends a take by stopping the capture first, then finishing it. An input callback
+    /// held up across that stop still holds its block: the next arming waits for it, as when the
+    /// take is finished at once, so that block (and its capture time) never starts the next take.
+    #[test]
+    fn a_callback_held_up_across_a_stopped_capture_holds_off_the_next_arming() {
+        let shared = Arc::new(Shared::new(CaptureRing::new(1 << 12), 1, 0));
+        let mut r = recorder(&shared);
+        assert_eq!(r.arm(Vec::new(), ONE_FILE, &|| 5_000), Ok(Armed::At(5_000)));
+        // A callback starts, takes the input as armed and is held up.
+        shared.inside.fetch_add(1, Ordering::SeqCst);
+        r.stop_capture();
+        assert!(!shared.armed.load(Ordering::SeqCst));
+        assert_eq!(r.finish(), (Vec::new(), None));
+        assert_eq!(r.arm(Vec::new(), ONE_FILE, &|| 7_000), Ok(Armed::Waiting), "the next take waits");
+        assert!(!shared.armed.load(Ordering::SeqCst), "the input stays unarmed");
+        shared.inside.fetch_add(1, Ordering::SeqCst);
+        assert_eq!(r.retry_arm(&|| 7_000), Ok(Armed::At(7_000)));
+        r.finish();
+    }
+
+    /// An input callback that took the take as armed and brings its block in while the take is
+    /// stopped, within the wait for it: the block is in the take. The writer's last read of the
+    /// ring comes after the callback, not as soon as the input is unarmed.
+    #[test]
+    fn the_block_of_a_callback_that_ends_as_the_take_stops_is_in_the_take() {
+        let dir = std::env::temp_dir().join(format!("soundcraft-last-block-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let mut r = Recorder::without_device(48_000, 1);
+        assert_eq!(r.arm(vec![(TrackId(1), vec![0], dir.join("Take.wav"))], ONE_FILE, &|| 0), Ok(Armed::At(0)));
+        r.feed(&[0.25; 480]);
+        let shared = Arc::clone(&r.shared);
+        // Room for the writer to finish first, as it did without the wait for the callback.
+        shared.callback_wait.store(1_000, Ordering::Relaxed);
+        // A callback starts and takes the input as armed. It brings its block in once the input is
+        // unarmed and the writer has read the ring for the last time, or 300 ms on.
+        shared.inside.fetch_add(1, Ordering::SeqCst);
+        let callback = std::thread::spawn(move || {
+            while shared.armed.load(Ordering::SeqCst) {
+                std::hint::spin_loop();
+            }
+            let since = Instant::now();
+            while !shared.written.load(Ordering::SeqCst) && since.elapsed() < Duration::from_millis(300) {
+                std::hint::spin_loop();
+            }
+            shared.take_in(&[0.5; 480], 1, &mut 0);
+            shared.inside.fetch_add(1, Ordering::SeqCst);
+        });
+        r.stop_capture();
+        callback.join().unwrap();
+        let (done, problem) = r.finish();
+        assert_eq!(problem, None);
+        let take = craft_audio::decode(&std::fs::read(&done[0].1).unwrap(), None).unwrap().1;
+        assert_eq!(take.channels[0].len(), 960, "both blocks are in the take");
+        assert_eq!(take.channels[0][959], 0.5);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A callback that took the take as armed and is still running when the wait for it is over:
+    /// the take ends without its block, and says so, once.
+    #[test]
+    fn a_take_ended_without_the_block_of_a_held_up_callback_says_so() {
+        let dir = std::env::temp_dir().join(format!("soundcraft-cut-short-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let mut r = Recorder::without_device(48_000, 1);
+        assert_eq!(r.arm(vec![(TrackId(1), vec![0], dir.join("Take.wav"))], ONE_FILE, &|| 0), Ok(Armed::At(0)));
+        r.feed(&[0.25; 480]);
+        r.shared.inside.fetch_add(1, Ordering::SeqCst);
+        r.stop_capture();
+        let (done, problem) = r.finish();
+        assert_eq!(done.len(), 1, "what was taken in is kept");
+        let problem = problem.unwrap_or_default();
+        assert!(problem.contains("10 ms") && problem.contains("may be missing"), "{problem}");
+        r.shared.inside.fetch_add(1, Ordering::SeqCst);
+        assert_eq!(r.finish().1, None, "said once");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Takes that wait to be armed record nothing yet: their channels are not watched for silence
+    /// (nor listed as recorded) until the input is armed, and not at all when they are given up.
+    #[test]
+    fn a_take_waiting_to_be_armed_watches_no_input_for_silence() {
+        let shared = Arc::new(Shared::new(CaptureRing::new(1 << 12), 1, 0));
+        let mut r = recorder(&shared);
+        let path = std::env::temp_dir().join(format!("soundcraft-waiting-watch-{}.wav", std::process::id()));
+        let _ = std::fs::remove_file(&path);
+        assert_eq!(r.arm(vec![(TrackId(1), vec![0], path.clone())], ONE_FILE, &held_up(&shared)), Ok(Armed::Waiting));
+        assert!(r.input_silence().is_empty() && r.take_inputs().is_empty(), "nothing records while it waits");
+        r.cancel_arm();
+        assert!(r.input_silence().is_empty() && r.take_inputs().is_empty(), "nor once it is given up");
+        shared.inside.fetch_add(1, Ordering::SeqCst);
+        assert_eq!(r.arm(vec![(TrackId(1), vec![0], path.clone())], ONE_FILE, &|| 7_000), Ok(Armed::At(7_000)));
+        assert_eq!(r.input_silence().iter().map(|(c, _)| *c).collect::<Vec<_>>(), [0], "armed: its channel is watched");
+        r.finish();
+        let _ = std::fs::remove_file(&path);
+    }
+
+    /// A held-up callback found ended only on a try after [`ARM_WAIT`] (a late UI frame): there is
+    /// nothing left to wait for, and the take is armed then, where the playhead stands.
+    #[test]
+    fn a_callback_found_ended_after_the_wait_arms_the_take_then() {
+        let shared = Arc::new(Shared::new(CaptureRing::new(1 << 12), 1, 0));
+        let mut r = recorder(&shared);
+        assert_eq!(r.arm(Vec::new(), ONE_FILE, &held_up(&shared)), Ok(Armed::Waiting));
+        if let Some(a) = &mut r.arming {
+            a.since = Instant::now().checked_sub(ARM_WAIT).unwrap_or(a.since);
+        }
+        shared.inside.fetch_add(1, Ordering::SeqCst);
+        assert_eq!(r.retry_arm(&|| 8_000), Ok(Armed::At(8_000)));
+        r.finish();
+    }
+
+    /// Two held-up callbacks in a row: the take waits for the second as well, within one wait.
+    #[test]
+    fn a_take_waits_for_a_second_held_up_callback_within_the_same_wait() {
+        let shared = Arc::new(Shared::new(CaptureRing::new(1 << 12), 1, 0));
+        let mut r = recorder(&shared);
+        assert_eq!(r.arm(Vec::new(), ONE_FILE, &held_up(&shared)), Ok(Armed::Waiting));
+        let since = r.arming.as_ref().map(|a| a.since);
+        shared.inside.fetch_add(1, Ordering::SeqCst);
+        assert_eq!(r.retry_arm(&held_up(&shared)), Ok(Armed::Waiting), "held up again");
+        assert_eq!(r.arming.as_ref().map(|a| a.since), since, "the wait is not started over");
+        assert!(!shared.armed.load(Ordering::SeqCst));
+        shared.inside.fetch_add(1, Ordering::SeqCst);
+        assert_eq!(r.retry_arm(&|| 9_000), Ok(Armed::At(9_000)));
+        r.finish();
+    }
+
+    /// A playhead that moves as the input is armed, while an input callback starts, takes the
+    /// input as armed and is held up (it does not end).
+    fn held_up(shared: &Arc<Shared>) -> impl Fn() -> i64 {
+        let reads = std::cell::Cell::new(0);
+        let sh = Arc::clone(shared);
+        move || {
+            reads.set(reads.get() + 1);
+            if reads.get() == 2 {
+                sh.inside.fetch_add(1, Ordering::SeqCst);
+            }
+            if reads.get() == 1 { 102_048 } else { 102_304 }
+        }
+    }
+
     #[test]
     fn a_failed_write_is_trouble_while_still_recording() {
         let dir = std::env::temp_dir().join(format!("soundcraft-failed-take-{}", std::process::id()));
@@ -2466,7 +3007,7 @@ mod tests {
         let seconds = |speed: f32, name: &str| {
             let mut r = Recorder::without_device(48_000, 1);
             r.set_speed(speed);
-            r.arm(vec![(TrackId(1), vec![0], dir.join(name))], ONE_FILE).unwrap();
+            r.arm(vec![(TrackId(1), vec![0], dir.join(name))], ONE_FILE, &|| 0).unwrap();
             r.feed(&[0.5; 9_600]);
             let (done, problem) = r.finish();
             assert_eq!(problem, None);
@@ -2546,7 +3087,7 @@ mod tests {
                 let io::TakePlan::Input(channels) = from else { panic!("expected hardware input") };
                 (track, channels, path)
             });
-            recorder.arm(plan.collect(), files).unwrap();
+            recorder.arm(plan.collect(), files, &|| 0).unwrap();
             let input: Vec<f32> = (0..FRAMES).flat_map(|frame| (0..inputs).map(move |i| sound(i, frame))).collect();
             let mut owed = 0;
             // Blocks that end inside a frame, as when the ring is full: each comes once the writer took the one before,
@@ -2887,7 +3428,7 @@ mod tests {
         let mut r = recorder(&shared);
         let (gtr, vox) = (dir.join("Gtr_01.wav"), dir.join("Vox_01.wav"));
         let files = TakeFiles { samples: 100, part: part_with_a_bug, ..ONE_FILE };
-        r.arm(vec![(TrackId(1), vec![0], gtr.clone()), (TrackId(2), vec![0], vox.clone())], files).unwrap();
+        r.arm(vec![(TrackId(1), vec![0], gtr.clone()), (TrackId(2), vec![0], vox.clone())], files, &|| 0).unwrap();
         shared.capture(&[0.25; 150], &mut 0);
         let trouble = (0..300).find_map(|_| {
             std::thread::sleep(Duration::from_millis(10));
@@ -2912,7 +3453,7 @@ mod tests {
         let mut r = recorder(&shared);
         let takes = [(TrackId(1), dir.join("Gtr_01.wav")), (TrackId(2), dir.join("Vox_01.wav"))];
         let files = TakeFiles { header: header_with_a_bug, ..ONE_FILE };
-        r.arm(takes.iter().map(|(id, path)| (*id, vec![0], path.clone())).collect(), files).unwrap();
+        r.arm(takes.iter().map(|(id, path)| (*id, vec![0], path.clone())).collect(), files, &|| 0).unwrap();
         shared.capture(&[0.25; 480], &mut 0);
         let (done, problem) = r.finish();
         assert_eq!(done, takes);

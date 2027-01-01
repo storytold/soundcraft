@@ -113,12 +113,14 @@ fn run(app: &mut SoundApp, action: Start) {
 /// rather than through the transport queue, so a pass that can't start (no input device, or none ready) is known at
 /// once: the new track is then taken back as a cancelled gesture, so the session and its history are as they were
 /// (the Redo list, and an entry the new step pushed past the history limit, come back), the hint stays and the status
-/// keeps the reason. While a take is already being recorded nothing is made: the pass is refused up front.
+/// keeps the reason. A pass that waits to be armed (an input callback of the last take still runs) is started: the
+/// track stays and the pass begins once the input is armed, or is given up with its reason. While a take is already
+/// being recorded, or a pass waits, nothing is made: the pass is refused up front.
 fn record_on_new_track(app: &mut SoundApp) -> Result<(), String> {
     const GESTURE: &str = "start_hint.record_on_new_track";
     // Undo can take the only track away while its take is still being recorded: the hint shows again, but a new pass
     // can't start under that one, and the running take must not count as this track's. Refused before anything changes.
-    if app.engine.transport.recording {
+    if app.engine.transport.recording || app.record_arming.is_some() {
         return Err(crate::localization::text("Cannot record: a take is already being recorded. Stop it first.").to_string());
     }
     let made = {
@@ -131,7 +133,7 @@ fn record_on_new_track(app: &mut SoundApp) -> Result<(), String> {
     let started =
         app.engine.execute_merged("mix.record_arm", &json!({"tracks": tracks, "value": true}), GESTURE).map_err(|e| e.to_string()).map(|_| {
             app.start_recording(None);
-            app.engine.transport.recording
+            app.engine.transport.recording || app.record_arming.is_some()
         });
     if started == Ok(true) {
         app.engine.end_merge();
@@ -163,5 +165,17 @@ mod tests {
         assert!(opened.len() < recent.len(), "the hint offers fewer sessions than the menu lists");
         assert!(opened.windows(2).all(|w| recent.iter().position(|p| p == w[0]) < recent.iter().position(|p| p == w[1])), "newest first");
         assert_eq!(actions(&[], &[]).len(), starts, "with no recent sessions only the ways to start remain");
+    }
+
+    /// A pass waiting to be armed is a pass under way: Record on a New Track makes no second one beside it, and
+    /// leaves the session as it was.
+    #[test]
+    fn record_on_a_new_track_is_refused_while_a_pass_waits_to_be_armed() {
+        let mut app = SoundApp::new(soundcraft_engine::Engine::default(), None, crate::Services::default());
+        app.record_arming = Some(crate::WaitingPass { takes: Vec::new(), asked: None, from_stop: true, inputs: Vec::new() });
+        let tracks = app.engine.session().tracks.len();
+        assert!(record_on_new_track(&mut app).is_err());
+        assert_eq!(app.engine.session().tracks.len(), tracks, "no track is made");
+        assert!(app.record_arming.is_some(), "the waiting pass is left alone");
     }
 }

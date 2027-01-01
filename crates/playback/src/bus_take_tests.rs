@@ -72,7 +72,7 @@ impl Pass {
             part: |first: &Path, _| first.to_path_buf(),
             header: |_, rate, channels, frames| craft_audio::wav_float_header(rate, channels, frames).map_err(std::io::Error::other),
         };
-        recorder.arm(vec![(TrackId(1), (0..format.channels()).collect(), file.clone())], files).unwrap();
+        recorder.arm(vec![(TrackId(1), (0..format.channels()).collect(), file.clone())], files, &|| 0).unwrap();
         Pass { st, tx, shared, input, recorder, file }
     }
 

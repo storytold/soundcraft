@@ -157,7 +157,9 @@ impl SoundApp {
         if self.is_playing() {
             self.stop_play_unasked();
         }
-        // The input reopens on the next record or monitor with the new choice.
+        // The input reopens on the next record or monitor with the new choice. A pass still
+        // waiting to be armed on the old one never starts.
+        self.cancel_arming();
         self.recorder = None;
         self.recorder_failed = false;
         self.signal_measured_anew();
@@ -587,8 +589,10 @@ impl SoundApp {
         let mut reconnect = None;
         let (what, then) = match trouble {
             Trouble::Device(what) => {
-                // The input is gone: the take keeps what it took in, with no wait for the rest.
+                // The input is gone: the take keeps what it took in, with no wait for the rest. A
+                // pass still waiting to be armed on it never starts.
                 self.end_take_tail();
+                self.cancel_arming();
                 self.recorder = None;
                 self.recorder_failed = true;
                 self.input_width.reset();
@@ -730,6 +734,8 @@ impl SoundApp {
             self.stop_play_unasked();
         }
         self.settle_take_tail();
+        // A pass still waiting to be armed on the old input never starts.
+        self.cancel_arming();
         self.recorder = None;
         self.recorder_failed = false;
         self.signal_measured_anew();
@@ -826,7 +832,8 @@ impl SoundApp {
         // that failed too: it may have answered by now as well. On ASIO that one still waits for
         // Reconnect audio device: a shared capture that failed reopened this output (see
         // `input_open_failed`), and trying it again here would take the output down again, each time
-        // a slow driver answers.
+        // a slow driver answers. A pass still waiting to be armed on it never starts.
+        self.cancel_arming();
         self.recorder = None;
         self.recorder_failed &= one_driver_per_process(&self.ui.audio);
         self.attach_midi(&player);
@@ -3006,6 +3013,37 @@ mod signal_tests {
         app.recorder = Some(r);
         app.watch_signal();
         assert_eq!(app.ui.status, "");
+    }
+
+    /// A pass waiting to be armed (an input callback of an earlier arming still runs) is given up
+    /// when the audio device is changed (Apply), reconnected or lost: it never starts on the
+    /// next input, and the status keeps what was said about the device instead of a failed
+    /// Record ("no audio input device", or the recorder's "no recording is waiting to start").
+    #[test]
+    fn a_device_change_gives_up_a_pass_waiting_to_be_armed() {
+        for way in ["apply", "reconnect", "lost"] {
+            let mut app = app();
+            app.recorder = Some(Recorder::without_device(48_000, 1));
+            app.record_arming = Some(crate::WaitingPass { takes: Vec::new(), asked: None, from_stop: true, inputs: app.armed_audio_inputs() });
+            app.ui.status.clear();
+            match way {
+                "apply" => app.apply_audio_config(app.ui.audio.clone()).unwrap(),
+                "reconnect" => app.reconnect_audio(),
+                _ => app.input_failed(soundcraft_playback::record::Trouble::Device("“Interface” is unavailable".into())),
+            }
+            let said = app.ui.status.clone();
+            app.handle_transport(0.0);
+            assert!(app.record_arming.is_none(), "{way}: the waiting pass is given up");
+            assert!(!app.engine.transport.recording, "{way}");
+            assert!(!app.ui.status.contains("Cannot record"), "{way}: {}", app.ui.status);
+            assert_eq!(app.ui.status, said, "{way}: what was said about the device stays");
+            if way == "lost" {
+                assert!(said.contains("“Interface” is unavailable"), "{said}");
+            }
+            if let Some(p) = app.player.take() {
+                p.stop();
+            }
+        }
     }
 
     /// "…but the audio is silent…" tells about the take just recorded from a silent input: once

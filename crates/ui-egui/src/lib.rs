@@ -809,6 +809,20 @@ pub(crate) struct DeferredOpen {
     generation: u64,
 }
 
+/// A record pass whose input waits to be armed: an input callback of an earlier arming still
+/// runs (`Recorder::retry_arm`).
+struct WaitingPass {
+    takes: Vec<soundcraft_engine::io::Take>,
+    /// The selection the Record was asked with (`SoundApp::start_recording`).
+    asked: Option<Range>,
+    /// The transport was stopped at the Record press: the pass starts the transport from its
+    /// pre-roll into its punch range (or loop), also when Play was pressed while it waited.
+    from_stop: bool,
+    /// The record-enabled audio tracks, with their inputs and widths, the takes were planned from:
+    /// a change while the pass waits plans it again (`SoundApp::poll_arming`).
+    inputs: Vec<(soundcraft_model::TrackId, soundcraft_engine::io::TakePlan)>,
+}
+
 /// What a test puts in place of making the audio input ready for a record pass.
 #[cfg(test)]
 type ArmInTest = Box<dyn FnOnce() -> Result<Vec<soundcraft_engine::io::Take>, String>>;
@@ -928,10 +942,12 @@ pub struct SoundApp {
     /// The separate Mix window is being drawn now, natively or floating inside the main one.
     drawing_separate_mix: bool,
     /// How far behind `record_start` the player was hearing when the pass was punched in on the
-    /// fly (the output latency, see `Player::heard_lag`); 0 for a pass started from stop. The
-    /// MIDI take (and its preview while the pass records) starts that much earlier: MIDI is
-    /// placed where it was heard.
-    record_heard_lag: Samples,
+    /// fly (the output latency, see `Player::heard_lag`); `None` for a pass started from stop.
+    /// The MIDI take of such a pass (and its preview while the pass records) starts earlier:
+    /// MIDI is placed where it was heard (`SoundApp::midi_record_start`).
+    record_heard_lag: Option<Samples>,
+    /// A record pass whose input waits to be armed (`SoundApp::poll_arming`).
+    record_arming: Option<WaitingPass>,
     /// Whether a Stop the user asked for kept `take_plan` (a take Stop couldn't read), so recovery
     /// places it by the Stop's rule; false for a plan a stop nobody asked for kept.
     take_plan_stopped: bool,

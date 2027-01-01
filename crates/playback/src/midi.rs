@@ -449,6 +449,11 @@ pub struct MidiFeed {
     pass_start: AtomicI64,
     /// A pass was begun whose start command the audio thread has not read yet.
     begin_pending: AtomicBool,
+    /// Where the player was hearing as a record pass was begun ([`Self::heard_at_begin`]), and
+    /// the time that pass was begun at (`pass_begin`; `i64::MIN`: none yet). The audio thread
+    /// writes the place first.
+    heard_at_begin: AtomicI64,
+    heard_begin_of: AtomicI64,
     /// When each port last had an event dropped by the full queue, by the place of its bit in
     /// `lost`; `i64::MIN` before the first time. Kept apart from `lost_at`, which a later close
     /// of the port moves on.
@@ -508,6 +513,8 @@ impl Default for MidiFeed {
             pass_begin: AtomicI64::new(i64::MIN),
             pass_start: AtomicI64::new(i64::MIN),
             begin_pending: AtomicBool::new(false),
+            heard_at_begin: AtomicI64::new(0),
+            heard_begin_of: AtomicI64::new(i64::MIN),
             overflow_at: (0..64).map(|_| AtomicI64::new(i64::MIN)).collect(),
             stop_at: AtomicI64::new(0),
             stop_rendered: AtomicI64::new(0),
@@ -1143,9 +1150,9 @@ impl MidiFeed {
         self.begin_pass_at(i64::MIN);
     }
 
-    /// UI thread: like [`Self::begin_pass`], for a pass that starts the transport at `start`.
-    /// The audio thread may take a while to start it: what is played meanwhile belongs to the
-    /// pass and goes to its start.
+    /// UI thread: like [`Self::begin_pass`], for a pass that starts the transport at `start`, or a
+    /// punch on the fly behind a Play or Locate to `start` that the audio thread has not read yet.
+    /// What is played until the audio thread starts the pass belongs to it and goes to `start`.
     pub fn begin_pass_from(&self, start: Samples) {
         self.begin_pass_at(start);
     }
@@ -1183,8 +1190,45 @@ impl MidiFeed {
         self.begin_pending.load(Ordering::Acquire)
     }
 
-    /// Audio thread: where the transport starts for the pass last begun; `None` when it was
-    /// running already.
+    /// UI thread: where the player was hearing as the last record pass was begun, once the audio
+    /// thread has read the queue for that pass (`None` before that: nothing was played into it
+    /// yet). A pass punched in while playing is read by the audio engine at its next callback,
+    /// and what was played from the press on is placed where the player heard it, before that
+    /// callback's playhead: from here on.
+    pub fn heard_at_begin(&self) -> Option<Samples> {
+        let of = self.heard_begin_of.load(Ordering::Acquire);
+        let at = self.heard_at_begin.load(Ordering::Acquire);
+        let current = of != i64::MIN && of == self.pass_begin.load(Ordering::Acquire);
+        (current && self.heard_begin_of.load(Ordering::Acquire) == of).then_some(at)
+    }
+
+    /// Audio thread: whether the place the player was hearing as the pass begun at `begin` began
+    /// is written down ([`Self::heard_at_begin`]).
+    pub(crate) fn heard_begin_known(&self, begin: i64) -> bool {
+        self.heard_begin_of.load(Ordering::Acquire) == begin
+    }
+
+    /// Audio thread: the player was hearing `at` as the pass begun at `begin` began.
+    pub(crate) fn set_heard_begin(&self, begin: i64, at: Samples) {
+        self.heard_at_begin.store(at, Ordering::Release);
+        self.heard_begin_of.store(begin, Ordering::Release);
+    }
+
+    /// For tests driving the UI without an audio engine: the player was hearing `at` as the last
+    /// pass was begun.
+    #[doc(hidden)]
+    pub fn set_heard_at_begin(&self, at: Samples) {
+        self.set_heard_begin(self.pass_begin.load(Ordering::Acquire), at);
+    }
+
+    /// For tests of the UI: [`Self::pass_start`].
+    #[doc(hidden)]
+    pub fn pass_start_for_test(&self) -> Option<Samples> {
+        self.pass_start()
+    }
+
+    /// Audio thread: where the transport starts, or a move goes, for the pass last begun ([`Self::begin_pass_from`]);
+    /// `None` for one begun with the transport running and no move ahead of it.
     pub(crate) fn pass_start(&self) -> Option<Samples> {
         Some(self.pass_start.load(Ordering::Acquire)).filter(|at| *at != i64::MIN)
     }

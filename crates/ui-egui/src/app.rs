@@ -69,7 +69,8 @@ impl SoundApp {
             window_hidden: false,
             record_start: 0,
             drawing_separate_mix: false,
-            record_heard_lag: 0,
+            record_heard_lag: None,
+            record_arming: None,
             take_plan_stopped: false,
             last_take_kept: false,
             punch: None,
@@ -607,6 +608,11 @@ impl SoundApp {
         // idle or hidden window would finish the take only at the next idle tick, up to a second on.
         if let Some(left) = self.poll_take_tail() {
             ctx.request_repaint_after(left);
+        }
+        // A pass waiting to be armed is tried again each frame: the next one is asked for soon, or
+        // an idle window would start the pass only at the idle tick, up to a second late.
+        if self.record_arming.is_some() {
+            ctx.request_repaint_after(playback::ARMING_RETRY);
         }
         self.note_playback(false);
         // A state given again unchanged moves only the generations, which the player must have too.

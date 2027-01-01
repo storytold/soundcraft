@@ -759,13 +759,20 @@ impl SoundApp {
         midi_take_span(looped, punch, start, if looped.is_some() { now } else { far }, looped.map(|_| PassStop { heard: now, rendered: now }))
     }
 
-    /// Where the MIDI of a pass starts: the record start, less the output latency the player was
-    /// hearing behind it when the pass was punched in while playing (what was played from the
-    /// press on is heard from that much before it). A pass in a line without a punch range takes
-    /// its MIDI from here; the record clip drawn while any pass records starts here too, or where
-    /// its loop or punch range starts when that is later.
+    /// Where the MIDI of a pass starts. A pass from stop starts where the transport started
+    /// (`record_start`). A pass punched in while playing starts where the player was hearing as
+    /// Record was pressed, as the audio engine says at its first callback of the pass: what was
+    /// played from the press on is placed from there, which is before that callback's playhead,
+    /// where the audio takes start. When the engine has not said (no callback of the pass ran, so
+    /// nothing was played into it), one output latency before the audio takes. A pass in a line
+    /// without a punch range takes its MIDI from here; the record clip drawn while any pass
+    /// records starts here too, or where its loop or punch range starts when that is later.
     pub(crate) fn midi_record_start(&self) -> Samples {
-        self.record_start.saturating_sub(self.record_heard_lag).max(0)
+        let start = match self.record_heard_lag {
+            None => self.record_start,
+            Some(lag) => self.midi_inputs.as_ref().and_then(|m| m.feed().heard_at_begin()).unwrap_or_else(|| self.record_start.saturating_sub(lag)),
+        };
+        start.max(0)
     }
 
     /// Open the MIDI inputs once, hand them to the audio engine, and keep following devices that
@@ -1819,7 +1826,7 @@ mod tests {
         app.engine.transport_requests.push(TransportRequest::Record);
         app.handle_transport(0.0);
         assert!(app.engine.transport.recording, "{}", app.ui.status);
-        app.record_heard_lag = 2_400;
+        app.record_heard_lag = Some(2_400);
         app.handle_transport(0.25);
         app.midi_take.extend([key(70_000, 0, 0x90, 60), key(71_000, 0, 0x80, 60)]);
         app.update_midi_preview();
@@ -1932,7 +1939,7 @@ mod tests {
         assert!(app.engine.transport.recording, "{}", app.ui.status);
         // The player was hearing 2 400 samples behind the press: the take starts that much
         // earlier, and a key played and released in between is in it.
-        app.record_heard_lag = 2_400;
+        app.record_heard_lag = Some(2_400);
         app.handle_transport(0.25);
         app.midi_take.extend([key(70_000, 0, 0x90, 60), key(71_000, 0, 0x80, 60)]);
         app.update_midi_preview();
