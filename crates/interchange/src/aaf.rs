@@ -1633,6 +1633,8 @@ pub struct WavInfo {
     pub channels: u16,
     pub sample_rate: u32,
     pub frames: u64,
+    /// The length of the samples in bytes, as the header gives it: a file cut short has fewer.
+    pub bytes: u64,
 }
 
 const KSDATAFORMAT_SUBTYPE_PCM: [u8; 16] = [1, 0, 0, 0, 0, 0, 0x10, 0, 0x80, 0, 0, 0xaa, 0, 0x38, 0x9b, 0x71];
@@ -1689,7 +1691,7 @@ pub fn wav_info<R: Read + Seek>(mut r: R) -> std::result::Result<WavInfo, String
                 if frame == 0 || sample_rate == 0 {
                     return Err("invalid WAV format".into());
                 }
-                return Ok(WavInfo { channels, sample_rate, frames: size / frame });
+                return Ok(WavInfo { channels, sample_rate, frames: size / frame, bytes: size });
             }
             _ => {
                 r.seek(SeekFrom::Current(i64::try_from(padded).map_err(|e| e.to_string())?)).map_err(|e| e.to_string())?;
@@ -1811,9 +1813,9 @@ mod tests {
     #[test]
     fn wav_headers_are_read_without_sample_data() {
         let info = wav_info(std::io::Cursor::new(wav(1, 2, 24, 6 * 1000, 3))).unwrap();
-        assert_eq!(info, WavInfo { channels: 2, sample_rate: 48000, frames: 1000 });
+        assert_eq!(info, WavInfo { channels: 2, sample_rate: 48000, frames: 1000, bytes: 6000 });
         let info = wav_info(std::io::Cursor::new(wav(3, 1, 32, 400, 0))).unwrap();
-        assert_eq!(info, WavInfo { channels: 1, sample_rate: 48000, frames: 100 });
+        assert_eq!(info, WavInfo { channels: 1, sample_rate: 48000, frames: 100, bytes: 400 });
         assert_eq!(wav_info(std::io::Cursor::new(wav(3, 1, 64, 800, 0))).unwrap().frames, 100);
         assert!(wav_info(std::io::Cursor::new(wav(3, 1, 16, 400, 0))).is_err(), "there is no 16-bit float");
         assert!(wav_info(std::io::Cursor::new(wav(17, 1, 4, 400, 0))).is_err(), "ADPCM");
@@ -1839,7 +1841,7 @@ mod tests {
         let info = |wav: Vec<u8>| wav_info(std::io::Cursor::new(wav));
         for form in [b"RF64", b"BW64"] {
             let found = info(long_wav(form, Some(6 * 1_000_000_000), u32::MAX)).unwrap();
-            assert_eq!(found, WavInfo { channels: 2, sample_rate: 48000, frames: 1_000_000_000 });
+            assert_eq!(found, WavInfo { channels: 2, sample_rate: 48000, frames: 1_000_000_000, bytes: 6_000_000_000 });
             // A writer that ends up below 4 GiB may keep the length where a RIFF file has it.
             assert_eq!(info(long_wav(form, Some(0), 6 * 1000)).unwrap().frames, 1000);
             assert!(info(long_wav(form, None, u32::MAX)).is_err(), "nothing says how long it is");
