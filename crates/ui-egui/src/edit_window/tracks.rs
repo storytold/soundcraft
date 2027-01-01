@@ -365,11 +365,7 @@ pub(super) fn track_row(app: &mut SoundApp, ui: &mut Ui, id: TrackId, row: Rect,
     let selected = s.edit.selected_tracks.contains(&id);
     let head_w = tl.min.x - row.min.x - cols.iter().map(|c| c.3).sum::<f32>();
     let head = Rect::from_min_max(row.min, pos2(row.min.x + head_w, row.max.y));
-    let (head_bg, lane_bg) = if app.ui.track_tint > 0.0 {
-        crate::theme::track_backgrounds(track.color, selected, app.ui.track_tint)
-    } else {
-        (t.track_head, t.playlist_bg)
-    };
+    let (head_bg, lane_bg) = crate::theme::track_backgrounds(track.color, selected, app.ui.track_tint);
     let head_bg = crate::look::shade_surface(head_bg, app.surface_brightness().tcp);
     let values = app.ui.waveform_appearance.appearance();
     let lane_bg = values.map_or(lane_bg, |values| {

@@ -77,7 +77,7 @@ impl ZoomGranularity {
                 for (value, name) in [(Mode::Original, "Smooth"), (Mode::Coarse, "Stepped Coarse")] {
                     let response = ui.selectable_value(&mut mode, value, text(name)).on_hover_text(text(tooltip));
                     let accessible = crate::localized_format!("{state}, {setting}", state = text(name), setting = text(label));
-                    response.widget_info(|| egui::WidgetInfo::selected(egui::Role::RadioButton, ui.is_enabled(), mode == value, accessible));
+                    response.widget_info(|| egui::WidgetInfo::selected(egui::Role::RadioButton, ui.is_enabled(), mode == value, accessible.as_str()));
                 }
             });
             if mode != previous {

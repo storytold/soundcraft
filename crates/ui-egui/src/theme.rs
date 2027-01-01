@@ -1727,7 +1727,7 @@ pub fn track_backgrounds(color: [u8; 3], selected: bool, tint: f32) -> (Color32,
     let t = Tokens::current();
     let k = tint.clamp(0.0, 1.0);
     if k <= 0.0 {
-        return if selected { (t.header_selected, t.playlist_alt) } else { (t.panel_bg2, t.playlist_bg) };
+        return (t.track_head, t.playlist_bg);
     }
     let c = rgb(color);
     let header = t.panel_bg2.lerp_to_gamma(c, k * 0.55);

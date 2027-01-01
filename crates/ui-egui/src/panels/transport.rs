@@ -1,4 +1,4 @@
-use super::{Align2, Rect, Sense, SoundApp, Tokens, Ui, json, mono, pos2, vec2};
+use super::{Align2, SoundApp, Tokens, Ui, json, mono, pos2, vec2};
 use crate::controls::EditorUi as _;
 use crate::keymap::{tip, tip_with};
 use soundcraft_model::Session;
@@ -19,7 +19,8 @@ pub(super) fn transport_window(app: &mut SoundApp, ctx: &egui::Context) {
     let t = Tokens::current();
     let palette = app.ui.theme_adjustments.toolbar_palette();
     let brightness = app.surface_brightness().toolbar;
-    let style = ctx.style();
+    let theme = if crate::look::chosen(app) == craft_theme::Mode::Light { egui::Theme::Light } else { egui::Theme::Dark };
+    let style = ctx.style_of(theme);
     let window_fill = crate::look::shade_surface(style.visuals.window_fill(), brightness);
     let window_ink = crate::waveform_appearance::ensure_contrast(style.visuals.text_color(), window_fill);
     let title = egui::RichText::new(crate::localization::text("Transport"));

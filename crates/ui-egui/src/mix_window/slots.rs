@@ -416,7 +416,7 @@ pub(crate) fn insert_slot(app: &mut SoundApp, ui: &mut Ui, track: &Track, slot: 
             let ink = dot_focus_colour(t.text, dot_face);
             ui.painter().rect_stroke(dot.rect.shrink(0.5), 1.0, Stroke::new(1.5, ink), egui::StrokeKind::Inside);
         }
-        dot_list(app, ui, id, slot, &dot, dot_clicked && !command && !bypass_owns_click && !mouse_gesture_owns_press(ui.ctx()));
+        dot_list(app, id, slot, &dot, dot_clicked && !command && !bypass_owns_click && !mouse_gesture_owns_press(ui.ctx()));
     }
 }
 
@@ -456,7 +456,7 @@ fn insert_dot(ui: &mut Ui, track: &Track, slot: usize, r: Rect, enabled: bool) -
 }
 
 /// The dot's focus ring, its hover text and its plugin list, which `open` toggles.
-fn dot_list(app: &mut SoundApp, ui: &mut Ui, id: soundcraft_model::TrackId, slot: usize, dot: &egui::Response, open: bool) {
+fn dot_list(app: &mut SoundApp, id: soundcraft_model::TrackId, slot: usize, dot: &egui::Response, open: bool) {
     crate::plugin_windows::slot_drawn(app, (id, slot), dot);
     let dot = dot.clone().on_hover_text(crate::localization::text("Click to replace the plugin"));
     let popup = egui::Popup::menu(&dot).open_memory(open.then_some(egui::SetOpenCommand::Toggle));
