@@ -177,7 +177,9 @@ pub(super) fn open_pending_session(app: &mut SoundApp) {
     if crate::menus::refuse_while_recording(app, "session.open").is_some() {
         return;
     }
-    let _ = app.run("transport.stop", json!({}));
+    // Stopped here, not by a queued request: that would run after a failed open and replace its
+    // error on the status line.
+    app.stop_play();
     // A punch still in its tail is placed first, so its live plan isn't kept as one still waiting.
     app.settle_take_tail();
     app.finish_waiting_pass();
