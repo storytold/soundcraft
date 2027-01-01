@@ -808,7 +808,6 @@ impl Picker {
         self.width = Some(width);
         self
     }
-    #[cfg(any(unix, windows))]
     pub fn truncate(mut self) -> Self {
         self.truncate = true;
         self
@@ -1067,6 +1066,12 @@ impl<'a> Input<'a> {
             width: None,
             id: None,
         }
+    }
+    /// A search field: a magnifier before the text and, while there is text, an X at the far end that clears it.
+    /// Escape keeps the text and goes on to the window, as in a plain field.
+    pub fn search(value: &'a mut String) -> Self {
+        let field = craft_ui::text::TextField::search("", Bind::given(value.clone())).limit(None).keeps_on_escape().submits();
+        Self { field, ..Self::new(value) }
     }
     pub fn desired_width(mut self, width: f32) -> Self {
         self.width = Some(width);
