@@ -87,6 +87,12 @@ impl Stages {
 }
 
 /// Bounds the stage texts in raw parameters, before they are deserialized.
+/// The parameters are an object, or null for none. Derived deserializers also take a positional array, whose items would
+/// pass by the size checks made on the named fields.
+pub(super) fn check_object(p: &Value) -> std::result::Result<(), String> {
+    if p.is_object() || p.is_null() { Ok(()) } else { Err("parameters must be an object".into()) }
+}
+
 pub(super) fn check_text_sizes(p: &Value) -> std::result::Result<(), String> {
     for (stage, keys) in [("replace", &["find", "with"][..]), ("add", &["prefix", "suffix"][..]), ("numbering", &["separator"][..])] {
         for key in keys {

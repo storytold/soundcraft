@@ -1,6 +1,6 @@
 //! Batch clip naming: the stages of the batch track rename, for clips. Preview and Apply use the same planner.
 
-use super::batch_names::{Add, MAX_WORK_BYTES, Numbering, Replace, Stages, Trim, check_text_sizes};
+use super::batch_names::{Add, MAX_WORK_BYTES, Numbering, Replace, Stages, Trim, check_object, check_text_sizes};
 use super::{CommandSpec, Engine, Result, Value, bad};
 use serde::Deserialize;
 use serde_json::json;
@@ -123,6 +123,8 @@ fn in_naming_order<'a>(e: &'a Engine, ids: &HashSet<ClipId>) -> Vec<(TrackId, &'
 }
 
 fn plan(e: &Engine, p: &Value, cmd: &str) -> Result<Plan> {
+    // Only named parameters are read, so the checks below see all of them.
+    check_object(p).map_err(|err| bad(cmd, err))?;
     // Bound the array and texts before deserializing them.
     if p.get("clips").and_then(Value::as_array).is_some_and(|clips| clips.len() > MAX_TARGETS) {
         return Err(bad(cmd, TOO_MANY));
@@ -265,6 +267,9 @@ mod tests {
             json!({"clip": ids[0], "add": {"prefix": "a".repeat(257)}}),
             json!({"clip": ids[0], "name": "a"}),
             json!({"clips": vec![ids[0]; MAX_TARGETS + 1]}),
+            json!([[ids[0]], null, null, null, null, {"prefix": "a"}, null]),
+            json!([ids[0]]),
+            json!("Kick"),
         ] {
             assert!(e.execute(APPLY, &p).is_err());
             assert!(Arc::ptr_eq(&before, &e.session_arc()));

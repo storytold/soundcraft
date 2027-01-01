@@ -10,8 +10,9 @@ use soundcraft_engine::Engine;
 use soundcraft_model::{ClipId, TrackId};
 use std::collections::HashSet;
 
-/// Preview rows drawn at most: a batch can hold tens of thousands of clips. Names that stop the batch come first.
-const MAX_SHOWN: usize = 500;
+/// Preview rows drawn at most for clips: a batch can hold tens of thousands of them. Names that stop the batch come first.
+/// A batch of tracks holds at most 4,096, and every one is drawn.
+const MAX_SHOWN_CLIPS: usize = 500;
 
 /// What a batch names.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -25,6 +26,14 @@ impl Target {
         match self {
             Self::Tracks => "track.batch_rename",
             Self::Clips => "clip.batch_rename",
+        }
+    }
+
+    /// How many preview rows the window draws at most.
+    fn max_shown(self) -> usize {
+        match self {
+            Self::Tracks => usize::MAX,
+            Self::Clips => MAX_SHOWN_CLIPS,
         }
     }
 
@@ -182,7 +191,7 @@ impl BatchRename {
         let bad = (0..rows.len()).filter(|i| error(i).is_some());
         let renamed = (0..rows.len()).filter(|i| error(i).is_none() && changed(i));
         let kept = (0..rows.len()).filter(|i| error(i).is_none() && !changed(i));
-        self.shown = bad.chain(renamed).chain(kept).take(MAX_SHOWN).collect();
+        self.shown = bad.chain(renamed).chain(kept).take(self.target.max_shown()).collect();
     }
 
     /// Returns whether the dialog stays open. The modal owns pointer and keyboard focus.
@@ -343,7 +352,7 @@ impl BatchRename {
                     }
                 }
             });
-            let hidden = self.preview["rows"].as_array().map_or(0, Vec::len).saturating_sub(MAX_SHOWN);
+            let hidden = self.preview["rows"].as_array().map_or(0, Vec::len).saturating_sub(self.shown.len());
             if hidden > 0 {
                 ui.small(match self.target {
                     Target::Tracks => crate::localized_format!("More tracks not shown: {}", hidden),
@@ -471,6 +480,26 @@ mod tests {
         assert_eq!(d.preview["rows"][1]["old"], "Bass");
         assert!(d.preview["rows"][1]["error"].is_string());
         assert_eq!(d.shown, [1, 0]);
+    }
+
+    /// Clips are listed up to a limit; a batch of tracks is shown whole, so the last proposed name can be reviewed.
+    #[test]
+    fn every_track_is_listed_however_many_clips_would_be() {
+        let mut session = Session::default();
+        for i in 0..MAX_SHOWN_CLIPS + 1 {
+            session.add_track(TrackKind::Audio, ChannelFormat::Mono, Some(&format!("T{i}")));
+        }
+        session.edit.selected_tracks = session.tracks.iter().map(|t| t.id).collect();
+        let mut engine = Engine::new(session);
+        let mut d = BatchRename::new(&engine).unwrap();
+        d.add = true;
+        d.prefix = "X".into();
+        d.refresh(&mut engine);
+        assert_eq!(d.shown.len(), MAX_SHOWN_CLIPS + 1);
+        assert_eq!(d.shown.last(), Some(&MAX_SHOWN_CLIPS));
+        d.target = Target::Clips;
+        d.set_preview(d.preview.clone());
+        assert_eq!(d.shown.len(), MAX_SHOWN_CLIPS);
     }
 
     #[test]

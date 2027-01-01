@@ -1,6 +1,6 @@
 //! Atomic, bounded batch track naming. Preview and Apply use the same planner.
 
-use super::batch_names::{Add, MAX_WORK_BYTES, Numbering, Replace, Stages, Trim, check_text_sizes};
+use super::batch_names::{Add, MAX_WORK_BYTES, Numbering, Replace, Stages, Trim, check_object, check_text_sizes};
 use super::{CommandSpec, Engine, Result, TrackId, Value, bad, tracks_required};
 use serde::Deserialize;
 use serde_json::json;
@@ -90,6 +90,8 @@ impl Plan {
 }
 
 fn plan(e: &Engine, p: &Value, cmd: &str) -> Result<Plan> {
+    // Only named parameters are read, so the checks below see all of them.
+    check_object(p).map_err(|err| bad(cmd, err))?;
     // Bound the array before deserializing/cloning it.
     if let Some(v) = p.get("tracks") {
         let tracks = v.as_array().ok_or_else(|| bad(cmd, "`tracks` must be an array"))?;
@@ -411,6 +413,7 @@ mod tests {
             json!({"numbering":{"separator":"ab"}}),
             json!({"unknown":true}),
             json!({"tracks":vec!["A";4097]}),
+            json!([["A"], null, null, null, null, {"add":{"prefix":"a"}}]),
         ] {
             assert!(e.execute(APPLY, &p).is_err(), "{p}");
             assert!(!e.is_dirty());
