@@ -178,6 +178,7 @@ impl SoundApp {
             focus_listen_level: false,
             meter_snapshot: soundcraft_playback::MeterSnapshot::default(),
             gesture: None,
+            zoom_drag: Default::default(),
             fader_gesture_in_mix: false,
             stopped_volume_overrides: Default::default(),
             stopped_send_overrides: Default::default(),

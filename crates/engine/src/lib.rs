@@ -43,7 +43,7 @@ mod undo_options;
 pub mod work;
 
 use serde_json::{Value, json};
-use soundcraft_model::{BusId, Clip, ClipId, Route, Session, SourceId, Track, TrackHeight, TrackId, ZoomState};
+use soundcraft_model::{BusId, Clip, ClipId, Route, Session, SourceId, Tool, Track, TrackHeight, TrackId, ZoomState};
 use soundcraft_time::{Range, Samples};
 use std::cell::Cell;
 use std::collections::{BTreeSet, HashMap};
@@ -83,7 +83,7 @@ pub use clip_effects::ClipEffects;
 pub use cmd::{CommandInfo, CommandSpec, command_specs, find_command};
 pub use soundcraft_dsp::offline::SrcQuality;
 pub use soundcraft_model as model;
-pub use soundcraft_model::{LivePlugins, LiveSlot};
+pub use soundcraft_model::{LivePlugins, LiveSlot, ZoomMode};
 
 /// Where a command may read a hosted plugin's parameter text: the app's live instance, and
 /// whether a temporary instance may be loaded ([`Engine::set_temporary_plugins`]).
@@ -902,6 +902,8 @@ pub struct Engine {
     /// app fills it at launch.
     pub plugin_crashes: Vec<soundcraft_dsp::plugin_activity::Note>,
     doc: Arc<Session>,
+    zoom_mode: ZoomMode,
+    zoom_return_tool: Option<Tool>,
     undo: Vec<HistoryEntry>,
     /// How many undo steps were ever made.
     steps_made: u64,
@@ -1267,6 +1269,8 @@ impl Engine {
             saved_takes: Arc::default(),
             next_take: 0,
             doc,
+            zoom_mode: ZoomMode::default(),
+            zoom_return_tool: None,
             undo: Vec::new(),
             steps_made: 0,
             redo: Vec::new(),
@@ -1647,6 +1651,8 @@ impl Engine {
     /// ([`folders::normalize_folder_order`]). Earlier versions could save linked edit and timeline
     /// selections that differ: they open as one.
     pub fn replace_session(&mut self, mut s: Session) {
+        self.zoom_mode = ZoomMode::default();
+        self.zoom_return_tool = None;
         self.protect_recovered_streams = false;
         self.recovered = None;
         no_input::upgrade_legacy_inputs(&mut s);
@@ -1699,6 +1705,11 @@ impl Engine {
         self.file_seen = None;
         self.serial = next_session_serial();
         self.disk_trouble_at_open = soundcraft_mix::disk_trouble();
+    }
+
+    /// The Zoom tool mode for the open session.
+    pub fn zoom_mode(&self) -> ZoomMode {
+        self.zoom_mode
     }
 
     /// The whole run's late samples and failed reads of files played from disk
