@@ -6323,6 +6323,35 @@ fn keys_played_before_the_callback_that_reads_a_locate_and_a_punch_go_to_the_loc
     }
 }
 
+/// A SysEx message played after a punch on the fly whose Locate the audio thread has not read
+/// yet goes to the Locate with the notes played there, inside the MIDI take that starts there: it
+/// is not placed at the old playhead, before the take, where the take would drop it.
+#[test]
+fn a_sysex_played_before_the_callback_that_reads_a_locate_and_a_punch_goes_to_the_locate() {
+    let (mut st, tx, feed, ..) = keyboard_session();
+    tx.send(Cmd::Play { id: 0, from: 100_000, end: None, looped: None }).unwrap();
+    let mut out = vec![0.0f32; 2048];
+    feed.set_clock(0);
+    st.fill(&mut out, 2);
+    st.fill(&mut out, 2);
+    feed.set_clock(40_000);
+    tx.send(Cmd::Locate(99_800)).unwrap();
+    feed.begin_pass_from(99_800);
+    let xg_on = [0xF0, 0x43, 0x10, 0x4C, 0x00, 0x00, 0x7E, 0x00, 0xF7];
+    feed.set_clock(41_000);
+    feed.receive(0, &xg_on);
+    feed.receive(0, &[0x90, 60, 100]);
+    tx.send(Cmd::Recording(true, 0)).unwrap();
+    feed.set_clock(43_000);
+    st.fill(&mut out, 2);
+    let (mut rec, mut sysex) = (Vec::new(), midi::RecordedSysex::default());
+    feed.take_recorded_sysex(&mut rec, &mut sysex);
+    let at = |status| rec.iter().find(|e| e.status == status).map(|e| e.at);
+    assert_eq!((at(midi::RecordedMidi::SYSEX), at(0x90)), (Some(99_800), Some(99_800)), "{rec:?}");
+    assert_eq!(feed.heard_at_begin(), Some(99_800));
+    assert_eq!(sysex.messages, [xg_on.to_vec()]);
+}
+
 /// A Locate (or a Play) and a punch on the fly sent before one and the same callback: the
 /// callback takes the MIDI in before it reads them, with the playhead from before the move. The
 /// pass was begun as the transport was sent to the new place, and its MIDI take starts there, not

@@ -2378,6 +2378,12 @@ impl TakeWriter<'_> {
         if !self.within(stamp) {
             return;
         }
+        // Played after Record and before the audio thread has started the transport (or read the
+        // move that goes with the pass): it goes to where the transport will be, as a note does.
+        if let Some(start) = self.waiting() {
+            self.feed.record(start, stamp, e);
+            return;
+        }
         let heard = self.pos.saturating_sub(age.max(0)).saturating_sub(self.lag).min(self.pos.saturating_sub(1));
         // The round the take is writing, counted from the start of the pass: the rounds the
         // render went less those not in the take yet.
