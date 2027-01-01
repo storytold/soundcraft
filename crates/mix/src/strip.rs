@@ -1735,7 +1735,7 @@ fn run_inserts(t: &Track, strip: &mut Strip, blk: Block, transport: &Transport, 
         }
         latency = latency.saturating_add(ran.latency);
         send_age = send_age.delayed(ran.latency);
-        readings.note_reduction(i, ran.gain_reduction_db);
+        readings.note_reduction(i, ran.gain_reduction_db, ran.least_reduction_db);
     }
     strip.readings = readings;
     strip.latency = latency.min(MAX_LATENCY);

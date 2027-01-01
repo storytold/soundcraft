@@ -41,7 +41,7 @@
 //!   creates third-party plugins itself, synchronously, restores their stored state before the
 //!   first `process`, and drops retired instances at the end of `sync`.
 //!
-//! A built-in insert that plays an impulse response (the IR Reverb with a response loaded, see
+//! A built-in insert that plays an impulse response (the Convolution Reverb with a response loaded, see
 //! [`made_outside`]) is kept off the audio thread the same way, because working a response out
 //! takes far longer than an audio block: the host makes it with [`create_spec_instance`], which
 //! loads the response, and `sync` adopts it. Offline, `sync` loads the response itself.
@@ -2038,7 +2038,7 @@ impl MixEngine {
                                 *levels = InsertLevels { before, after: meter::insert_peaks(&strip.buf, frames) };
                             }
                             age = age.delayed(ran.latency);
-                            strip.readings.note_reduction(i, ran.gain_reduction_db);
+                            strip.readings.note_reduction(i, ran.gain_reduction_db, ran.least_reduction_db);
                         }
                     }
                 }

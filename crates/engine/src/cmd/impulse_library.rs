@@ -1,4 +1,4 @@
-//! A folder of impulse responses for the IR Reverb: `mix.impulse_list` says what is in it, and
+//! A folder of impulse responses for the Convolution Reverb: `mix.impulse_list` says what is in it, and
 //! `mix.impulse_step` loads the next or the previous one in the same order, so a whole library can
 //! be tried without a file dialog for each response.
 use super::impulse::{MAX_IMPULSE_VALUES, Set, check_channels, load_file, reverb_slot, set_of, unfit};
@@ -27,7 +27,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Browse Impulse Responses",
             [],
             None,
-            "{track?, slot, folder, by?: 1}: the IR Reverb in that insert slot plays the response `by` places further on in the folder (negative: back), in the order of mix.impulse_list, and stops at its ends. Files that can't be loaded are passed over. Steps in a row are one undo step → the result of mix.impulse_load, and {path, place, of, skipped: [reason]} (`place`: its number in the list, `of` how many there are), with `source` null when there was none to go to",
+            "{track?, slot, folder, by?: 1}: the Convolution Reverb in that insert slot plays the response `by` places further on in the folder (negative: back), in the order of mix.impulse_list, and stops at its ends. Files that can't be loaded are passed over. Steps in a row are one undo step → the result of mix.impulse_load, and {path, place, of, skipped: [reason]} (`place`: its number in the list, `of` how many there are), with `source` null when there was none to go to",
             has_selection,
             step
         ),
@@ -166,7 +166,7 @@ fn in_folder(library: &Path, files: impl Iterator<Item = PathBuf>) -> Vec<Respon
             // Other ways of naming them are known here, so that no quarter of a room passes for a response.
             let set = set_of(&path);
             let error = set.is_none().then(|| {
-                format!("{name}: four mono files that make one true-stereo response; the IR Reverb plays them when their names end in .L.L, .L.R, .R.L and .R.R")
+                format!("{name}: four mono files that make one true-stereo response; the Convolution Reverb plays them when their names end in .L.L, .L.R, .R.L and .R.R")
             });
             found.push(Response { path, set, place, error });
             break;
@@ -422,7 +422,7 @@ mod tests {
         d
     }
 
-    /// A session with the IR Reverb in the first insert slot of its one track.
+    /// A session with the Convolution Reverb in the first insert slot of its one track.
     fn reverb() -> (Engine, u64) {
         let mut e = Engine::default();
         e.execute("track.new", &json!({"name": "Dialog"})).unwrap();

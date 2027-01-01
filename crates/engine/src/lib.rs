@@ -71,7 +71,7 @@ pub fn plugins_playing<'a>(
         .filter(|(_, plugin)| plugin.sample.is_some_and(|f| files.contains(&f)))
 }
 
-/// Every source a track's plugins play: a Sampler's sample, an IR Reverb's impulse response. What
+/// Every source a track's plugins play: a Sampler's sample, a Convolution Reverb's impulse response. What
 /// copies, strips or reads a track's audio goes by this, so no plugin is left naming a source of
 /// another session.
 pub(crate) fn plugin_sources(t: &Track) -> impl Iterator<Item = soundcraft_model::SourceId> + '_ {
@@ -2347,7 +2347,7 @@ impl Engine {
                 && after.edit.flags.iter().filter(|k| would_go(k)).eq(doc.edit.flags.iter().filter(|k| would_go(k)))
         };
         let untouched = |doc: &Session| {
-            // The room tone and a plugin's sample (a Sampler, an IR Reverb) play a source with no clip on it.
+            // The room tone and a plugin's sample (a Sampler, a Convolution Reverb) play a source with no clip on it.
             let played = |source: &SourceId| {
                 doc.room_tone.is_some_and(|tone| tone.source == *source) || doc.tracks.iter().any(|t| plugin_sources(t).any(|used| used == *source))
             };

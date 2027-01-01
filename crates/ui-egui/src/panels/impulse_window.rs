@@ -1,4 +1,4 @@
-//! The IR Reverb in its plugin window: which impulse response it plays, drawn as a waveform with
+//! The Convolution Reverb in its plugin window: which impulse response it plays, drawn as a waveform with
 //! the part that Length leaves out dimmed, and the buttons that load one from an audio file and
 //! take it away. An audio file dropped on the window loads too, and Previous and Next go through a
 //! folder of responses. All of it goes through `mix.impulse_load`, `mix.impulse_step` and
@@ -11,7 +11,7 @@ use serde_json::json;
 use soundcraft_model::{Insert, TrackId};
 use std::path::Path;
 
-/// The built-in IR Reverb's plugin id.
+/// The built-in Convolution Reverb's plugin id.
 pub const REVERB: &str = "ir_reverb";
 
 /// What the window says about the response in `ins` on track `tid`: its name, length, width and
@@ -157,7 +157,7 @@ fn response_picture(app: &SoundApp, ui: &mut Ui, ins: &Insert) {
     }
 }
 
-/// Remembers `r` as a place where a dropped audio file becomes the response of the IR Reverb in
+/// Remembers `r` as a place where a dropped audio file becomes the response of the Convolution Reverb in
 /// `slot` of track `t`, and outlines it while files are dragged over it.
 pub fn drop_target(app: &mut SoundApp, ctx: &egui::Context, layer: egui::LayerId, r: Rect, t: TrackId, slot: usize) {
     app.impulse_drop_targets.push((r, t, slot));
@@ -174,8 +174,8 @@ pub fn drop_target(app: &mut SoundApp, ctx: &egui::Context, layer: egui::LayerId
 }
 
 impl SoundApp {
-    /// The IR Reverb a drop at `pos` loads into: the window under the pointer. Without a position
-    /// (some platforms report none during a drag), a single open IR Reverb window takes it.
+    /// The Convolution Reverb a drop at `pos` loads into: the window under the pointer. Without a position
+    /// (some platforms report none during a drag), a single open Convolution Reverb window takes it.
     /// With it, how far to the front its window is drawn (0 without a position): of windows
     /// that overlap under the pointer, the one in front is taken.
     pub(crate) fn drop_reverb_in_front(&self, pos: Option<egui::Pos2>) -> Option<(TrackId, usize, usize)> {

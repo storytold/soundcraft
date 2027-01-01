@@ -110,7 +110,7 @@ pub use clap::{hosted_plugin_name, plugin_info};
 pub use clip::{elastic_ratio, selected_gain_is_bypassed};
 pub use clip_more::is_looped;
 pub use event::humanize_preview;
-pub use event_more::{BEAT_ANALYSIS_MAX_MINUTES, MIDI_OFFSET_SECONDS, identify_start_tick};
+pub use event_more::{BEAT_ANALYSIS_MAX_MINUTES, MIDI_OFFSET_SECONDS, identify_start_tick, note_value_name, note_value_ticks, select_split_preview};
 pub use file::{bounce_job, stems_job};
 pub use impulse::impulse_files;
 pub(crate) use impulse_library::Run as ImpulseRun;
