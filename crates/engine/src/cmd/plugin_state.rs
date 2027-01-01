@@ -3,7 +3,7 @@
 //! it into new instances. A state read from a live instance names that instance's generation
 //! (see [`Engine::state_generations`]): it records what the instance already holds. Any other
 //! state is a replacement the live instance must take.
-use super::{CommandSpec, bad, has_tracks, track_param};
+use super::{CommandRun, CommandSpec, bad, has_tracks, track_param};
 use crate::{Engine, Result};
 
 use serde_json::{Value, json};
@@ -17,7 +17,7 @@ pub fn specs() -> Vec<CommandSpec> {
         shortcut: None,
         params: "{track, slot: index from 0 | letter from \"a\" | \"instrument\", state: base64 | null, generation?: n, edited?: bool = true, values?: {id: number}, params?: {id: number}} → {bytes, stored}. With `generation` (the live instance's, as the player reports it) the state is what that instance holds, and neither it nor `params` is stored if the slot has since been given another state; without it the state replaces the slot's and the player loads it into a new instance. `edited: false` (with `generation`) says nobody changed the plugin since its state was last read, so it only wrote the same settings differently: a frozen track stays frozen. `values`, used only with `generation`, are the stored values that instance had played with when its state was read (as the player reports them): the session notes that the state holds those that are still stored, and an instance made from it later is not sent them again. `params` keys are parameter ids as strings (a numeric hosted id is written as its decimal text); unknown ids and non-finite values are errors, values are clamped and rounded like mix.insert_params. Unlike mix.insert_params, a key is only the exact id and a value only a number, never a name or text: this is the app's capture path, which has both; names and text go through mix.insert_params. The state is not undoable and not journaled (states can be large). `params`, when a value changes, is stored in that same edit as one undo step and is not journaled.",
         enabled: has_tracks,
-        run: insert_state,
+        run: CommandRun::Immediate(insert_state),
         journal: false,
         undoable: false,
         view: false,

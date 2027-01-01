@@ -313,6 +313,8 @@ impl SoundApp {
             freeze_unasked: None,
             stems: None,
             imports: import::Imports::default(),
+            #[cfg(not(target_arch = "wasm32"))]
+            clip_export: crate::clip_export::ClipExportState::default(),
             work: crate::work::Works::default(),
             opening: opening::Opening::default(),
             #[cfg(any(unix, windows))]
@@ -562,6 +564,8 @@ impl SoundApp {
             opening::step(self);
             crate::freeze::step(self, ctx);
             import::step(self, ctx);
+            #[cfg(not(target_arch = "wasm32"))]
+            crate::clip_export::step(self, ctx);
             crate::work::step(self, ctx);
             #[cfg(any(unix, windows))]
             crate::media_catalog::step(self, ctx);

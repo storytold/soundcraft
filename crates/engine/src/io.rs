@@ -4,7 +4,7 @@ use crate::{Engine, EngineError, Result};
 use craft_audio::{AudioBuffer, BitDepth, EncodeOptions};
 use serde_json::{Value, json};
 use soundcraft_model::FileFormat;
-use soundcraft_model::{BusId, ChannelFormat, Clip, ClipContent, Session, Source, SourceAudio, SourceId, TrackId, TrackKind};
+use soundcraft_model::{BusId, ChannelFormat, Clip, ClipContent, ClipId, Session, Source, SourceAudio, SourceId, TrackId, TrackKind};
 use soundcraft_time::{Range, SampleRate, Samples};
 use std::collections::BTreeSet;
 use std::ffi::OsStr;
@@ -2986,10 +2986,94 @@ impl From<StripNames> for soundcraft_model::AutoName {
     }
 }
 
+/// The selected clips and render inputs at confirmation, independent of later session edits.
+/// The shared document keeps the audio and same-track overlapping clips the renderer needs.
+pub struct ClipExport {
+    session: Arc<Session>,
+    ids: Vec<ClipId>,
+    dir: String,
+    opts: EncodeOptions,
+}
+
+impl ClipExport {
+    pub const COMMAND: &str = "file.export_clips";
+
+    /// Resolve the command's selection, format options, and destination without rendering or touching files.
+    pub fn prepare(e: &Engine, params: &Value) -> Result<Self> {
+        let dir = crate::cmd::str_param(params, "dir").ok_or_else(|| crate::cmd::bad(Self::COMMAND, "`dir` required"))?;
+        let ids = crate::cmd::clip_ids_param(e, Self::COMMAND, params)?;
+        if ids.is_empty() {
+            return Err(crate::cmd::bad(Self::COMMAND, "no clips selected"));
+        }
+        let opts = crate::cmd::file::encode_options(Self::COMMAND, params, params.get("format").filter(|v| !v.is_null()))?;
+        Ok(Self { session: e.session_arc(), ids, dir: dir.to_owned(), opts })
+    }
+
+    pub fn dir(&self) -> &str {
+        &self.dir
+    }
+
+    /// Check all render limits, missing clips, and format support before creating anything,
+    /// then write the files one at a time. Returns `(written, clipped)`.
+    pub fn run(&self) -> Result<(usize, usize)> {
+        let s = &self.session;
+        for (track, clip) in self.ids.iter().filter_map(|id| s.find_clip(*id)) {
+            let channels = s.track(track).map_or(1, |t| t.channels());
+            refuse_longer(s, Self::COMMAND, &clip.name, "export", clip.length, render_limit(channels))?;
+        }
+        write_clips(s, &self.ids, &self.dir, &self.opts)
+    }
+}
+
+/// A registered native export awaiting render and write under the confirming client's file roots.
+#[cfg(not(target_arch = "wasm32"))]
+pub struct PendingClipExport {
+    pub(crate) export: ClipExport,
+    pub(crate) roots: Option<Arc<crate::file_access::AutomationRoots>>,
+    pub(crate) journal: Option<crate::DeferredJournalEntry>,
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+impl PendingClipExport {
+    pub fn run(self) -> Result<FinishedClipExport> {
+        let (written, clipped) = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let render = || self.export.run();
+            match self.roots.as_ref() {
+                Some(roots) => crate::file_access::confine(Some(roots), render),
+                None => crate::file_access::unconfined(render),
+            }
+        }))
+        .map_err(|p| EngineError::Internal(ClipExport::COMMAND.into(), crate::panic_message(&*p)))??;
+        Ok(FinishedClipExport { written, clipped, dir: self.export.dir, journal: self.journal })
+    }
+}
+
+/// Only a successful render and write can produce a command journal entry.
+#[cfg(not(target_arch = "wasm32"))]
+pub struct FinishedClipExport {
+    written: usize,
+    clipped: usize,
+    dir: String,
+    journal: Option<crate::DeferredJournalEntry>,
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+impl FinishedClipExport {
+    pub fn finish(self, engine: &mut Engine) -> (usize, usize, String) {
+        if let Some(entry) = self.journal {
+            engine.journal_finish(ClipExport::COMMAND, entry);
+        }
+        (self.written, self.clipped, self.dir)
+    }
+}
+
 /// Write each clip as a file named after it into `dir` (in the browser, delivered by name
 /// through [`write_file`]). Returns how many were written, and how many an integer depth cut off at full scale.
-pub fn export_clips(e: &Engine, ids: &[soundcraft_model::ClipId], dir: &str, opts: &EncodeOptions) -> Result<(usize, usize)> {
-    let s = e.session();
+pub fn export_clips(e: &Engine, ids: &[ClipId], dir: &str, opts: &EncodeOptions) -> Result<(usize, usize)> {
+    write_clips(e.session(), ids, dir, opts)
+}
+
+fn write_clips(s: &Session, ids: &[ClipId], dir: &str, opts: &EncodeOptions) -> Result<(usize, usize)> {
     // Before anything is written.
     ids.iter().filter_map(|id| s.find_clip(*id)).try_for_each(|(_, c)| refuse_missing_clip(s, "file.export_clips", c))?;
     // A clip the format can't hold is refused before anything is written.
