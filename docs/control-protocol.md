@@ -299,6 +299,13 @@ is already open brings that window to the front. `slot` is the insert number fro
 or `"instrument"`. `window.plugin_close {"track","slot"}` closes a window. `window.plugin_keep
 {"track","slot","kept"}` switches an open window between kept and reusable, as the Keep this
 window toggle does; making one reusable makes the old reusable window kept.
+`window.plugin` with `"instead_of": {"track","slot"}` shows the plugin in that slot's open window, as the
+track, insert and plugin menus on top of each plugin window do. The rest of that header has commands too:
+`window.plugin_preset {"track","slot","preset"}` loads a preset by name, or with `"step": "next"` or `"previous"`
+the one beside it; `window.plugin_presets {"track","slot","show"}` shows the list of presets in the window;
+`window.plugin_compare {"track","slot","side"}` switches between two sets of settings, `"a"` and `"b"`; and
+`window.plugin_copy_settings` and `window.plugin_paste_settings` carry settings to another plugin of the same kind.
+Comparing and copying work with built-in plugins so far, and say so for a hosted one.
 `window.plugin_ask_again {"track","slot"}` asks a plugin for its settings again after SoundCraft
 once stopped responding on it; until then a command that saves, renders or moves it uses the last
 ones known and names it in the reply's `unread_plugin_settings`. Once its window was opened, a move or

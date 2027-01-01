@@ -17,7 +17,7 @@ use crate::widgets::rounded_vgradient;
 
 mod choice;
 pub use choice::{Display, Look, PluginSkins};
-pub(crate) use choice::{command, display_command, display_menu, menu};
+pub(crate) use choice::{command, display_command, display_menu, entries};
 
 /// The window a look's wear was drawn for: it leaves the words and boxes there free.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]

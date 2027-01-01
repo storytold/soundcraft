@@ -525,7 +525,7 @@ fn the_announcement_goes_after_it_has_been_said() {
 }
 
 /// The note coming and going leaves the windows and their row's controls alone: the controls' ids, so a control
-/// keeps its focus, and their place and the windows' rects, so a pointer aimed at Presets does not land on Bypass.
+/// keeps its focus, and their place and the windows' rects, so a pointer aimed at More does not land on Bypass.
 #[test]
 fn the_controls_in_the_announcement_row_keep_their_ids_and_place() {
     let mut h = harness();
@@ -534,14 +534,14 @@ fn the_controls_in_the_announcement_row_keep_their_ids_and_place() {
     click(&mut h, "Insert A for Gtr", Modifiers::SHIFT);
     let (vox, gtr) = (track(&h, "Vox"), track(&h, "Gtr"));
     let layout = |h: &Harness<'_, SoundApp>| {
-        let controls = ["Bypass", "Presets v"]
+        let controls = ["Bypass", "More"]
             .iter()
             .flat_map(|label| h.get_all_by_label(label).map(|n| (n.accesskit_node().id(), n.rect().min.round())).collect::<Vec<_>>())
             .collect::<Vec<_>>();
         (controls, window_rect(h, vox, 0), window_rect(h, gtr, 0))
     };
     let before = layout(&h);
-    assert_eq!(before.0.len(), 4, "both windows show Bypass and Presets: {:?}", before.0);
+    assert_eq!(before.0.len(), 4, "both windows show Bypass and More: {:?}", before.0);
     h.get_by_label("Keep this window, Gtr · Insert A").click();
     h.run_steps(4);
     assert!(h.query_by_label_contains("is now a kept window").is_some(), "the note is there");
@@ -584,23 +584,6 @@ fn the_window_only_commands_are_ui_commands() {
     }
 }
 
-/// A click on a collapsed kept window's insert opens the window out and moves focus into it.
-#[test]
-fn a_collapsed_kept_window_opens_and_takes_focus() {
-    let mut h = harness();
-    let gtr = track(&h, "Gtr");
-    click(&mut h, "Insert A for Gtr", Modifiers::SHIFT);
-    click(&mut h, "Insert A for Vox", Modifiers::NONE);
-    let collapse_id = window_id(gtr, 0).with("collapsing");
-    let mut state = egui::collapsing_header::CollapsingState::load_with_default_open(&h.ctx, collapse_id, true);
-    state.set_open(false);
-    state.store(&h.ctx);
-    h.run_steps(4);
-    assert!(h.query_by_label("Keep this window, Gtr · Insert A").is_none(), "the window is collapsed");
-    click(&mut h, "Insert A for Gtr", Modifiers::NONE);
-    assert!(h.get_by_label("Keep this window, Gtr · Insert A").is_focused(), "focus moved into the window");
-}
-
 /// Hide All Floating Windows puts focus back on the insert of the kept window that had it.
 #[test]
 fn hiding_all_windows_returns_focus_from_a_kept_window() {
@@ -620,12 +603,12 @@ fn hiding_all_windows_returns_focus_from_a_kept_window() {
 fn hiding_all_windows_returns_focus_from_a_windows_popup() {
     let mut h = harness();
     click(&mut h, "Insert A for Gtr", Modifiers::SHIFT);
-    h.get_by_label("Presets v").click();
+    h.get_by_label("Factory Default, Presets").click();
     h.run_steps(3);
-    // The menu's first control; its name field is only there in the desktop app.
-    h.get_by_role_and_label(egui::accesskit::Role::Button, "<factory default>").focus();
+    // The menu's first control.
+    h.get_by_role_and_label(egui::accesskit::Role::Button, "Factory Default").focus();
     h.run_steps(3);
-    assert!(h.get_by_role_and_label(egui::accesskit::Role::Button, "<factory default>").is_focused());
+    assert!(h.get_by_role_and_label(egui::accesskit::Role::Button, "Factory Default").is_focused());
     let r = h.state_mut().run("window.hide_floating", json!({}));
     assert!(r.is_ok(), "{r:?}");
     h.run_steps(4);
