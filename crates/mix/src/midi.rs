@@ -1294,7 +1294,7 @@ pub(crate) enum Chase {
     /// The clips moved under the notes that sound: the first clip-time sample the old offset would have played next,
     /// and the delay in ticks ([`rtp_delay`]) they played with. Replay ordinary controllers and bends, restoring
     /// defaults for values that are ahead again or cleared by a skipped reset. A skipped program change is sent too,
-    /// with the bank it skips, but not where [`Chase::RestoreAfterMove`] sent it in this block (the last field): a newer
+    /// with its bank, but not where [`Chase::RestoreAfterMove`] sent it in this block (the last field): a newer
     /// bank may wait for the next program by now.
     Moved(Samples, i64, bool),
 }
@@ -1370,9 +1370,10 @@ pub(crate) fn chase_controllers(
                     let tick = base.saturating_add(delayed_tick(c.tick, delay));
                     let at = event_sample(s, clip, tick);
                     let skipped = moved_from.is_some() && !played(clip, base, c.tick);
-                    // A program change that the move skipped was not sent yet, nor was its bank.
+                    // Programs and banks the instrument has already are dropped below, once the latest is known: a delay
+                    // can move an older one of an overlapping clip before one that was played.
                     let sent = restored && (c.channel == 0 || !multichannel);
-                    let patch = skipped && !sent && matches!(c.kind, CtrlKind::Program | CtrlKind::Cc(0 | 32));
+                    let patch = moved_from.is_some() && !sent && matches!(c.kind, CtrlKind::Program | CtrlKind::Cc(0 | 32));
                     // A reset is recorded for the filter below, not sent again.
                     if kept & (1 << c.channel) != 0 && !replays_without_reset(c.kind) && !patch && chase_slot(c.kind) != Some(121) {
                         return None;
@@ -1452,6 +1453,7 @@ pub(crate) fn chase_controllers(
             }
         }
     }
+    drop_played_patches(last, moved_from.is_some());
     // A newer Bank Select stays pending for the next Program Change. Recover the older
     // selection separately when it was overwritten, even when clips overlap in time.
     let mut needs_bank = [[false; 2]; 16];
@@ -1494,6 +1496,24 @@ pub(crate) fn chase_controllers(
     live.restore_defaults(from_clips, inst.plugin.as_mut());
     for event in last {
         inst.plugin.midi(0, event.message);
+    }
+}
+
+/// When the clips `moved`, the instrument still has the program and the bank it played, so they are not sent again.
+/// A program that the move skipped is sent with its bank, whether the instrument had that one or not.
+fn drop_played_patches(last: &mut [ChaseEvent], moved: bool) {
+    if !moved {
+        return;
+    }
+    for row in last.as_chunks_mut::<CHASE_PER_CHANNEL>().0 {
+        if row.get(PROGRAM).is_some_and(|program| program.order != 0 && program.skipped) {
+            continue;
+        }
+        for slot in [PROGRAM, 0, 32] {
+            if let Some(event) = row.get_mut(slot).filter(|event| !event.skipped) {
+                *event = ChaseEvent::default();
+            }
+        }
     }
 }
 
