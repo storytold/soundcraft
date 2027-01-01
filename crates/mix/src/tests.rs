@@ -2302,9 +2302,64 @@ fn a_smaller_delay_leaves_a_later_program_of_an_overlapping_clip() {
     }
 }
 
+/// The instrument is on the program, in the bank, that is the latest at the new place, whatever earlier moves did: one
+/// that was left out, or that was played before another one, is sent. One that the instrument has is not sent again.
+#[test]
+fn a_moved_midi_track_gets_the_program_of_its_new_place_when_it_does_not_have_it() {
+    let (bank, program) = (CtrlKind::Cc(0), CtrlKind::Program);
+    // The second clip starts at sample 2000. A delay of -160 moves tick 200 of the first one from sample 5000 to 1000.
+    let (down, up, late) = ((-160.0, 0.0), (0.0, 0.0), (0.0, 2048.0));
+    let first = [(200, bank, 1), (200, program, 5)];
+    let second = [(0, bank, 2), (0, program, 9)];
+    let (five, nine) = ([[0xB0, 0, 1], [0xC0, 5, 0]], [[0xB0, 0, 2], [0xC0, 9, 0]]);
+    let one = [(0, bank, 1), (0, program, 5), (200, bank, 2), (200, program, 9)];
+    let same = [(0, bank, 1), (0, program, 5), (200, bank, 1), (200, program, 5)];
+    let waits = [(0, bank, 1), (0, program, 5), (200, bank, 2), (400, program, 9)];
+    // (what, the clips, (sample, delay and offset) of each move, what is sent by the moves and after the first one)
+    let cases: [(_, &[_], &[_], &[(i64, (f64, f64))], &[[u8; 3]]); 7] = [
+        ("left out by the first move", &first, &second, &[(6 * 512, down), (12 * 512, up)], &five),
+        ("played before the other one", &first, &second, &[(12 * 512, down)], &nine),
+        ("the first place again", &first, &second, &[(12 * 512, down), (13 * 512, up)], &[nine, five].concat()),
+        ("a skipped bank comes before it", &first[..1], &second[1..], &[(6 * 512, down)], &[five[0], nine[1]]),
+        ("ahead again", &one, &[], &[(12 * 512, late)], &[five, nine].concat()),
+        ("ahead again, but the same", &same, &[], &[(12 * 512, late)], &five),
+        ("only the waiting bank is ahead again", &waits, &[], &[(12 * 512, late)], &[five[0], nine[0], nine[1]]),
+    ];
+    for (what, first, second, moves, want) in cases {
+        let mut s = one_midi_clip(&[], first);
+        let other = one_midi_clip(&[], second).tracks[0].clips()[0].clone();
+        let id = s.new_clip_id();
+        s.tracks[0].playlist_mut().unwrap().clips.push(Clip { id, start: 2000, ..other });
+        let key = format!("rtp.{}.delay", s.tracks[0].id.0);
+        let heard = heard_from(s, "clap:test.wire", moves[0].0, |pos, s, _| {
+            for (_, (delay, offset)) in moves.iter().filter(|(at, _)| *at == pos) {
+                s.edit.values.insert(key.clone(), *delay);
+                set_offset(s, *offset);
+            }
+        });
+        assert_eq!(heard.into_iter().map(|(_, message)| message).collect::<Vec<_>>(), want, "{what}");
+    }
+}
+
+/// A program that live input chose after the clips' stays when the offset moves the clips back to before theirs.
+#[test]
+fn a_raised_offset_leaves_the_program_that_live_input_chose() {
+    let s = one_midi_clip(&[], &[(0, CtrlKind::Program, 5), (30, CtrlKind::Program, 9)]);
+    let heard = heard_from(s, "clap:test.wire", 3 * 512, |pos, s, eng| {
+        s.tracks[0].mixer.input_monitor = true;
+        if pos == 2 * 512 {
+            eng.midi.push(LiveMidi { offset: 0, port: 0, status: 0xC0, data1: 7, data2: 0 });
+        }
+        if pos == 3 * 512 {
+            set_offset(s, 1024.0);
+        }
+    });
+    assert_eq!(heard, [(750 + 1024, [0xC0, 9, 0])]);
+}
+
 /// What a clip set after live input is what the instrument keeps when the offset moves: the old live value does not go
-/// on top of it again. One that live input set after the clip does. A program is only sent when it was skipped, and a
-/// bank then or with its program.
+/// on top of it again. One that live input set after the clip does. The clip's only program or bank is sent when it was
+/// skipped, not again.
 #[test]
 fn a_moved_offset_sends_only_the_live_controllers_the_clips_have_not_replaced() {
     let kinds = [

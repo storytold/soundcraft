@@ -884,6 +884,12 @@ impl LiveNotes {
         self.ctrls.iter().any(|c| c.msg.status != 0 && ctrl_kind(c.msg.status, c.msg.data1).and_then(chase_slot) == Some(slot))
     }
 
+    /// Whether live input set a program or a bank that the clips have not replaced since.
+    pub(crate) fn has_patch_on_top(&self) -> bool {
+        let is_patch = |c: &LiveCtrl| matches!(ctrl_kind(c.msg.status, c.msg.data1), Some(CtrlKind::Program | CtrlKind::Cc(0 | 32)));
+        self.ctrls.iter().any(|c| c.msg.status != 0 && !c.replaced && is_patch(c))
+    }
+
     /// Send the instrument the controller values of the live sources that are left, after its
     /// controllers were reset to what the clips say: in the order they arrived, so that a
     /// controller several sources set ends at the newest of their values. They are on top again, until the clips set that

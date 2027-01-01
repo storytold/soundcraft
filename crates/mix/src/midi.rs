@@ -1188,6 +1188,20 @@ pub(crate) struct ChaseEvent {
     skipped: bool,
 }
 
+impl ChaseEvent {
+    /// Where it comes in the order of playback.
+    fn place(&self) -> (i64, usize) {
+        (self.time, self.order)
+    }
+
+    /// Become `event` if that one comes later, or if there is none yet.
+    fn keep_later(&mut self, event: ChaseEvent) {
+        if self.order == 0 || event.place() > self.place() {
+            *self = event;
+        }
+    }
+}
+
 /// Whether a channel that keeps its controller state takes this event again. Program change,
 /// bank select, data entry and channel mode messages (CC 120 and up) could change a patch or cut notes.
 pub(crate) fn replays_without_reset(kind: CtrlKind) -> bool {
@@ -1293,9 +1307,9 @@ pub(crate) enum Chase {
     RestoreAfterMove,
     /// The clips moved under the notes that sound: the first clip-time sample the old offset would have played next,
     /// and the delay in ticks ([`rtp_delay`]) they played with. Replay ordinary controllers and bends, restoring
-    /// defaults for values that are ahead again or cleared by a skipped reset. A skipped program change is sent too,
-    /// with its bank, but not where [`Chase::RestoreAfterMove`] sent it in this block (the last field): a newer
-    /// bank may wait for the next program by now.
+    /// defaults for values that are ahead again or cleared by a skipped reset. The program and the banks are sent where
+    /// the new place has others ([`drop_patch_it_has`]), but not where [`Chase::RestoreAfterMove`] sent them in this
+    /// block (the last field): a newer bank may wait for the next program by now.
     Moved(Samples, i64, bool),
 }
 
@@ -1370,8 +1384,7 @@ pub(crate) fn chase_controllers(
                     let tick = base.saturating_add(delayed_tick(c.tick, delay));
                     let at = event_sample(s, clip, tick);
                     let skipped = moved_from.is_some() && !played(clip, base, c.tick);
-                    // Programs and banks the instrument has already are dropped below, once the latest is known: a delay
-                    // can move an older one of an overlapping clip before one that was played.
+                    // The programs and banks that the instrument has already are dropped below, once the latest is known.
                     let sent = restored && (c.channel == 0 || !multichannel);
                     let patch = moved_from.is_some() && !sent && matches!(c.kind, CtrlKind::Program | CtrlKind::Cc(0 | 32));
                     // A reset is recorded for the filter below, not sent again.
@@ -1386,6 +1399,8 @@ pub(crate) fn chase_controllers(
     };
     const HOLDING_PEDALS: [usize; 3] = [64, 66, 69];
     let mut skipped_pedal_ups = [[false; HOLDING_PEDALS.len()]; 16];
+    // Asked before the clips' values replace the live ones in the loop below.
+    let live_patch = live.has_patch_on_top();
     // Without such a note no pedal down is sent late: asked once, not for every pedal down.
     let has_instant_notes = instant_note(s, t, None, |_, _| true);
     for (order, (c, tick, at, skipped)) in candidates() {
@@ -1453,7 +1468,6 @@ pub(crate) fn chase_controllers(
             }
         }
     }
-    drop_played_patches(last, moved_from.is_some());
     // A newer Bank Select stays pending for the next Program Change. Recover the older
     // selection separately when it was overwritten, even when clips overlap in time.
     let mut needs_bank = [[false; 2]; 16];
@@ -1485,6 +1499,7 @@ pub(crate) fn chase_controllers(
             }
         }
     }
+    drop_patches_it_has(s, t, last, moved_from, |channel| live_patch && (channel == 0 || !multichannel));
     last.retain(|event| event.order != 0);
     last.sort_unstable_by_key(|event| (event.time, event.order));
     // The controllers the clips give the first channel a value for (every channel of an
@@ -1499,20 +1514,91 @@ pub(crate) fn chase_controllers(
     }
 }
 
-/// When the clips `moved`, the instrument still has the program and the bank it played, so they are not sent again.
-/// A program that the move skipped is sent with its bank, whether the instrument had that one or not.
-fn drop_played_patches(last: &mut [ChaseEvent], moved: bool) {
-    if !moved {
+/// The program and the banks (CC 0 and CC 32) that the clips gave one channel.
+#[derive(Clone, Copy, Default)]
+struct Patch {
+    program: ChaseEvent,
+    /// The last banks before the program: it was chosen from these.
+    banks: [ChaseEvent; 2],
+    /// The last banks of all: they wait for the next program.
+    waiting: [ChaseEvent; 2],
+}
+
+/// When the clips moved, [`drop_patch_it_has`] for each channel. `live_on_top` tells whether that channel has a program or
+/// a bank of live input.
+fn drop_patches_it_has(s: &Session, t: &Track, last: &mut [ChaseEvent], moved_from: Option<(Samples, i64)>, live_on_top: impl Fn(usize) -> bool) {
+    let Some((played_to, delay)) = moved_from else { return };
+    let played = patches_before_move(s, t, played_to, delay);
+    for (channel, (row, played)) in last.as_chunks_mut::<CHASE_PER_CHANNEL>().0.iter_mut().zip(&played).enumerate() {
+        drop_patch_it_has(row, played, live_on_top(channel));
+    }
+}
+
+/// What the clips had given each channel before they moved (`played_to` and `delay` as in [`Chase::Moved`]).
+fn patches_before_move(s: &Session, t: &Track, played_to: Samples, delay: i64) -> [Patch; 16] {
+    let mut patches = [Patch::default(); 16];
+    // The programs first: only then it is known which banks came before them.
+    for find_banks in [false, true] {
+        let mut order = 0usize;
+        for clip in t.clips().iter().filter(|clip| !clip.muted && clip.start < played_to) {
+            let ClipContent::Midi { sequence } = &clip.content else { continue };
+            let base = s.tempo.samples_to_ticks(clip.start, s.sample_rate);
+            for c in sequence.ctrls.iter().filter(|c| c.tick >= 0) {
+                order = order.saturating_add(1);
+                let Some(patch) = patches.get_mut(usize::from(c.channel)) else { continue };
+                let bank = match c.kind {
+                    CtrlKind::Program => None,
+                    CtrlKind::Cc(0) => Some((&mut patch.banks[0], &mut patch.waiting[0])),
+                    CtrlKind::Cc(32) => Some((&mut patch.banks[1], &mut patch.waiting[1])),
+                    _ => continue,
+                };
+                if bank.is_some() != find_banks {
+                    continue;
+                }
+                let time = event_sample(s, clip, base.saturating_add(delayed_tick(c.tick, delay)));
+                if time >= played_to.min(clip.end()) {
+                    continue;
+                }
+                let event = ChaseEvent { time, order, message: on_channel(ctrl_message(c.kind, c.value, 0), c.channel), skipped: false };
+                let Some((own, waiting)) = bank else {
+                    patch.program.keep_later(event);
+                    continue;
+                };
+                waiting.keep_later(event);
+                if event.place() < patch.program.place() {
+                    own.keep_later(event);
+                }
+            }
+        }
+    }
+    patches
+}
+
+/// After a move, leave out of a channel's `row` the program and the banks that the instrument has already: the clips gave
+/// it the same ones before (`played`), and a program that comes again can cut notes. Another program, or the same one in
+/// another bank, is sent with its banks and then the waiting ones. So is one that the move skipped, as playback would
+/// have sent it.
+///
+/// With `live_on_top`, what live input chose stays, and only what the move skipped goes over it.
+fn drop_patch_it_has(row: &mut [ChaseEvent; CHASE_PER_CHANNEL], played: &Patch, live_on_top: bool) {
+    let program = row[PROGRAM];
+    // Where a newer bank waits, the bank of the program is in a slot of its own.
+    let other_bank = [[PROGRAM_BANK_MSB, 0], [PROGRAM_BANK_LSB, 32]].into_iter().zip(&played.banks).any(|(slots, played)| {
+        let bank = slots.into_iter().filter_map(|slot| row.get(slot)).find(|bank| bank.order != 0);
+        bank.is_some_and(|bank| bank.place() < program.place() && bank.message != played.message)
+    });
+    let other = other_bank || program.message != played.program.message;
+    if program.order != 0 && (program.skipped || other && !live_on_top) {
         return;
     }
-    for row in last.as_chunks_mut::<CHASE_PER_CHANNEL>().0 {
-        if row.get(PROGRAM).is_some_and(|program| program.order != 0 && program.skipped) {
-            continue;
+    for slot in [PROGRAM, PROGRAM_BANK_MSB, PROGRAM_BANK_LSB] {
+        if let Some(event) = row.get_mut(slot) {
+            *event = ChaseEvent::default();
         }
-        for slot in [PROGRAM, 0, 32] {
-            if let Some(event) = row.get_mut(slot).filter(|event| !event.skipped) {
-                *event = ChaseEvent::default();
-            }
+    }
+    for (slot, waiting) in [0, 32].into_iter().zip(&played.waiting) {
+        if let Some(bank) = row.get_mut(slot).filter(|bank| !bank.skipped && (live_on_top || bank.message == waiting.message)) {
+            *bank = ChaseEvent::default();
         }
     }
 }
