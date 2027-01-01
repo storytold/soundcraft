@@ -382,6 +382,7 @@ fn recorded(e: &Engine, dir: &Path, rate: u32, parts: &[&[f32]]) -> (Recording, 
             rate,
             takes: vec![Take { track, path: first, channels: 1, bus: false }],
             new_playlists: false,
+            placed: Vec::new(),
         },
         files,
     )

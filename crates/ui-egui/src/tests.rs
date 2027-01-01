@@ -1422,6 +1422,16 @@ fn set_player_installs_live_plugins_and_none_clears_them() {
     assert!(!app.engine.has_live_plugins(), "clearing the player clears the live source");
 }
 
+#[test]
+fn playback_is_told_which_plugin_windows_opened_and_closed() {
+    let (a, b) = (TrackId(1), TrackId(2));
+    let changes = super::app::watch_changes;
+    assert_eq!(changes(&[], &[(a, 0), (b, 3), (a, 2)]), [(a, 0b101), (b, 0b1000)]);
+    assert_eq!(changes(&[(a, 0), (b, 3), (a, 2)], &[(b, 3), (a, 2)]), [(a, 0b100)], "one of two on a track closed");
+    assert_eq!(changes(&[(a, 2), (b, 3)], &[(b, 3)]), [(a, 0)], "the track's last one closed");
+    assert_eq!(changes(&[(b, 0)], &[(a, 0)]), [(b, 0), (a, 1)], "a closed one makes room first");
+}
+
 /// A device change retires the old player before it opens the new device: on ASIO the old player is
 /// dropped there, too early for `set_player` to close its editors.
 #[test]
@@ -2654,7 +2664,7 @@ fn transport_simulation_advances_by_monotonic_elapsed_time_only() {
     let before = app.position();
     let _ = ctx.run_logic(&raw, |ctx| app.logic(ctx));
     let same_frame = app.position() - before;
-    assert!(same_frame.abs() < 480, "a repeated pass advanced {same_frame} samples");
+    assert_eq!(same_frame, 0, "a repeated pass advanced {same_frame} samples");
     app.advance_test_clock(std::time::Duration::from_millis(200));
     let _ = ctx.run_logic(&raw, |ctx| app.logic(ctx));
     let elapsed = app.position() - before;
@@ -3101,6 +3111,58 @@ fn drop_settle(app: &mut super::SoundApp, ctx: &egui::Context) {
     panic!("import never finished");
 }
 
+/// A long take that is still being finished isn't drawn yet, so a file dropped on its lane would
+/// cover it unseen: that drop is cancelled.
+#[test]
+fn a_file_drop_never_covers_a_take_that_is_still_being_finished() {
+    use crate::edit_window::file_drop::landing;
+    use soundcraft_engine::io::{Recording, Take};
+    let (ctx, mut app, audio) = drop_app();
+    let dir = std::env::temp_dir().join(format!("soundcraft-file-drop-on-finishing-take-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    app.autosave_dir = Some(dir.join("Autosave"));
+    app.run("session.save_as", serde_json::json!({"path": dir.join("Song.scraft")})).unwrap();
+    app.run("media.configure", serde_json::json!({"enabled": true, "folders": [dir], "record_to": dir})).unwrap();
+    let wav = drop_tone("on-take.wav");
+    let p = (0..1400)
+        .step_by(20)
+        .flat_map(|x| (0..900).step_by(8).map(move |y| egui::pos2(x as f32, y as f32)))
+        .find(|p| landing(&app, *p, false).is_some_and(|l| l.track.is_some_and(|(t, _)| t == audio)))
+        .expect("the audio track's lane takes files");
+    let take = soundcraft_engine::io::take_into(&dir, std::path::Path::new("Vox_01.wav"));
+    let frames = crate::app::playback::FINISH_IN_BACKGROUND / 8;
+    let header = soundcraft_engine::io::take_header(&take, 48_000, 2, frames).unwrap();
+    let len = header.len() as u64 + frames * 8;
+    std::fs::write(&take, header).unwrap();
+    std::fs::OpenOptions::new().write(true).open(&take).unwrap().set_len(len).unwrap();
+    app.take_plan = Some(Recording {
+        start: 0,
+        pass: None,
+        punch: None,
+        placement_offset: 0,
+        record_offset: 0,
+        rate: 48_000,
+        takes: vec![Take { track: audio, path: take, channels: 2, bus: false }],
+        new_playlists: false,
+        placed: Vec::new(),
+    });
+    app.engine.transport.recording = true;
+    app.stop_play();
+    assert!(app.finishing.is_some(), "the take is still being finished as the file drops");
+    drop_frame(&mut app, &ctx, Some(p), &[], &[&wav]);
+    assert!(app.ui.status.contains("cancelled"), "{}", app.ui.status);
+    assert!(app.take_dropped_files().is_empty(), "nor does the shell import it elsewhere");
+    drop_settle(&mut app, &ctx);
+    let s = app.engine.session();
+    assert_eq!(s.tracks.len(), 2);
+    let clips: Vec<_> = s.track(audio).unwrap().clips().iter().map(|c| (c.start, c.length)).collect();
+    assert_eq!(clips, [(0, frames as i64)], "the take is whole");
+    app.close_autosave();
+    drop(app);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 /// Issue #2234: an audio file released over an audio track's lane lands on that track at the
 /// pointer, not on a new track at the edit selection.
 #[test]
@@ -3359,6 +3421,46 @@ fn a_file_changed_while_it_hovered_is_read_again_when_dropped() {
     drop_settle(&mut app, &ctx);
     let clips = app.engine.session().track(audio).unwrap().clips();
     assert_eq!(clips.iter().map(|c| c.end() - c.start).collect::<Vec<_>>(), vec![4_800]);
+}
+
+/// Issue #550: the files of one drop are one batch, those the window leaves to the shell too. A movie, or a MIDI file
+/// that can't be read, does not replace the warning of a damaged audio file placed from the same drop.
+#[test]
+fn a_file_left_to_the_shell_does_not_hide_the_warning_of_a_damaged_one_dropped_with_it() {
+    let movie = soundcraft_video::synth::h264_mp4(30, 10).unwrap();
+    for (kind, bytes, told) in [("mp4", movie, "mixed-mp4.mp4"), ("mid", b"not MIDI".to_vec(), "Standard MIDI File")] {
+        let (ctx, mut app, audio) = drop_app();
+        let tone = drop_tone(&format!("mixed-{kind}.wav"));
+        let buf = craft_audio::decode(&std::fs::read(&tone).unwrap(), None).unwrap().1;
+        let mut flac = craft_audio::encode(&buf, &craft_audio::EncodeOptions::new(craft_audio::EncodeFormat::Flac)).unwrap();
+        let mid = flac.len() / 2;
+        flac[mid] ^= 0xFF;
+        let damaged = tone.with_extension("flac");
+        std::fs::write(&damaged, flac).unwrap();
+        let other = tone.with_extension(kind);
+        std::fs::write(&other, bytes).unwrap();
+        let p = drop_lane_point(&app, audio);
+        for _ in 0..2_000 {
+            drop_frame(&mut app, &ctx, Some(p), &[&damaged], &[]);
+            if app.file_drops.hover_frames().is_some() {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        drop_frame(&mut app, &ctx, Some(p), &[], &[&damaged, &other]);
+        assert!(!app.imports.busy() && app.ui.status.contains("damaged"), "{kind}: placed at once: {}", app.ui.status);
+        // The next frame's logic runs before the shell opens what was left to it.
+        drop_frame(&mut app, &ctx, None, &[], &[]);
+        crate::dialogs::open_dropped_files(&mut app);
+        drop_settle(&mut app, &ctx);
+        let name = damaged.file_name().unwrap().to_str().unwrap();
+        assert!(app.ui.status.contains(&format!("{name}: damaged")), "{kind}: {}", app.ui.status);
+        assert!(app.ui.status.contains(told), "{kind}: the other file is told of too: {}", app.ui.status);
+        // The drop is over: the next import starts clean.
+        crate::import::start(&mut app, serde_json::json!({"path": tone}));
+        drop_settle(&mut app, &ctx);
+        assert_eq!(app.ui.status, format!("Imported mixed-{kind}.wav"), "{kind}");
+    }
 }
 
 /// A point over the audio track's lane of [`drop_app`].
@@ -5965,6 +6067,7 @@ fn recover_keeps_a_plugin_change_beside_an_unplaced_take() {
         rate: 48_000,
         takes: Vec::new(),
         new_playlists: false,
+        placed: Vec::new(),
     });
     // Busy once more, then it gives its settings.
     let keys = app.engine.session().track_by_name("Keys").unwrap().id;

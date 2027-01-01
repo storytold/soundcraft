@@ -413,6 +413,77 @@ fn at_its_narrowest_the_editor_keeps_every_toolbar_control_whole_and_clickable()
     }
 }
 
+#[test]
+fn with_no_notes_selected_the_velocity_steps_keep_their_whole_labels() {
+    let mut h = harness();
+    soundcraft_ui_egui::fonts::install(&h.ctx, false);
+    // The toolbar is placed with the width it measured the frame before, so give it frames to settle.
+    h.run_steps(8);
+    assert!(h.state().midi.selected.is_empty(), "no note is selected");
+    h.get_by_role_and_label(Role::Button, "Actions").click();
+    h.run_steps(3);
+    let style = h.ctx.global_style();
+    let font = egui::TextStyle::Button.resolve(&style);
+    let pad = style.spacing.button_padding.x;
+    for name in ["Vel −10", "Vel +10"] {
+        let r = h.get_by_role_and_label(Role::Button, name).rect();
+        let text = h.ctx.fonts_mut(|f| f.layout_no_wrap(name.to_owned(), font.clone(), egui::Color32::WHITE).size().x);
+        assert!(r.width() + 0.5 >= text + 2.0 * pad, "{name} needs its label ({text} pt) and padding ({pad} pt each side), got {}", r.width());
+        let painted: Vec<_> = h
+            .output()
+            .shapes
+            .iter()
+            .filter_map(|s| match &s.shape {
+                egui::Shape::Text(t) if t.galley.text() == name => Some(t.galley.size().x),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(painted, [text], "{name} is painted once at the regular button size");
+    }
+}
+
+/// Vel −10 and Vel +10 in the Actions menu dim when no notes are selected and return to full ink once notes are selected.
+#[test]
+fn velocity_steps_in_actions_menu_dim_when_no_notes_are_selected() {
+    let mut h = harness();
+    soundcraft_ui_egui::fonts::install(&h.ctx, false);
+    h.run_steps(8);
+    let ink_of = |h: &Harness<'_, SoundApp>, label: &str| {
+        h.output()
+            .shapes
+            .iter()
+            .find_map(|s| match &s.shape {
+                egui::Shape::Text(t) if t.galley.text() == label => {
+                    let section = t.galley.job.sections[0].format.color;
+                    Some(t.override_text_color.unwrap_or(if section == egui::Color32::PLACEHOLDER { t.fallback_color } else { section }))
+                }
+                _ => None,
+            })
+            .unwrap_or_else(|| panic!("missing menu item {label}"))
+    };
+    let alpha_weight = |c: egui::Color32| (u32::from(c.r()) + u32::from(c.g()) + u32::from(c.b())) * u32::from(c.a());
+
+    assert!(h.state().midi.selected.is_empty());
+    h.get_by_role_and_label(Role::Button, "Actions").click();
+    h.run_steps(3);
+    let legato = ink_of(&h, "Legato");
+    let disabled_minus = ink_of(&h, "Vel −10");
+    let disabled_plus = ink_of(&h, "Vel +10");
+    assert!(
+        alpha_weight(disabled_minus) < alpha_weight(legato) && alpha_weight(disabled_plus) < alpha_weight(legato),
+        "disabled velocity items should be dimmed compared to enabled Legato: -10={disabled_minus:?} +10={disabled_plus:?} Legato={legato:?}"
+    );
+
+    h.state_mut().midi.selected = vec![0];
+    h.run_steps(3);
+    let enabled_minus = ink_of(&h, "Vel −10");
+    let enabled_plus = ink_of(&h, "Vel +10");
+    assert!(
+        alpha_weight(disabled_minus) < alpha_weight(enabled_minus) && alpha_weight(disabled_plus) < alpha_weight(enabled_plus),
+        "velocity items should brighten once notes are selected: disabled=({disabled_minus:?}, {disabled_plus:?}) enabled=({enabled_minus:?}, {enabled_plus:?})"
+    );
+}
+
 fn app_notes(app: &SoundApp, clip: u64) -> serde_json::Value {
     match app.engine.session().find_clip(ClipId(clip)).map(|(_, c)| &c.content) {
         Some(ClipContent::Midi { sequence }) => serde_json::to_value(&sequence.notes).unwrap(),

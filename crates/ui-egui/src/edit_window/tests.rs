@@ -2980,6 +2980,165 @@ fn grouped_grabber_cancels_the_whole_preview_if_a_companion_locks_before_release
     assert!(announced(&h, &status), "and the live region speaks it");
 }
 
+/// Record a take of `frames` at `start` on `track` into the Media Folder `media`, and Stop.
+fn stop_a_take(app: &mut SoundApp, media: &std::path::Path, track: TrackId, name: &str, start: Samples, frames: u64) {
+    use soundcraft_engine::io::{Recording, Take};
+    let path = soundcraft_engine::io::take_into(media, std::path::Path::new(name));
+    let header = soundcraft_engine::io::take_header(&path, 48_000, 1, frames).unwrap();
+    let len = header.len() as u64 + frames * 4;
+    std::fs::write(&path, header).unwrap();
+    std::fs::OpenOptions::new().write(true).open(&path).unwrap().set_len(len).unwrap();
+    app.take_plan = Some(Recording {
+        start,
+        pass: None,
+        punch: None,
+        placement_offset: 0,
+        record_offset: 0,
+        rate: 48_000,
+        takes: vec![Take { track, path, channels: 1, bus: false }],
+        new_playlists: false,
+        placed: Vec::new(),
+    });
+    app.engine.transport.recording = true;
+    app.stop_play();
+}
+
+/// A saved Slip-mode session in `media`, its Media Folder, with one mono track holding a clip of
+/// 32,000 samples at 40,000, zoomed to show what lies after it.
+fn take_harness(media: &std::path::Path) -> (Harness<'static, SoundApp>, TrackId) {
+    std::fs::create_dir_all(media).unwrap();
+    let mut engine = soundcraft_engine::Engine::default();
+    engine.execute("track.new", &json!({"count": 1, "format": "mono"})).unwrap();
+    let mut h = harness_with(engine);
+    let track = row_ids(&h)[0];
+    let app = h.state_mut();
+    app.autosave_dir = Some(media.join("Autosave"));
+    app.run("session.save_as", json!({"path": media.join("Song.scraft")})).unwrap();
+    app.run("edit.mode", json!({"mode": "slip"})).unwrap();
+    app.run("view.zoom_set", json!({"samples_per_px": 200})).unwrap();
+    app.run("media.configure", json!({"enabled": true, "folders": [media], "record_to": media})).unwrap();
+    stop_a_take(app, media, track, "Vox_01.wav", 40_000, 32_000);
+    h.run_steps(3);
+    assert_eq!(clips_of(&h, track), [(40_000, 32_000)]);
+    (h, track)
+}
+
+fn clips_of(h: &Harness<SoundApp>, track: TrackId) -> Vec<(Samples, Samples)> {
+    h.state().engine.session().track(track).unwrap().clips().iter().map(|c| (c.start, c.length)).collect()
+}
+
+/// A long take that is still being finished isn't drawn yet, so a clip dropped where it goes would
+/// cover it unseen: that drop is cancelled, also when Save placed the take in the input the clip is
+/// let go in, and so is a file dragged there from the Clip List, before Spot mode asks where. A drop beside it goes ahead;
+/// in Spot mode the take is there by the time the dialog asks.
+#[test]
+fn a_clip_drop_never_covers_a_take_that_is_still_being_finished() {
+    #[derive(Debug, PartialEq)]
+    enum Case {
+        On,
+        Beside,
+        SavedAtRelease,
+        FromClipList,
+        SpotFromClipList,
+        SpotBeside,
+    }
+    let dir = std::env::temp_dir().join(format!("soundcraft-drop-on-finishing-take-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    for case in [Case::On, Case::Beside, Case::SavedAtRelease, Case::FromClipList, Case::SpotFromClipList, Case::SpotBeside] {
+        let media = dir.join(format!("Stage {case:?}"));
+        let (mut h, track) = take_harness(&media);
+        h.state_mut().run("edit.tool", json!({"tool": "grabber"})).unwrap();
+        let spot = matches!(case, Case::SpotFromClipList | Case::SpotBeside);
+        let listed = spot || case == Case::FromClipList;
+        if spot {
+            h.state_mut().run("edit.mode", json!({"mode": "spot"})).unwrap();
+        }
+        h.step();
+        let lane = row(&h, 0);
+        let at = |h: &Harness<SoundApp>, sample| pos2(x_of(h.state().engine.session(), timeline(h), sample), lane.min.y + lane.height() * 0.75);
+        // A press on a clip drags it; the Clip List's file is dragged in from outside the lane.
+        let grab = at(
+            &h,
+            match case {
+                Case::SpotBeside => 5_000,
+                _ if listed => 90_000,
+                _ => 56_000,
+            },
+        );
+        let to = match case {
+            Case::Beside => grab + vec2(30.0, 0.0),
+            Case::FromClipList | Case::SpotFromClipList | Case::SpotBeside => grab,
+            Case::On | Case::SavedAtRelease => grab + vec2(160.0, 0.0),
+        };
+        let press = if listed { pos2(grab.x, lane.max.y + 40.0) } else { grab };
+        h.hover_at(press);
+        h.drag_at(press);
+        h.step();
+        let mut delta = 0;
+        if listed {
+            let source = h.state().engine.session().sources[0].id;
+            egui::DragAndDrop::set_payload(&h.ctx, crate::DragSource(source.0));
+            h.hover_at(grab);
+            h.step();
+        } else {
+            h.hover_at(grab + vec2(25.0, 0.0));
+            h.hover_at(to);
+            h.step();
+            let Some(Gesture::MoveClips(drag)) = &h.state().gesture else { panic!("expected a held clip drag") };
+            delta = drag.delta;
+        }
+        let frames = crate::app::playback::FINISH_IN_BACKGROUND / 4;
+        stop_a_take(h.state_mut(), &media, track, "Vox_02.wav", 80_000, frames);
+        assert!(h.state().finishing.is_some(), "the take is still being finished as the clip drops");
+        if case == Case::SavedAtRelease {
+            // One frame with both: Save runs before the Edit window sees the release.
+            let save = egui::Event::Key { key: egui::Key::S, physical_key: None, pressed: true, repeat: false, modifiers: egui::Modifiers::COMMAND };
+            let release =
+                egui::Event::PointerButton { pos: to, button: egui::PointerButton::Primary, pressed: false, modifiers: egui::Modifiers::NONE };
+            h.input_mut().events.extend([save, release]);
+        } else {
+            h.drop_at(to);
+        }
+        h.step();
+        let moves = case == Case::Beside;
+        let clip = 40_000 + if moves { delta } else { 0 };
+        assert_eq!(clips_of(&h, track), [(clip, 32_000), (80_000, frames as i64)], "{case:?}: the take is whole");
+        let goes_ahead = moves || case == Case::SpotBeside;
+        assert_eq!(h.state().ui.status.contains("cancelled"), !goes_ahead, "{case:?}: {}", h.state().ui.status);
+        assert_eq!(matches!(h.state().dialogs.open, Some(Dialog::Spot(_))), case == Case::SpotBeside, "{case:?}");
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// The Edit window isn't drawn while the Mix window is shown, so a drag let go there is over: it
+/// doesn't hold back the take.
+#[test]
+fn a_drag_released_in_the_mix_window_does_not_hold_back_a_take() {
+    let dir = std::env::temp_dir().join(format!("soundcraft-mix-release-finishing-take-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    let (mut h, track) = take_harness(&dir);
+    h.state_mut().run("edit.tool", json!({"tool": "selector"})).unwrap();
+    h.step();
+    let a = lane_point(&h, 0);
+    let frames = crate::app::playback::FINISH_IN_BACKGROUND / 4;
+    stop_a_take(h.state_mut(), &dir, track, "Vox_02.wav", 80_000, frames);
+    start_drag(&mut h, a);
+    assert!(h.state().gesture.is_some(), "a selection drag");
+    h.state_mut().run("window.mix", json!({})).unwrap();
+    h.step();
+    h.drop_at(a);
+    for _ in 0..6_000 {
+        h.step();
+        if h.state().finishing.is_none() {
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(5));
+    }
+    assert_eq!(h.state().ui.window, crate::MainWindow::Mix);
+    assert_eq!(clips_of(&h, track), [(40_000, 32_000), (80_000, frames as i64)]);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 #[test]
 fn grouped_grabber_cross_track_move_still_leaves_the_companion() {
     let (mut h, clips, _) = grouped_grabber();
@@ -5672,6 +5831,7 @@ fn a_selection_made_while_recording_leaves_the_live_take_where_it_records() {
             rate: 48_000,
             takes: Vec::new(),
             new_playlists: false,
+            placed: Vec::new(),
         });
         let before = super::clips::live_take_span(&app, 1_500);
         assert!(before.is_some_and(|(_, shown)| shown.start == 2_000), "pass: {pass:?}");
@@ -9572,6 +9732,35 @@ fn a_moving_video_clips_preview_is_painted_over_its_original_thumbnails() {
     assert!(preview > notice, "the preview is painted after the original's thumbnails, over them");
 }
 
+/// The notice that a clip's movie is missing is written on a label of its own, so it reads on any clip colour.
+#[test]
+fn a_missing_movies_notice_stands_on_its_own_label() {
+    let (mut h, a, _) = move_harness("slip");
+    let pl = h.state_mut().engine.session_mut().tracks[0].playlist_mut().unwrap();
+    pl.clips.iter_mut().find(|k| k.id == a).unwrap().content = ClipContent::Video { source: soundcraft_model::SourceId(777), offset: 0 };
+    h.step();
+    let shapes = &h.output().shapes;
+    let (at, notice) = shapes
+        .iter()
+        .enumerate()
+        .find_map(|(i, c)| match &c.shape {
+            Shape::Text(t) if t.galley.text().contains("movie missing") => Some((i, t)),
+            _ => None,
+        })
+        .expect("the notice is painted");
+    let text = notice.galley.rect.translate(notice.pos.to_vec2());
+    // The last thing painted under the whole text, before it.
+    let under = shapes[..at].iter().rev().find_map(|c| match &c.shape {
+        Shape::Rect(r) if r.fill.a() > 0 && r.rect.contains_rect(text) => Some((r.rect, r.fill)),
+        _ => None,
+    });
+    let label = under.expect("something is painted under the notice");
+    assert!(label.0.height() < 2.0 * text.height(), "the notice has a label of its own, not just the clip under it");
+    assert!(label.1.is_opaque(), "the label hides the clip's colour behind the text");
+    let ratio = contrast(notice.galley.job.sections[0].format.color, label.1);
+    assert!(ratio >= 4.5, "the notice on its label is only {ratio:.2}:1");
+}
+
 /// #2018: a folder track's header takes the folder-tab outline and is named as a folder track;
 /// the track inside it keeps a plain header and its own name.
 #[test]
@@ -9630,7 +9819,10 @@ fn context_menu_delete_opens_the_delete_track_dialog() {
     let kick = app.engine.session().track_by_name("Kick").unwrap().id;
     let tracks = app.engine.session().tracks.len();
     let mut h = Harness::builder()
-        .with_context_setup(|ctx| crate::fonts::install(ctx, true))
+        .with_context_setup(|ctx| {
+            crate::framework::install_headless(ctx);
+            crate::fonts::install(ctx, true);
+        })
         .build_ui_state(|ui, app: &mut SoundApp| tracks::track_context_menu(app, ui, kick, egui::Id::unique("context-menu-delete")), app);
     h.run();
     h.get_by_role_and_label(Role::Button, "Delete").click();
@@ -10998,6 +11190,35 @@ fn undo_while_a_tempo_change_is_held_ends_the_drag() {
     h.step();
     assert_eq!(tempos(&h.state().engine), before, "the drag is over");
     assert!(!h.state().ui.status.contains("tempo_move"), "{}", h.state().ui.status);
+}
+
+/// A picked grid line color keeps its hue and covers at most half of a clip, the built-in ones look as they are set, and
+/// a more translucent pick is fainter.
+#[test]
+fn grid_lines_show_the_color_that_was_picked() {
+    use super::clips::grid_veil;
+    use crate::theme::Tokens;
+    for t in [Tokens::DARK, Tokens::LIGHT] {
+        let bg = t.playlist_bg;
+        let shown = |line: Color32| bg.blend(grid_veil(line, bg));
+        let shift = |line: Color32| {
+            let c = shown(line);
+            [(c.r(), bg.r()), (c.g(), bg.g()), (c.b(), bg.b())].map(|(c, b)| i32::from(c) - i32::from(b))
+        };
+        for line in [t.grid_line, t.bar_line] {
+            let (c, w) = (shown(line), line);
+            assert!([(c.r(), w.r()), (c.g(), w.g()), (c.b(), w.b())].iter().all(|(a, b)| a.abs_diff(*b) <= 2), "{line:?} is drawn as {c:?}");
+        }
+        let [r, g, b] = shift(Color32::from_rgb(255, 0, 0));
+        assert!(r > g && r > b, "red stays red: {r} {g} {b}");
+        let [r, g, b] = shift(Color32::from_rgb(0, 60, 255));
+        assert!(b > r && b > g, "blue stays blue: {r} {g} {b}");
+        for line in [Color32::from_rgb(255, 0, 0), Color32::from_rgb(0, 60, 255), Color32::WHITE, Color32::BLACK] {
+            let (full, faint) = (grid_veil(line, bg), grid_veil(line.gamma_multiply(0.4), bg));
+            assert!(full.a() <= 128, "clips show through {line:?}");
+            assert!(faint.a() < full.a(), "the opacity of the pick counts for {line:?}");
+        }
+    }
 }
 
 /// AppKit may keep the mouse-up of a press that became a window move. The framework, installed as the app installs it,

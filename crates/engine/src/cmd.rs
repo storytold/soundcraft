@@ -20,7 +20,7 @@ mod clip_list;
 mod clip_more;
 mod edit;
 mod edit_more;
-mod event;
+pub(crate) mod event;
 pub(crate) mod event_more;
 mod file;
 pub mod folder_block;
@@ -135,7 +135,7 @@ pub use mix::{output_routes_to_track, route_to_track_destinations, route_to_trac
 pub(crate) use plugin_state::insert_mut;
 pub use strip_silence::strip_silence_scan;
 pub use tab::tab_stop_ahead;
-pub use track::{can_create_track, can_merge_to_stereo, duplicate_group_name, group_show_only_available, group_show_only_changes, groups_suspended};
+pub use track::{can_merge_to_stereo, duplicate_group_name, group_show_only_available, group_show_only_changes, groups_suspended};
 pub use track_bounce::{TrackBounceJob, track_bounce_job};
 pub use view::shows_sub_counter;
 
@@ -274,7 +274,7 @@ pub fn find_command(id: &str) -> Option<&'static CommandSpec> {
 
 /// Commands only the open desktop window runs, as it is their subject: this registry doesn't
 /// have them. The UI crate checks that it registers each one.
-pub const WINDOW_ONLY: &[&str] = &["window.plugin", "window.plugin_close", "window.plugin_keep"];
+pub const WINDOW_ONLY: &[&str] = &["window.plugin", "window.plugin_close", "window.plugin_keep", "window.plugin_ask_again"];
 
 /// Commands that start playback or recording. This registry has them, but all they do is ask the open
 /// window's audio engine to start.
@@ -346,6 +346,14 @@ pub(crate) fn not_automatable<'a>(track: &soundcraft_model::Track, param: &'a so
     let ins = soundcraft_model::TrackPlugins::plugin_at(track, *slot)?;
     let info = clap::plugin_info(&ins.plugin)?;
     (!info.param(param)?.automatable).then_some((info.name, param.as_str()))
+}
+
+/// Whether automation of `param` that comes from another track can't go on `track`: the plug-in there marks the
+/// parameter as not automatable, or it is kept switched off and nothing is automated there yet. A lane holds its first
+/// and last value, so the new one would need the value the parameter stands at, which isn't known then.
+pub(crate) fn takes_no_automation(track: &soundcraft_model::Track, param: &soundcraft_model::AutoParam) -> bool {
+    let empty = || track.lane(param).is_none_or(|l| l.points.is_empty());
+    not_automatable(track, param).is_some() || (empty() && clap::held_lane(track, param).is_some())
 }
 
 pub fn f64_or(p: &Value, key: &str, d: f64) -> f64 {

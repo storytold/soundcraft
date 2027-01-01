@@ -32,7 +32,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Paste",
             ["Edit"],
             Some("Cmd+V"),
-            "{tracks?, at?} → {pasted: clips, skipped_lanes: automation left out because the plugin on that track doesn't let the parameter be automated}",
+            "{tracks?, at?} → {pasted: clips, skipped_lanes: automation left out because the plugin on that track doesn't let the parameter be automated, or is switched off after a crash and has no automation for it yet}",
             has_clipboard,
             paste
         ),
@@ -599,7 +599,7 @@ fn paste(e: &mut Engine, p: &Value) -> Result<Value> {
         if cb.automation_only {
             for l in cb.automation.get(i).into_iter().flatten().filter(|l| !l.points.is_empty()) {
                 let Some(tr) = s.track_mut(*t) else { continue };
-                if super::not_automatable(tr, &l.param).is_some() {
+                if super::takes_no_automation(tr, &l.param) {
                     skipped_lanes += 1;
                     continue;
                 }
@@ -614,7 +614,7 @@ fn paste(e: &mut Engine, p: &Value) -> Result<Value> {
         if follow && let Some(lanes) = from.get(i) {
             let mut write_lanes = |s: &mut Session| {
                 for l in lanes.iter().filter(|l| !l.points.is_empty()) {
-                    if s.track(*t).is_some_and(|tr| super::not_automatable(tr, &l.param).is_some()) {
+                    if s.track(*t).is_some_and(|tr| super::takes_no_automation(tr, &l.param)) {
                         // A curve covers every lane with any breakpoint; only a lane with a breakpoint
                         // inside the copied range had automation to leave out.
                         let inside = cb.automation.get(i).is_some_and(|a| a.iter().any(|m| m.param == l.param && !m.points.is_empty()));
@@ -1302,10 +1302,12 @@ fn copy_to_new_playlist(e: &mut Engine, p: &Value) -> Result<Value> {
     let s = e.session_mut();
     for t in &tracks {
         let clips = ops::copy_range(s, *t, r);
+        let performances = ops::copied_performances(s, *t, r, &clips);
         let mut fresh = Vec::new();
-        for mut c in clips {
-            c.id = crate::clip_effects::id_for_part(s, c.id, r.start);
+        for (mut c, performance) in clips.into_iter().zip(performances) {
+            c.id = crate::clip_effects::id_for_part(s, &c, r.start);
             c.start += r.start;
+            ops::keep_performances(s, &[c.id], vec![performance]);
             fresh.push(c);
         }
         if let Some(tr) = s.track_mut(*t) {
@@ -2230,7 +2232,8 @@ mod tests {
         let clips = e.session().track(t).unwrap().clips().to_vec();
         assert_eq!(clips.iter().map(|c| (c.start, c.end())).collect::<Vec<_>>(), vec![(0, at(2)), (at(2), at(10)), (at(10), at(12))]);
         let ClipContent::Midi { sequence } = &clips[1].content else { panic!("not MIDI") };
-        assert_eq!(sequence.notes, vec![note(1, 1, 62), note(7, 1, 65)]);
+        // The held note goes on past its clip, under the muted one.
+        assert_eq!(sequence.notes, vec![note(1, 2, 62), note(7, 1, 65)]);
         assert_eq!(sequence.ctrls, vec![soundcraft_midi::CtrlEvent { tick: 6 * soundcraft_time::TICKS_PER_QUARTER, ..cc }]);
     }
 
@@ -2296,6 +2299,38 @@ mod tests {
         e.session_mut().edit.automation_follows_edit = false;
         e.execute("edit.nudge", &json!({"direction": -1})).unwrap();
         assert_eq!(points(&e), [5_000, 20_000, 30_000, 55_000], "the option off: the points stay");
+    }
+
+    /// Dropped back on its own slot in Shuffle, a clip moves nothing and the lane stays as it was. Two clips that change
+    /// places leave the points after them alone, also those in the open space in front of a locked clip.
+    #[test]
+    fn a_shuffle_move_leaves_the_automation_past_the_clips_it_moves() {
+        use soundcraft_model::AutoParam;
+        for by in [-10, 10, 400, -1_000] {
+            let (mut e, t, ids) = trim_session(&[(0, 1_000, 0), (1_000, 1_000, 9_000), (5_000, 1_000, 18_000)]);
+            let s = e.session_mut();
+            s.edit.automation_follows_edit = true;
+            s.track_mut(t).unwrap().playlist_mut().unwrap().clips.iter_mut().find(|c| c.id == ids[2]).unwrap().time_locked = true;
+            for (at, value) in [(100, -3.0), (1_500, -6.0), (4_500, -9.0)] {
+                s.track_mut(t).unwrap().lane_mut(&AutoParam::Volume).set_point(at, value);
+            }
+            s.track_mut(t).unwrap().lane_mut(&AutoParam::Pan(0));
+            e.execute("edit.mode", &json!({"mode": "shuffle"})).unwrap();
+            let lane = |e: &Engine| e.session().track(t).unwrap().lane(&AutoParam::Volume).unwrap().clone();
+            let (clips, before) = (bounds(&e, t), lane(&e));
+            e.execute("edit.move_clips", &json!({"clips": [ids[1]], "by": by})).unwrap();
+            let after = lane(&e);
+            if by == -1_000 {
+                assert_eq!(bounds(&e, t)[..2], [(0, 1_000, 9_000), (1_000, 2_000, 0)], "they change places");
+                for at in (2_000..7_000).step_by(100) {
+                    assert!((after.value_at(at, 0.0) - before.value_at(at, 0.0)).abs() < 1e-3, "at {at}: {after:?}");
+                }
+                assert!(after.points.iter().any(|p| (p.at, p.value) == (4_500, -9.0)), "{after:?}");
+            } else {
+                assert_eq!((bounds(&e, t), after.points), (clips, before.points), "by {by}: nothing moved");
+            }
+            assert!(e.session().track(t).unwrap().lane(&AutoParam::Pan(0)).unwrap().points.is_empty(), "by {by}: a lane without points gets none");
+        }
     }
 
     /// Two runs on one track, either side of a locked clip: each automation point moves once, by

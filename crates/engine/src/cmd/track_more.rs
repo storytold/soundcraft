@@ -88,7 +88,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Load Track Preset",
             [],
             None,
-            "{path, tracks?} — applies a saved track preset's mixer, inserts, sends and instrument; a sampler finds its sample's audio in this session and an IR Reverb its impulse response, else `missing_samples` and `warning` say to load it again (with `unverified_sample` for a preset saved before presets recorded that audio, which never binds by source id)",
+            "{path, tracks?, use_sources?: [source ids]} — applies a saved track preset's mixer, inserts, sends and instrument; a sampler finds its sample's audio in this session and an IR Reverb its impulse response, else `missing_samples` and `warning` say to load it again (with `unverified_sample` for a preset saved before presets recorded that audio, which never binds by source id by itself: `session_sources` lists what this session holds under the preset's ids as {source, name}, and `use_sources` names the ones that are the preset's audio)",
             has_selection,
             load_preset
         ),
@@ -428,17 +428,32 @@ fn load_preset(e: &mut Engine, p: &Value) -> Result<Value> {
     // id the saving session gave it. That id says nothing about the audio: another session, or
     // this one after its sources changed, can hold other audio under it. So such a preset's
     // sampler loads empty and the result says why, and the sample is loaded again on purpose
-    // rather than guessed from the id.
-    let unverified = taken && v.get("sample").is_none() && instrument.as_ref().is_some_and(|i| i.sample.is_some());
+    // rather than guessed from the id. `session_sources` offers what this session has under the
+    // preset's ids by name, and only an id the caller confirms in `use_sources` is bound.
+    let confirmed: Vec<SourceId> = match p.get("use_sources") {
+        None | Some(Value::Null) => Vec::new(),
+        Some(ids) => serde_json::from_value(ids.clone()).map_err(|_| bad(id, "`use_sources` is a list of source ids"))?,
+    };
+    let mut offered = Vec::new();
+    let mut unverified = false;
     if let Some(ins) = instrument.as_mut().filter(|i| taken && i.sample.is_some()) {
-        rebind(e, ins, v.get("sample"), SAMPLE, &mut missing);
+        if v.get("sample").is_some() {
+            rebind(e, ins, v.get("sample"), SAMPLE, &mut missing);
+        } else {
+            unverified = rebind_confirmed(e, ins, &confirmed, SAMPLE, &mut missing, &mut offered);
+        }
     }
     // The same for the impulse response of each reverb in the insert slots, which every destination takes.
     let described = v.get("insert_samples");
     let mut responses = Vec::new();
+    let mut unverified_response = false;
     for (slot, ins) in mixer.inserts.iter_mut().enumerate() {
         if let Some(ins) = ins.as_mut().filter(|i| i.sample.is_some()) {
-            rebind(e, ins, described.and_then(|x| x.get(slot)), RESPONSE, &mut responses);
+            if described.is_some() {
+                rebind(e, ins, described.and_then(|x| x.get(slot)), RESPONSE, &mut responses);
+            } else {
+                unverified_response |= rebind_confirmed(e, ins, &confirmed, RESPONSE, &mut responses, &mut offered);
+            }
         }
     }
     // Each plugin slot the preset gives other contents (another plugin, settings or state): its
@@ -497,7 +512,6 @@ fn load_preset(e: &mut Engine, p: &Value) -> Result<Value> {
     } else if !missing.is_empty() {
         notes.push(format!("the sampler's sample isn't in this session: load {} again", missing.join(", ")));
     }
-    let unverified_response = described.is_none() && !responses.is_empty();
     if unverified_response {
         notes.push(
             "this preset was saved before presets recorded impulse responses, so the IR Reverb loads without one: load the response again"
@@ -514,6 +528,10 @@ fn load_preset(e: &mut Engine, p: &Value) -> Result<Value> {
     if unverified || unverified_response {
         out["unverified_sample"] = json!(true);
     }
+    if !offered.is_empty() {
+        let name = |id: SourceId| e.session().source(id).map(|x| x.name.clone());
+        out["session_sources"] = offered.iter().map(|id| json!({"source": id.0, "name": name(*id)})).collect();
+    }
     Ok(out)
 }
 
@@ -523,19 +541,50 @@ fn load_preset(e: &mut Engine, p: &Value) -> Result<Value> {
 /// the session streams from its file is loaded whole, as opening a session does for its plugins.
 fn rebind(e: &mut Engine, ins: &mut Insert, saved: Option<&Value>, unnamed: &str, missing: &mut Vec<String>) {
     let found = saved.and_then(|x| find_source(e, x));
+    if found.is_none() {
+        push_new(missing, saved.and_then(|x| x.get("name")).and_then(Value::as_str).unwrap_or(unnamed));
+    }
+    bind(e, ins, found);
+}
+
+/// [`rebind`] for a preset that has only the source id of the session it was saved in. `ins` plays the
+/// source this session has under that id when `confirmed` has it; if its audio can't be read, it plays
+/// nothing and `missing` gets the source's name. Otherwise it plays nothing, `missing` gets `unnamed`,
+/// `offered` gets the id if this session has audio under it, and `true` is returned: still unverified.
+fn rebind_confirmed(
+    e: &mut Engine,
+    ins: &mut Insert,
+    confirmed: &[SourceId],
+    unnamed: &str,
+    missing: &mut Vec<String>,
+    offered: &mut Vec<SourceId>,
+) -> bool {
+    let here = ins.sample.filter(|id| e.session().source(*id).is_some() && e.session().pool.get(*id).is_some());
+    let chosen = here.filter(|id| confirmed.contains(id));
+    let found = chosen.and_then(|id| Some((id, soundcraft_mix::whole(e.session().pool.get(id)?).ok()?)));
+    if found.is_none() {
+        let name = chosen.and_then(|id| e.session().source(id)).map_or(unnamed, |x| x.name.as_str());
+        push_new(missing, name);
+    }
+    if chosen.is_none() {
+        offered.extend(here.filter(|id| !offered.contains(id)));
+    }
+    bind(e, ins, found);
+    chosen.is_none()
+}
+
+/// Has `ins` play `found`, a source with its audio in memory, or nothing.
+fn bind(e: &mut Engine, ins: &mut Insert, found: Option<FoundAudio>) {
     ins.sample = found.as_ref().map(|(id, _)| *id);
-    match found {
-        Some((id, audio)) => {
-            // What is known of the file goes with the audio, so the next preset doesn't read it again.
-            // Streamed audio is at its file's own rate, so what was just read says it.
-            let streamed = e.session().pool.get(id).is_some_and(|a| soundcraft_mix::streamed(a).is_some());
-            let file = if streamed { Some(file_identity(&audio.buffer.channels, audio.buffer.sample_rate)) } else { known_file_audio(e, id) };
-            e.session_mut().pool.insert(id, audio);
-            if let Some(file) = file {
-                remember_file_audio(e, id, file);
-            }
+    if let Some((id, audio)) = found {
+        // What is known of the file goes with the audio, so the next preset doesn't read it again.
+        // Streamed audio is at its file's own rate, so what was just read says it.
+        let streamed = e.session().pool.get(id).is_some_and(|a| soundcraft_mix::streamed(a).is_some());
+        let file = if streamed { Some(file_identity(&audio.buffer.channels, audio.buffer.sample_rate)) } else { known_file_audio(e, id) };
+        e.session_mut().pool.insert(id, audio);
+        if let Some(file) = file {
+            remember_file_audio(e, id, file);
         }
-        None => push_new(missing, saved.and_then(|x| x.get("name")).and_then(Value::as_str).unwrap_or(unnamed)),
     }
 }
 
@@ -678,7 +727,11 @@ fn read_file_fingerprint(e: &Engine, id: soundcraft_model::SourceId) -> Option<(
     let audio = s.pool.get(id)?;
     let path = match e.path.as_deref() {
         Some(session) => crate::io::stored_path(&src.path, std::path::Path::new(session)).ok()?,
-        None => Some(std::path::PathBuf::from(&src.path)).filter(|p| p.is_absolute())?,
+        // (a backup has no file to save to, but its audio is in the original's folder)
+        None => match &s.folder {
+            Some(folder) => crate::io::stored_path(&src.path, &folder.join("Session.scraft")).ok()?,
+            None => Some(std::path::PathBuf::from(&src.path)).filter(|p| p.is_absolute())?,
+        },
     };
     let bytes = crate::io::read_file(&path).ok()?;
     let ext = path.extension().and_then(std::ffi::OsStr::to_str).map(str::to_ascii_lowercase);

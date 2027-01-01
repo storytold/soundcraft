@@ -397,6 +397,7 @@ pub(crate) fn spike_session(spike_at: usize) -> (Arc<Shared>, AudioState, Sender
         speed: AtomicU32::new(1000),
         meters: Mutex::new(MeterSnapshot::default()),
         output_latency: Default::default(),
+        probe: Default::default(),
         one_device: AtomicBool::new(true),
         heard: Default::default(),
         audition: Default::default(),
@@ -438,7 +439,7 @@ fn the_callback_publishes_system_delay_only_while_delay_compensation_is_enabled(
 
 /// Hand `session` over as the app does while it plays.
 fn publish(side: &mut Side, tx: &Sender<Cmd>, session: soundcraft_model::Session) {
-    assert!(side.publish_session(tx, Arc::new(session), &StateGenerations::new(), None));
+    assert!(side.publish_session(tx, Arc::new(session), &StateGenerations::new(), None, &mut |_, read| read()));
 }
 
 #[test]
@@ -680,6 +681,7 @@ fn tone_session() -> (Arc<Shared>, AudioState, Sender<Cmd>) {
         speed: AtomicU32::new(1000),
         meters: Mutex::new(MeterSnapshot::default()),
         output_latency: Default::default(),
+        probe: Default::default(),
         one_device: AtomicBool::new(true),
         heard: Default::default(),
         audition: Default::default(),
@@ -867,14 +869,39 @@ fn a_channel_count_change_takes_the_new_stereo_peaks() {
     assert_eq!(acc.peak, [0.9, 0.0]);
 }
 
+/// A plugin's window stays open while the session gets another sample rate, which takes a new engine.
+#[test]
+fn a_watched_insert_stays_watched_through_a_rate_change() {
+    let (_, mut st, tx, track) = spike_session(0);
+    let mut side = Side::new(48_000.0, channel().1);
+    let mut s = (**st.session).clone();
+    s.track_mut(track).unwrap().mixer.inserts[2] = Some(soundcraft_model::Insert::new("gain"));
+    tx.send(Cmd::WatchInserts(track, 1 << 2)).unwrap();
+    for rate in [48_000, 44_100] {
+        s.sample_rate = soundcraft_time::SampleRate::new(rate).unwrap();
+        publish(&mut side, &tx, s.clone());
+        tx.send(Cmd::Play { id: 0, from: 0, end: None, looped: None }).unwrap();
+        st.fill(&mut [0.0; 1024], 2);
+        assert!(st.mix.meters[&track].insert_levels[2].before[0] > 0.0, "at {rate}");
+    }
+}
+
 #[test]
 fn gain_reduction_keeps_its_maximum_until_taken() {
     let mut acc = StripMeter::default();
     for gr in [1.0, 9.0, 2.0, f32::NAN] {
-        acc.accumulate(&StripMeter { peak: [0.1, 0.1], peaks: vec![0.1], gain_reduction_db: gr, ..StripMeter::default() });
+        let mut block = StripMeter { peak: [0.1, 0.1], peaks: vec![0.1], gain_reduction_db: gr, ..StripMeter::default() };
+        block.insert_gain_reduction_db[2] = gr / 2.0;
+        block.insert_levels[2].after[1] = gr / 4.0;
+        acc.accumulate(&block);
     }
-    assert_eq!(acc.gain_reduction_db, 9.0);
+    assert_eq!((acc.gain_reduction_db, acc.insert_gain_reduction_db[2], acc.insert_levels[2].after), (9.0, 4.5, [0.0, 2.25]));
+    let mut taken = StripMeter::default();
+    taken.copy_from(&acc);
+    assert_eq!(taken, acc);
     acc.reset_levels();
+    let empty = StripMeter::default();
+    assert_eq!((acc.insert_gain_reduction_db, acc.insert_levels), (empty.insert_gain_reduction_db, empty.insert_levels));
     assert_eq!((acc.gain_reduction_db, acc.peak, acc.peaks.len()), (0.0, [0.0; 2], 1));
 }
 
@@ -894,6 +921,7 @@ fn a_block_that_panics_goes_silent_and_is_reported_once() {
         speed: AtomicU32::new(1000),
         meters: Mutex::new(MeterSnapshot::default()),
         output_latency: Default::default(),
+        probe: Default::default(),
         one_device: AtomicBool::new(true),
         heard: Default::default(),
         audition: Default::default(),
@@ -1193,6 +1221,7 @@ fn audio_state_plays_and_stops_at_end() {
         speed: AtomicU32::new(1000),
         meters: Mutex::new(MeterSnapshot::default()),
         output_latency: Default::default(),
+        probe: Default::default(),
         one_device: AtomicBool::new(true),
         heard: Default::default(),
         audition: Default::default(),
@@ -1217,6 +1246,7 @@ fn short_device_callbacks_render_short_mix_blocks() {
         speed: AtomicU32::new(1000),
         meters: Mutex::new(MeterSnapshot::default()),
         output_latency: Default::default(),
+        probe: Default::default(),
         one_device: AtomicBool::new(true),
         heard: Default::default(),
         audition: Default::default(),
@@ -1262,6 +1292,7 @@ fn audio_output_state_with(
         speed: AtomicU32::new(1000),
         meters: Mutex::new(MeterSnapshot::default()),
         output_latency: Default::default(),
+        probe: Default::default(),
         one_device: AtomicBool::new(true),
         heard: Default::default(),
         audition: Default::default(),
@@ -2012,6 +2043,7 @@ fn surround_main_maps_to_device_channels_or_folds_down() {
         speed: AtomicU32::new(1000),
         meters: Mutex::new(MeterSnapshot::default()),
         output_latency: Default::default(),
+        probe: Default::default(),
         one_device: AtomicBool::new(true),
         heard: Default::default(),
         audition: Default::default(),
@@ -2051,6 +2083,7 @@ fn instances_arrive_with_the_session_and_leave_through_the_return_channel() {
         speed: AtomicU32::new(1000),
         meters: Mutex::new(MeterSnapshot::default()),
         output_latency: Default::default(),
+        probe: Default::default(),
         one_device: AtomicBool::new(true),
         heard: Default::default(),
         audition: Default::default(),
@@ -2369,6 +2402,7 @@ fn the_audio_state_comes_back_even_when_the_callback_is_released_late_on_another
         speed: AtomicU32::new(1000),
         meters: Mutex::new(MeterSnapshot::default()),
         output_latency: Default::default(),
+        probe: Default::default(),
         one_device: AtomicBool::new(true),
         heard: Default::default(),
         audition: Default::default(),
@@ -2399,6 +2433,7 @@ fn sessions_stop_going_out_once_the_audio_state_has_come_back_but_removed_editor
             speed: AtomicU32::new(1000),
             meters: Mutex::new(MeterSnapshot::default()),
             output_latency: Default::default(),
+            probe: Default::default(),
             one_device: AtomicBool::new(true),
             heard: Default::default(),
             audition: Default::default(),
@@ -2447,7 +2482,7 @@ fn a_rename_reaches_the_editors_while_the_output_is_gone() {
     p.fault.gone.store(true, Ordering::Relaxed);
     s.track_mut(t).unwrap().name = "Kick In".into();
     for _ in 0..2 {
-        assert!(!p.update_session_with(Arc::new(s.clone()), &StateGenerations::new(), None), "the output is gone");
+        assert!(!p.update_session_with(Arc::new(s.clone()), &StateGenerations::new(), None, &mut |_, read| read()), "the output is gone");
     }
     assert_eq!(*got.lock().unwrap(), ["Kick", "Kick In"]);
 }
@@ -2478,6 +2513,7 @@ fn dropping_the_player_closes_its_editors_on_the_dropping_thread() {
         speed: AtomicU32::new(1000),
         meters: Mutex::new(MeterSnapshot::default()),
         output_latency: Default::default(),
+        probe: Default::default(),
         one_device: AtomicBool::new(true),
         heard: Default::default(),
         audition: Default::default(),
@@ -3274,6 +3310,7 @@ fn the_silent_clock_hands_its_audio_state_back_when_stopped() {
         speed: AtomicU32::new(1000),
         meters: Mutex::new(MeterSnapshot::default()),
         output_latency: Default::default(),
+        probe: Default::default(),
         one_device: AtomicBool::new(true),
         heard: Default::default(),
         audition: Default::default(),
@@ -3446,6 +3483,26 @@ fn a_state_given_on_purpose_replaces_the_live_instance_even_when_it_held_those_b
     let mut copy = side.prepare(&s, &gens).pop().expect("the copy gets its own instance").plugin;
     assert!((gain_of(copy.as_mut()) - at_a).abs() < 1e-6, "the slot plays the copied settings");
     assert_eq!(side.capture_states(), vec![(t, 0, a)], "the next read stores the copy's state, not B");
+}
+
+/// A plugin kept switched off after a crash gets no instance, and gets one with its settings once it is let go.
+#[test]
+fn a_held_plugin_is_made_with_its_state_once_it_is_released() {
+    use soundcraft_dsp::plugin_activity::{Action, Note, hold, release};
+    use soundcraft_model::{ChannelFormat, Insert, TrackKind};
+    clap_fixture::fixture_dir();
+    // Holds are for the whole process: a plugin no other test here loads.
+    let name = "Fixture Synth";
+    hold(&[Note { plugin: name.into(), format: "CLAP".into(), action: Action::SetUp }]);
+    let mut side = Side::new(48_000.0, channel().1);
+    let mut s = soundcraft_model::Session::default();
+    let t = s.add_track(TrackKind::Instrument, ChannelFormat::Stereo, None);
+    s.track_mut(t).unwrap().instrument = Some(Insert::new("clap:org.soundcraft.test.synth"));
+    s.track_mut(t).unwrap().mixer.inserts[0] = Some(Insert::new("clap:does.not.exist"));
+    assert!(side.prepare(&s, &Default::default()).is_empty() && side.prepare(&s, &Default::default()).is_empty());
+    assert!(release("CLAP", name));
+    assert_eq!(side.prepare(&s, &Default::default()).len(), 1, "though nothing in the session changed");
+    assert!(side.prepare(&s, &Default::default()).is_empty(), "once");
 }
 
 /// A plugin that was still being tried in a helper process when the session was sent is made the next time it is.
@@ -3655,6 +3712,7 @@ fn replaced_sessions_are_freed_on_the_ui_thread() {
         speed: AtomicU32::new(1000),
         meters: Mutex::new(MeterSnapshot::default()),
         output_latency: Default::default(),
+        probe: Default::default(),
         one_device: AtomicBool::new(true),
         heard: Default::default(),
         audition: Default::default(),
@@ -3690,6 +3748,7 @@ fn looping_wraps() {
         speed: AtomicU32::new(1000),
         meters: Mutex::new(MeterSnapshot::default()),
         output_latency: Default::default(),
+        probe: Default::default(),
         one_device: AtomicBool::new(true),
         heard: Default::default(),
         audition: Default::default(),
@@ -3717,6 +3776,7 @@ fn playing_from_before_a_loop_reaches_its_end_then_stays_inside_it() {
         speed: AtomicU32::new(1000),
         meters: Mutex::new(MeterSnapshot::default()),
         output_latency: Default::default(),
+        probe: Default::default(),
         one_device: AtomicBool::new(true),
         heard: Default::default(),
         audition: Default::default(),
@@ -3763,6 +3823,7 @@ fn locate_while_playing_drops_the_old_position_audio() {
             speed: AtomicU32::new(1000),
             meters: Mutex::new(MeterSnapshot::default()),
             output_latency: Default::default(),
+            probe: Default::default(),
             one_device: AtomicBool::new(true),
             heard: Default::default(),
             audition: Default::default(),
@@ -3811,6 +3872,7 @@ fn play_again_from_the_start_hears_nothing_of_the_last_pass() {
             speed: AtomicU32::new(1000),
             meters: Mutex::new(MeterSnapshot::default()),
             output_latency: Default::default(),
+            probe: Default::default(),
             one_device: AtomicBool::new(true),
             heard: Default::default(),
             audition: Default::default(),
@@ -4098,6 +4160,7 @@ fn only_input_monitored_tracks_are_heard_and_metered_after_playback_stops() {
         speed: AtomicU32::new(1000),
         meters: Mutex::new(MeterSnapshot::default()),
         output_latency: Default::default(),
+        probe: Default::default(),
         one_device: AtomicBool::new(true),
         heard: Default::default(),
         audition: Default::default(),
@@ -4144,6 +4207,7 @@ fn the_armed_input_option_keeps_a_stopped_armed_track_heard() {
         speed: AtomicU32::new(1000),
         meters: Mutex::new(MeterSnapshot::default()),
         output_latency: Default::default(),
+        probe: Default::default(),
         one_device: AtomicBool::new(true),
         heard: Default::default(),
         audition: Default::default(),
@@ -4189,6 +4253,7 @@ fn monitoring_turned_off_while_stopped_does_not_replay_rendered_input() {
         speed: AtomicU32::new(1000),
         meters: Mutex::new(MeterSnapshot::default()),
         output_latency: Default::default(),
+        probe: Default::default(),
         one_device: AtomicBool::new(true),
         heard: Default::default(),
         audition: Default::default(),
@@ -4227,6 +4292,7 @@ fn monitoring_turned_on_while_stopped_starts_with_the_newest_input() {
         speed: AtomicU32::new(1000),
         meters: Mutex::new(MeterSnapshot::default()),
         output_latency: Default::default(),
+        probe: Default::default(),
         one_device: AtomicBool::new(true),
         heard: Default::default(),
         audition: Default::default(),
@@ -4264,6 +4330,7 @@ fn monitor_session(session_rate: u32, device_rate: u32) -> (AudioState, Sender<C
         speed: AtomicU32::new(1000),
         meters: Mutex::new(MeterSnapshot::default()),
         output_latency: Default::default(),
+        probe: Default::default(),
         one_device: AtomicBool::new(true),
         heard: Default::default(),
         audition: Default::default(),
@@ -4596,6 +4663,7 @@ fn keyboard_session() -> (AudioState, Sender<Cmd>, Arc<midi::MidiFeed>, soundcra
         speed: AtomicU32::new(1000),
         meters: Mutex::new(MeterSnapshot::default()),
         output_latency: Default::default(),
+        probe: Default::default(),
         one_device: AtomicBool::new(true),
         heard: Default::default(),
         audition: Default::default(),
@@ -4632,6 +4700,7 @@ fn a_punch_reaches_the_mix_and_ends_with_its_pass() {
         speed: AtomicU32::new(1000),
         meters: Mutex::new(MeterSnapshot::default()),
         output_latency: Default::default(),
+        probe: Default::default(),
         one_device: AtomicBool::new(true),
         heard: Default::default(),
         audition: Default::default(),
@@ -5486,6 +5555,7 @@ fn live_midi_keeps_its_order_and_its_time_at_another_device_rate() {
         speed: AtomicU32::new(1000),
         meters: Mutex::new(MeterSnapshot::default()),
         output_latency: Default::default(),
+        probe: Default::default(),
         one_device: AtomicBool::new(true),
         heard: Default::default(),
         audition: Default::default(),
@@ -5654,6 +5724,7 @@ fn the_age_of_a_midi_event_is_counted_at_the_transport_speed() {
         speed: AtomicU32::new(500),
         meters: Mutex::new(MeterSnapshot::default()),
         output_latency: Default::default(),
+        probe: Default::default(),
         one_device: AtomicBool::new(true),
         heard: Default::default(),
         audition: Default::default(),
@@ -6754,7 +6825,7 @@ fn audio_rendered_before_an_edit_keeps_its_session_generation_until_it_was_playe
         let view = View::default();
         tx.send(Cmd::Clock(Some(Publisher::new(view.clone(), Arc::default())))).unwrap();
         side.revision = 1;
-        side.publish_session(&tx, source.clone(), &StateGenerations::new(), None);
+        side.publish_session(&tx, source.clone(), &StateGenerations::new(), None, &mut |_, read| read());
         let start = Instant::now();
         let timing = |frame: usize| DeviceTiming::new(start, Some(Duration::ZERO), frame);
         state.device_timing = Some(timing(0));
@@ -6762,7 +6833,7 @@ fn audio_rendered_before_an_edit_keeps_its_session_generation_until_it_was_playe
         let mut next = (*source).clone();
         next.track_mut(track).unwrap().playlist_mut().unwrap().clips.clear();
         side.revision = 2;
-        side.publish_session(&tx, Arc::new(next), &StateGenerations::new(), None);
+        side.publish_session(&tx, Arc::new(next), &StateGenerations::new(), None, &mut |_, read| read());
         let mut audio = vec![0.; 1200];
         let mut done = 0;
         for &frames in chunks {
@@ -7609,6 +7680,7 @@ fn a_disarmed_frozen_track_is_read_once_the_audio_thread_has_it() {
         speed: AtomicU32::new(1000),
         meters: Mutex::new(MeterSnapshot::default()),
         output_latency: Default::default(),
+        probe: Default::default(),
         one_device: AtomicBool::new(true),
         heard: Default::default(),
         audition: Default::default(),
@@ -7617,11 +7689,11 @@ fn a_disarmed_frozen_track_is_read_once_the_audio_thread_has_it() {
     });
     let mut audio = AudioState::new(rx, shared, Arc::new(Session::default()), 48_000.0, channel().0);
     let mut out = vec![0.0f32; 2 * 512];
-    assert!(side.publish_session(&tx, Arc::new(s.clone()), &StateGenerations::new(), None));
+    assert!(side.publish_session(&tx, Arc::new(s.clone()), &StateGenerations::new(), None, &mut |_, read| read()));
     audio.fill(&mut out, 2);
     assert!(side.take_settled().is_empty(), "armed");
     s.track_mut(t).unwrap().mixer.record_arm = false;
-    assert!(side.publish_session(&tx, Arc::new(s), &StateGenerations::new(), None));
+    assert!(side.publish_session(&tx, Arc::new(s), &StateGenerations::new(), None, &mut |_, read| read()));
     assert!(side.take_settled().is_empty(), "the audio thread still has the armed one");
     side.forget_touched(&[t], &[]);
     audio.fill(&mut out, 2);
@@ -7643,7 +7715,7 @@ fn what_a_frozen_plugin_holds_is_read_before_the_audio_thread_can_have_the_armed
         let track = s.track_mut(t).unwrap();
         track.mixer.inserts[0] = Some(Insert::new("clap:org.soundcraft.test.gain"));
         track.frozen = true;
-        assert!(side.publish_session(&tx, Arc::new(s.clone()), &StateGenerations::new(), None));
+        assert!(side.publish_session(&tx, Arc::new(s.clone()), &StateGenerations::new(), None, &mut |_, read| read()));
         let slot = side.last_publication().unwrap();
         if !waiting {
             side.seal_publication();
@@ -7659,7 +7731,7 @@ fn what_a_frozen_plugin_holds_is_read_before_the_audio_thread_can_have_the_armed
             }),
         );
         s.track_mut(t).unwrap().mixer.record_arm = true;
-        assert!(side.publish_session(&tx, Arc::new(s), &StateGenerations::new(), None));
+        assert!(side.publish_session(&tx, Arc::new(s), &StateGenerations::new(), None, &mut |_, read| read()));
         assert_eq!(side.take_untouched(), [(t, 0, vec![0])], "waiting: {waiting}");
     }
     // A new plugin's settings are read with the plan, which comes before anything is sent.
@@ -8405,7 +8477,7 @@ fn ordered_publications_retain_all_displaced_sessions_until_control_collects() {
     for i in 0..20 {
         let session = Arc::new(Session::new(format!("edit {i}"), soundcraft_time::SampleRate::new(48_000).unwrap()));
         weak.push(Arc::downgrade(&session));
-        assert!(side.publish_session(&tx, session, &StateGenerations::new(), None));
+        assert!(side.publish_session(&tx, session, &StateGenerations::new(), None, &mut |_, read| read()));
         side.seal_publication();
         tx.send(Cmd::Locate(i)).unwrap();
     }
@@ -8428,7 +8500,7 @@ fn adjacent_plain_publications_release_superseded_snapshots_on_control() {
     for i in 0..20 {
         let session = Arc::new(Session::new(format!("edit {i}"), soundcraft_time::SampleRate::new(48_000).unwrap()));
         let weak = Arc::downgrade(&session);
-        assert!(side.publish_session(&tx, session, &StateGenerations::new(), None));
+        assert!(side.publish_session(&tx, session, &StateGenerations::new(), None, &mut |_, read| read()));
         if let Some(old) = previous.replace(weak) {
             assert_eq!(old.strong_count(), 0, "superseded before callback");
         }
@@ -8449,7 +8521,7 @@ fn rejected_publication_preserves_live_editor_and_shadow() {
     let closed = Arc::new(Mutex::new(None));
     side.shadow.insert(key, ("clap:gone".into(), 2, true));
     side.editors.insert(key, Box::new(Watched(Arc::clone(&closed))));
-    assert!(!side.publish_session(&tx, Arc::new(Session::default()), &StateGenerations::new(), None));
+    assert!(!side.publish_session(&tx, Arc::new(Session::default()), &StateGenerations::new(), None, &mut |_, read| read()));
     assert!(side.shadow.contains_key(&key));
     assert!(side.editors.contains_key(&key));
     assert!(closed.lock().unwrap().is_none());
@@ -8462,6 +8534,7 @@ pub(super) fn test_shared() -> Arc<Shared> {
         speed: AtomicU32::new(1000),
         meters: Mutex::new(MeterSnapshot::with_room()),
         output_latency: Default::default(),
+        probe: Default::default(),
         one_device: AtomicBool::new(true),
         heard: Default::default(),
         audition: Default::default(),
@@ -8481,17 +8554,17 @@ fn rate_replacement_and_plugin_removal_return_resources_in_publication() {
     let mut s = Session::default();
     let track = s.add_track(TrackKind::Audio, ChannelFormat::Stereo, None);
     s.track_mut(track).unwrap().mixer.inserts[0] = Some(Insert::new("clap:org.soundcraft.test.gain"));
-    assert!(side.publish_session(&tx, Arc::new(s.clone()), &StateGenerations::new(), None));
+    assert!(side.publish_session(&tx, Arc::new(s.clone()), &StateGenerations::new(), None, &mut |_, read| read()));
     st.fill(&mut [0.0; 256], 2);
     assert!(side.shadow.get(&(track, 0)).unwrap().2);
     s.sample_rate = soundcraft_time::SampleRate::new(44_100).unwrap();
-    assert!(side.publish_session(&tx, Arc::new(s.clone()), &StateGenerations::new(), None));
+    assert!(side.publish_session(&tx, Arc::new(s.clone()), &StateGenerations::new(), None, &mut |_, read| read()));
     st.fill(&mut [0.0; 256], 2);
     assert_eq!(side.retained_resources(), (1, 0), "whole old mix remains control-owned");
     side.collect_garbage();
     assert_eq!(side.retained_resources(), (0, 0));
     s.track_mut(track).unwrap().mixer.inserts[0] = None;
-    assert!(side.publish_session(&tx, Arc::new(s), &StateGenerations::new(), None));
+    assert!(side.publish_session(&tx, Arc::new(s), &StateGenerations::new(), None, &mut |_, read| read()));
     st.fill(&mut [0.0; 256], 2);
     assert_eq!(side.retained_resources(), (0, 1));
     side.collect_garbage();
@@ -8527,7 +8600,7 @@ fn transport_does_not_overtake_a_contended_publication() {
     let latest = Arc::new(Session::new("next", soundcraft_time::SampleRate::new(48_000).unwrap()));
     let shared = test_shared();
     let mut st = AudioState::new(rx, Arc::clone(&shared), Arc::clone(&initial), 48_000.0, gtx);
-    assert!(side.publish_session(&tx, Arc::clone(&latest), &StateGenerations::new(), None));
+    assert!(side.publish_session(&tx, Arc::clone(&latest), &StateGenerations::new(), None, &mut |_, read| read()));
     let slot = side.last_publication().unwrap();
     let guard = slot.lock().unwrap();
     side.seal_publication();
@@ -8554,7 +8627,7 @@ fn a_new_instrument_keeps_its_audition_during_publication_contention_and_honors_
         let mut s = Session::default();
         let t = s.add_track(TrackKind::Instrument, ChannelFormat::Stereo, None);
         s.track_mut(t).unwrap().instrument = Some(Insert::new("subtractive_synth"));
-        assert!(side.publish_session(&tx, Arc::new(s), &StateGenerations::new(), None));
+        assert!(side.publish_session(&tx, Arc::new(s), &StateGenerations::new(), None, &mut |_, read| read()));
         let slot = side.last_publication().unwrap();
         let guard = slot.lock().unwrap();
         assert!(st.shared.audition.push(Audition { track: t, event: AuditionEvent::On { note: 60, velocity: 100 } }));
@@ -8600,7 +8673,7 @@ fn a_same_width_layout_replacement_does_not_play_pcm_rendered_for_the_previous_l
     new.outputs[0].format = ChannelFormat::Atmos514;
     new.edit.click = false;
     assert_eq!(new.main_format().channels(), ChannelFormat::Atmos712.channels());
-    assert!(side.publish_session(&tx, Arc::new(new), &StateGenerations::new(), None));
+    assert!(side.publish_session(&tx, Arc::new(new), &StateGenerations::new(), None, &mut |_, read| read()));
     let mut after = [1.0; 32];
     st.fill(&mut after, 2);
     assert!(after.iter().all(|v| v.abs() < 1e-6), "unread old-layout audio: {after:?}");
@@ -8617,7 +8690,7 @@ fn multiple_ordered_publications_confirm_the_midi_pass_before_one_final_sync() {
     st.fill(&mut [0.0; 2048], 2);
     for _ in 0..3 {
         s.add_track(TrackKind::Audio, ChannelFormat::Mono, None);
-        assert!(side.publish_session(&tx, Arc::new(s.clone()), &StateGenerations::new(), None));
+        assert!(side.publish_session(&tx, Arc::new(s.clone()), &StateGenerations::new(), None, &mut |_, read| read()));
         side.seal_publication();
     }
     feed.set_clock(2_000);
@@ -8651,13 +8724,13 @@ fn publication_keeps_band_auditions_with_their_session_and_through_a_rate_change
     let mut s = Session::default();
     let mut a = [None; soundcraft_mix::MAX_AUDITIONS];
     a[0] = Some(BandAudition { track: TrackId(1), slot: 2, band: 3.0 });
-    assert!(side.publish_session(&tx, Arc::new(s.clone()), &StateGenerations::new(), Some(a)));
+    assert!(side.publish_session(&tx, Arc::new(s.clone()), &StateGenerations::new(), Some(a), &mut |_, read| read()));
     s.name = "plain following edit".into();
-    assert!(side.publish_session(&tx, Arc::new(s.clone()), &StateGenerations::new(), None));
+    assert!(side.publish_session(&tx, Arc::new(s.clone()), &StateGenerations::new(), None, &mut |_, read| read()));
     st.fill(&mut [0.0; 256], 2);
     assert_eq!(st.mix.auditions(), a);
     s.sample_rate = soundcraft_time::SampleRate::new(44_100).unwrap();
-    assert!(side.publish_session(&tx, Arc::new(s), &StateGenerations::new(), None));
+    assert!(side.publish_session(&tx, Arc::new(s), &StateGenerations::new(), None, &mut |_, read| read()));
     st.fill(&mut [0.0; 256], 2);
     assert_eq!(st.mix.auditions(), a);
     side.seal_publication();
@@ -8674,7 +8747,7 @@ fn sealing_for_transport_does_not_reclaim_before_the_command_is_sent() {
     let initial = Arc::new(Session::default());
     let old = Arc::downgrade(&initial);
     let mut st = AudioState::new(rx, test_shared(), initial, 48_000.0, gtx);
-    assert!(side.publish_session(&tx, Arc::new(Session::default()), &StateGenerations::new(), None));
+    assert!(side.publish_session(&tx, Arc::new(Session::default()), &StateGenerations::new(), None, &mut |_, read| read()));
     st.fill(&mut [0.0; 256], 2);
     assert_eq!(old.strong_count(), 1);
     // Stop and end_recording both seal before sending: no resource destructor
@@ -8856,12 +8929,12 @@ fn coalesced_send_validation_follows_the_snapshot_until_control_reclaims_it() {
     let latest = Arc::new(edited);
     let weak = Arc::downgrade(&latest);
     let gens = StateGenerations::new();
-    assert!(side.publish_session(&tx, Arc::clone(&initial), &gens, None));
-    assert!(side.publish_session(&tx, latest, &gens, None));
+    assert!(side.publish_session(&tx, Arc::clone(&initial), &gens, None, &mut |_, read| read()));
+    assert!(side.publish_session(&tx, latest, &gens, None, &mut |_, read| read()));
     st.fill(&mut [0.0; 256], 2);
     assert!(st.session.is_prepared());
     assert!(Arc::ptr_eq(&st.session, &weak.upgrade().unwrap()));
-    assert!(side.publish_session(&tx, initial, &gens, None));
+    assert!(side.publish_session(&tx, initial, &gens, None, &mut |_, read| read()));
     st.fill(&mut [0.0; 256], 2);
     assert!(!st.session.is_prepared());
     assert_eq!(weak.strong_count(), 1, "old snapshot and index must survive the callback");
@@ -8877,10 +8950,10 @@ fn a_freeze_that_joins_a_waiting_edit_is_noted() {
     let mut side = Side::new(48_000.0, channel().1);
     let mut s = Session::default();
     let t = s.add_track(TrackKind::Audio, ChannelFormat::Stereo, None);
-    assert!(side.publish_session(&tx, Arc::new(s.clone()), &StateGenerations::new(), None));
+    assert!(side.publish_session(&tx, Arc::new(s.clone()), &StateGenerations::new(), None, &mut |_, read| read()));
     let waiting = side.last_publication().unwrap();
     s.track_mut(t).unwrap().frozen = true;
-    assert!(side.publish_session(&tx, Arc::new(s), &StateGenerations::new(), None));
+    assert!(side.publish_session(&tx, Arc::new(s), &StateGenerations::new(), None, &mut |_, read| read()));
     assert!(Arc::ptr_eq(&waiting, &side.last_publication().unwrap()), "they go as one");
     assert!(side.frozen.contains(&t));
 }
@@ -8973,7 +9046,7 @@ fn structural_edits_during_playback_use_parts_made_ahead() {
     tx.send(Cmd::Play { id: 0, from: 0, end: None, looped: None }).unwrap();
     for (what, edit) in edits {
         edit(&mut s);
-        assert!(side.publish_session(&tx, Arc::new(s.clone()), &StateGenerations::new(), None));
+        assert!(side.publish_session(&tx, Arc::new(s.clone()), &StateGenerations::new(), None, &mut |_, read| read()));
         st.fill(&mut [0.0; 4096], 4);
         assert_eq!(st.mix.parts_made_here(), 0, "{what}");
         assert_eq!(st.made_here, 0, "{what}: the output's buffers");
@@ -8983,7 +9056,7 @@ fn structural_edits_during_playback_use_parts_made_ahead() {
     for i in 0..5 {
         s.tracks[0].mixer.inserts[i] = Some(Insert::new("compressor"));
         s.add_track(TrackKind::Audio, ChannelFormat::Stereo, None);
-        assert!(side.publish_session(&tx, Arc::new(s.clone()), &StateGenerations::new(), None));
+        assert!(side.publish_session(&tx, Arc::new(s.clone()), &StateGenerations::new(), None, &mut |_, read| read()));
     }
     st.fill(&mut [0.0; 4096], 4);
     assert_eq!(st.mix.parts_made_here(), 0, "edits in a row");
@@ -8991,12 +9064,12 @@ fn structural_edits_during_playback_use_parts_made_ahead() {
     for hz in [0.0, 100.0, 0.0] {
         s.add_track(TrackKind::Audio, ChannelFormat::Stereo, None);
         s.edit.values.insert(soundcraft_mix::LFE_LOWPASS_KEY.into(), hz);
-        assert!(side.publish_session(&tx, Arc::new(s.clone()), &StateGenerations::new(), None));
+        assert!(side.publish_session(&tx, Arc::new(s.clone()), &StateGenerations::new(), None, &mut |_, read| read()));
         side.seal_publication();
     }
     st.fill(&mut [0.0; 4096], 4);
     s.edit.values.insert(soundcraft_mix::LFE_LOWPASS_KEY.into(), 100.0);
-    assert!(side.publish_session(&tx, Arc::new(s.clone()), &StateGenerations::new(), None));
+    assert!(side.publish_session(&tx, Arc::new(s.clone()), &StateGenerations::new(), None, &mut |_, read| read()));
     st.fill(&mut [0.0; 4096], 4);
     assert_eq!(st.mix.parts_made_here(), 0, "the LFE low-pass right after a new track");
     // Another sample rate: a new engine, and parts for it, also for a wider main mix and clip effects.
@@ -9004,11 +9077,11 @@ fn structural_edits_during_playback_use_parts_made_ahead() {
         s.edit.values.insert(format!("clip_fx.{}.eq.output_gain", c.id.0), -3.0);
     });
     s.outputs[0].format = ChannelFormat::Surround51;
-    assert!(side.publish_session(&tx, Arc::new(s.clone()), &StateGenerations::new(), None));
+    assert!(side.publish_session(&tx, Arc::new(s.clone()), &StateGenerations::new(), None, &mut |_, read| read()));
     st.fill(&mut [0.0; 4096], 4);
     let wide = st.mix.main_meter.peaks.len();
     s.sample_rate = soundcraft_time::SampleRate::HZ_44100;
-    assert!(side.publish_session(&tx, Arc::new(s), &StateGenerations::new(), None));
+    assert!(side.publish_session(&tx, Arc::new(s), &StateGenerations::new(), None, &mut |_, read| read()));
     st.fill(&mut [0.0; 4096], 4);
     assert_eq!((st.mix.parts_made_here(), st.made_here), (0, 0), "another sample rate");
     assert!(wide > 2);
@@ -9027,11 +9100,11 @@ fn meters_the_ui_holds_get_the_entries_made_ahead_later() {
     let mut st = AudioState::new(rx, Arc::clone(&shared), Arc::new(Session::default()), 48_000.0, gtx);
     let mut s = Session::default();
     let gone = s.add_track(TrackKind::Audio, ChannelFormat::Mono, None);
-    assert!(side.publish_session(&tx, Arc::new(s.clone()), &StateGenerations::new(), None));
+    assert!(side.publish_session(&tx, Arc::new(s.clone()), &StateGenerations::new(), None, &mut |_, read| read()));
     st.fill(&mut [0.0; 2048], 2);
     s.tracks.clear();
     let new = s.add_track(TrackKind::Audio, ChannelFormat::Stereo, None);
-    assert!(side.publish_session(&tx, Arc::new(s), &StateGenerations::new(), None));
+    assert!(side.publish_session(&tx, Arc::new(s), &StateGenerations::new(), None, &mut |_, read| read()));
     let held = shared.meters.lock().unwrap();
     st.fill(&mut [0.0; 2048], 2);
     assert!(held.tracks.contains_key(&gone) && !held.tracks.contains_key(&new));
@@ -9054,7 +9127,7 @@ fn the_last_of_two_edits_has_room_for_the_plugins_of_both() {
     let mut send = |s: &Session| {
         // As with a transport command in between, or the second would take the place of the first.
         side.seal_publication();
-        assert!(side.publish_session(&tx, Arc::new(s.clone()), &StateGenerations::new(), None));
+        assert!(side.publish_session(&tx, Arc::new(s.clone()), &StateGenerations::new(), None, &mut |_, read| read()));
         side.publications.last().cloned().unwrap()
     };
     s.tracks[0].mixer.inserts.iter_mut().for_each(|i| *i = Some(Insert::new("compressor")));
@@ -9096,17 +9169,17 @@ fn meters_of_two_edits_all_arrive_once_the_ui_lets_go() {
     let mut st = AudioState::new(rx, Arc::clone(&shared), Arc::new(Session::default()), 48_000.0, gtx);
     let mut s = Session::default();
     let gone = s.add_track(TrackKind::Audio, ChannelFormat::Mono, None);
-    assert!(side.publish_session(&tx, Arc::new(s.clone()), &StateGenerations::new(), None));
+    assert!(side.publish_session(&tx, Arc::new(s.clone()), &StateGenerations::new(), None, &mut |_, read| read()));
     tx.send(Cmd::Play { id: 0, from: 0, end: None, looped: None }).unwrap();
     st.fill(&mut [0.0; 2048], 2);
     s.tracks.clear();
     let first = s.add_track(TrackKind::Audio, ChannelFormat::Stereo, None);
-    assert!(side.publish_session(&tx, Arc::new(s.clone()), &StateGenerations::new(), None));
+    assert!(side.publish_session(&tx, Arc::new(s.clone()), &StateGenerations::new(), None, &mut |_, read| read()));
     let waiting = side.last_publication().unwrap();
     let held = shared.meters.lock().unwrap();
     st.fill(&mut [0.0; 2048], 2);
     let second = s.add_track(TrackKind::Audio, ChannelFormat::Stereo, None);
-    assert!(side.publish_session(&tx, Arc::new(s), &StateGenerations::new(), None));
+    assert!(side.publish_session(&tx, Arc::new(s), &StateGenerations::new(), None, &mut |_, read| read()));
     tx.send(Cmd::Stop).unwrap();
     st.fill(&mut [0.0; 2048], 2);
     assert!(st.session.track(second).is_some() && !shared.playing.load(Ordering::Relaxed));
@@ -9138,7 +9211,7 @@ fn edits_that_wait_take_each_others_place() {
     let gone = s.add_track(TrackKind::Audio, ChannelFormat::Mono, None);
     s.tracks[0].mixer.inserts[0] = Some(Insert::new("compressor"));
     let mut send = |s: &Session| {
-        assert!(side.publish_session(&tx, Arc::new(s.clone()), &StateGenerations::new(), None));
+        assert!(side.publish_session(&tx, Arc::new(s.clone()), &StateGenerations::new(), None, &mut |_, read| read()));
         side.publications.len()
     };
     send(&s);
@@ -9183,7 +9256,7 @@ fn larger_tables_of_a_refused_offer_come_again() {
             s.add_track(TrackKind::Audio, ChannelFormat::Mono, None);
         }
         side.seal_publication();
-        assert!(side.publish_session(&tx, Arc::new(s.clone()), &StateGenerations::new(), None));
+        assert!(side.publish_session(&tx, Arc::new(s.clone()), &StateGenerations::new(), None, &mut |_, read| read()));
         s.tracks.len()
     };
     for _ in 0..soundcraft_mix::MAX_OFFERS {
@@ -9212,7 +9285,7 @@ fn the_lfe_low_pass_always_finds_its_room() {
     let mut send = |s: &mut Session, hz: f64| {
         s.edit.values.insert(soundcraft_mix::LFE_LOWPASS_KEY.into(), hz);
         side.seal_publication();
-        assert!(side.publish_session(&tx, Arc::new(s.clone()), &StateGenerations::new(), None));
+        assert!(side.publish_session(&tx, Arc::new(s.clone()), &StateGenerations::new(), None, &mut |_, read| read()));
     };
     send(&mut s, 0.0);
     st.fill(&mut [0.0; 2048], 2);
@@ -9255,16 +9328,16 @@ fn plugins_that_could_not_be_handed_back_go_with_the_next_edit() {
     s.add_track(TrackKind::Audio, ChannelFormat::Mono, None);
     s.tracks[0].mixer.inserts[0] = Some(Insert::new("compressor"));
     s.tracks[0].mixer.inserts[1] = Some(Insert::new("eq_7band"));
-    assert!(side.publish_session(&tx, Arc::new(s.clone()), &StateGenerations::new(), None));
+    assert!(side.publish_session(&tx, Arc::new(s.clone()), &StateGenerations::new(), None, &mut |_, read| read()));
     st.fill(&mut [0.0; 2048], 2);
     s.tracks[0].mixer.inserts[0] = None;
-    assert!(side.publish_session(&tx, Arc::new(s.clone()), &StateGenerations::new(), None));
+    assert!(side.publish_session(&tx, Arc::new(s.clone()), &StateGenerations::new(), None, &mut |_, read| read()));
     let busy = side.last_publication().unwrap();
     st.before_publication_sync = Some(Box::new(move || std::mem::forget(busy.lock())));
     st.fill(&mut [0.0; 2048], 2);
     st.before_publication_sync = None;
     s.tracks[0].mixer.inserts[1] = None;
-    assert!(side.publish_session(&tx, Arc::new(s), &StateGenerations::new(), None));
+    assert!(side.publish_session(&tx, Arc::new(s), &StateGenerations::new(), None, &mut |_, read| read()));
     st.fill(&mut [0.0; 2048], 2);
     let last = side.last_publication().unwrap();
     let last = last.lock().unwrap();
@@ -9318,7 +9391,7 @@ fn prepared_path_pdc_retains_the_playing_reference_and_returns_old_storage() {
     let start = Arc::new(session.clone());
     let mut state = AudioState::new(rx, Arc::clone(&shared), Arc::clone(&start), 48_000.0, gtx);
     let mut side = Side::new(48_000.0, grx);
-    assert!(side.publish_session(&tx, start, &StateGenerations::new(), None));
+    assert!(side.publish_session(&tx, start, &StateGenerations::new(), None, &mut |_, read| read()));
     tx.send(Cmd::Play { id: 0, from: 0, end: None, looped: None }).unwrap();
     let mut out = vec![0.0f32; 2 * BLOCK];
     for _ in 0..3 {
@@ -9331,14 +9404,14 @@ fn prepared_path_pdc_retains_the_playing_reference_and_returns_old_storage() {
     let mut muted = SendSlot::new(Route::Bus(unused));
     muted.mute = true;
     session.track_mut(reference).unwrap().mixer.sends[0] = Some(muted);
-    assert!(side.publish_session(&tx, Arc::new(session.clone()), &StateGenerations::new(), None));
+    assert!(side.publish_session(&tx, Arc::new(session.clone()), &StateGenerations::new(), None, &mut |_, read| read()));
     state.fill(&mut out, 2);
     assert!(out.iter().skip(1).step_by(2).all(|s| (*s - 0.125).abs() < 1e-4), "the callback did not erase delayed audio");
     assert!(side.last_publication().unwrap().lock().unwrap().retains_path());
 
     for output in [Route::Main, Route::Bus(b0)] {
         session.track_mut(vox).unwrap().mixer.output = output;
-        assert!(side.publish_session(&tx, Arc::new(session.clone()), &StateGenerations::new(), None));
+        assert!(side.publish_session(&tx, Arc::new(session.clone()), &StateGenerations::new(), None, &mut |_, read| read()));
         state.fill(&mut out, 2);
         assert_eq!(state.mix.latency, 240);
         assert!(out.iter().skip(1).step_by(2).all(|s| (*s - 0.125).abs() < 1e-4));
@@ -9360,7 +9433,7 @@ fn path_pdc_transport_reset_requires_real_preroll() {
         let mut state = AudioState::new(rx, shared, Arc::new(Session::default()), 48_000.0, gtx);
         let mut out = vec![0.0f32; 2 * BLOCK];
         let mut publish = |s: &Session| {
-            assert!(side.publish_session(&tx, Arc::new(s.clone()), &StateGenerations::new(), None));
+            assert!(side.publish_session(&tx, Arc::new(s.clone()), &StateGenerations::new(), None, &mut |_, read| read()));
         };
         if order.contains("locate") {
             publish(&s);
@@ -9394,14 +9467,14 @@ fn path_pdc_replacements_do_not_wait_for_previous_retirement() {
     let mut slots = Vec::new();
     for n in 0..3 {
         s.add_bus(&format!("Edit {n}"), soundcraft_model::ChannelFormat::Stereo);
-        assert!(side.publish_session(&tx, Arc::new(s.clone()), &StateGenerations::new(), None));
+        assert!(side.publish_session(&tx, Arc::new(s.clone()), &StateGenerations::new(), None, &mut |_, read| read()));
         slots.push(side.last_publication().unwrap());
         if n == 1 {
             // Coalesce both a new graph and a same-shape edit into the pending
             // publication. The latter must preserve the replacement graph.
             s.add_bus("Coalesced", soundcraft_model::ChannelFormat::Stereo);
             for _ in 0..2 {
-                assert!(side.publish_session(&tx, Arc::new(s.clone()), &StateGenerations::new(), None));
+                assert!(side.publish_session(&tx, Arc::new(s.clone()), &StateGenerations::new(), None, &mut |_, read| read()));
                 assert!(Arc::ptr_eq(&slots[n], &side.last_publication().unwrap()));
             }
         }
@@ -9432,7 +9505,7 @@ fn a_lagging_callback_leaves_one_waiting_plan_not_one_per_publication() {
     let mut slots = Vec::new();
     for n in 0..4 {
         s.add_bus(&format!("Edit {n}"), soundcraft_model::ChannelFormat::Stereo);
-        assert!(side.publish_session(&tx, Arc::new(s.clone()), &StateGenerations::new(), None));
+        assert!(side.publish_session(&tx, Arc::new(s.clone()), &StateGenerations::new(), None, &mut |_, read| read()));
         // A command between two edits keeps the second from coalescing into the first.
         side.seal_publication();
         slots.push(side.last_publication().unwrap());
@@ -9459,7 +9532,7 @@ fn a_callback_that_runs_while_the_next_plan_is_made_keeps_the_reference() {
     let mut side = Side::new(48_000.0, grx);
     let start = Arc::new(s.clone());
     let state = Arc::new(Mutex::new(AudioState::new(rx, test_shared(), Arc::clone(&start), 48_000.0, gtx)));
-    assert!(side.publish_session(&tx, start, &StateGenerations::new(), None));
+    assert!(side.publish_session(&tx, start, &StateGenerations::new(), None, &mut |_, read| read()));
     tx.send(Cmd::Play { id: 0, from: 0, end: None, looped: None }).unwrap();
     let fill = {
         let state = Arc::clone(&state);
@@ -9476,14 +9549,14 @@ fn a_callback_that_runs_while_the_next_plan_is_made_keeps_the_reference() {
         |out: &[f32], block: usize| out.as_chunks::<2>().0.iter().enumerate().all(|(i, x)| (x[1] - signal[block * BLOCK + i - 240]).abs() < 1e-4);
 
     s.add_bus("Queued", soundcraft_model::ChannelFormat::Stereo);
-    assert!(side.publish_session(&tx, Arc::new(s.clone()), &StateGenerations::new(), None));
+    assert!(side.publish_session(&tx, Arc::new(s.clone()), &StateGenerations::new(), None, &mut |_, read| read()));
     let between = Arc::new(Mutex::new(Vec::new()));
     side.before_queue = Some(Box::new({
         let (between, fill) = (Arc::clone(&between), fill.clone());
         move || between.lock().unwrap().extend(fill())
     }));
     s.add_bus("Next", soundcraft_model::ChannelFormat::Stereo);
-    assert!(side.publish_session(&tx, Arc::new(s), &StateGenerations::new(), None));
+    assert!(side.publish_session(&tx, Arc::new(s), &StateGenerations::new(), None, &mut |_, read| read()));
 
     let between = between.lock().unwrap();
     assert_eq!(between.len(), 2 * BLOCK, "the callback ran once");
@@ -9500,7 +9573,7 @@ fn a_plan_that_joins_the_waiting_publication_takes_the_earlier_one() {
         let (_gtx, grx) = channel();
         let mut side = Side::new(48_000.0, grx);
         let mut publish = |s: &Session, seal: bool| {
-            assert!(side.publish_session(&tx, Arc::new(s.clone()), &StateGenerations::new(), None));
+            assert!(side.publish_session(&tx, Arc::new(s.clone()), &StateGenerations::new(), None, &mut |_, read| read()));
             let slot = side.last_publication().unwrap();
             if seal {
                 side.seal_publication();
@@ -9545,7 +9618,7 @@ fn live_path_edits_preserve_pending_and_incoming_transients() {
             let mut side = Side::new(48_000.0, grx);
             let start = Arc::new(s.clone());
             let mut state = AudioState::new(rx, test_shared(), Arc::clone(&start), 48_000.0, gtx);
-            assert!(side.publish_session(&tx, Arc::clone(&start), &StateGenerations::new(), None));
+            assert!(side.publish_session(&tx, Arc::clone(&start), &StateGenerations::new(), None, &mut |_, read| read()));
             tx.send(Cmd::Play { id: 0, from: 0, end: None, looped: None }).unwrap();
             let mut out = vec![0.0f32; 2 * BLOCK];
             state.fill(&mut out, 2);
@@ -9562,12 +9635,12 @@ fn live_path_edits_preserve_pending_and_incoming_transients() {
                 } else {
                     changed.tracks.retain(|t| t.kind != TrackKind::Aux);
                 }
-                assert!(side.publish_session(&tx, Arc::new(changed), &StateGenerations::new(), None));
+                assert!(side.publish_session(&tx, Arc::new(changed), &StateGenerations::new(), None, &mut |_, read| read()));
             }
             side.seal_publication();
             tx.send(Cmd::Recording(false, 0)).unwrap();
             if edit && !moving {
-                assert!(side.publish_session(&tx, start, &StateGenerations::new(), None));
+                assert!(side.publish_session(&tx, start, &StateGenerations::new(), None, &mut |_, read| read()));
             }
             let slot = side.last_publication().unwrap();
             if contend {
@@ -9635,7 +9708,7 @@ fn a_muted_send_resizing_path_history_keeps_both_pending_pulses() {
                 let mut muted = SendSlot::new(Route::Bus(unused));
                 muted.mute = true;
                 session.tracks[5].mixer.sends[0] = (n == 2).then_some(muted);
-                assert!(side.publish_session(&tx, Arc::new(session.clone()), &StateGenerations::new(), None));
+                assert!(side.publish_session(&tx, Arc::new(session.clone()), &StateGenerations::new(), None, &mut |_, read| read()));
             }
             if n == 0 {
                 tx.send(Cmd::Play { id: 0, from: 0, end: None, looped: None }).unwrap();
@@ -9673,7 +9746,7 @@ fn first_folder_and_undo_keep_the_playing_reference_continuous() {
     let mut state = AudioState::new(rx, test_shared(), Arc::new(plain.clone()), 48_000., gtx);
     let mut wrong = Vec::new();
     for (n, session) in [&plain, &folder, &plain, &folder, &inactive, &folder, &plain].into_iter().enumerate() {
-        assert!(side.publish_session(&tx, Arc::new(session.clone()), &StateGenerations::new(), None));
+        assert!(side.publish_session(&tx, Arc::new(session.clone()), &StateGenerations::new(), None, &mut |_, read| read()));
         if n == 0 {
             tx.send(Cmd::Play { id: 0, from: 0, end: None, looped: None }).unwrap();
         }
@@ -9717,7 +9790,7 @@ fn changing_the_send_tap_preserves_audio_already_in_flight() {
     for n in 0..6 {
         if n % 2 == 0 {
             session.track_mut(reference).unwrap().mixer.sends[0].as_mut().unwrap().pre_fader = n == 2;
-            assert!(side.publish_session(&tx, Arc::new(session.clone()), &StateGenerations::new(), None));
+            assert!(side.publish_session(&tx, Arc::new(session.clone()), &StateGenerations::new(), None, &mut |_, read| read()));
         }
         if n == 0 {
             tx.send(Cmd::Play { id: 0, from: 0, end: None, looped: None }).unwrap();
@@ -9780,7 +9853,7 @@ fn a_main_send_and_a_named_send_keep_their_samples_across_live_edits() {
             for send in sends.iter_mut().flatten() {
                 send.pre_fader = n == 2;
             }
-            assert!(side.publish_session(&tx, Arc::new(s.clone()), &StateGenerations::new(), None));
+            assert!(side.publish_session(&tx, Arc::new(s.clone()), &StateGenerations::new(), None, &mut |_, read| read()));
         }
         if n == 0 {
             tx.send(Cmd::Play { id: 0, from: 0, end: None, looped: None }).unwrap();
@@ -9820,7 +9893,7 @@ fn named_outputs_report_take_latency_to_the_record_stamp() {
         });
         st.set_hardware_channels(4);
         let mut side = Side::new(48_000., channel().1);
-        assert!(side.publish_session(&tx, Arc::clone(&st.session), &StateGenerations::new(), None));
+        assert!(side.publish_session(&tx, Arc::clone(&st.session), &StateGenerations::new(), None, &mut |_, read| read()));
         st.shared.heard.begin_record();
         tx.send(Cmd::Recording(true, 0)).unwrap();
         tx.send(Cmd::Play { id: 0, from: 0, end: None, looped: None }).unwrap();
@@ -9843,7 +9916,7 @@ fn a_new_input_is_made_and_let_go_off_the_audio_thread() {
     let mut s = Session::default();
     let t = s.add_track(soundcraft_model::TrackKind::Audio, soundcraft_model::ChannelFormat::Mono, None);
     s.track_mut(t).unwrap().mixer.input_monitor = true;
-    assert!(side.publish_session(&tx, Arc::new(s), &StateGenerations::new(), None));
+    assert!(side.publish_session(&tx, Arc::new(s), &StateGenerations::new(), None, &mut |_, read| read()));
     tx.send(Cmd::Play { id: 0, from: 0, end: None, looped: None }).unwrap();
     let mut before = None;
     for channels in [2, 8, 1, 1] {
@@ -9873,6 +9946,138 @@ fn a_new_input_is_made_and_let_go_off_the_audio_thread() {
     assert_eq!(next.mix.input[0].as_ptr(), made);
 }
 
+/// `run` on a thread of its own that counts as the audio thread. It gets a function that fills one device block
+/// and fails when the callback took memory from the system or gave it back.
+fn on_the_audio_thread(run: impl FnOnce(&dyn Fn(&mut AudioState, &mut [f32], &str)) + Send) {
+    std::thread::scope(|scope| {
+        scope.spawn(|| {
+            soundcraft_mix::mark_audio_thread();
+            run(&|st, out, what| {
+                let memory = allocation_counter::measure(|| st.fill(out, 2));
+                assert_eq!((memory.count_total, memory.count_current), (0, 0), "{what}: (taken, taken less returned)");
+            });
+        });
+    });
+}
+
+/// Real callbacks while a loop is recorded and the session changes: a fader, tracks, plugins, routes and delay
+/// compensation. The first ones, right after the stream opened, may still take memory.
+#[test]
+fn the_callback_takes_no_memory_while_it_plays_records_and_is_edited() {
+    use soundcraft_model::{ChannelFormat, Insert, Route, TrackKind};
+    on_the_audio_thread(|fill| {
+        let (mut st, tx, feed, mut s, keys) = keyboard_session();
+        let mut side = Side::new(48_000.0, channel().1);
+        // On solo, so the engine works out in every block which tracks it holds.
+        let folder = s.add_track(TrackKind::Folder, ChannelFormat::Stereo, None);
+        s.track_mut(folder).unwrap().mixer.solo = true;
+        let voice = s.add_track(TrackKind::Audio, ChannelFormat::Mono, None);
+        s.track_mut(voice).unwrap().folder = Some(folder);
+        let mixer = &mut s.track_mut(voice).unwrap().mixer;
+        mixer.input = Route::Hardware("In 1".into());
+        mixer.input_monitor = true;
+        let ring = record::InputRing::new(1, 48_000);
+        tx.send(Cmd::Input(Arc::clone(&ring), false)).unwrap();
+        let shared = Arc::clone(&st.shared);
+        let mut out = vec![0.0; 4096];
+        publish(&mut side, &tx, s.clone());
+        st.fill(&mut out, 2);
+        let mut heard = false;
+        // Past the number of tracks the engine first has room for.
+        for n in 0..80 {
+            tx.send(Cmd::Recording(true, 0)).unwrap();
+            tx.send(Cmd::Play { id: 0, from: 0, end: None, looped: Some(Range::new(0, 3000)) }).unwrap();
+            for len in [1024, 4096, 128, 666] {
+                ring.push(&[0.5; 2048]);
+                for key in 0..40 {
+                    feed.receive(0, &[0x90, 40 + key, 100]);
+                    feed.receive(0, &[0x80, 40 + key, 0]);
+                }
+                fill(&mut st, &mut out[..len], "playing");
+                heard |= out[..len].iter().any(|x| *x != 0.0);
+                let held = shared.meters.lock().unwrap();
+                fill(&mut st, &mut out[..len], "the UI reads the meters");
+                drop(held);
+                shared.speed.store(500, Ordering::Relaxed);
+                fill(&mut st, &mut out[..len], "half speed");
+                shared.speed.store(1000, Ordering::Relaxed);
+            }
+            let mut edit = |s: &soundcraft_model::Session, what: &str| {
+                publish(&mut side, &tx, s.clone());
+                fill(&mut st, &mut out[..512], what);
+                fill(&mut st, &mut out[..512], what);
+            };
+            s.track_mut(voice).unwrap().mixer.volume_db = -(n as f32);
+            edit(&s, "a fader");
+            let kind = if n % 2 == 0 { TrackKind::Audio } else { TrackKind::Aux };
+            let new = s.add_track(kind, ChannelFormat::Stereo, None);
+            s.track_mut(new).unwrap().folder = Some(folder);
+            edit(&s, "a new track");
+            s.track_mut(new).unwrap().mixer.inserts[0] = Some(Insert::new(["compressor", "maximizer", "plate_reverb"][n % 3]));
+            edit(&s, "a new plugin");
+            s.track_mut(new).unwrap().mixer.output = Route::None;
+            edit(&s, "another route");
+            s.edit.delay_compensation = n % 2 == 0;
+            edit(&s, "delay compensation");
+            s.track_mut(new).unwrap().mixer.inserts[0] = None;
+            edit(&s, "a plugin removed");
+            tx.send(Cmd::Locate(500)).unwrap();
+            fill(&mut st, &mut out, "a jump");
+            tx.send(Cmd::Stop).unwrap();
+            tx.send(Cmd::Recording(false, 0)).unwrap();
+            fill(&mut st, &mut out, "stopping");
+        }
+        s.tracks.retain(|t| t.id == keys);
+        publish(&mut side, &tx, s);
+        fill(&mut st, &mut out, "tracks removed");
+        assert!(heard, "something played");
+    });
+}
+
+/// Every built-in plugin, on a mono and on a stereo track: playing, looping, jumping and stopping.
+#[test]
+fn no_built_in_plugin_takes_memory_in_the_callback() {
+    use soundcraft_dsp::Category;
+    use soundcraft_model::{ChannelFormat, Clip, Insert, SourceAudio, SourceId, TrackKind};
+    on_the_audio_thread(|fill| {
+        for info in soundcraft_dsp::plugins() {
+            for format in [ChannelFormat::Mono, ChannelFormat::Stereo] {
+                let (mut st, tx, feed, mut s, keys) = keyboard_session();
+                let mut side = Side::new(48_000.0, channel().1);
+                let t = s.add_track(TrackKind::Audio, format, None);
+                let tone: Vec<f32> = (0..24_000).map(|i| 0.5 * (0.06 * i as f32).sin()).collect();
+                let audio = craft_audio::AudioBuffer { sample_rate: 48_000, channels: vec![tone; format.channels()] };
+                s.pool.insert(SourceId(6), Arc::new(SourceAudio::new(audio)));
+                let id = s.new_clip_id();
+                let track = s.track_mut(t).unwrap();
+                track.playlist_mut().unwrap().clips.push(Clip::audio(id, "tone", SourceId(6), 0, 0, 24_000));
+                if info.category == Category::Instrument {
+                    s.track_mut(keys).unwrap().instrument = Some(Insert::new(info.id));
+                } else {
+                    track.mixer.inserts[0] = Some(Insert::new(info.id));
+                }
+                publish(&mut side, &tx, s);
+                let mut out = [0.0; 1024];
+                st.fill(&mut out, 2);
+                tx.send(Cmd::Play { id: 0, from: 0, end: None, looped: Some(Range::new(0, 20_000)) }).unwrap();
+                for block in 0..80 {
+                    match block {
+                        60 => tx.send(Cmd::Locate(5_000)).unwrap(),
+                        70 => tx.send(Cmd::Stop).unwrap(),
+                        _ => {}
+                    }
+                    if block % 10 == 5 {
+                        feed.receive(0, &[0x90, 60, 100]);
+                    } else if block % 10 == 9 {
+                        feed.receive(0, &[0x80, 60, 0]);
+                    }
+                    fill(&mut st, &mut out, &format!("{} on {format:?}, block {block}", info.id));
+                }
+            }
+        }
+    });
+}
+
 #[test]
 fn a_backlog_of_ordered_edits_bounds_send_indexes_and_resumes_after_drain() {
     use soundcraft_model::{AutoParam, AutomationLane, ChannelFormat, TrackKind};
@@ -9890,15 +10095,15 @@ fn a_backlog_of_ordered_edits_bounds_send_indexes_and_resumes_after_drain() {
     // A transport boundary seals the previous edit even if the callback is stalled.
     for _ in 0..soundcraft_mix::MAX_OFFERS {
         side.seal_publication();
-        assert!(side.publish_session(&tx, Arc::clone(&s), &gens, None));
+        assert!(side.publish_session(&tx, Arc::clone(&s), &gens, None, &mut |_, read| read()));
     }
     side.seal_publication();
     let latest = Arc::new((*s).clone());
-    assert!(side.publish_session(&tx, Arc::clone(&latest), &gens, None));
+    assert!(side.publish_session(&tx, Arc::clone(&latest), &gens, None, &mut |_, read| read()));
     st.fill(&mut [0.0; 2048], 2);
     assert!(Arc::ptr_eq(&st.session, &latest));
     assert!(!st.session.is_prepared(), "the overflow snapshot must use the ordinary reader");
-    assert!(side.publish_session(&tx, Arc::clone(&s), &gens, None));
+    assert!(side.publish_session(&tx, Arc::clone(&s), &gens, None, &mut |_, read| read()));
     st.fill(&mut [0.0; 2048], 2);
     assert!(st.session.is_prepared());
 }
@@ -10025,4 +10230,116 @@ fn the_unplayable_outputs_reach_the_mix_with_the_next_block() {
     st.shared.unplayable[0].store(0, Ordering::Relaxed);
     st.fill_part(&mut out, 2, 512);
     assert_eq!(st.mix.unplayable_outputs()[0], 0);
+}
+
+/// A click on a track, played out through a cable into the input and recorded, lands within 1 ms of
+/// itself, from the smallest device buffers to the largest.
+#[test]
+fn a_click_recorded_through_a_cable_lands_on_itself() {
+    use std::time::{Duration, Instant};
+    const RATE: f64 = 48_000.0;
+    const CLICK: usize = 12_000;
+    let frames = |n: usize| Duration::from_secs_f64(n as f64 / RATE);
+    for buffer in [32, 64, 256, 1_024, 4_096] {
+        for start in [0, 9_600] {
+            let mut click = vec![0.0; 48_000];
+            click[CLICK] = 1.0;
+            let (mut st, tx) = audio_output_state_and_commands(soundcraft_model::ChannelFormat::Stereo, vec![click; 2]);
+            // The device's own delays, in frames: a double buffer out, one buffer and its converter in.
+            let (out_delay, in_delay) = (2 * buffer + 41, buffer + 23);
+            st.shared.output_latency.observe(Some(frames(out_delay)), buffer, 48_000);
+            // `start_recording` from stop.
+            st.shared.heard.begin_record();
+            tx.send(Cmd::Recording(true, 0)).unwrap();
+            tx.send(Cmd::Play { id: 1, from: start, end: None, looped: None }).unwrap();
+            let t0 = Instant::now() + Duration::from_secs(1);
+            // What the cable carries: the output's frames, each as long after its callback as the device says.
+            let mut cable = vec![0.0f32; out_delay];
+            for k in 0..24_000usize.div_ceil(buffer) {
+                st.callback_at = Some(t0 + frames(k * buffer));
+                let mut out = vec![0.0; buffer * 2];
+                st.fill(&mut out, 2);
+                cable.extend(out.as_chunks::<2>().0.iter().map(|f| f[0]));
+            }
+            // The input was already running: its first block of the take came in with the first output callback.
+            let captured = latency::Moment { at: t0 - frames(in_delay), clock: None };
+            let take: Vec<f32> = std::iter::repeat_n(0.0, in_delay).chain(cable).collect();
+
+            let (heard, output) = st.shared.heard.take_start_heard(start as f64, RATE, None, Some(captured), Some(frames(in_delay))).unwrap();
+            let round_trip = output.map(|o| o + frames(in_delay));
+            let offset = latency::placement_offset(heard, captured, RATE, round_trip);
+            let at = take.iter().position(|x| x.abs() > 0.1).expect("the click is in the take");
+            let off = start - offset + at as i64 - CLICK as i64;
+            assert!(off.abs() < 48, "buffers of {buffer} from {start}: the click lands {off} samples off");
+        }
+    }
+}
+
+/// The same cable into another device, whose clock runs apart from the output's: a click near the end
+/// of the song still lands within 1 ms of itself.
+#[test]
+fn a_late_click_recorded_by_another_device_lands_on_itself() {
+    use std::time::{Duration, Instant};
+    const RATE: f64 = 48_000.0;
+    const SECONDS: usize = 40;
+    const CLICK: usize = (SECONDS - 2) * 48_000;
+    for (buffer, ppm) in [(256usize, 300.0), (1_024, -300.0)] {
+        let frames = |n: f64| Duration::from_secs_f64(n / RATE);
+        let mut click = vec![0.0; SECONDS * 48_000];
+        click[CLICK] = 1.0;
+        let (mut st, tx) = audio_output_state_and_commands(soundcraft_model::ChannelFormat::Stereo, vec![click; 2]);
+        let (out_delay, in_delay) = (2 * buffer + 41, buffer + 23);
+        st.shared.output_latency.observe(Some(frames(out_delay as f64)), buffer, 48_000);
+        st.shared.heard.begin_record();
+        tx.send(Cmd::Recording(true, 0)).unwrap();
+        tx.send(Cmd::Play { id: 1, from: 0, end: None, looped: None }).unwrap();
+        let t0 = Instant::now() + Duration::from_secs(1);
+        let path = std::env::temp_dir().join(format!("soundcraft-late-click-{buffer}-{}.wav", std::process::id()));
+        let files = record::TakeFiles {
+            create_parent: true,
+            samples: u64::MAX,
+            part: |first, _| first.to_path_buf(),
+            header: |_, rate, channels, frames| craft_audio::wav_float_header(rate, channels, frames).map_err(std::io::Error::other),
+        };
+        let mut recorder = record::Recorder::without_device(48_000, 1);
+        recorder.follow(Some((Arc::clone(&st.shared.output_latency.clock), 48_000)));
+        recorder.arm(vec![(TrackId(1), vec![0], path.clone())], files).unwrap();
+        let input = recorder.test_input();
+        // The input takes a frame of the cable every `step` frames of the output.
+        let step = 1.0 / (1.0 + ppm * 1e-6);
+        let mut cable = vec![0.0f32; out_delay];
+        let (mut captured_frames, mut block) = (0usize, Vec::new());
+        for k in 0..(SECONDS * 48_000).div_ceil(buffer) {
+            let begins = t0 + frames((k * buffer) as f64);
+            st.callback_at = Some(begins);
+            let mut out = vec![0.0; buffer * 2];
+            st.fill(&mut out, 2);
+            cable.extend(out.as_chunks::<2>().0.iter().map(|f| f[0]));
+            // What the input has captured of it by now, a block at a time.
+            while (captured_frames + buffer) as f64 * step <= (k * buffer) as f64 {
+                let delivered = t0 + frames((captured_frames + buffer) as f64 * step);
+                block.clear();
+                block.extend((captured_frames..captured_frames + buffer).map(|n| {
+                    let at = n as f64 * step - in_delay as f64;
+                    let (i, part) = (at.floor(), at.fract() as f32);
+                    let frame = |i: f64| if i < 0.0 { 0.0 } else { cable.get(i as usize).copied().unwrap_or(0.0) };
+                    frame(i) * (1.0 - part) + frame(i + 1.0) * part
+                }));
+                input.call(&block, delivered);
+                captured_frames += buffer;
+            }
+        }
+        let told = st.shared.output_latency.clock.read().and_then(|t| t.latency);
+        assert_eq!(told, st.shared.output_latency.last_report(), "a change of the latency is told from a gap by it");
+        let (_, problem) = recorder.finish();
+        assert_eq!(problem, None);
+        let take = craft_audio::decode(&std::fs::read(&path).unwrap(), None).unwrap().1.channels.remove(0);
+        let _ = std::fs::remove_file(&path);
+        let captured = latency::Moment { at: t0 - frames(in_delay as f64), clock: None };
+        let (heard, output) = st.shared.heard.take_start_heard(0.0, RATE, None, Some(captured), Some(frames(in_delay as f64))).unwrap();
+        let offset = latency::placement_offset(heard, captured, RATE, output.map(|o| o + frames(in_delay as f64)));
+        let at = (0..take.len()).max_by(|a, b| take[*a].total_cmp(&take[*b])).unwrap();
+        let off = at as i64 - offset - CLICK as i64;
+        assert!(take[at] > 0.3 && off.abs() < 48, "buffers of {buffer}, {ppm} ppm: the click lands {off} samples off");
+    }
 }

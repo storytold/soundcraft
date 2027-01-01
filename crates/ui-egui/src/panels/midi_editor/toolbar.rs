@@ -13,6 +13,7 @@ use super::{
     announce, clip_notes, follow_note_map, header_radio, humanize_popup, note_op_hint, selected_notes, tool_icon_and_name, view_icon_and_name,
 };
 use crate::SoundApp;
+use crate::controls::EditorUi as _;
 use crate::localization::text;
 use crate::theme::{Tokens, bold, regular};
 use crate::toolbar::{note_value_id, note_value_name};
@@ -490,7 +491,7 @@ fn control(app: &SoundApp, ui: &mut Ui, item: Item, r: Rect, size: Size, clip: O
             };
             labelled_menu(app, ui, item, r, size, |ui| {
                 let grid = crate::widgets::radio(ui, current.is_none(), text("Grid"));
-                ui.separator();
+                ui.rule();
                 // Triplet and Dotted change a fixed length, so they wait for one.
                 let (picked, focus) = note_values(ui, &MidiNoteLength::VALUES, current, current.is_some());
                 let length = if grid.clicked() {
@@ -560,25 +561,26 @@ fn scale_picker(app: &SoundApp, ui: &mut Ui, item: Item, r: Rect, size: Size, ci
     let resp = selector_box_named(&mut child, field.width(), CONTROL_H, &value, t.text, SelectorLabels { name, value: &value, tooltip: &tooltip });
     let mut pick: Option<Value> = None;
     picker_menu(&resp, |ui| {
+        let choices = crate::controls::MenuChoices::new(ui);
         if item == Item::ScaleRoot {
             for pc in 0..12u8 {
-                if ui.selectable_label(shown.is_some_and(|k| k.root == pc), pitch_class_name(pc)).clicked() {
+                if choices.choice(ui, shown.is_some_and(|k| k.root == pc), pitch_class_name(pc)).clicked() {
                     // A root on its own keeps the scale shown, or starts at Major.
                     let scale = shown.map_or(Scale::Major, |k| k.scale);
                     pick = Some(json!({"scale": scale.id(), "root": pc}));
                 }
             }
         } else {
-            if ui.selectable_label(choice == ScaleChoice::Follow, text("Follow Session Key")).clicked() {
+            if choices.choice(ui, choice == ScaleChoice::Follow, text("Follow Session Key")).clicked() {
                 pick = Some(json!({"scale": "follow"}));
             }
-            if ui.selectable_label(choice == ScaleChoice::Off, text("None")).clicked() {
+            if choices.choice(ui, choice == ScaleChoice::Off, text("None")).clicked() {
                 pick = Some(json!({"scale": "none"}));
             }
-            ui.separator();
+            ui.rule();
             for scale in Scale::ALL {
                 let on = matches!(choice, ScaleChoice::Fixed(k) if k.scale == scale);
-                if ui.selectable_label(on, text(scale.label())).clicked() {
+                if choices.choice(ui, on, text(scale.label())).clicked() {
                     // Choosing a scale while following keeps the followed root.
                     let root = shown.map_or(0, |k| k.root);
                     pick = Some(json!({"scale": scale.id(), "root": root}));
@@ -717,7 +719,7 @@ fn note_values(ui: &mut Ui, values: &[NoteValue], current: Option<NoteLength>, m
             picked = Some((*v, dotted, triplet));
         }
     }
-    ui.separator();
+    ui.rule();
     if ui.add_enabled(modify, egui::Checkbox::new(&mut triplet, text("Triplet"))).clicked() {
         picked = Some((value, false, triplet));
     }
@@ -745,7 +747,7 @@ fn actions(app: &SoundApp, ui: &mut Ui, r: Rect) -> Option<Run> {
             (text("Remove Duplicate Notes"), "event.remove_duplicate_notes", json!({})),
         ];
         for (label, id, params) in items {
-            let mut resp = ui.button(label);
+            let mut resp = ui.action(label);
             if let Some(hint) = note_op_hint(id) {
                 resp = resp.on_hover_text(hint);
             }
@@ -754,17 +756,17 @@ fn actions(app: &SoundApp, ui: &mut Ui, r: Rect) -> Option<Run> {
                 run = Some(Run::Notes { label, id, params });
             }
         }
-        ui.separator();
+        ui.rule();
         // These change the selected notes only, so they wait for a selection.
         for (label, add) in [(text("Vel −10"), -10), (text("Vel +10"), 10)] {
-            let resp = ui.add_enabled(has_selection, egui::Button::new(label));
+            let resp = ui.add_enabled(has_selection, crate::controls::Action::new(label));
             if resp.on_disabled_hover_text(text("Select notes to change their velocity")).clicked() {
                 run = Some(Run::Velocity { label, add });
             }
         }
         // The fretboard always names the notes on its neck.
         if MidiEditorView::current(app.engine.session()) != MidiEditorView::Fretboard {
-            ui.separator();
+            ui.rule();
             let mut names = soundcraft_engine::cmd::midi_editor_note_names(app.engine.session());
             if ui.checkbox(&mut names, text("Show Note Names")).changed() {
                 run = Some(Run::Set("midi.editor_note_names", json!({"value": names})));
@@ -850,10 +852,29 @@ fn run_on_notes(app: &mut SoundApp, cid: ClipId, label: &str, id: &str, mut para
             if !follow_note_map(app, cid, &reply, old_len, new_len) && !unchanged {
                 app.midi.selected.clear();
             }
-            announce(app, crate::localized_format!("Done: {action}", action = label));
+            if !say_left_in_place(app, id, &reply) {
+                announce(app, crate::localized_format!("Done: {action}", action = label));
+            }
         }
         Err(e) => refuse(app, &e),
     }
+}
+
+/// Says so when Quantize, the command `id`, left notes where they were, as their grid line is outside the clip. The status
+/// line shows it until Quantize next succeeds. Whether any stayed.
+fn say_left_in_place(app: &mut SoundApp, id: &str, reply: &Value) -> bool {
+    let words = match reply.get("left_in_place").and_then(Value::as_u64) {
+        None | Some(0) => return false,
+        Some(1) => text("Quantize left 1 note in place: its grid line is outside the clip.").to_owned(),
+        Some(n) => crate::localized_format!("Quantize left {n} notes in place: their grid lines are outside the clip.", n = n),
+    };
+    app.show_command_error_text(id, words.clone());
+    // It is about notes of this session: opening another one takes it away.
+    app.document_command_status = Some(app.ui.status.clone());
+    // As in [`refuse`], it is said here.
+    app.ui.announcement.clear();
+    announce(app, words);
+    true
 }
 
 #[cfg(test)]

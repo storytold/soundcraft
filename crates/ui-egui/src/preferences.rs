@@ -1,6 +1,7 @@
 //! SoundCraft settings: working settings with optional disabled placeholders.
 
 use crate::SoundApp;
+use crate::controls::EditorUi as _;
 use crate::skin::Look;
 use crate::theme::{ThemeMode, Tokens};
 use egui::{Key, Modifiers, RichText, Stroke, vec2};
@@ -19,6 +20,9 @@ const PREFERENCES_FOOTER_HEIGHT: f32 = 40.0;
 const PREFERENCES_BODY_HEIGHT: f32 = 800.0;
 const PREFERENCES_SCREEN_MARGIN: f32 = 24.0;
 const PREFERENCES_MIN_HEIGHT: f32 = 320.0;
+/// Minimum width and extra horizontal padding for disabled placeholder value fields.
+const UNAVAILABLE_VALUE_MIN_WIDTH: f32 = 96.0;
+const UNAVAILABLE_VALUE_EXTRA_WIDTH: f32 = 4.0;
 
 /// One of the pages exposed by the Preferences window, in shortcut order.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash, serde::Serialize, serde::Deserialize)]
@@ -967,66 +971,86 @@ pub fn show(app: &mut SoundApp, ctx: &egui::Context) {
         // A single-line text edit releases focus on Enter in the frame that receives the key. Capture
         // ownership before drawing so Enter in Search cannot also apply and close the window.
         let typing = crate::framework::widget_has_keyboard(&keys);
-        ui.horizontal(|ui| {
-            let (icon_rect, _) = ui.allocate_exact_size(vec2(18.0, 18.0), egui::Sense::hover());
-            crate::icons::draw(ui.painter(), icon_rect.shrink(1.0), "zoom", Tokens::current().text_dim);
-            let search_label = ui.label(crate::localization::text("Search"));
-            // Clear is laid out first, from the right, and the field takes what it leaves: a field that took the whole
-            // row would push Clear out and widen a window that takes its content's size.
-            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                if !search.is_empty() && ui.small_button(crate::localization::text("Clear")).clicked() {
-                    search.clear();
+        let craft_popup_was_open = crate::framework::craft_popup_open(&keys);
+        let had_own_focus = keys.memory(|m| m.focused()).is_some_and(|id| keys.read_response(id).is_some_and(|r| r.layer_id == ui.layer_id()));
+        let (_, own_focus) = craft_ui::runtime::focus::focus_in_run(&keys, || {
+            ui.horizontal(|ui| {
+                let (icon_rect, _) = ui.allocate_exact_size(vec2(18.0, 18.0), egui::Sense::hover());
+                crate::icons::draw(ui.painter(), icon_rect.shrink(1.0), "zoom", Tokens::current().text_dim);
+                let search_label = ui.caption(crate::localization::text("Search"));
+                // Clear is laid out first, from the right, and the field takes what it leaves: a field that took the whole
+                // row would push Clear out and widen a window that takes its content's size.
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    if !search.is_empty() && ui.compact_action(crate::localization::text("Clear")).clicked() {
+                        search.clear();
+                    }
+                    let edit = crate::controls::Input::new(&mut search)
+                        .id(egui::Id::unique("preferences_search"))
+                        .hint_text(crate::localization::text("Type to search preferences"))
+                        .desired_width(ui.available_width());
+                    ui.add(edit).labelled_by(search_label.id);
+                });
+            });
+            crate::widgets::checkbox(ui, &mut show_unavailable, crate::localization::text("Show unavailable settings"));
+            let page = tabs(ui, &mut requested_page, &search, agents_shown, show_unavailable);
+            ui.add_space(6.0);
+
+            // Reserve the same body height on every page. Only screens shorter than the normal window
+            // get an emergency scroll area, keeping the footer reachable without changing tall-screen
+            // layout or making the window resizable.
+            // In its own window the page scrolls in what the footer leaves, however short the user makes it.
+            let body_height = if native { (ui.available_height() - PREFERENCES_FOOTER_HEIGHT).max(0.0) } else { body_height };
+            let body_top = ui.cursor().top();
+            // Keep scrolling a page from stepping a focused number field such as Levels of Undo.
+            craft_ui::runtime::env::with_env(
+                ui,
+                |env| env.wheel = Some(craft_ui::runtime::env::WheelScope::Scroll),
+                |ui| {
+                    if page == PreferencesPage::Agents {
+                        // The shared page has no scroller of its own: keep the footer reachable on short screens.
+                        egui::ScrollArea::vertical()
+                            .id_salt("preferences_agents_body")
+                            .max_height(body_height)
+                            .min_scrolled_height(body_height)
+                            .auto_shrink([false, false])
+                            .show(ui, |ui| agents_page(app, ui));
+                    } else if native || window_height < PREFERENCES_WINDOW_HEIGHT || page == PreferencesPage::Operation {
+                        egui::ScrollArea::vertical()
+                            .id_salt("preferences_body")
+                            .max_height(body_height)
+                            .min_scrolled_height(body_height)
+                            .auto_shrink([false, false])
+                            .show(ui, |ui| page_body(app, ui, page, &search, show_unavailable, &mut draft));
+                    } else {
+                        page_body(app, ui, page, &search, show_unavailable, &mut draft);
+                    }
+                },
+            );
+            let used_height = ui.cursor().top() - body_top;
+            ui.add_space((body_height - used_height).max(0.0));
+
+            ui.rule();
+            ui.horizontal(|ui| {
+                ui.add_space(ui.available_width() - 176.0);
+                if ui.add_sized([80.0, 24.0], crate::controls::Action::new(crate::localization::text("Cancel"))).clicked() {
+                    action = Some(Action::Cancel);
                 }
-                let edit = egui::TextEdit::singleline(&mut search)
-                    .id(egui::Id::unique("preferences_search"))
-                    .hint_text(crate::localization::text("Type to search preferences"))
-                    .desired_width(ui.available_width());
-                ui.add(edit).labelled_by(search_label.id);
+                if ui.add_sized([80.0, 24.0], crate::widgets::primary_button(crate::localization::text("OK"))).clicked() {
+                    action = Some(Action::Apply);
+                }
             });
         });
-        ui.checkbox(&mut show_unavailable, crate::localization::text("Show unavailable settings"));
-        let page = tabs(ui, &mut requested_page, &search, agents_shown, show_unavailable);
-        ui.add_space(6.0);
-
-        // Reserve the same body height on every page. Only screens shorter than the normal window
-        // get an emergency scroll area, keeping the footer reachable without changing tall-screen
-        // layout or making the window resizable.
-        // In its own window the page scrolls in what the footer leaves, however short the user makes it.
-        let body_height = if native { (ui.available_height() - PREFERENCES_FOOTER_HEIGHT).max(0.0) } else { body_height };
-        let body_top = ui.cursor().top();
-        if page == PreferencesPage::Agents {
-            // The shared page has no scroller of its own: keep the footer reachable on short screens.
-            egui::ScrollArea::vertical()
-                .id_salt("preferences_agents_body")
-                .max_height(body_height)
-                .min_scrolled_height(body_height)
-                .auto_shrink([false, false])
-                .show(ui, |ui| agents_page(app, ui));
-        } else if native || window_height < PREFERENCES_WINDOW_HEIGHT || page == PreferencesPage::Operation {
-            egui::ScrollArea::vertical()
-                .id_salt("preferences_body")
-                .max_height(body_height)
-                .min_scrolled_height(body_height)
-                .auto_shrink([false, false])
-                .show(ui, |ui| page_body(app, ui, page, &search, show_unavailable, &mut draft));
-        } else {
-            page_body(app, ui, page, &search, show_unavailable, &mut draft);
-        }
-        let used_height = ui.cursor().top() - body_top;
-        ui.add_space((body_height - used_height).max(0.0));
-
-        ui.separator();
-        ui.horizontal(|ui| {
-            ui.add_space(ui.available_width() - 176.0);
-            if ui.add_sized([80.0, 24.0], egui::Button::new(crate::localization::text("Cancel"))).clicked() {
-                action = Some(Action::Cancel);
-            }
-            if ui.add_sized([80.0, 24.0], crate::widgets::primary_button(crate::localization::text("OK"))).clicked() {
-                action = Some(Action::Apply);
-            }
-        });
+        let popup_open = keys.any_popup_open() || craft_popup_was_open;
         app.preferences.popup_open = keys.any_popup_open();
-        esc = crate::framework::escape_pressed(&keys);
+        // A focused Craft text or number field takes Escape before window intents see it (and may surrender focus during the pass).
+        let own_field_escape = (own_focus.is_some() || had_own_focus || crate::controls::number_escaped_on_layer(&keys, ui.layer_id()))
+            && !popup_open
+            && !popup_was_open
+            && !craft_ui::runtime::keys::escape_places(&keys).is_empty();
+        esc = crate::framework::escape_pressed(&keys) || own_field_escape;
+        if esc && !popup_was_open && !craft_popup_was_open {
+            keys.memory_mut(egui::Memory::stop_text_input);
+        }
         enter = keys.input(|i| i.key_pressed(Key::Enter)) && !typing;
     });
     if let Some(rect) = ctx.memory(|m| m.area_rect(egui::Id::unique("preferences_window")))
@@ -1125,7 +1149,7 @@ fn agents_page(app: &mut SoundApp, ui: &mut egui::Ui) {
     let Some(agents) = app.agents() else { return };
     let (settings, status, mcp_flag) = (agents.settings().clone(), agents.status().clone(), agents.mcp_flag());
     let connect_agents = agents.connect_agents();
-    ui.label(
+    ui.caption(
         RichText::new(crate::localization::text("These settings are saved as you change them; Cancel doesn't undo them."))
             .color(Tokens::current().text_dim),
     );
@@ -1134,7 +1158,7 @@ fn agents_page(app: &mut SoundApp, ui: &mut egui::Ui) {
         // SoundCraft's own consent (`connectAgents`, off by default): without the `AI-MCP` flag it
         // lets agents into this window, on the Control Port below (0 picks a free one).
         let mut on = connect_agents;
-        if ui.checkbox(&mut on, crate::localization::text("Let AI agents use this window")).changed()
+        if crate::widgets::checkbox(ui, &mut on, crate::localization::text("Let AI agents use this window")).changed()
             && let Err(e) = app.run(crate::agents::SETTINGS_COMMAND, json!({"connectAgents": on}))
         {
             app.ui.say(e);
@@ -1155,7 +1179,7 @@ fn agents_page(app: &mut SoundApp, ui: &mut egui::Ui) {
         && let Some(problem) = status.problem.as_ref().filter(|p| !matches!(p, craft_automation::agents::LinkProblem::NotAllowed))
     {
         let words = craft_ui::runtime::env::Env::of(ui).words::<craft_automation::ui::agents::AgentsWords>();
-        ui.label(RichText::new(words.problem(problem, "SoundCraft")).color(Tokens::current().text));
+        ui.add(crate::controls::report_text(RichText::new(words.problem(problem, "SoundCraft")).color(Tokens::current().text)));
     }
     if out.browsing.is_some() {
         // SoundCraft gives the shared page no file service: say so rather than do nothing.
@@ -1307,9 +1331,11 @@ fn mixing_page_body(ui: &mut egui::Ui, search: &str, draft: &mut PreferencesDraf
 /// Draws every control in one section inside its shared frame.
 fn section_ui(ui: &mut egui::Ui, page: PreferencesPage, section: Section, search: &str, show_unavailable: bool, draft: &mut PreferencesDraft) {
     section_frame(ui, section, search, |ui| {
-        for (index, control) in section.controls.iter().copied().enumerate() {
-            if control.visible(show_unavailable) {
-                control_ui(ui, page, section.title, index, control, search, draft);
+        let visible: Vec<(usize, Control)> = section.controls.iter().copied().enumerate().filter(|(_, c)| c.visible(show_unavailable)).collect();
+        for (pos, (index, control)) in visible.iter().copied().enumerate() {
+            control_ui(ui, page, section.title, index, control, search, draft);
+            if control.description().is_some() && pos + 1 < visible.len() {
+                ui.add_space(craft_ui::runtime::env::Env::of(ui).tokens.space.gap.stack);
             }
         }
     });
@@ -1331,7 +1357,7 @@ fn section_frame(ui: &mut egui::Ui, section: Section, search: &str, add_contents
                 } else {
                     RichText::new(crate::localization::text(section.title)).strong()
                 };
-                ui.label(title);
+                ui.caption(title);
             });
             ui.add_space(3.0);
             add_contents(ui);
@@ -1346,12 +1372,19 @@ fn section_frame(ui: &mut egui::Ui, section: Section, search: &str, add_contents
 fn section_ui_columns(ui: &mut egui::Ui, page: PreferencesPage, section: Section, split_at: usize, search: &str, draft: &mut PreferencesDraft) {
     section_frame(ui, section, search, |ui| {
         let split_at = split_at.min(section.controls.len());
+        let right = section.controls.len() - split_at;
         ui.columns(2, |columns| {
             for (index, control) in section.controls[..split_at].iter().copied().enumerate() {
                 control_ui(&mut columns[0], page, section.title, index, control, search, draft);
+                if control.description().is_some() && index + 1 < split_at {
+                    columns[0].add_space(craft_ui::runtime::env::Env::of(&columns[0]).tokens.space.gap.stack);
+                }
             }
             for (offset, control) in section.controls[split_at..].iter().copied().enumerate() {
                 control_ui(&mut columns[1], page, section.title, split_at + offset, control, search, draft);
+                if control.description().is_some() && offset + 1 < right {
+                    columns[1].add_space(craft_ui::runtime::env::Env::of(&columns[1]).tokens.space.gap.stack);
+                }
             }
         });
     });
@@ -1361,78 +1394,98 @@ fn section_ui_columns(ui: &mut egui::Ui, page: PreferencesPage, section: Section
 fn control_ui(ui: &mut egui::Ui, page: PreferencesPage, section: &str, index: usize, control: Control, search: &str, draft: &mut PreferencesDraft) {
     let t = Tokens::current();
     let hit = text_matches(&control.search_text(), search);
+    let match_color = (!search.is_empty() && hit).then_some(t.meter_yellow);
     let label = |text: &'static str| {
         let text = crate::localization::text(text);
-        if !search.is_empty() && hit { RichText::new(text).color(t.meter_yellow) } else { RichText::new(text) }
+        if let Some(color) = match_color { RichText::new(text).color(color) } else { RichText::new(text) }
     };
     let id = ("preference", page, section, index);
     match control {
         Control::Theme => {
-            egui::ComboBox::new(id, label("UI Theme")).selected_text(crate::localization::text(draft.theme.label())).show_ui(ui, |ui| {
-                for mode in ThemeMode::ALL {
-                    ui.selectable_value(&mut draft.theme, mode, crate::localization::text(mode.label()));
-                }
-            });
+            crate::controls::Picker::labelled(id, label("UI Theme")).selected_text(crate::localization::text(draft.theme.label())).show_ui(
+                ui,
+                |ui| {
+                    for mode in ThemeMode::ALL {
+                        ui.choose(&mut draft.theme, mode, crate::localization::text(mode.label()));
+                    }
+                },
+            );
         }
         Control::PluginSkin => {
-            egui::ComboBox::new(id, label("Plugin Skin")).selected_text(crate::localization::text(draft.plugin_skin.label())).show_ui(ui, |ui| {
-                for look in Look::ALL {
-                    // The one shown counts as a pick too: it may stand in for a look only a later version knows.
-                    let entry = ui.selectable_value(&mut draft.plugin_skin, look, crate::localization::text(look.label()));
-                    draft.plugin_skin_edited |= entry.clicked();
-                }
-            });
+            crate::controls::Picker::labelled(id, label("Plugin Skin")).selected_text(crate::localization::text(draft.plugin_skin.label())).show_ui(
+                ui,
+                |ui| {
+                    for look in Look::ALL {
+                        // The one shown counts as a pick too: it may stand in for a look only a later version knows.
+                        let entry = ui.choose(&mut draft.plugin_skin, look, crate::localization::text(look.label()));
+                        draft.plugin_skin_edited |= entry.clicked();
+                    }
+                },
+            );
         }
         Control::ReduceVisualEffects => {
-            egui::ComboBox::new(id, label("Reduce Visual Effects"))
+            crate::controls::Picker::labelled(id, label("Reduce Visual Effects"))
                 .selected_text(crate::localization::text(draft.reduce_visual_effects.label()))
                 .show_ui(ui, |ui| {
                     for mode in ReduceVisualEffects::ALL {
-                        ui.selectable_value(&mut draft.reduce_visual_effects, mode, crate::localization::text(mode.label()));
+                        ui.choose(&mut draft.reduce_visual_effects, mode, crate::localization::text(mode.label()));
                     }
                 });
         }
         Control::UndoLevels => {
             ui.horizontal(|ui| {
-                let caption = ui.label(label("Levels of Undo"));
-                ui.add(egui::DragValue::new(&mut draft.undo_levels).range(1..=64)).labelled_by(caption.id);
+                let caption = ui.caption(label("Levels of Undo"));
+                ui.add(crate::controls::Number::new(&mut draft.undo_levels).range(1..=64)).labelled_by(caption.id);
             });
         }
         Control::MidiNoteCompensation => {
-            ui.checkbox(&mut draft.midi_note_compensation, label("MIDI Notes and Controllers"));
-        }
-        Control::SendsDefault => {
-            egui::ComboBox::new(id, label("Sends Default to")).selected_text(crate::localization::text(draft.sends_default.label())).show_ui(
+            crate::widgets::checkbox_colored(
                 ui,
-                |ui| {
-                    for level in SendsDefault::ALL {
-                        ui.selectable_value(&mut draft.sends_default, level, crate::localization::text(level.label()));
-                    }
-                },
+                &mut draft.midi_note_compensation,
+                crate::localization::text("MIDI Notes and Controllers"),
+                match_color,
             );
         }
+        Control::SendsDefault => {
+            crate::controls::Picker::labelled(id, label("Sends Default to"))
+                .selected_text(crate::localization::text(draft.sends_default.label()))
+                .show_ui(ui, |ui| {
+                    for level in SendsDefault::ALL {
+                        ui.choose(&mut draft.sends_default, level, crate::localization::text(level.label()));
+                    }
+                });
+        }
         Control::SrcQuality => {
-            egui::ComboBox::new(id, label("Sample Rate Conversion Quality"))
+            crate::controls::Picker::labelled(id, label("Sample Rate Conversion Quality"))
                 .selected_text(crate::localization::text(src_quality_label(draft.src_quality)))
                 .show_ui(ui, |ui| {
                     for q in soundcraft_dsp::offline::SrcQuality::ALL {
-                        ui.selectable_value(&mut draft.src_quality, q, crate::localization::text(src_quality_label(q)));
+                        ui.choose(&mut draft.src_quality, q, crate::localization::text(src_quality_label(q)));
                     }
                 });
         }
         Control::LoopRecordNewPlaylists => {
-            ui.checkbox(&mut draft.loop_record_new_playlists, label("Create New Playlists when Loop Recording"));
+            crate::widgets::checkbox_colored(
+                ui,
+                &mut draft.loop_record_new_playlists,
+                crate::localization::text("Create New Playlists when Loop Recording"),
+                match_color,
+            );
         }
         Control::GlobalMidiOffset => {
             // Within ±10,000 samples, as `event.midi_track_offsets` keeps it.
             let limit = soundcraft_mix::GLOBAL_MIDI_OFFSET_LIMIT;
             ui.horizontal(|ui| {
-                let caption = ui.label(label("Global MIDI Playback Offset"));
-                ui.add(egui::DragValue::new(&mut draft.midi_offset).range(-limit..=limit).suffix(crate::localization::text(" samples")))
-                    .labelled_by(caption.id)
-                    .on_hover_text(crate::localization::text(
-                        "Every MIDI and instrument track plays this many samples later (earlier when negative), on top of its own MIDI Track Offset. Saved with the session; live MIDI input is not delayed.",
-                    ));
+                let caption = ui.caption(label("Global MIDI Playback Offset"));
+                ui.add(
+                    crate::controls::Number::new(&mut draft.midi_offset)
+                        .range(-limit..=limit)
+                        .unit(crate::localization::text(" samples")),
+                )
+                .labelled_by(caption.id)
+                .on_hover_text(crate::localization::text(
+                    "Every MIDI and instrument track plays this many samples later (earlier when negative), on top of its own MIDI Track Offset. Saved with the session; live MIDI input is not delayed.",
+                ));
             });
         }
         Control::Check(text) => {
@@ -1441,36 +1494,43 @@ fn control_ui(ui: &mut egui::Ui, page: PreferencesPage, section: &str, index: us
                 .on_disabled_hover_text(crate::localization::text("This preference is not available yet."));
         }
         Control::Choice(text, value) | Control::ChoiceOptions(text, value, _) => {
-            ui.add_enabled_ui(false, |ui| {
-                egui::ComboBox::new(id, label(text)).selected_text(crate::localization::text(value)).show_ui(ui, |_| {});
+            crate::controls::enabled_ui(ui, false, |ui| {
+                crate::controls::Picker::labelled(id, label(text)).selected_text(crate::localization::text(value)).show_ui(ui, |_| {});
             })
             .response
             .on_disabled_hover_text(crate::localization::text("This preference is not available yet."));
         }
         Control::Value(text, value) => {
-            ui.add_enabled_ui(false, |ui| {
+            crate::controls::enabled_ui(ui, false, |ui| {
                 ui.horizontal(|ui| {
-                    let caption = ui.label(label(text));
+                    let caption = ui.caption(label(text));
                     let mut shown = crate::localization::text(value).to_string();
-                    // The value can't be scrolled while it is off, so the field grows to show all of it.
-                    ui.add(egui::TextEdit::singleline(&mut shown).desired_width(96.0).clip_text(false)).labelled_by(caption.id);
+                    // The value can't be scrolled while it is off, so the field is wide enough to show it.
+                    // Wide enough for all of the text and the field's own inset on both sides.
+                    let font = egui::TextStyle::Body.resolve(ui.style());
+                    let text = ui.painter().layout_no_wrap(shown.clone(), font, egui::Color32::PLACEHOLDER).size().x;
+                    let width = UNAVAILABLE_VALUE_MIN_WIDTH.max(text + 4.0 * ui.spacing().button_padding.x + UNAVAILABLE_VALUE_EXTRA_WIDTH);
+                    ui.add(crate::controls::Input::new(&mut shown).desired_width(width)).labelled_by(caption.id);
                 });
             })
             .response
             .on_disabled_hover_text(crate::localization::text("This preference is not available yet."));
         }
         Control::Button(text) => {
-            ui.add_enabled(false, egui::Button::new(label(text)))
+            ui.add_enabled_control(false, crate::controls::Action::new(label(text)))
                 .on_disabled_hover_text(crate::localization::text("This preference is not available yet."));
         }
         Control::Radios(text, values) => {
-            ui.add_enabled_ui(false, |ui| {
-                ui.label(label(text));
+            crate::controls::enabled_ui(ui, false, |ui| {
+                ui.caption(label(text));
                 let mut selected = 0usize;
                 ui.indent(id, |ui| {
-                    for (value_index, value) in values.iter().enumerate() {
-                        crate::widgets::radio_value(ui, &mut selected, value_index, crate::localization::text(value));
-                    }
+                    crate::controls::options(
+                        ui,
+                        crate::localization::text(text),
+                        &mut selected,
+                        values.iter().map(|value| crate::localization::text(value)).enumerate(),
+                    );
                 });
             })
             .response
@@ -1478,7 +1538,7 @@ fn control_ui(ui: &mut egui::Ui, page: PreferencesPage, section: &str, index: us
         }
     }
     if let Some(description) = control.description() {
-        ui.label(crate::localization::text(description));
+        ui.caption(crate::localization::text(description));
     }
 }
 
@@ -2266,6 +2326,89 @@ mod tests {
         assert!(harness.state().ui.show_preferences);
     }
 
+    /// One Escape closes Preferences and discards pending changes from its Search field, Levels of Undo,
+    /// or Global MIDI Playback Offset (including with RootEnv::escape_leaves_fields enabled via before_input).
+    #[test]
+    fn escape_closes_preferences_from_search_and_levels_of_undo() {
+        for with_before_input in [false, true] {
+            let step = |h: &mut Harness<'_, SoundApp>, count: usize| {
+                for _ in 0..count {
+                    if with_before_input {
+                        let raw = h.input().clone();
+                        let ctx = h.ctx.clone();
+                        h.state_mut().before_input(&ctx, &raw);
+                    }
+                    h.step();
+                }
+            };
+            let build = |page: PreferencesPage| {
+                let mut harness = preferences_harness(egui::vec2(1280.0, 1000.0));
+                harness.state_mut().ui.preferences_page = page;
+                harness
+            };
+
+            let mut harness = build(PreferencesPage::Display);
+            step(&mut harness, 4);
+            harness.get_by_role_and_label(egui::accesskit::Role::TextInput, "Search").focus();
+            step(&mut harness, 3);
+            harness.event(egui::Event::Text("undo".into()));
+            step(&mut harness, 2);
+            harness.key_press(Key::Escape);
+            step(&mut harness, 3);
+            assert!(!harness.state().ui.show_preferences, "with_before_input={with_before_input}: Escape closes Preferences from Search");
+
+            let mut harness = build(PreferencesPage::Editing);
+            let before = harness.state().ui.undo_levels;
+            step(&mut harness, 4);
+            harness.get_by_role_and_label(egui::accesskit::Role::SpinButton, "Levels of Undo").focus();
+            step(&mut harness, 3);
+            harness.event(egui::Event::Text("42".into()));
+            step(&mut harness, 2);
+            harness.key_press(Key::Escape);
+            step(&mut harness, 3);
+            assert!(!harness.state().ui.show_preferences, "with_before_input={with_before_input}: Escape closes Preferences from Levels of Undo");
+            assert_eq!(harness.state().ui.undo_levels, before, "Escape discards staged undo levels");
+
+            let mut harness = build(PreferencesPage::Midi);
+            step(&mut harness, 4);
+            harness.get_by_role_and_label(egui::accesskit::Role::SpinButton, "Global MIDI Playback Offset").focus();
+            step(&mut harness, 3);
+            harness.event(egui::Event::Text("480".into()));
+            step(&mut harness, 2);
+            harness.key_press(Key::Escape);
+            step(&mut harness, 3);
+            assert!(
+                !harness.state().ui.show_preferences,
+                "with_before_input={with_before_input}: Escape closes Preferences from Global MIDI Playback Offset"
+            );
+            assert_eq!(harness.state().engine.session().edit.value(soundcraft_mix::GLOBAL_MIDI_OFFSET, 0.0), 0.0);
+        }
+    }
+
+    /// Turning the mouse wheel over a focused Levels of Undo field scrolls Preferences without changing the number.
+    #[test]
+    fn mouse_wheel_does_not_change_focused_levels_of_undo() {
+        let mut harness = preferences_harness(egui::vec2(1280.0, 1000.0));
+        harness.state_mut().ui.preferences_page = PreferencesPage::Editing;
+        harness.run_steps(4);
+        let field = harness.get_by_role_and_label(egui::accesskit::Role::SpinButton, "Levels of Undo");
+        let center = field.rect().center();
+        field.focus();
+        harness.run_steps(3);
+        let before = harness.state().preferences.draft.unwrap().undo_levels;
+        harness.event(egui::Event::PointerMoved(center));
+        harness.run_steps(1);
+        harness.event(egui::Event::MouseWheel {
+            unit: egui::MouseWheelUnit::Line,
+            delta: egui::vec2(0.0, 3.0),
+            phase: egui::TouchPhase::Move,
+            source: egui::MouseWheelSource::Wheel,
+            modifiers: Modifiers::NONE,
+        });
+        harness.run_steps(3);
+        assert_eq!(harness.state().preferences.draft.unwrap().undo_levels, before, "WheelScope::Scroll keeps wheel steps off Levels of Undo");
+    }
+
     /// The adaptive fixed height keeps both footer buttons inside a short viewport.
     #[test]
     fn short_screens_keep_the_preferences_footer_reachable() {
@@ -2384,5 +2527,128 @@ mod tests {
         assert!(!takes_page_chord(&app, Key::C, command, true), "a letter is no page");
         assert!(!takes_page_chord(&app, Key::Num1, Modifiers::NONE, true), "a bare digit");
         assert!(!takes_page_chord(&app, Key::Num1, Modifiers { shift: true, ..command }, true), "⌘⇧1");
+    }
+
+    #[test]
+    fn description_leaves_extra_space_before_a_following_setting() {
+        let _palette = crate::theme::lock_test_palette();
+        let ctx = egui::Context::default();
+        crate::framework::install_headless(&ctx);
+        crate::theme::apply(&ctx, false);
+
+        const CONTROLS: &[Control] = &[Control::ReduceVisualEffects, Control::Theme];
+        let desc_text = Control::ReduceVisualEffects.description().expect("ReduceVisualEffects carries a description");
+        let section = Section { title: "Spacing Test", controls: CONTROLS };
+
+        let app = SoundApp::new(Engine::default(), None, crate::Services::default());
+        let mut draft = PreferencesDraft::from_live(&app);
+        let mut out = egui::FullOutput::default();
+        for _ in 0..2 {
+            out = ctx.run_ui(egui::RawInput::default(), |ui| {
+                ui.set_width(420.0);
+                section_ui(ui, PreferencesPage::Display, section, "", true, &mut draft);
+            });
+            out.textures_delta.clear();
+        }
+        let desc_rect = out
+            .shapes
+            .iter()
+            .find_map(|s| match &s.shape {
+                egui::Shape::Text(t) if t.galley.text() == desc_text => Some(t.visual_bounding_rect()),
+                _ => None,
+            })
+            .expect("description drawn");
+        let next_rect = out
+            .shapes
+            .iter()
+            .find_map(|s| match &s.shape {
+                egui::Shape::Text(t) if t.galley.text() == "UI Theme" => Some(t.visual_bounding_rect()),
+                _ => None,
+            })
+            .expect("following setting caption drawn");
+        let prev_rect = out
+            .shapes
+            .iter()
+            .find_map(|s| match &s.shape {
+                egui::Shape::Text(t) if t.galley.text() == "Reduce Visual Effects" => Some(t.visual_bounding_rect()),
+                _ => None,
+            })
+            .expect("own setting caption drawn");
+        let gap_before = desc_rect.top() - prev_rect.bottom();
+        let gap_after = next_rect.top() - desc_rect.bottom();
+        assert!(gap_after > gap_before, "gap after description ({gap_after}) should exceed gap to its own setting ({gap_before})");
+    }
+
+    #[test]
+    fn search_highlights_matching_checkbox_captions_in_dark_and_light_themes() {
+        let _palette = crate::theme::lock_test_palette();
+        let text_color = |shapes: &[egui::epaint::ClippedShape], wanted: &str| -> egui::Color32 {
+            shapes
+                .iter()
+                .find_map(|s| match &s.shape {
+                    egui::Shape::Text(text) if text.galley.text() == wanted => {
+                        let section = text.galley.job.sections.first().map(|sec| sec.format.color).unwrap_or(egui::Color32::PLACEHOLDER);
+                        Some(if section == egui::Color32::PLACEHOLDER { text.fallback_color } else { section })
+                    }
+                    _ => None,
+                })
+                .unwrap_or_else(|| panic!("missing painted text {wanted:?}"))
+        };
+
+        for mode in [ThemeMode::Dark, ThemeMode::Light] {
+            let mut app = SoundApp::new(Engine::default(), None, crate::Services::default());
+            app.ui.theme = mode;
+            app.ui.show_preferences = true;
+            app.ui.preferences_page = PreferencesPage::Midi;
+            let mut h =
+                Harness::builder().with_context_setup(crate::framework::install_headless).with_size(egui::vec2(1280.0, 1000.0)).build_ui_state(
+                    |ui, app: &mut SoundApp| {
+                        app.logic(ui.ctx());
+                        show(app, ui.ctx());
+                    },
+                    app,
+                );
+            let step = |h: &mut Harness<'_, SoundApp>, n: usize| {
+                for _ in 0..n {
+                    let ctx = h.ctx.clone();
+                    h.state_mut().before_input(&ctx, &egui::RawInput::default());
+                    h.step();
+                }
+            };
+            step(&mut h, 4);
+            let normal_midi = text_color(&h.output().shapes, "MIDI Notes and Controllers");
+            let t = Tokens::current();
+
+            h.state_mut().preferences.search = "MIDI".into();
+            step(&mut h, 4);
+            let matched_checkbox = text_color(&h.output().shapes, "MIDI Notes and Controllers");
+            let matched_offset = text_color(&h.output().shapes, "Global MIDI Playback Offset");
+            assert_eq!(matched_checkbox, matched_offset, "{mode:?}: checkbox should match Global MIDI Playback Offset");
+            assert_eq!(matched_checkbox, t.meter_yellow, "{mode:?}: checkbox should use the search highlight colour");
+            assert_ne!(matched_checkbox, normal_midi, "{mode:?}: highlighted checkbox should differ from unmatched text");
+            let before = h.state().preferences.draft.unwrap().midi_note_compensation;
+            h.get_by_label("MIDI Notes and Controllers").click();
+            step(&mut h, 3);
+            assert_ne!(h.state().preferences.draft.unwrap().midi_note_compensation, before, "{mode:?}: highlighted MIDI checkbox still toggles");
+
+            h.state_mut().preferences.search.clear();
+            h.state_mut().ui.preferences_page = PreferencesPage::Operation;
+            step(&mut h, 4);
+            let normal_loop = text_color(&h.output().shapes, "Create New Playlists when Loop Recording");
+
+            h.state_mut().preferences.search = "Loop Recording".into();
+            step(&mut h, 4);
+            let matched_loop = text_color(&h.output().shapes, "Create New Playlists when Loop Recording");
+            assert_eq!(matched_loop, t.meter_yellow, "{mode:?}: Loop Recording checkbox should use the search highlight colour");
+            assert_ne!(matched_loop, normal_loop, "{mode:?}: highlighted Loop Recording checkbox should differ from unmatched text");
+            let before = h.state().preferences.draft.unwrap().loop_record_new_playlists;
+            h.get_by_label("Create New Playlists when Loop Recording").click();
+            step(&mut h, 3);
+            assert_ne!(
+                h.state().preferences.draft.unwrap().loop_record_new_playlists,
+                before,
+                "{mode:?}: highlighted Loop Recording checkbox still toggles"
+            );
+        }
     }
 }
