@@ -66,7 +66,7 @@ fn enter_never_replaces_an_existing_file_and_replace_does() {
     assert!(matches!(h.state().dialogs.open, Some(Dialog::AafExport(_))));
     if cfg!(windows) {
         // Windows replaces no AAF yet: the form says so and Replace stays off.
-        h.get_by_label("Replacing an existing AAF is not available on Windows yet. Choose a new file name.");
+        h.get_by_label("Replacing an existing file is not available on Windows yet. Choose a new file name.");
         assert!(h.get_by_role_and_label(Role::Button, "Replace").accesskit_node().is_disabled());
         return;
     }
@@ -109,6 +109,24 @@ fn a_held_enter_carried_onto_a_focused_replace_keeps_the_file_and_a_fresh_one_re
     h.run_steps(3);
     assert_ne!(std::fs::read(&path).unwrap(), b"older file", "a fresh Enter on the focused Replace replaces the file");
     assert!(matches!(h.state().dialogs.open, Some(Dialog::AafExported(_))));
+}
+
+/// The format chosen in the window names the file and decides what is written.
+#[test]
+fn choosing_omf_renames_the_file_and_writes_an_omf() {
+    let dir = scratch("omf");
+    let mut h = harness(&dir.join("Song.aaf"), false);
+    h.get_by_role_and_label(Role::RadioButton, "OMF").click();
+    h.run_steps(3);
+    let Some(Dialog::AafExport(form)) = &h.state().dialogs.open else { panic!("no export form") };
+    assert_eq!(Path::new(&form.path), dir.join("Song.omf"));
+    h.get_by_label("Inside the OMF file");
+    h.get_by_role_and_label(Role::Button, "Export").click();
+    h.run_steps(3);
+    assert!(matches!(h.state().dialogs.open, Some(Dialog::AafExported(_))));
+    let mut report = craft_aaf::Report::default();
+    assert!(craft_aaf::omf::read(&std::fs::read(dir.join("Song.omf")).unwrap(), &mut report).is_ok());
+    assert!(!dir.join("Song.aaf").exists());
 }
 
 #[test]

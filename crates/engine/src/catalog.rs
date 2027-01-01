@@ -13,6 +13,7 @@ pub const MENUS: &str = include_str!("../catalog/menus.txt");
 /// Catalog path → command id, for entries whose label or menu differs from ours.
 pub const ALIASES: &[(&str, &str)] = &[
     ("File > Open > Session...", "session.open"),
+    ("File > Export > Selected Tracks as New AAF/OMF...", "file.export_aaf"),
     ("Edit > Can't Undo", "edit.undo"),
     ("Edit > Can't Redo", "edit.redo"),
     ("Edit > Selection > Play Edit", "transport.play_selection"),
@@ -102,7 +103,6 @@ pub fn is_placeholder(path: &str) -> bool {
 /// `extra`) don't count. An unmarked missing leaf is `unknown`. [`headless_errors`] rejects marks
 /// that match nothing or only hide a `yes`.
 pub const HEADLESS: &[(&str, &str, &str, &str)] = &[
-    ("File > Export > Selected Tracks as New AAF/OMF...", "partial", "engine-gap", "file.export_aaf exports AAF only. OMF export is unavailable."),
     ("File > Open > Project...", "no", "os", "online project service"),
     ("File > Open > Sketch...", "no", "engine-gap", "sketch files could be opened by a command"),
     ("File > Dashboard...", "no", "window", "the start dialog"),

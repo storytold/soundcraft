@@ -111,7 +111,7 @@ mod aaf_output {
                 && file.metadata()?.gid() != gid
                 && std::os::unix::fs::fchown(file, None, Some(gid)).is_err()
             {
-                return Err(std::io::Error::other("cannot give it the AAF's group; choose another export folder"));
+                return Err(std::io::Error::other("cannot give it the exported file's group; choose another export folder"));
             }
             Ok(())
         }
@@ -182,7 +182,7 @@ mod aaf_output {
         // files are written there. Checked before any audio file is written.
         #[cfg(windows)]
         if replace && path.try_exists().map_err(|e| bad(e.to_string()))? {
-            return Err(bad(format!("{}: replacing an existing AAF is not available on Windows yet; choose a new file name", path.display())));
+            return Err(bad(format!("{}: replacing an existing file is not available on Windows yet; choose a new file name", path.display())));
         }
         #[cfg(unix)]
         let original = if replace && path.try_exists().map_err(|e| bad(e.to_string()))? {
@@ -192,7 +192,7 @@ mod aaf_output {
             let file = std::fs::OpenOptions::new().write(true).open(&path).map_err(|e| bad(format!("{}: {e}", path.display())))?;
             // Serialize cooperating exporters from version capture through publication.
             // A waiter must reopen the path after a rename, never reuse the old inode.
-            file.try_lock().map_err(|e| bad(format!("{}: cannot lock AAF for replacement ({e})", path.display())))?;
+            file.try_lock().map_err(|e| bad(format!("{}: cannot lock the file for replacement ({e})", path.display())))?;
             // Refuse a target that cannot be replaced now, not after a long export has been written.
             check_replaceable(&path, &file).map_err(|e| bad(format!("{}: {e}", path.display())))?;
             let stamp = super::AafStamp::new(&file)?;
@@ -225,7 +225,7 @@ mod aaf_output {
                 .map_err(|e| bad(format!("{}: {e}", target.display())));
         }
         // Exclusive creation also protects a destination that appeared during encoding.
-        let path = target.to_str().ok_or_else(|| bad("the AAF path is not valid Unicode"))?;
+        let path = target.to_str().ok_or_else(|| bad("the export path is not valid Unicode"))?;
         // The export's access, as its audio files got it, whatever the umask.
         #[cfg(unix)]
         let prepare = |file: &std::fs::File| destination.access.apply_to_file(file);
@@ -268,7 +268,7 @@ mod aaf_output {
         use std::os::unix::fs::MetadataExt;
         let new = staged.metadata()?;
         if (original.uid(), original.gid()) != (new.uid(), new.gid()) {
-            return Err(std::io::Error::other("cannot preserve AAF ownership; choose a new export path"));
+            return Err(std::io::Error::other("cannot preserve the file's ownership; choose a new export path"));
         }
         Ok(())
     }
@@ -290,7 +290,7 @@ mod aaf_output {
         // The linked audio already has the access the AAF had when the export began. An AAF whose
         // permissions have changed since would no longer match its audio.
         if (meta.mode() & 0o777, Some(meta.gid())) != (access.mode, access.gid) {
-            return Err(Error::other("AAF changed during export; choose a new path or try again"));
+            return Err(Error::other("the file changed during export; choose a new path or try again"));
         }
         if meta.permissions().readonly() {
             return Err(ErrorKind::PermissionDenied.into());
@@ -313,7 +313,7 @@ mod aaf_output {
             || same_file::Handle::from_path(target)? != original
             || stamp.check_unchanged().is_err()
         {
-            return Err(Error::other("AAF changed during export; choose a new path or try again"));
+            return Err(Error::other("the file changed during export; choose a new path or try again"));
         }
         check_acl(target, staged.path())?;
         staged.persist(target).map_err(|e| e.error)?;
@@ -330,7 +330,7 @@ mod aaf_output {
             Err(e) => Err(e),
         };
         if read(target)? != read(stage)? {
-            return Err(std::io::Error::other("cannot preserve AAF access control list; choose a new export path"));
+            return Err(std::io::Error::other("cannot preserve the file's access control list; choose a new export path"));
         }
         Ok(())
     }
@@ -354,7 +354,7 @@ mod aaf_output {
                 false
             };
             if !plain {
-                return Err(std::io::Error::other("cannot preserve AAF access control list; choose a new export path"));
+                return Err(std::io::Error::other("cannot preserve the file's access control list; choose a new export path"));
             }
         }
         Ok(())
@@ -469,7 +469,7 @@ mod aaf_output {
     }
 }
 
-pub(crate) use aaf_export::export_aaf;
+pub(crate) use aaf_export::export_interchange;
 mod bundle;
 mod import;
 mod in_memory;
@@ -4025,6 +4025,7 @@ pub fn replaces(e: &Engine, command: &str, file: &Path) -> bool {
         | "file.print_score"
         | "file.export_clip_groups"
         | "file.export_aaf"
+        | "file.export_omf"
         | "track.save_preset" => file.is_file(),
         _ => false,
     }

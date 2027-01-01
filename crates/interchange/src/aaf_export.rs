@@ -1,8 +1,9 @@
-//! SoundCraft session -> `craft_aaf::model::Document`. No filesystem access: the caller encodes
-//! each [`Media`] item and fills in the matching source's `path` or `embedded` bytes.
+//! SoundCraft session -> `craft_aaf::model::Document`, written as AAF or OMF. No filesystem
+//! access: the caller encodes each [`Media`] item and fills in the matching source's `path` or
+//! `embedded` bytes.
 //!
-//! Audio is written as mono media, one AAF track per track channel. Whatever AAF cannot say is
-//! named in [`Export::notes`], never dropped without a word.
+//! Audio is written as mono media, one track per track channel. Whatever the chosen format cannot
+//! say is named in [`Export::notes`], never dropped without a word.
 
 use craft_aaf::model::{CClip, CItem, CKind, CMarker, CTrack, CTransition, Composition, Document, Gain, MAX_TIME, Source, units_to_ticks};
 use craft_aaf::time::{FrameRate, Tick};
@@ -15,6 +16,23 @@ use std::ops::Bound;
 const GAIN_STEP_DB: f32 = 2.0;
 /// More than the whole clip gain range needs, for a session with impossible gains.
 const MAX_GAIN_STEPS: f32 = 200.0;
+
+/// The file format an export is written in. Both take the same document.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Format {
+    Aaf,
+    /// OMF Interchange 2.0: no markers, 32-bit positions and lists of at most 65,535 entries.
+    Omf,
+}
+
+impl Format {
+    pub fn name(self) -> &'static str {
+        match self {
+            Format::Aaf => "AAF",
+            Format::Omf => "OMF",
+        }
+    }
+}
 
 /// The audio of one mono essence. `Export::media[i]` belongs to `Export::document.sources[i]`.
 #[derive(Debug, Clone, PartialEq)]
@@ -125,6 +143,7 @@ impl Placed<'_> {
 
 struct Builder<'a> {
     session: &'a Session,
+    format: Format,
     source_frames: fn(&SourceAudio) -> usize,
     rate: i64,
     sources: Vec<Source>,
@@ -139,14 +158,15 @@ struct Builder<'a> {
     heard: HashSet<TrackId>,
     tracks: usize,
     clips: usize,
-    /// Set when a time reached the writer's limit, where it would be moved.
+    /// Set when a time reached the format's limit, where the writer would move it.
     too_far: Cell<bool>,
 }
 
 impl<'a> Builder<'a> {
     fn ticks(&self, samples: i64) -> Tick {
         let ticks = units_to_ticks(samples, self.rate, 1);
-        if ticks.0.abs() >= MAX_TIME.0 {
+        // OMF counts samples in 32 bits, and its writer clamps what does not fit.
+        if ticks.0.abs() >= MAX_TIME.0 || (self.format == Format::Omf && i32::try_from(samples).is_err()) {
             self.too_far.set(true);
         }
         ticks
@@ -169,7 +189,7 @@ impl<'a> Builder<'a> {
         let scale = i128::from(den.max(1)) * i128::from(self.rate);
         let units = i128::from(reference) * i128::from(num);
         if units % scale != 0 {
-            self.notes.add("Original recording time stamps were rounded to the nearest timecode frame in the AAF", name);
+            self.notes.add("Original recording time stamps were rounded to the nearest timecode frame in the exported file", name);
         }
         i64::try_from((units + scale / 2) / scale).ok()
     }
@@ -262,7 +282,7 @@ impl<'a> Builder<'a> {
         }
         let bent = |f: Fade, len: i64| len > 0 && (f.curvature != 0.0 || !matches!(f.shape, FadeShape::Linear | FadeShape::EqualPower));
         if bent(clip.fade_in, fade_in) || bent(clip.fade_out, fade_out) {
-            self.notes.add("Fade curves AAF cannot describe became plain dissolves", &clip.name);
+            self.notes.add("Fade curves AAF and OMF cannot describe became plain dissolves", &clip.name);
         }
         let fx = format!("clip_fx.{}.", clip.id.0);
         let edit = &self.session.edit;
@@ -522,6 +542,13 @@ impl<'a> Builder<'a> {
         let session = self.session;
         let mut markers = Vec::new();
         for m in &session.markers {
+            if self.format == Format::Omf && m.kind != MarkerKind::None {
+                // A track marker of a track not exported is not missed, as in AAF.
+                if m.track.is_none_or(|track| included.contains(&track)) {
+                    self.missing.add("OMF holds no markers, so these were left out", &m.name);
+                }
+                continue;
+            }
             let duration = match m.kind {
                 MarkerKind::Marker => 0,
                 MarkerKind::Selection => m.end.saturating_sub(m.start).max(0),
@@ -588,17 +615,41 @@ fn frame_rate(session: &Session) -> FrameRate {
     FrameRate { num, den }
 }
 
-/// Map the session's audio tracks (all of them, or those in `only`), clips and markers onto an
-/// AAF composition. Refused when a clip or marker lies past what AAF times can hold (about 3.3
-/// days), where the writer would move it.
-pub fn build(session: &Session, only: Option<&[TrackId]>) -> Result<Export, String> {
-    build_with_frames(session, only, SourceAudio::frames)
+/// Map the session's audio tracks (all of them, or those in `only`), clips and markers onto a
+/// composition for `format`. Refused when a clip or marker lies past what the format's times can
+/// hold (about 3.3 days in AAF, 2³¹ samples in OMF), where the writer would move it.
+pub fn build(session: &Session, only: Option<&[TrackId]>, format: Format) -> Result<Export, String> {
+    build_with_frames(session, only, format, SourceAudio::frames)
+}
+
+/// Refuse a document with more entries in a list than OMF can count. It counts them in 16 bits.
+pub fn check_omf_lists(document: &Document) -> Result<(), String> {
+    const MOST: usize = u16::MAX as usize;
+    for track in document.compositions.iter().flat_map(|c| &c.tracks) {
+        let points = |item: &CItem| matches!(item, CItem::Clip(CClip { gain: Some(Gain::Varying { points, .. }), .. }) if points.len() > MOST);
+        if track.items.len() > MOST || track.items.iter().any(points) {
+            return Err(format!("“{}” has more clips, gaps and fades than an OMF can list (65,535): export AAF instead", track.name));
+        }
+    }
+    // Each recording is listed as a master and a file, and one with a time stamp as a tape too;
+    // the composition is in the same list.
+    let media = document.sources.iter().map(|s| 2 + usize::from(s.start_tc.is_some())).sum::<usize>();
+    if media + document.compositions.len() > MOST {
+        return Err("the session has more recordings than an OMF can list: export fewer tracks, or export AAF instead".into());
+    }
+    Ok(())
 }
 
 /// Map disk-backed recordings using their actual duration without loading samples.
-pub fn build_with_frames(session: &Session, only: Option<&[TrackId]>, source_frames: fn(&SourceAudio) -> usize) -> Result<Export, String> {
+pub fn build_with_frames(
+    session: &Session,
+    only: Option<&[TrackId]>,
+    format: Format,
+    source_frames: fn(&SourceAudio) -> usize,
+) -> Result<Export, String> {
     let mut b = Builder {
         session,
+        format,
         source_frames,
         rate: i64::from(session.sample_rate.hz()).max(1),
         sources: Vec::new(),
@@ -641,7 +692,10 @@ pub fn build_with_frames(session: &Session, only: Option<&[TrackId]>, source_fra
     let rate = frame_rate(session);
     let (num, den) = session.frame_rate.rational();
     if b.too_far.get() {
-        return Err("the session reaches past what AAF can place (about 3.3 days): export a shorter range of tracks or move the clips".into());
+        return Err(match format {
+            Format::Aaf => "the session reaches past what AAF can place (about 3.3 days): export a shorter range of tracks or move the clips".into(),
+            Format::Omf => "the session, or a recording in it, is too long for OMF, which counts samples in 32 bits (about 12 hours at 48 kHz): export AAF instead".into(),
+        });
     }
     let start = i128::from(session.timecode_start.max(0));
     let scale = i128::from(den.max(1)) * i128::from(b.rate);
@@ -668,7 +722,7 @@ pub fn build_with_frames(session: &Session, only: Option<&[TrackId]>, source_fra
     }
     if session.timecode_start < 0 {
         // AAF readers differ on a start before zero; the clips keep their places from sample 0.
-        notes.push("The timeline starts before timecode 00:00:00:00; the AAF starts at 00:00:00:00".into());
+        notes.push(format!("The timeline starts before timecode 00:00:00:00; the {} starts at 00:00:00:00", format.name()));
     } else if (start * i128::from(num)) % scale != 0 {
         notes.push(
             "The session start was rounded to the nearest timecode frame, which moves every clip by less than half a frame against picture".into(),
@@ -677,8 +731,12 @@ pub fn build_with_frames(session: &Session, only: Option<&[TrackId]>, source_fra
     let missing = b.missing.lines();
     notes.splice(0..0, missing.iter().cloned());
     notes.extend(b.notes.lines());
+    let document = Document { compositions: vec![composition], sources: b.sources, nested: Vec::new() };
+    if format == Format::Omf {
+        check_omf_lists(&document)?;
+    }
     Ok(Export {
-        document: Document { compositions: vec![composition], sources: b.sources, nested: Vec::new() },
+        document,
         media: b.media,
         notes,
         missing,
@@ -692,13 +750,16 @@ pub fn build_with_frames(session: &Session, only: Option<&[TrackId]>, source_fra
 
 /// Serialise a built document with the shared writer: the file's bytes, and anything the writer
 /// had to change.
-pub fn write(document: &Document, version: &str, platform: &str) -> Result<(Vec<u8>, Vec<String>), String> {
+pub fn write(document: &Document, format: Format, version: &str, platform: &str) -> Result<(Vec<u8>, Vec<String>), String> {
     let identity = craft_aaf::Identity { company: "ArtCraft", product: "SoundCraft", version, platform, product_id: *b"ArtCraftSoundCr1" };
-    let options = craft_aaf::aaf::WriteOptions { identity, small_sectors: false };
     let mut report = craft_aaf::Report::default();
-    let bytes = craft_aaf::aaf::write(document, &options, &mut report).map_err(|e| e.to_string())?;
-    // Sound is placed in whole samples. What the writer rounds is the length of its timecode track,
-    // which says nothing about the audio, and markers, which `build` names itself.
-    let changed = report.entries.into_iter().map(|e| e.message).filter(|m| !m.contains("not on whole edit units")).collect();
+    let bytes = match format {
+        Format::Aaf => craft_aaf::aaf::write(document, &craft_aaf::aaf::WriteOptions { identity, small_sectors: false }, &mut report),
+        Format::Omf => craft_aaf::omf::write(document, &identity, &mut report),
+    }
+    .map_err(|e| e.to_string())?;
+    // Sound is placed in whole samples. What either writer rounds is the length of its timecode
+    // track, which says nothing about the audio, and markers, which `build` names itself.
+    let changed = report.entries.into_iter().map(|e| e.message).filter(|m| !m.contains("not on whole")).collect();
     Ok((bytes, changed))
 }

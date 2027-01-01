@@ -1,5 +1,5 @@
-//! `file.export_aaf`, read back with craft-aaf's reader. This shows the file says what the session
-//! says; it does not show that another workstation opens it.
+//! `file.export_aaf` and `file.export_omf`, read back with craft-aaf's readers. This shows the file
+//! says what the session says; it does not show that another workstation opens it.
 
 use craft_aaf::model::{CClip, CItem, Document, Gain, ticks_to_units};
 use craft_aaf::time::Tick;
@@ -61,12 +61,23 @@ fn clips_of(e: &mut Engine) -> &mut Vec<Clip> {
     &mut track.playlists[track.active_playlist].clips
 }
 
-fn export(e: &mut Engine, path: &std::path::Path, extra: Value) -> (Value, Document) {
+fn params(path: &std::path::Path, extra: Value) -> Value {
     let mut params = json!({"path": path});
     params.as_object_mut().unwrap().extend(extra.as_object().unwrap().clone());
-    let reply = e.execute("file.export_aaf", &params).unwrap();
+    params
+}
+
+fn export(e: &mut Engine, path: &std::path::Path, extra: Value) -> (Value, Document) {
+    let reply = e.execute("file.export_aaf", &params(path, extra)).unwrap();
     let mut report = craft_aaf::Report::default();
     let document = craft_aaf::aaf::read(&std::fs::read(path).unwrap(), &mut report).unwrap();
+    (reply, document)
+}
+
+fn export_omf(e: &mut Engine, path: &std::path::Path, extra: Value) -> (Value, Document) {
+    let reply = e.execute("file.export_omf", &params(path, extra)).unwrap();
+    let mut report = craft_aaf::Report::default();
+    let document = craft_aaf::omf::read(&std::fs::read(path).unwrap(), &mut report).unwrap();
     (reply, document)
 }
 
@@ -256,6 +267,88 @@ fn markers_and_a_chosen_track_are_exported() {
     e.session_mut().tracks.iter_mut().find(|t| t.id == other).unwrap().inactive = true;
     let (_, doc) = export(&mut e, &dir.join("inactive.aaf"), json!({}));
     assert!(!doc.compositions[0].markers.iter().any(|m| m.name == "Other's cue"));
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn omf_keeps_clip_places_gain_and_crossfades() {
+    let dir = scratch("omf-places");
+    let layout = [(100, 4_000, 0), (4_100, 4_000, 5_000), (7_100, 3_000, 9_000), (15_000, 2_000, 200)];
+    let mut e = engine(ChannelFormat::Mono, &layout);
+    let clips = clips_of(&mut e);
+    clips[0].fade_in.len = 300;
+    clips[1].fade_out.len = 1_000;
+    clips[2].fade_in.len = 1_000;
+    clips[3].gain_db = -6.0;
+    let (reply, document) = export_omf(&mut e, &dir.join("a.omf"), json!({"audio": "embedded"}));
+    assert_eq!(positions(&document, 0), layout.to_vec(), "{reply}");
+    let items = &document.compositions[0].tracks[0].items;
+    assert!(items.windows(3).any(|w| matches!(w, [CItem::Clip(_), CItem::Transition(t), CItem::Clip(_)] if samples(t.len) == 1_000)), "{items:?}");
+    let gains: Vec<bool> = placed(&document, 0).iter().map(|p| matches!(p.3.gain, Some(Gain::Constant(g)) if g < 0.9)).collect();
+    assert_eq!(gains, [false, false, false, true]);
+    // The embedded audio is the whole file, so the clips keep their handles.
+    assert_eq!(document.sources[placed(&document, 0)[0].3.source].embedded.as_ref().map(Vec::len), Some(FRAMES * 3));
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn omf_names_the_markers_it_cannot_hold_and_finds_its_audio_files() {
+    let dir = scratch("omf-files");
+    let mut e = engine(ChannelFormat::Stereo, &[(500, 1_000, 20)]);
+    e.execute("markers.add", &json!({"name": "Verse", "at": 3_200})).unwrap();
+    let path = dir.join("Mix.omf");
+    let (reply, document) = export_omf(&mut e, &path, json!({}));
+    assert_eq!(document.compositions[0].tracks.len(), 2, "{reply}");
+    for track in 0..2 {
+        let relative = document.sources[placed(&document, track)[0].3.source].path.clone().unwrap();
+        assert!(dir.join(&relative).is_file(), "{relative}: {reply}");
+    }
+    assert!(notes(&reply).contains("no markers, so these were left out: Verse"), "{reply}");
+    assert_eq!(reply["markers"], 0, "{reply}");
+    assert!(e.execute("file.export_omf", &json!({"path": path})).is_err(), "an existing OMF is not replaced unasked");
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn omf_refuses_a_session_its_32_bit_positions_cannot_reach() {
+    let dir = scratch("omf-long");
+    // Past 2^31 samples: OMF would clamp the clip to the wrong place.
+    let mut e = engine(ChannelFormat::Mono, &[(3_000_000_000, 1_000, 0)]);
+    let path = dir.join("long.omf");
+    let refused = e.execute("file.export_omf", &params(&path, json!({"audio": "embedded"})));
+    assert!(refused.is_err(), "{refused:?}");
+    assert!(!path.exists());
+    // A clip that starts inside the range and ends past it is refused too.
+    clips_of(&mut e)[0].start = i64::from(i32::MAX) - 500;
+    assert!(e.execute("file.export_omf", &params(&path, json!({"audio": "files"}))).is_err());
+    assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 0, "no file and no audio folder is left");
+    clips_of(&mut e)[0].start = 3_000_000_000;
+    // AAF has 64-bit positions and takes it.
+    let (reply, document) = export(&mut e, &dir.join("long.aaf"), json!({"audio": "embedded"}));
+    assert_eq!(positions(&document, 0), [(3_000_000_000, 1_000, 0)], "{reply}");
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+/// OMF counts the entries of a list in 16 bits: more would be lost without a word.
+#[test]
+fn omf_refuses_lists_it_cannot_count() {
+    let dir = scratch("omf-lists");
+    // Each clip and the gap before it are one entry each.
+    let clips: Vec<(i64, i64, i64)> = (0..33_000).map(|i| (i * 20 + 10, 10, 0)).collect();
+    let mut e = engine(ChannelFormat::Mono, &clips);
+    let refused = e.execute("file.export_omf", &params(&dir.join("a.omf"), json!({}))).unwrap_err().to_string();
+    assert!(refused.contains("Voice") && refused.contains("AAF"), "{refused}");
+    assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 0, "refused before any audio was written");
+    // Recordings are counted over all tracks, and one with a time stamp takes an entry more.
+    let (_, mut document) = export(&mut engine(ChannelFormat::Mono, &[(0, 1_000, 0)]), &dir.join("b.aaf"), json!({"audio": "embedded"}));
+    let mut recording = document.sources[0].clone();
+    recording.embedded = None;
+    recording.start_tc = None;
+    document.sources = vec![recording.clone(); 21_900];
+    assert_eq!(soundcraft_interchange::aaf_export::check_omf_lists(&document), Ok(()));
+    recording.start_tc = Some(1);
+    document.sources = vec![recording; 21_900];
+    assert!(soundcraft_interchange::aaf_export::check_omf_lists(&document).is_err());
     std::fs::remove_dir_all(dir).unwrap();
 }
 
@@ -1100,7 +1193,7 @@ fn a_track_without_audio_in_the_file_is_not_called_heard_or_unmuted() {
     }
     let (reply, _) = export(&mut e, &dir.join("a.aaf"), json!({"audio": "embedded"}));
     let told = |name: &str, reason: &str| naming(&reply, name).iter().any(|n| n.contains(reason));
-    for reason in ["heard in the AAF", "exported unmuted"] {
+    for reason in ["heard in the exported file", "exported unmuted"] {
         assert!(told("Voice", reason), "{reply}");
         for name in ["Empty", "All muted"] {
             assert!(!told(name, reason), "{name}: {reply}");

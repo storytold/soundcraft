@@ -277,6 +277,9 @@ When you close a gap, delete its entry (or shrink it) in the same PR, and bump t
   the audio folder's. With ordinary inherited permissions they agree; an audio folder that already
   exists with permissions of its own passes those to the new WAV files, without a note.
   Checked by reading the files back with craft-aaf. Third-party DAW verification remains open.
+- **Done (2027-01-01):** OMF 2.0 export (`file.export_omf`) from the same mapping, with the same file access. OMF has
+  no markers, so they are left out and named. A session or recording past 2³¹ samples (about 12 hours at 48 kHz), and a
+  list of more than 65,535 entries, is refused. Checked by reading the files back; not yet opened in another program.
 - A track can combine embedded packed PCM with linked WAV, AIFF and mono OP-Atom MXF recordings (#2599).
   You can preview the AAF from disk and import selected tracks. The session
   copies each referenced source with all available handles, and brings in static clip gain, gain lines,
@@ -291,9 +294,9 @@ When you close a gap, delete its entry (or shrink it) in the same PR, and bump t
 - **Missing:** for AAFs with only external media, clip gain, fades, transitions, markers and split channels
   (one channel of a stereo file); for embedded media, compressed essence, nested compositions with
   more than one edit or with gaps, and marker colors; transition curves other than linear and
-  equal-power, plugin and pan automation, mixer settings and automation in AAF export; OMF import of external media files and OMF export; opening or saving `.ptx`/`.ptf`; Media
+  equal-power, plugin and pan automation, mixer settings and automation in AAF and OMF export; OMF import of external media files; opening or saving `.ptx`/`.ptf`; Media
   Composer–compatible sessions (#40). Our session format is `.scraft` JSON.
-- **Impact:** a main-format requirement for beta. AAF support depends on media and edit types. Still open: OMF export, and checking AAF export in third-party DAWs.
+- **Impact:** a main-format requirement for beta. AAF support depends on media and edit types. Still open: checking AAF and OMF export in third-party DAWs.
 - **Estimate:** AAF/OMF import + export ≈ 50–90 h (FilmCraft already writes AAF/OMF; we can learn
   from it but not share code). `.ptx` is proprietary and undocumented: owner decision on whether
   black-box format study is in the clean-room rules; not included in the estimate.

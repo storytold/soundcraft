@@ -866,7 +866,8 @@ impl Dialogs {
                 return self.open_clear(e, ed.selected_clips.clone(), ed.selected_sources.clone());
             }
             "clip.unloop" => Dialog::Unloop { clips: unloop_clips },
-            "file.export_aaf" => Dialog::AafExport(aaf_export::AafExport::new(e, &home)),
+            "file.export_aaf" => Dialog::AafExport(aaf_export::AafExport::new(e, &home, false)),
+            "file.export_omf" => Dialog::AafExport(aaf_export::AafExport::new(e, &home, true)),
             "track.delete" => return self.open_delete_tracks(e, e.target_tracks()),
             "track.commit" => return self.open_commit(e, id, e.target_tracks()),
             // The command says why there is nothing to scroll to.
@@ -1592,7 +1593,7 @@ fn dialog_title(d: &Dialog) -> &str {
         Dialog::NewSession { .. } => "New Session",
         Dialog::TrackBounce(_) => "Bounce Tracks to Audio",
         Dialog::Bounce { .. } => "Bounce Mix",
-        Dialog::AafExport(_) | Dialog::AafExported(_) => "Export AAF",
+        Dialog::AafExport(_) | Dialog::AafExported(_) => "Export AAF/OMF",
         Dialog::ClipGain { .. } => "Clip Gain",
         Dialog::ScrollToTrack(_) => "Scroll to Track",
         Dialog::RenameTrack { .. } => "Rename Track",
@@ -2216,7 +2217,7 @@ pub fn show(app: &mut SoundApp, ui: &mut egui::Ui) {
     let mut done = false;
     let saving = action.as_ref().is_some_and(|(cmd, _)| cmd.starts_with("session.save"));
     if let Some((cmd, params)) = action {
-        if cmd == "file.export_aaf" {
+        if matches!(cmd.as_str(), "file.export_aaf" | "file.export_omf") {
             let result = run_then(app, &cmd, params, crate::opening::run);
             done = result.is_ok();
             keep = aaf_export::finish(app, &mut d, result);

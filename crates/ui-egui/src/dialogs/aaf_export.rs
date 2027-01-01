@@ -1,5 +1,5 @@
-//! File › Export › Selected Tracks as New AAF/OMF: the options of `file.export_aaf`, and then what
-//! the export could not carry over.
+//! File › Export › Selected Tracks as New AAF/OMF: the options of `file.export_aaf` and
+//! `file.export_omf`, and then what the export could not carry over.
 
 use super::{Dialog, SoundApp, Value, json, unicode};
 use crate::controls::EditorUi as _;
@@ -8,6 +8,8 @@ use crate::theme::Tokens;
 #[derive(Debug, Clone)]
 pub struct AafExport {
     pub path: String,
+    /// OMF 2.0 instead of AAF.
+    pub omf: bool,
     pub embedded: bool,
     pub bit_depth: u16,
     pub selected_only: bool,
@@ -16,7 +18,7 @@ pub struct AafExport {
 }
 
 impl AafExport {
-    pub(super) fn new(e: &soundcraft_engine::Engine, home: &str) -> Self {
+    pub(super) fn new(e: &soundcraft_engine::Engine, home: &str, omf: bool) -> Self {
         let dir = e
             .path
             .as_deref()
@@ -25,11 +27,25 @@ impl AafExport {
             .map_or_else(|| home.to_string(), |d| d.display().to_string());
         let session = e.session();
         Self {
-            path: format!("{dir}/{}.aaf", soundcraft_engine::io::sanitize_name(&session.name)),
+            path: format!("{dir}/{}.{}", soundcraft_engine::io::sanitize_name(&session.name), if omf { "omf" } else { "aaf" }),
+            omf,
             embedded: cfg!(target_arch = "wasm32"),
             bit_depth: if session.bit_depth == soundcraft_model::BitDepthSetting::Int16 { 16 } else { 24 },
             selected_only: !session.edit.selected_tracks.is_empty(),
             error: None,
+        }
+    }
+
+    fn command(&self) -> &'static str {
+        if self.omf { "file.export_omf" } else { "file.export_aaf" }
+    }
+
+    /// Give the path the chosen format's extension, when it has the other one.
+    fn match_extension(&mut self) {
+        let (from, to) = if self.omf { (".aaf", ".omf") } else { (".omf", ".aaf") };
+        if self.path.to_ascii_lowercase().ends_with(from) {
+            self.path.truncate(self.path.len() - from.len());
+            self.path.push_str(to);
         }
     }
 
@@ -50,6 +66,22 @@ impl AafExport {
     pub(super) fn show(&mut self, app: &mut SoundApp, ui: &mut egui::Ui, enter: bool, first_frame: bool) -> Option<(String, Value)> {
         let web = cfg!(target_arch = "wasm32");
         let mut enter = enter;
+        let was_omf = self.omf;
+        ui.horizontal(|ui| {
+            use craft_ui::choice::{Radio, RadioGroup};
+            use craft_ui::contract::{Bind, Props as _, Show as _, ShowContainer as _};
+            use craft_ui::layout_components::Row;
+            ui.caption(crate::localization::text("Format"));
+            RadioGroup::new(crate::localization::text("Format"), Bind::bound(&mut self.omf)).show(ui, |ui, _| {
+                Row::new().show(ui, |ui, _| {
+                    Radio::new(false).label("AAF".to_owned()).size(craft_theme::ControlSize::Sm).show(ui);
+                    Radio::new(true).label("OMF".to_owned()).size(craft_theme::ControlSize::Sm).show(ui);
+                });
+            });
+        });
+        if self.omf != was_omf {
+            self.match_extension();
+        }
         ui.horizontal(|ui| {
             ui.caption(crate::localization::text("File"));
             let field = crate::widgets::named_text_field(
@@ -64,7 +96,7 @@ impl AafExport {
                 && crate::widgets::fresh_press(ui.ctx(), |key, mods| key == egui::Key::Enter && mods.is_none());
             if let Some(pick) = &app.services.pick_save
                 && ui.action(crate::localization::text("Browse…")).clicked()
-                && let Some(p) = pick("file.export_aaf", std::path::Path::new(&self.path))
+                && let Some(p) = pick(self.command(), std::path::Path::new(&self.path))
             {
                 match unicode(&p) {
                     Ok(text) => self.path = text.to_owned(),
@@ -77,6 +109,7 @@ impl AafExport {
             use craft_ui::contract::{Bind, Props as _, Show as _, ShowContainer as _};
             use craft_ui::layout_components::Row;
             ui.caption(crate::localization::text("Audio"));
+            let inside = if self.omf { crate::localization::text("Inside the OMF file") } else { crate::localization::text("Inside the AAF file") };
             RadioGroup::new(crate::localization::text("Audio"), Bind::bound(&mut self.embedded)).show(ui, |ui, _| {
                 Row::new().show(ui, |ui, _| {
                     Radio::new(false)
@@ -84,7 +117,7 @@ impl AafExport {
                         .enabled(!web)
                         .size(craft_theme::ControlSize::Sm)
                         .show(ui);
-                    Radio::new(true).label(crate::localization::text("Inside the AAF file").to_owned()).size(craft_theme::ControlSize::Sm).show(ui);
+                    Radio::new(true).label(inside.to_owned()).size(craft_theme::ControlSize::Sm).show(ui);
                 });
             });
         });
@@ -111,7 +144,7 @@ impl AafExport {
         ui.caption(dim(
             "Both modes use full recordings, even for short edits; time-stretched clips use only their edited part. Per channel, allow about 46 min at 48 kHz, 23 min at 96 kHz or 11 min at 192 kHz.",
         ));
-        ui.caption(dim("Mixer settings, plugins and automation are not exported. OMF export is not available yet."));
+        ui.caption(dim("Mixer settings, plugins and automation are not exported. OMF files hold no markers."));
         // The button says what it will do: replacing is never the quiet default.
         let exists = !web && std::path::Path::new(&self.path).exists();
         if exists {
@@ -120,7 +153,7 @@ impl AafExport {
         // Windows cannot yet keep another export out while a file is swapped, so it only writes new files.
         let refused = exists && cfg!(windows);
         if refused {
-            ui.caption(crate::localization::text("Replacing an existing AAF is not available on Windows yet. Choose a new file name."));
+            ui.caption(crate::localization::text("Replacing an existing file is not available on Windows yet. Choose a new file name."));
         }
         if let Some(error) = &self.error {
             // It can name hundreds of tracks and recordings, so it scrolls and the buttons stay in the window.
@@ -134,7 +167,7 @@ impl AafExport {
         // Enter exports to a new file only. Replacing takes a click, an assistive-technology click or a fresh Enter or
         // Space on a focused Replace: a held Enter's repeats, such as one carried over from the field, do not press it.
         super::dialog_buttons(ui, if exists { "Replace" } else { "Export" }, enter && !exists, ready, false, super::ConfirmKeys::Fresh)
-            .then(|| ("file.export_aaf".to_string(), self.params(&selected, exists)))
+            .then(|| (self.command().to_string(), self.params(&selected, exists)))
     }
 }
 

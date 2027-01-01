@@ -1,5 +1,6 @@
-//! Write the session as AAF: the interchange crate maps it, this module encodes the audio, either
-//! into the AAF or as WAV files beside it, and calls craft-aaf's writer.
+//! Write the session as AAF or OMF: the interchange crate maps it, this module encodes the audio,
+//! either into the file or as WAV files beside it, and calls craft-aaf's writer. Comments say AAF
+//! for the exported file of either format.
 
 use super::{
     ClipNames,
@@ -9,7 +10,7 @@ use super::{
 use crate::{Engine, EngineError, Result};
 use craft_audio::{AudioBuffer, BitDepth, BwfInfo, EncodeFormat, EncodeOptions};
 use serde_json::{Value, json};
-use soundcraft_interchange::aaf_export::{Export, Media, build_with_frames, note, write};
+use soundcraft_interchange::aaf_export::{Export, Format, Media, build_with_frames, note, write};
 use soundcraft_mix::{solo_mutes, source_frames, source_span, streamed};
 use soundcraft_model::{BitDepthSetting, Session, TrackId};
 use std::path::{Path, PathBuf};
@@ -156,9 +157,10 @@ fn export_id() -> String {
     format!("{now:x}-{count:x}-{:016x}{:016x}", random(), random())
 }
 
-/// `file.export_aaf`. `audio` is `files` (mono WAV files in a folder beside the AAF, the default)
-/// or `embedded` (the default in the browser, which can only hand over one file).
-pub(crate) fn export_aaf(e: &Engine, path: &str, only: Option<&[TrackId]>, p: &Value) -> Result<Value> {
+/// `file.export_aaf` and `file.export_omf`. `audio` is `files` (mono WAV files in a folder beside
+/// the exported file, the default) or `embedded` (the default in the browser, which can only hand
+/// over one file).
+pub(crate) fn export_interchange(e: &Engine, path: &str, only: Option<&[TrackId]>, p: &Value, format: Format) -> Result<Value> {
     let web = cfg!(target_arch = "wasm32");
     let embedded = match p.get("audio") {
         None | Some(Value::Null) => web,
@@ -170,15 +172,15 @@ pub(crate) fn export_aaf(e: &Engine, path: &str, only: Option<&[TrackId]>, p: &V
         },
     };
     let session = e.session();
-    let mut export = build_with_frames(session, only, source_frames).map_err(bad)?;
+    let mut export = build_with_frames(session, only, format, source_frames).map_err(bad)?;
     if export.clips == 0 && export.markers == 0 {
         // Say why: every clip may have been left out (muted, offline, inactive track).
         let why = if export.missing.is_empty() { String::new() } else { format!(" ({})", export.missing.join("; ")) };
         return Err(bad(format!("nothing to export: no audio clips or markers on the chosen tracks{why}")));
     }
-    // The mixer decides what a solo silences: AAF has no solo, so those tracks are heard there.
+    // The mixer decides what a solo silences: neither format has a solo, so those tracks are heard there.
     let silenced = session.tracks.iter().filter(|t| export.heard.contains(&t.id) && solo_mutes(session, t)).map(|t| t.name.as_str());
-    export.notes.extend(note("Solo was left out: these tracks are silent here and heard in the AAF", silenced));
+    export.notes.extend(note("Solo was left out: these tracks are silent here and heard in the exported file", silenced));
     let bits = bits_param(session, p, &mut export.notes)?;
     let id = export_id();
     for source in &mut export.document.sources {
@@ -191,11 +193,8 @@ pub(crate) fn export_aaf(e: &Engine, path: &str, only: Option<&[TrackId]>, p: &V
     // Sized before anything is rendered: stretched clips are rendered one at a time below.
     let total = export.media.iter().fold(0u64, |sum, m| sum.saturating_add((frames(session, m) as u64).saturating_mul(u64::from(bits / 8))));
     if embedded && !embedded_fits(total, web) {
-        return Err(bad(if web {
-            "too much audio to embed in one AAF: export fewer tracks or use the desktop app with linked audio files"
-        } else {
-            "too much audio to embed in one AAF: export with audio files instead"
-        }));
+        let instead = if web { "export fewer tracks or use the desktop app with linked audio files" } else { "export with audio files instead" };
+        return Err(bad(format!("too much audio to embed in one {}: {instead}", format.name())));
     }
     let mut sources = export.document.sources.iter().zip(&export.media);
     if let Some((source, media)) = sources.find(|(_, media)| frames(session, media) > MAX_CHANNEL_FRAMES) {
@@ -211,7 +210,7 @@ pub(crate) fn export_aaf(e: &Engine, path: &str, only: Option<&[TrackId]>, p: &V
     let mut written = Written::default();
     let replace = p.get("replace").and_then(Value::as_bool).unwrap_or(false);
     let target = destination(path, replace)?;
-    let result = write_all(session, target, bits, embedded, &mut export, &mut written);
+    let result = write_all(session, target, format, bits, embedded, &mut export, &mut written);
     let (bytes, changed) = match result {
         Ok(ok) => ok,
         Err(error) => {
@@ -274,6 +273,7 @@ fn locator_path(dir: &str, relative: &str, name: &str) -> String {
 fn write_all(
     session: &Session,
     destination: Destination,
+    format: Format,
     bits: u16,
     embedded: bool,
     export: &mut Export,
@@ -309,7 +309,7 @@ fn write_all(
         }
         #[cfg(unix)]
         if !created && destination.access.dir_admits_fewer(Path::new(&dir)) {
-            export.notes.push(format!("“{folder}” keeps its own permissions, which let fewer people in than the AAF does"));
+            export.notes.push(format!("“{folder}” keeps its own permissions, which let fewer people in than the {} does", format.name()));
         }
         if occupied {
             // Never deleted: the files may be what an earlier AAF, or something else, still uses.
@@ -333,8 +333,9 @@ fn write_all(
                 destination.access.apply_to_file(&file).map_err(access)?;
                 if super::aaf_output::acl_of(&file, &created).map_err(access)? != acl {
                     return Err(bad(format!(
-                        "{}: the audio folder's access control list would give this file other access than its AAF; choose another export folder",
-                        created.display()
+                        "{}: the audio folder's access control list would give this file other access than its {}; choose another export folder",
+                        created.display(),
+                        format.name()
                     )));
                 }
             }
@@ -351,7 +352,7 @@ fn write_all(
     if clipped {
         export.notes.push("Audio above full scale was clipped to fit integer samples".into());
     }
-    let (bytes, changed) = write(&export.document, env!("CARGO_PKG_VERSION"), std::env::consts::OS).map_err(bad)?;
+    let (bytes, changed) = write(&export.document, format, env!("CARGO_PKG_VERSION"), std::env::consts::OS).map_err(bad)?;
     #[cfg(unix)]
     let output = destination.path.clone();
     publish(destination, &bytes)?;
@@ -360,7 +361,9 @@ fn write_all(
     {
         let parent = output.parent().filter(|p| !p.as_os_str().is_empty()).unwrap_or(Path::new("."));
         if let Err(error) = super::sync_export_dir(parent, false) {
-            export.notes.push(format!("AAF written, but its directory could not be synced. A power failure could lose the export ({error})."));
+            export
+                .notes
+                .push(format!("{} written, but its directory could not be synced. A power failure could lose the export ({error}).", format.name()));
         }
     }
     Ok((bytes.len(), changed))
