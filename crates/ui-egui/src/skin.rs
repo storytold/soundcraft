@@ -41,7 +41,7 @@ impl Window {
         match self {
             Self::Dynamics => &[(14.0, false), (20.0, false), (25.0, false), (25.0, true)],
             Self::Equalizer => &[(18.0, false), (20.0, false), (22.0, true), (12.0, true), (22.0, false), (12.0, false)],
-            Self::SingleBand => &[(25.0, true), (25.0, false), (13.0, true), (15.0, false)],
+            Self::SingleBand => &[(25.0, true), (25.0, false), (13.0, true), (18.0, false)],
         }
     }
 }
