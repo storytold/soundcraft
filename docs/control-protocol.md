@@ -159,13 +159,13 @@ A save (`session.save`, `session.save_as`, `session.save_copy`, `session.save_te
 
 When other transport requests are waiting (a `transport.play` sent just before, say), the reply is `{"result": "queued", reason}`: the cancel runs after them, its outcome is not reported, and its deletion does not make that path check, just as when the key is pressed in the app.
 
-A track preset (`track.save_preset`) holds no audio. For the sampler's sample (`sample`) and the impulse response of the IR Reverb in each insert slot (`insert_samples`, one entry per slot, `null` where there is none) it keeps the name, the length, the channel count and a fingerprint of the samples; `file` has the same for the audio file at its own rate, where that is known, so that a session at another rate finds it too. `track.load_preset` looks for that audio among the sources of the open session, whatever their names or ids. What it doesn't find is left out: the plugin loads with its settings, `missing_samples` has the names, and `warning` says what to load again. An older preset without these entries has only the source ids of the session that saved it, which are never used by themselves: the plugin loads without that audio, with `unverified_sample: true`. Where the open session has audio under such an id, `session_sources` lists it (`[{source, name}]`); if it is the right audio, load the preset again with those ids in `use_sources`. In the window, Load Track Preset asks that question.
+A track preset (`track.save_preset`) holds no audio. For the sampler's sample (`sample`) and the impulse response of the Convolution Reverb in each insert slot (`insert_samples`, one entry per slot, `null` where there is none) it keeps the name, the length, the channel count and a fingerprint of the samples; `file` has the same for the audio file at its own rate, where that is known, so that a session at another rate finds it too. `track.load_preset` looks for that audio among the sources of the open session, whatever their names or ids. What it doesn't find is left out: the plugin loads with its settings, `missing_samples` has the names, and `warning` says what to load again. An older preset without these entries has only the source ids of the session that saved it, which are never used by themselves: the plugin loads without that audio, with `unverified_sample: true`. Where the open session has audio under such an id, `session_sources` lists it (`[{source, name}]`); if it is the right audio, load the preset again with those ids in `use_sources`. In the window, Load Track Preset asks that question.
 
 In the window, `options.low_latency_monitoring` also answers with `direct_monitoring`: whether the audio interface, and not SoundCraft, plays the monitored inputs now. It is `false` when no input is open, and when the input and the output aren't known to be one interface.
 
 The `setup.click_countoff` command accepts a `note_value` denominator of 1, 2, 4, 8, 16, 32 or 64, including whole-number JSON values such as `4.0`. The command rejects unsupported denominators and non-boolean `dotted` values before changing any setting. For example, `{"note_value":4,"dotted":true}` selects a dotted-quarter click, giving two clicks per 6/8 bar. Omit `note_value` to keep the stored denominator or pass `null` to restore the meter-denominator click. The separate `dotted` flag remains stored and is used when an explicit note value is selected again. When a session contains an unsupported stored denominator, readback reports `null` to match the meter-based playback fallback.
 
-`mix.impulse_list {folder}` names the impulse responses in a folder and the folders in it, and `mix.impulse_step {track?, slot, folder, by?}` has the IR Reverb in that insert slot play the next one in the same order (`by: 1`, the default), the previous one (`by: -1`) or one further on. The order is by name, folder by folder. A folder that holds a single response, however deep, is one entry under the folder's name (two that would get the same name, such as `Hall.wav` beside a folder `Hall`, go by their file names); hidden files, links and files that aren't audio are left out; four mono files that make one true-stereo response are one entry with an `error`, as they can't be loaded yet. A step passes over files that can't be loaded and gives the reasons in `skipped`; `place` and `of` say where it is in the list (12 of 300); at the end of the folder it changes nothing and `source` is `null`. Steps in a row in one reverb are one undo step, which brings back the response from before them. The response the last step brought in leaves the session when the next step or `mix.impulse_load` replaces it, unless a clip, the clipboard, another plugin, the room tone or a track preset saved meanwhile uses it. The response from before the steps stays, and so does a file already saved with the session.
+`mix.impulse_list {folder}` names the impulse responses in a folder and the folders in it, and `mix.impulse_step {track?, slot, folder, by?}` has the Convolution Reverb in that insert slot play the next one in the same order (`by: 1`, the default), the previous one (`by: -1`) or one further on. The order is by name, folder by folder. A folder that holds a single response, however deep, is one entry under the folder's name (two that would get the same name, such as `Hall.wav` beside a folder `Hall`, go by their file names); hidden files, links and files that aren't audio are left out; four mono files that make one true-stereo response are one entry with an `error`, as they can't be loaded yet. A step passes over files that can't be loaded and gives the reasons in `skipped`; `place` and `of` say where it is in the list (12 of 300); at the end of the folder it changes nothing and `source` is `null`. Steps in a row in one reverb are one undo step, which brings back the response from before them. The response the last step brought in leaves the session when the next step or `mix.impulse_load` replaces it, unless a clip, the clipboard, another plugin, the room tone or a track preset saved meanwhile uses it. The response from before the steps stays, and so does a file already saved with the session.
 
 The `setup.current_timecode` command refuses a `timecode` the session's timecode rate doesn't have, and leaves the session start as it was: minutes or seconds past 59, a frame number past the rate's last, such as `01:00:00:30` at 30 fps, or a label drop-frame skips, such as `01:01:00;00` at 29.97 Drop. The fields are separated by `:`, `;` or `.`; bare digits, such as `100`, are refused too.
 
@@ -239,10 +239,17 @@ after a frame's drain paints SoundCraft's own painting and egui's widgets in tha
 craft-ui's widgets from the next frame.
 
 `ui.plugin_skin {"plugin":"eq_7band","skin":"metal"}` sets how every window of that built-in plugin looks: `flat`,
-`stock`, `metal` or `hardware`, or `preferences` to take the plugin's own skin away. EQ 7-Band (`eq_7band`) and the
-Compressor (`compressor`) have skins. Without `plugin` it sets the skin of the plugins without one of their own, and
-without `skin` it only reads. It returns `{"plugin","skin","same_as_preferences"}`, or `{"skin"}` without `plugin`. The
-choice is saved with the settings, not in the session.
+`stock`, `metal` or `hardware`, or `preferences` to take the plugin's own skin away. EQ 7-Band (`eq_7band`), the
+Compressor (`compressor`), the Expander/Gate (`expander_gate`), the De-Esser (`de_esser`) and Mod Delay (`mod_delay`)
+have skins. Without `plugin` it sets the skin of the plugins without one of their own, and without `skin` it only reads.
+It returns `{"plugin","skin","same_as_preferences"}`, or `{"skin"}` without `plugin`. The choice is saved with the
+settings, not in the session.
+
+`ui.plugin_display {"plugin":"compressor","display":"graph"}` sets what the display in every window of the Compressor
+(or the `expander_gate`) shows, in every skin: a `meter` of its gain reduction or a `graph` of level in against level out. `skin` goes back to what
+each skin shows by itself: the graph in Flat and Stock, the meter in Metal and Hardware. Without `display` it only reads.
+It returns `{"plugin","display","same_as_skin"}`. A right-click on the display, or Shift+F10 or Enter on it, offers the same. The
+choice is saved with the settings, not in the session, and never changes the sound.
 
 `view.scroll_into_view {"track":"Bass"}` (a track id or name; without it, the first selected
 track) brings the track to the top of the Edit window and the left of the Mix window, the same as
@@ -293,6 +300,15 @@ is already open brings that window to the front. `slot` is the insert number fro
 or `"instrument"`. `window.plugin_close {"track","slot"}` closes a window. `window.plugin_keep
 {"track","slot","kept"}` switches an open window between kept and reusable, as the Keep this
 window toggle does; making one reusable makes the old reusable window kept.
+`window.plugin` with `"instead_of": {"track","slot"}` shows the plugin in that slot's open window, as the
+track, insert and plugin menus on top of each plugin window do. The rest of that header has commands too:
+`window.plugin_preset {"track","slot","preset"}` loads a preset by name, or with `"step": "next"` or `"previous"`
+the one beside it; `window.plugin_presets {"track","slot","show"}` shows the list of presets in the window;
+`window.plugin_compare {"track","slot","side"}` switches between two sets of settings, `"a"` and `"b"`; and
+`window.plugin_copy_settings` and `window.plugin_paste_settings` carry settings to another plugin of the same kind.
+For a hosted plugin they take its own state too, and so does a preset saved in its window; `mix.set_plugin_settings
+{"track","slot","plugin","state","params","held","preset"}` gives it such settings directly, as one undo step;
+`held` lists the parameters whose value the state already holds, which aren't sent on top of it.
 `window.plugin_ask_again {"track","slot"}` asks a plugin for its settings again after SoundCraft
 once stopped responding on it; until then a command that saves, renders or moves it uses the last
 ones known and names it in the reply's `unread_plugin_settings`. Once its window was opened, a move or
@@ -304,13 +320,13 @@ the open SoundCraft window. (`transport.play` and `transport.record` work there 
 refuses it. A plugin's own editor belongs to its slot's window: picking a hosted plugin for an
 insert opens both, and so does every click or `window.plugin` that puts its slot into a window; the
 editor closes when the slot leaves the window (Hide All Floating
-Windows included) and comes forward with it. `window.plugin` says what became of that editor in
+Windows included) and comes forward with it. On Windows and X11 it stands inside that window, under the header. `window.plugin` says what became of that editor in
 `editor`, with the reason in `editor_reason` (null when there is nothing to explain): `"open"`,
 `"none"` (the plugin has no editor of its own), `"failed"` (it has one that couldn't open),
 `"closed"` (the slot's window was already open and its editor isn't: the user closed it, or the
 plugin was loaded again since, as after a change of audio device or track width; close the window
-and open it again to get it back), `"pending"` (the session just changed, so the editor opens in a
-moment: send the command again to see), `"held"` (the plugin refused its saved settings, and its
+and open it again to get it back), `"pending"` (the editor opens in a moment, as its window
+does, or after the change the session just had: send the command again to see), `"held"` (the plugin refused its saved settings, and its
 editor waits for the user to ask) or `"unavailable"` (no audio engine, or the plugin isn't loaded).
 The slot's SoundCraft window opens in every case.
 

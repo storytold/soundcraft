@@ -66,6 +66,8 @@ fmv-macos-events = "=0.1.0"
 [target.'cfg(windows)'.dependencies]
 # The window's handle, for frames that Windows holds back (overdue.rs).
 raw-window-handle = "0.6"
+# The plugin windows' handles (main.rs).
+winit = { version = "0.30", default-features = false, features = ["rwh_06"] }
 craft-update = { workspace = true }
 # The Nightly flavor's explicit taskbar identity (process_identity.rs); stable sets none.
 winsafe = { version = "0.0.29", features = ["user", "shell"] }

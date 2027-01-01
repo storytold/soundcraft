@@ -1,6 +1,6 @@
 # Plugin matrix: real plugins, run by hand before a release
 
-> **Last reviewed:** 2026-12-24 · **Last updated:** 2026-12-28 · **Change:** plays each plugin in the app and opens its window; flag silent instruments for a listening check
+> **Last reviewed:** 2026-12-24 · **Last updated:** 2026-12-28 · **Change:** trivial (a signed run needs a release after 0.21.0; previously: plays each plugin in the app and opens its window; flag silent instruments for a listening check)
 
 The tests load the small CLAP and VST3 plugins in this repository. Real plugins break in ways those
 can't: a licence window, a thread of their own, many plugins in one file, settings that don't come
@@ -92,8 +92,10 @@ the window opened, and which step first produced sound. Keep the full scan table
 ## Computers to cover before a release
 
 One of each: macOS on Apple silicon and on Intel (both with the signed build), Windows x64, Linux on
-X11 and on Wayland. The signed build is the one inside the app, since the command's own isn't signed: on macOS add
-`--cli /Applications/SoundCraft.app/Contents/MacOS/soundcraft-cli`; the app beside it is then used too. On each, by kind and not by brand:
+X11 and on Wayland. The signed build is the one inside the app, since the one the command builds isn't signed: on macOS add
+`--cli /Applications/SoundCraft.app/Contents/MacOS/soundcraft-cli`; the app beside it is then used too. This needs a release after
+0.21.0: that app has no `soundcraft-cli` inside, and its separate CLI lacks commands the run uses.
+Nightly apps have none inside either. On each, by kind and not by brand:
 
 1. an open-source plugin that ships as CLAP and VST3 (and AU on macOS);
 2. a free effect and a free instrument;

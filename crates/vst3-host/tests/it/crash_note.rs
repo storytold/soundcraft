@@ -45,7 +45,7 @@ fn a_plugin_that_ends_the_process_is_named_by_the_next_one() {
         let status = child.wait().unwrap();
         // The process that crashes can't remove the fixture it installed.
         let _ = std::fs::remove_dir_all(Path::new(env!("CARGO_TARGET_TMPDIR")).join(format!("vst3-fixture-install-{}", child.id())));
-        let notes = plugin_activity::take_previous(&dir);
+        let notes = plugin_activity::take_previous(&dir).notes;
         let _ = std::fs::remove_dir_all(&dir);
         (status.success(), notes)
     };
