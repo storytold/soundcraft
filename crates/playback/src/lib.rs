@@ -103,9 +103,11 @@ impl MidiOutputScanner {
     }
 }
 pub mod devices;
+pub mod drift;
 pub mod extra;
 pub mod latency;
 mod load;
+pub mod loopback;
 pub mod midi;
 pub mod record;
 
@@ -137,7 +139,7 @@ const BLOCK: usize = 512;
 #[cfg(test)]
 const OLD_SESSIONS: usize = 16;
 
-pub use callback::AudioHealth;
+pub use callback::{AudioHealth, OwnValues};
 /// The realtime audio thread marker lives in the mix engine, which renders every strip on the
 /// marked thread itself; the cpal callbacks here set it.
 pub use soundcraft_mix::{mark_audio_thread, on_audio_thread};
@@ -358,6 +360,8 @@ enum Cmd {
     WatchInserts(TrackId, u32),
     /// Start the loudness measurement of the main mix again from nothing.
     ResetLoudness,
+    /// The session no longer stores this parameter: its plugin gets its own value again.
+    GiveOwn(TrackId, usize, &'static str),
     /// A plugin may have left the session's value of this parameter: it gets that value again.
     ResendParam(TrackId, usize, &'static str),
 }
@@ -373,6 +377,7 @@ struct Shared {
     /// What the output stream's callbacks report (see [`Player::output_latency`] and
     /// [`latency::report_of`]).
     output_latency: latency::ReportedLatency,
+    probe: Arc<loopback::Port<loopback::Emitted>>,
     /// The output still plays on the device it opened on, and that is one interface as far as is known: not once
     /// Core Audio has moved the stream to a new default output, which leaves [`Player::device_id`] as it was, and
     /// not where one id stands for several devices ([`devices::one_device`]).
@@ -395,6 +400,7 @@ impl Shared {
             speed: AtomicU32::new(1000),
             meters: Mutex::new(MeterSnapshot::with_room()),
             output_latency: latency::ReportedLatency::default(),
+            probe: Arc::default(),
             one_device: AtomicBool::new(true),
             heard: latency::HeardStamps::default(),
             audition: audition::AuditionQueue::default(),
@@ -637,7 +643,13 @@ impl Player {
     /// [`Player::with_config`] for a session whose plugin slots have state generations already
     /// (see [`Player::update_session`]), so its instances aren't made again on the next update.
     pub fn with_generations(session: Arc<Session>, gens: &StateGenerations, cfg: &AudioConfig) -> Player {
-        Player::start(session, gens, cfg, false)
+        Player::start(OwnValues::default(), session, gens, cfg, false)
+    }
+
+    /// [`Player::with_generations`], for a player that replaces the one `before` is from
+    /// ([`Player::own_values`]); with `after_reset` as [`Player::reopened_after_reset`].
+    pub fn in_place_of(before: OwnValues, session: Arc<Session>, gens: &StateGenerations, cfg: &AudioConfig, after_reset: bool) -> Player {
+        Player::start(before, session, gens, cfg, after_reset)
     }
 
     /// [`Player::with_config`] for a reopen after the device asked for it (a reset). It asks the
@@ -654,20 +666,34 @@ impl Player {
     /// [`Player::reopened_after_reset`] for a session whose plugin slots have state generations
     /// already (see [`Player::with_generations`]).
     pub fn reopened_after_reset_with_generations(session: Arc<Session>, gens: &StateGenerations, cfg: &AudioConfig) -> Player {
-        Player::start(session, gens, cfg, true)
+        Player::start(OwnValues::default(), session, gens, cfg, true)
     }
 
-    fn start(session: Arc<Session>, gens: &StateGenerations, cfg: &AudioConfig, keep_device_rate: bool) -> Player {
+    fn start(before: OwnValues, session: Arc<Session>, gens: &StateGenerations, cfg: &AudioConfig, keep_device_rate: bool) -> Player {
         let mut p = Player::open(Arc::clone(&session), cfg, keep_device_rate);
         p.keeps_device_rate = keep_device_rate;
-        p.started(session, gens)
+        p.started_after(before, session, gens)
     }
 
     /// Hand the player the session it starts with, whose plugin slots are at `gens`.
     fn started(self, session: Arc<Session>, gens: &StateGenerations) -> Player {
+        self.started_after(OwnValues::default(), session, gens)
+    }
+
+    /// [`Player::started`], for a player that replaces the one `before` is from.
+    fn started_after(self, before: OwnValues, session: Arc<Session>, gens: &StateGenerations) -> Player {
+        self.side().own_before = before;
         // Hand the initial session's third-party plugins over.
         self.update_session(session, gens);
+        self.side().own_before.owed.clear();
         self
+    }
+
+    /// The values the plugins had of their own before any stored one was sent to them. The plugins of
+    /// the next player are made from settings that hold the stored ones, so they can't tell, and
+    /// Undo of a knob's first move goes back to them.
+    pub fn own_values(&self) -> OwnValues {
+        self.side().own_values()
     }
 
     /// Input width at the selected rate without opening a recording stream: the width the
@@ -1077,7 +1103,7 @@ impl Player {
                 Some(Late::Here(tried @ Tried::Opened(_))) => {
                     let mut late = Player::on(tried, &session);
                     late.keeps_device_rate = self.keeps_device_rate;
-                    Some(late.started(session, gens))
+                    Some(late.started_after(self.own_values(), session, gens))
                 }
                 _ => None,
             }
@@ -1423,6 +1449,12 @@ impl Player {
         self.side().capture_states_checked()
     }
 
+    /// The stored values this slot's instance had played with when its state was last read, which
+    /// that state then holds (`mix.insert_state`'s `values`).
+    pub fn captured_values(&self, track: TrackId, slot: usize) -> Vec<(&'static str, f32)> {
+        self.side().captured_values((track, slot))
+    }
+
     /// The plugins that said their state changed since the last call, so the session can keep
     /// changes made only in plugin editors.
     pub fn changed_states(&self) -> Vec<(TrackId, usize)> {
@@ -1585,6 +1617,21 @@ impl Player {
     /// no editor, or it can't show a value the host gives it (`PluginEditor::shows_host_values`).
     pub fn editor_set_param(&self, track: TrackId, slot: usize, id: &str, value: f32) -> bool {
         self.side().editor_set_param((track, slot), id, value)
+    }
+
+    /// Gives the plugin in this slot its own value of a parameter back, once Undo or Redo took the
+    /// stored one out of the session: the plugin may have it from its window or our sliders already,
+    /// while the audio thread never saw it stored.
+    pub fn give_own_param(&self, track: TrackId, slot: usize, id: &'static str) {
+        let gone = self.output_released() || self.fault.gone.load(Ordering::Relaxed) || self.fault.failed.load(Ordering::Relaxed);
+        let mut side = self.side();
+        if gone && let Some(generation) = side.generation((track, slot)) {
+            // Nothing takes it any more: the plugin of the next player gets it.
+            side.own_before.owed.push((track, slot, generation, id));
+            return;
+        }
+        side.seal_publication();
+        let _ = self.tx.send(Cmd::GiveOwn(track, slot, id));
     }
 
     /// As [`Player::editor_set_param`], for a value Undo or Redo brought back: other values the plugin
@@ -1959,6 +2006,15 @@ impl Player {
         !self.fault.failed.load(Ordering::Relaxed) && self.asked.playing().unwrap_or_else(|| self.shared.playing.load(Ordering::Relaxed))
     }
 
+    /// The output device's clock and rate, for takes to keep in time with
+    /// ([`record::Recorder::follow`]). `None` without an output device, and when the input
+    /// is known to run on the same clock: there is no drift then, and the take stays as it came.
+    /// Where that can't be told, a take is followed: late callbacks can move it by a few ms for a
+    /// while, but left alone it could slide away without end.
+    pub fn output_clock(&self, input: &record::Recorder) -> Option<(Arc<drift::FrameClock>, u32)> {
+        (!self.silent && !self.shares_interface(input)).then(|| (Arc::clone(&self.shared.output_latency.clock), self.device_rate))
+    }
+
     /// The output latency the audio backend reports: from an output callback to when its first
     /// frame is heard. `None` for the silent clock and WASAPI (see [`latency::report_of`]) and
     /// before the stream reported one. The last callback's report, for timing: kept after the
@@ -2261,6 +2317,10 @@ fn try_output(session: &Arc<Session>, cfg: &AudioConfig, keep_device_rate: bool)
     if i >= expected && is_default {
         log::warn!("the default audio output did not open; playing through {name} instead");
     }
+    if record::fell_back(is_default, cfg.output.is_some(), i, expected) {
+        // Playback may continue on a substitute. Never send a test pulse to it.
+        shared.probe.interrupt(true);
+    }
     // The default stays reported as the default when it was asked for by size.
     let OutputAttempt { format, default, buffer_range, .. } = attempt;
     let config = attempt.reported();
@@ -2341,6 +2401,7 @@ impl Drop for Player {
     /// drop here the state it hands back, rather than on cpal's thread. A state handed back
     /// earlier (the device went away) has waited here until now, with its editors still usable.
     fn drop(&mut self) {
+        self.shared.probe.interrupt(true);
         self.close_editors();
         // Its thread ends by itself, once it sees this.
         self.stop_preview();

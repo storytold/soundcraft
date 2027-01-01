@@ -268,6 +268,11 @@ impl Panel<'_> {
 
     /// The choices of `p`, or its Off and On, side by side in `row`: words, or a number whose unit stands under the row.
     pub(super) fn segments(&mut self, ui: &mut Ui, p: &ParamInfo, row: Rect) {
+        self.segments_or_lever(ui, p, row, row.left_center());
+    }
+
+    /// [`Self::segments`]; where a toggle is a lever, what it is set to stands at `word`.
+    pub(super) fn segments_or_lever(&mut self, ui: &mut Ui, p: &ParamInfo, row: Rect, word: Pos2) {
         let t = Tokens::current();
         let now = self.value(p.id).round().max(0.0) as usize;
         let mut picked = None;
@@ -317,7 +322,7 @@ impl Panel<'_> {
             if lever.is_some() {
                 // Two kinds both stand beside the lever, the chosen one bold. A toggle says only what it is set to.
                 let font = if on { bold(11.5) } else { regular(11.5) };
-                let (at, room) = if toggle { (row.left_center(), grip.x - 12.0 - row.left()) } else { (pos2(row.center().x, cell.center().y), 46.0) };
+                let (at, room) = if toggle { (word, grip.x - 12.0 - word.x) } else { (pos2(row.center().x, cell.center().y), 46.0) };
                 if on || !toggle {
                     self.words(ui, (at, Align2::LEFT_CENTER), text(choice), font, t.text, room);
                 }
@@ -452,6 +457,24 @@ impl Panel<'_> {
         if self.lit_button(ui, place, rect, name, on, mark) {
             let next = if on { 0.0 } else { 1.0 };
             self.set(ui, p, if ui.input(|i| i.modifiers.alt) { p.default } else { next });
+        }
+    }
+
+    /// The choices of `p`, which belongs to `of`, each a key in its own one of `cells`.
+    pub(super) fn choice_keys(&mut self, ui: &mut Ui, p: &ParamInfo, of: &str, cells: &[Rect]) {
+        let now = self.value(p.id).round().max(0.0) as usize;
+        let mut picked = None;
+        for (i, (choice, cell)) in p.choices.iter().zip(cells).enumerate() {
+            let id = ui.scope_id().with(("segment", p.id, i));
+            let name = format!("{}, {of}", text(choice));
+            let (on, skin) = (i == now, self.skin);
+            let mark = |ui: &Ui, ink| key_word(ui, *cell, text(choice), on, ink, skin);
+            if self.key(ui, (id, egui::Role::RadioButton), *cell, &name, on, mark).clicked() {
+                picked = Some(if ui.input(|i| i.modifiers.alt) { p.default } else { i as f32 });
+            }
+        }
+        if let Some(x) = picked {
+            self.set(ui, p, x);
         }
     }
 

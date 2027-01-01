@@ -2,6 +2,7 @@
 //! burn-in; in the main window or in an OS window of its own, which can go full screen) and Window › Video Universe (the whole Video track as a strip; click to locate).
 
 use crate::SoundApp;
+use crate::controls::EditorUi as _;
 use crate::theme::{mono, regular};
 use crate::video_track::{MovieKey, movie_secs, online, picture_at};
 use egui::{Align2, Color32, Rect, Sense, pos2, vec2};
@@ -246,7 +247,7 @@ fn header(app: &mut SoundApp, ui: &mut egui::Ui) -> Rect {
                 set_separate(app, separate);
             }
         }
-        if app.ui.video_separate && ui.button(crate::localization::text("Full Screen")).clicked() {
+        if app.ui.video_separate && ui.action(crate::localization::text("Full Screen")).clicked() {
             app.ui.video_fullscreen = true;
         }
         let height = ui.fonts_mut(|f| f.row_height(&status_style().0));

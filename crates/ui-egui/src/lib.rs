@@ -21,6 +21,7 @@ mod batch_rename;
 pub mod bounce;
 pub mod channel_titles;
 pub mod control;
+mod controls;
 pub mod credits;
 pub mod dialogs;
 pub mod docking;
@@ -271,6 +272,9 @@ pub struct UiState {
     /// is placed, for a driver whose reported latency is off. Positive places takes later.
     /// Within ±[`RECORD_OFFSET_LIMIT`].
     pub record_offset: i64,
+    /// Last explicitly saved measurement, in ui.json on this machine only.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub loopback_profile: Option<soundcraft_playback::loopback::Profile>,
     /// The Mix window lives in its own native window (Window › Mix in Separate Window); the main
     /// window then always shows Edit.
     pub mix_separate: bool,
@@ -336,7 +340,8 @@ pub struct UiState {
     pub src_quality: String,
 }
 
-/// An announcement of [`UiState::say_for_sure`].
+/// An announcement of [`UiState::say_for_sure`], or of an import's warning, which another file of the same frame must
+/// not silence.
 #[derive(Clone, Debug)]
 pub struct KeptAnnouncement {
     /// Its count in `UiState::announcements`.
@@ -446,6 +451,7 @@ impl Default for UiState {
             audio: soundcraft_playback::AudioConfig::default(),
             midi_sync: Default::default(),
             record_offset: 0,
+            loopback_profile: None,
             mix_separate: false,
             show_io_setup: false,
             show_listen_level: false,
@@ -884,6 +890,7 @@ pub struct SoundApp {
     /// The takes of busses in the record pass under way.
     bus_recorders: Vec<soundcraft_playback::record::Recorder>,
     pub tuner: panels::tuner::Tuner,
+    pub(crate) loopback: panels::loopback::Panel,
     /// The open input was opened for the tuner alone: it closes with the tuner, once nothing else uses it.
     tuner_opened_input: bool,
     /// No track or take has asked for the input since the tuner did, whether it opened or not.
@@ -1044,6 +1051,9 @@ pub struct SoundApp {
     /// the session's plugins, or both, which a session replacement should clear. A later command
     /// error, an explicit status or a replacement resets it.
     document_command_status: Option<String>,
+    /// The status text of the last Separate that left locked clips whole, so a later Separate that
+    /// leaves none can take it back while it is still shown.
+    separate_status: Option<String>,
     /// The status line at the last frame's [`Self::tell_plugin_trouble`], which puts what it says behind anything newer,
     /// and [`UiState::announcements`] then: a warning announced again in the same words is newer, too.
     status_seen: (String, u64),
@@ -1292,6 +1302,8 @@ pub struct SoundApp {
     shown_plugin_windows: Vec<(TrackId, usize)>,
     /// `Engine::state_generation_count` as of the last session handed to the player.
     last_gen_count: u64,
+    /// The player was last given the session with this many crashed plugins switched on again.
+    last_releases: u64,
     fonts_ready: bool,
     fonts_installed: bool,
     /// The interface language the fonts were installed for; a switch reorders the CJK fallbacks
@@ -1386,6 +1398,9 @@ pub struct SoundApp {
     /// Tests stand in for an editor that shows host values: the corrections it was given.
     #[cfg(test)]
     editor_corrections: Option<Vec<(TrackId, usize, String, f32)>>,
+    /// The plugin parameters given their own value back, for tests.
+    #[cfg(test)]
+    given_own: Vec<(TrackId, usize, &'static str)>,
     pub frame_ms: f32,
     last_frame: Option<f64>,
     /// Plugin scans started from the native menu bar that have not finished (#2632).
