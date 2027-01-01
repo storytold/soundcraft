@@ -130,6 +130,27 @@ impl SoundApp {
         }
     }
 
+    /// For a command that gives the plugin in a slot other settings (`mix.load_plugin_preset`, `mix.set_plugin_settings`,
+    /// and `mix.insert_state` without the generation of a live instance; the first two also its linked copies): the
+    /// rides whose plugin is the one in its slot now, for [`Self::keep_rides_given_settings`]. Call before the command.
+    pub(crate) fn rides_given_settings(&self, id: &str) -> Option<Vec<(TrackId, String)>> {
+        matches!(id, "mix.load_plugin_preset" | "mix.set_plugin_settings" | "mix.insert_state")
+            .then(|| self.touched_params.keys().filter(|key| self.rides_own_plugin(key)).cloned().collect())
+    }
+
+    /// Other settings give the plugin in a slot another state generation, but it is still the same plugin: a ride on it
+    /// goes on, and the value from the hand stays in its lane (presets are never written). `rides` are those
+    /// [`Self::rides_given_settings`] found before the command; one whose slot has another plugin since (by id) is left
+    /// for [`Self::drop_replaced_params`].
+    pub(crate) fn keep_rides_given_settings(&mut self, rides: Option<Vec<(TrackId, String)>>) {
+        for key in rides.into_iter().flatten() {
+            let Some(now) = slot_of(&key.1).and_then(|slot| self.plugin_in(key.0, slot)) else { continue };
+            if let Some(touch) = self.touched_params.get_mut(&key).filter(|touch| touch.plugin.0 == now.0) {
+                touch.plugin = now;
+            }
+        }
+    }
+
     /// A command that moves a plugin takes its automation lanes with it (`mix.insert_transfer`, `mix.insert_move`,
     /// `mix.instrument_transfer`, unless it copies): a ride on that plugin ends here, at the playhead, before its lanes
     /// leave the slot they are written in. Afterwards the pass could not find them to close, and the last value written
@@ -688,6 +709,31 @@ mod tests {
             assert!(stop(&mut app) > replaced + sec);
             assert_eq!(at(&app, kick, replaced - sec / 20), -20.0, "{mode}: the ride up to there stays");
             assert_eq!(at(&app, kick, replaced + sec), OLD, "{mode}: nobody touched the new plugin");
+        }
+    }
+
+    /// Settings given to the same plugin (a preset picked in SoundCraft's own menu, for it and its linked copies) give
+    /// its slot another state generation, but nothing was replaced: the ride goes on, and a let-go knob keeps the hand's
+    /// value in Latch and Write, as it does for a preset picked in the plugin's own window. (`mix.insert_state` without
+    /// a generation gives a state the same way, and works on a built-in plugin.)
+    #[test]
+    fn settings_given_to_the_same_plugin_do_not_end_its_ride() {
+        for mode in ["latch", "write"] {
+            let (mut app, kick, sec) = playing(mode);
+            turn(&mut app, kick, -20.0, true);
+            frames(&mut app, 4);
+            turn(&mut app, kick, -20.0, false);
+            frames(&mut app, 4);
+            let generation = app.engine.state_generation(kick, 1);
+            app.run("mix.insert_state", json!({"track": kick.0, "slot": 1, "state": null})).unwrap();
+            assert_ne!(app.engine.state_generation(kick, 1), generation, "{mode}: the slot's state is another one");
+            let given = app.engine.transport.position;
+            frames(&mut app, 20);
+            let end = stop(&mut app);
+            assert!(end > given + sec / 2);
+            for pos in [given + sec / 20, given + sec / 2, end] {
+                assert_eq!(at(&app, kick, pos), -20.0, "{mode}: the hand's value stays after the settings, {} after", pos - given);
+            }
         }
     }
 

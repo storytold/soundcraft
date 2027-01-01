@@ -810,9 +810,12 @@ impl SoundApp {
         #[cfg(any(unix, windows))]
         let sources_before = self.engine.session().sources.len();
         self.end_rides_of_moved_plugins(id, &params);
+        // Other settings for the same plugin (a preset, or a state given for it): its knobs' rides go on.
+        let rides_in_place = self.rides_given_settings(id);
         match self.engine.execute(id, &params) {
             Ok(mut v) => {
                 self.clear_command_error(id);
+                self.keep_rides_given_settings(rides_in_place);
                 self.hand_off_audition(id, &mut v);
                 midi_editor::patterns::mark_open_clip(self, id, &mut v);
                 self.dialogs.session_changed(self.engine.session());
