@@ -630,6 +630,10 @@ fn hold_file() -> std::path::PathBuf {
 
 unsafe extern "C" fn state_save(p: *const clap_plugin, stream: *const clap_ostream) -> bool {
     let f = unsafe { fx(p) };
+    // As some plugins do: the state is said to have changed while it is asked for.
+    let host = unsafe { &*f.host };
+    let more = unsafe { (host.get_extension.unwrap())(f.host, CLAP_EXT_STATE.as_ptr()) } as *const clap_host_state;
+    unsafe { (more.as_ref().expect("host state extension").mark_dirty.unwrap())(f.host) };
     while std::fs::read_to_string(hold_file()).is_ok_and(|gain| gain.parse() == Ok(f.gain)) {
         std::thread::sleep(std::time::Duration::from_millis(5));
     }

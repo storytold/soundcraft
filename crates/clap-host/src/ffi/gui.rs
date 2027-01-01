@@ -559,7 +559,7 @@ impl GuiLink {
         let stream = clap_ostream { ctx: (&mut out as *mut Vec<u8>).cast::<c_void>(), write: Some(ostream_write) };
         // SAFETY: live plugin (`alive`, under the lock); the stream and its context live on this
         // frame for the call.
-        unsafe { save(g.plugin, &stream) }.then_some(out)
+        super::host::while_read(|| unsafe { save(g.plugin, &stream) }).then_some(out)
     }
 
     /// Gives the plugin the name of its track (`clap.track-info`): kept for the plugin's `get`, and

@@ -1,7 +1,7 @@
 use super::module::tuid_bytes;
 use super::{
-    Arc, AtomicBool, AtomicU32, Class, ComPtr, ComRef, ComWrapper, EDIT_CAP, FUnknown, IComponentHandlerTrait, IConnectionPointTrait,
-    IHostApplicationTrait, Interface, Mutex, Ordering, PoisonError, TryLockError, c_void, sb, sv, write_c16,
+    Arc, AtomicBool, AtomicU32, Class, ComPtr, ComRef, ComWrapper, EDIT_CAP, FUnknown, IComponentHandler2Trait, IComponentHandlerTrait,
+    IConnectionPointTrait, IHostApplicationTrait, Interface, Mutex, Ordering, PoisonError, TryLockError, c_void, sb, sv, write_c16,
 };
 use std::collections::{HashMap, VecDeque};
 use vst3::com_scrape_types::{Construct, Guid, Header, Inherits, Unknown, Wrapper};
@@ -10,11 +10,14 @@ use vst3::com_scrape_types::{Construct, Guid, Header, Inherits, Unknown, Wrapper
 
 /// The host context handed to `initialize` (`IHostApplication`) and to the controller
 /// (`IComponentHandler`: parameter edits made in the plugin's editor are queued for the UI, whose
-/// editor handle passes them on to the processor and reports them for the session).
+/// editor handle passes them on to the processor and reports them for the session; `IComponentHandler2`: a
+/// change its parameters don't show).
 pub(crate) struct HostContext {
     /// The latency the plugin last gave. The audio thread takes it from here instead of asking.
     pub latency: AtomicU32,
     pub restart_requested: AtomicBool,
+    /// The plugin said its state changed (`setDirty`).
+    pub dirty: AtomicBool,
     /// The plugin said the parameter Program Change drives, or its step count, may have changed
     /// (`kMidiCCAssignmentChanged`, or `kParamTitlesChanged`, which covers step counts).
     pub program_params_changed: AtomicBool,
@@ -27,13 +30,28 @@ impl Default for HostContext {
         HostContext {
             latency: AtomicU32::new(0),
             restart_requested: AtomicBool::new(false),
+            dirty: AtomicBool::new(false),
             program_params_changed: AtomicBool::new(false),
             edits: Mutex::new(Vec::with_capacity(EDIT_CAP)),
         }
     }
 }
 
+thread_local! {
+    /// This thread is reading a plugin's state (see [`HostContext::while_read`]).
+    static READING: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
 impl HostContext {
+    /// Runs `read`, which asks a plugin for its state. A `setDirty` from inside it says nothing new: heard, it
+    /// would ask for the next read, and so on.
+    pub fn while_read<T>(read: impl FnOnce() -> T) -> T {
+        let was = READING.replace(true);
+        let out = read();
+        READING.set(was);
+        out
+    }
+
     /// Takes the queued editor edits.
     pub fn take_edits(&self) -> Vec<(u32, f64)> {
         let mut e = self.edits.lock().unwrap_or_else(PoisonError::into_inner);
@@ -45,7 +63,7 @@ impl HostContext {
 
 #[cfg(not(target_os = "linux"))]
 impl Class for HostContext {
-    type Interfaces = (sv::IHostApplication, sv::IComponentHandler);
+    type Interfaces = (sv::IHostApplication, sv::IComponentHandler, sv::IComponentHandler2);
 }
 
 /// On Linux the host context is also the plugin's `IWaylandHost` (VST3 3.8): Wayland editors draw
@@ -176,6 +194,25 @@ impl IComponentHandlerTrait for HostContext {
         }
         self.restart_requested.store(true, Ordering::Relaxed);
         sb::kResultOk
+    }
+}
+
+/// Only `setDirty`: a plugin that asks for the rest is told that it isn't there.
+impl IComponentHandler2Trait for HostContext {
+    unsafe fn setDirty(&self, state: sb::TBool) -> sb::tresult {
+        if state != 0 && !READING.get() {
+            self.dirty.store(true, Ordering::Relaxed);
+        }
+        sb::kResultOk
+    }
+    unsafe fn requestOpenEditor(&self, _name: sb::FIDString) -> sb::tresult {
+        sb::kNotImplemented
+    }
+    unsafe fn startGroupEdit(&self) -> sb::tresult {
+        sb::kNotImplemented
+    }
+    unsafe fn finishGroupEdit(&self) -> sb::tresult {
+        sb::kNotImplemented
     }
 }
 
