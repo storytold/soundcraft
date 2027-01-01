@@ -99,6 +99,26 @@ fn escape_discards_the_preview() {
     assert!(h.get_by_role_and_label(Role::Button, "Humanize…").is_focused(), "the focus is back on the button");
 }
 
+/// The fretboard draws neither the preview nor which notes are selected, so Humanize isn't offered
+/// there, and a popup open in the piano roll closes when the view changes.
+#[test]
+fn humanize_is_offered_only_in_the_view_that_previews_it() {
+    let (mut h, _) = harness();
+    h.get_by_role_and_label(Role::Button, "Humanize…").click_accesskit();
+    h.run_steps(3);
+    assert!(h.query_by_role_and_label(Role::Button, "Apply").is_some(), "the piano roll offers it");
+    let session = h.state().engine.session().clone();
+    h.state_mut().run("midi.editor_view", json!({"view": "fretboard"})).unwrap();
+    h.run_steps(3);
+    assert!(h.query_by_role_and_label(Role::Button, "Humanize…").is_none(), "the fretboard offers it without a preview");
+    assert!(h.query_by_role_and_label(Role::Button, "Apply").is_none(), "the popup stayed open over the fretboard");
+    assert!(!egui::Popup::is_any_open(&h.ctx), "a popup nobody sees would hold back Delete");
+    h.state_mut().run("midi.editor_view", json!({"view": "piano_roll"})).unwrap();
+    h.run_steps(3);
+    assert!(h.query_by_role_and_label(Role::Button, "Humanize…").is_some(), "back in the piano roll it is offered again");
+    assert!(h.state().engine.session().tracks == session.tracks, "changing the view humanized the notes");
+}
+
 /// Opened by an assistive technology's click, which leaves the button unfocused, the popup still
 /// takes the focus, and Apply or Escape gives it to the button.
 #[test]
