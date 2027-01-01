@@ -420,6 +420,11 @@ impl PreparedPathPdc {
         }
     }
 
+    /// When `id`'s strip has its output in this block: its own latency after that of what feeds it.
+    pub(crate) fn arrival(&self, id: TrackId) -> Option<usize> {
+        self.tracks.get(&id).and_then(|&i| self.nodes.get(i)).map(|n| n.arrival)
+    }
+
     pub(crate) fn set_latency(&mut self, id: TrackId, latency: usize) {
         if let Some(&i) = self.tracks.get(&id) {
             self.nodes[i].intrinsic = latency;

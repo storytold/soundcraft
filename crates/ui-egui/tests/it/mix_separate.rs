@@ -48,6 +48,9 @@ thread_local! {
     /// Whether the Mix window's last pass asked for the focus, and the comments field of Kick's strip in it.
     static MIX_ASKED: Cell<bool> = const { Cell::new(false) };
     static COMMENTS: Cell<Option<NodeId>> = const { Cell::new(None) };
+    /// Live AccessKit tree snapshot for the native Mix viewport (nodes by id, root id, focused id).
+    static MIX_TREE: RefCell<(std::collections::HashMap<NodeId, egui::accesskit::Node>, Option<NodeId>, Option<NodeId>)> =
+        RefCell::new((std::collections::HashMap::new(), None, None));
 }
 
 fn mix() -> ViewportId {
@@ -84,9 +87,23 @@ pub(crate) fn native_windows(ctx: &egui::Context) {
         let mut output = ctx.run_ui(raw, viewport.viewport_ui_cb);
         output.textures_delta.clear();
         MIX_ASKED.set(MIX_ASKED.get() || asks_for_focus(&output, mix()));
-        let nodes = output.platform_output.accesskit_update.map(|update| update.nodes).unwrap_or_default();
-        let comments = nodes.iter().find(|(_, node)| node.label() == Some("Comments for Kick"));
-        COMMENTS.set(comments.map(|(id, _)| *id).or(COMMENTS.get()));
+        let update = output.platform_output.accesskit_update;
+        if let Some(update) = update {
+            let comments = update.nodes.iter().find(|(_, node)| node.label() == Some("Comments for Kick"));
+            COMMENTS.set(comments.map(|(id, _)| *id).or(COMMENTS.get()));
+            if id == mix() {
+                MIX_TREE.with(|tree| {
+                    let (nodes, root, focus) = &mut *tree.borrow_mut();
+                    if let Some(t) = update.tree {
+                        *root = Some(t.root);
+                    }
+                    *focus = Some(update.focus);
+                    for (node_id, node) in update.nodes {
+                        nodes.insert(node_id, node);
+                    }
+                });
+            }
+        }
     });
 }
 
@@ -660,4 +677,139 @@ fn plugin_panels_come_in_front_of_mix_when_both_are_asked_for_and_from_a_docked_
         // Mix, which comes under the menus, reaches their lower part.
         assert_ne!(h.ctx.layer_id_at(panel.rect.center_bottom() - vec2(0.0, 10.0)), mix, "arranged from Mix: {panel:?}");
     }
+}
+
+/// Live nodes reachable from the Mix viewport's AccessKit root, and its currently focused node id.
+fn mix_live_nodes() -> (Vec<(NodeId, egui::accesskit::Node)>, Option<NodeId>) {
+    MIX_TREE.with(|tree| {
+        let (nodes, root, focus) = &*tree.borrow();
+        let mut live = Vec::new();
+        let mut stack: Vec<NodeId> = (*root).into_iter().collect();
+        let mut seen = std::collections::HashSet::new();
+        while let Some(id) = stack.pop() {
+            if !seen.insert(id) {
+                continue;
+            }
+            if let Some(node) = nodes.get(&id) {
+                for &child in node.children() {
+                    stack.push(child);
+                }
+                live.push((id, node.clone()));
+            }
+        }
+        (live, *focus)
+    })
+}
+
+fn mix_node(role: egui::accesskit::Role, label: &str) -> Option<(NodeId, egui::accesskit::Node, bool)> {
+    let (live, focus) = mix_live_nodes();
+    live.into_iter().find(|(_, node)| node.role() == role && node.label() == Some(label)).map(|(id, node)| (id, node, focus == Some(id)))
+}
+
+fn mix_center(node: &egui::accesskit::Node) -> Pos2 {
+    let b = node.bounds().expect("node bounds");
+    pos2((b.x0 + b.x1) as f32 / 2.0, (b.y0 + b.y1) as f32 / 2.0)
+}
+
+/// In a separate native Mix window, the Plugin Browser's preset rename popup can open Craft's right-click edit menu
+/// on `New name`: Down + Enter runs `Select All` without closing the preset popup, and one Escape closes only the
+/// edit menu while keeping the popup and typed name intact (and a second Escape closes the preset popup).
+#[test]
+fn edit_menu_in_separate_mix_windows_plugin_browser_handles_down_enter_and_escape() {
+    use egui::accesskit::Role;
+    let _hosts = crate::plugin_manager::stable_hosts();
+    MIX_TREE.with(|tree| *tree.borrow_mut() = (std::collections::HashMap::new(), None, None));
+    let dir = tempfile::tempdir().unwrap();
+    let folder = dir.path().join(soundcraft_ui_egui::preset_folder_name("trim"));
+    std::fs::create_dir_all(&folder).unwrap();
+    std::fs::write(folder.join("Quiet.json"), br#"{"params":{}}"#).unwrap();
+
+    let mut w = Windows::new();
+    w.app.preset_dir = Some(dir.path().to_path_buf());
+    w.app.plugin_browser.side = soundcraft_ui_egui::plugin_browser::Side::All;
+    w.app.run("window.plugin_browser", json!({"value": true})).unwrap();
+    w.click(mix());
+    w.frames(4);
+
+    // Search for "trim" and select it in the Mix window's Plugin Browser so "Quiet, preset" is listed.
+    let (_, search_node, _) = mix_node(Role::TextInput, "Search plugins and presets").expect("Plugin Browser search in Mix window");
+    let search_pos = mix_center(&search_node);
+    w.frame(vec![Event::PointerMoved(search_pos)]);
+    w.frame(vec![Event::PointerButton { pos: search_pos, button: PointerButton::Primary, pressed: true, modifiers: Modifiers::NONE }]);
+    w.frame(vec![Event::PointerButton { pos: search_pos, button: PointerButton::Primary, pressed: false, modifiers: Modifiers::NONE }]);
+    w.frames(2);
+    w.frame(vec![Event::Text("trim".into())]);
+    w.frames(3);
+    w.press(Modifiers::NONE, Key::ArrowDown);
+    w.frames(4);
+
+    let right_click = |w: &mut Windows, pos: Pos2| {
+        w.frame(vec![Event::PointerMoved(pos)]);
+        w.frames(1);
+        w.frame(vec![Event::PointerButton { pos, button: PointerButton::Secondary, pressed: true, modifiers: Modifiers::NONE }]);
+        w.frames(1);
+        w.frame(vec![Event::PointerButton { pos, button: PointerButton::Secondary, pressed: false, modifiers: Modifiers::NONE }]);
+        w.frames(1);
+    };
+
+    let open_rename_and_type = |w: &mut Windows, typed: &str| {
+        let (_, preset, _) = mix_node(Role::ListBoxOption, "Quiet, preset").expect("Quiet preset row in Mix window");
+        right_click(w, mix_center(&preset));
+        let (_, field, _) = mix_node(Role::TextInput, "New name").expect("New name field in Mix window");
+        assert!(mix_center(&field).is_finite());
+        // Select all and type a new name.
+        w.press(Modifiers::COMMAND, Key::A);
+        w.frame(vec![Event::Text(typed.into())]);
+        w.frames(3);
+        let (_, field, _) = mix_node(Role::TextInput, "New name").expect("New name stays open after typing");
+        assert_eq!(field.value(), Some(typed));
+        right_click(w, mix_center(&field));
+        assert!(mix_node(Role::MenuItem, "Select All").is_some(), "EditMenu opened in Mix window");
+    };
+
+    // 1) Down to Select All + Enter runs Select All, closes EditMenu, keeps popup open, and returns focus to New name.
+    open_rename_and_type(&mut w, "DraftRename");
+    let mut reached = false;
+    for _ in 0..16 {
+        if mix_node(Role::MenuItem, "Select All").is_some_and(|(_, _, focused)| focused) {
+            reached = true;
+            break;
+        }
+        w.press(Modifiers::NONE, Key::ArrowDown);
+    }
+    assert!(reached, "ArrowDown should reach Select All in the Mix window's EditMenu");
+    w.press(Modifiers::NONE, Key::Enter);
+    w.frames(4);
+    assert!(mix_node(Role::MenuItem, "Select All").is_none(), "Enter closed EditMenu in Mix window");
+    let (_, field, focused) = mix_node(Role::TextInput, "New name").expect("preset popup stayed open after Enter on Select All");
+    assert!(focused, "focus returned to New name in Mix window");
+    assert_eq!(field.value(), Some("DraftRename"));
+    w.frame(vec![Event::Text("Bright".into())]);
+    w.frames(3);
+    assert_eq!(
+        mix_node(Role::TextInput, "New name").expect("New name still open").1.value(),
+        Some("Bright"),
+        "Select All actually ran in Mix window so typing replaced the whole draft"
+    );
+    w.press(Modifiers::NONE, Key::Escape);
+    w.frames(3);
+    assert!(mix_node(Role::TextInput, "New name").is_none(), "Escape closed preset popup before part 2");
+
+    // 2) One Escape (including held-Escape repeats) closes ONLY EditMenu and preserves the typed name; a second closes the popup.
+    open_rename_and_type(&mut w, "KeptName");
+    w.key(Modifiers::NONE, Key::Escape, true);
+    // Simulate a held Escape repeat before releasing.
+    w.frame(vec![Event::Key { key: Key::Escape, physical_key: None, pressed: true, repeat: true, modifiers: Modifiers::NONE }]);
+    w.frames(2);
+    w.key(Modifiers::NONE, Key::Escape, false);
+    w.frames(3);
+    assert!(mix_node(Role::MenuItem, "Select All").is_none(), "1st Escape closed EditMenu in Mix window");
+    let (_, field, focused) = mix_node(Role::TextInput, "New name").expect("1st Escape kept the preset popup open in Mix window");
+    assert_eq!(field.value(), Some("KeptName"), "1st Escape preserved the typed name");
+    assert!(focused, "1st Escape returned focus to New name");
+
+    // Second Escape closes the preset popup.
+    w.press(Modifiers::NONE, Key::Escape);
+    w.frames(3);
+    assert!(mix_node(Role::TextInput, "New name").is_none(), "2nd Escape closed the preset popup in Mix window");
 }
