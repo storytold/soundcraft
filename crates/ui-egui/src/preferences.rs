@@ -1243,6 +1243,12 @@ fn page_fill() -> egui::Color32 {
     crate::widgets::shade(Tokens::current().panel_bg2, 0.09)
 }
 
+/// The fill of a card's title band or of the tabs not shown: in a dark theme a step lighter than `color`, so that they
+/// stand out less sharply from the page.
+fn band_fill(ui: &egui::Ui, color: egui::Color32) -> egui::Color32 {
+    if ui.visuals().dark_mode { crate::widgets::shade(color, 0.05) } else { color }
+}
+
 /// A bar of the page's gray on the window's dark ground, its contents in one row.
 fn bar(ui: &mut egui::Ui, add_contents: impl FnOnce(&mut egui::Ui)) {
     egui::Frame::new().fill(page_fill()).corner_radius(3.0).inner_margin(egui::Margin::same(BAR_MARGIN)).show(ui, |ui| {
@@ -1305,7 +1311,7 @@ fn page_tabs(ui: &mut egui::Ui, labels: impl IntoIterator<Item = RichText>, show
                 }
                 let end = ui.cursor().left();
                 let strip = egui::Rect::from_min_max(row.min, egui::pos2(row.right().max(end), bottom));
-                ui.painter().set(rest, egui::Shape::rect_filled(strip, egui::CornerRadius { nw: 3, ne: 3, sw: 0, se: 0 }, t.panel_bg));
+                ui.painter().set(rest, egui::Shape::rect_filled(strip, egui::CornerRadius { nw: 3, ne: 3, sw: 0, se: 0 }, band_fill(ui, t.panel_bg)));
                 if end < strip.right() {
                     ui.painter().hline(end..=strip.right(), bottom - 0.5, Stroke::new(1.0, t.border));
                 }
@@ -1479,7 +1485,7 @@ fn paint_cards(ui: &egui::Ui, cards: &[Card]) {
         let line = if card.highlight { Stroke::new(1.5, t.meter_yellow) } else { Stroke::new(1.0, t.border) };
         let ground = vec![
             egui::Shape::rect_filled(rect, CARD_RADIUS, page_fill()),
-            egui::Shape::rect_filled(rect.with_max_y(card.title_bottom), top, t.window_bg),
+            egui::Shape::rect_filled(rect.with_max_y(card.title_bottom), top, band_fill(ui, t.window_bg)),
             egui::Shape::rect_stroke(rect, CARD_RADIUS, line, egui::StrokeKind::Inside),
         ];
         ui.painter().set(card.ground, egui::Shape::Vec(ground));
