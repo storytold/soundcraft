@@ -1273,7 +1273,8 @@ pub fn show(app: &mut SoundApp, ui: &mut Ui) {
     }
     let snapping = snapping_scale(app.engine.session(), clip.start).is_some();
     let hint_room = (menu_x + map.map_or(0.0, |width| width + SWITCH_GAP), header.max.x);
-    draw_hint(app, ui, header, hint_room, sequence.notes.len(), (reference.as_deref(), snapping));
+    let past = soundcraft_engine::cmd::notes_past_end(app.engine.session(), cid);
+    draw_hint(app, ui, header, hint_room, sequence.notes.len(), (reference.as_deref(), snapping, past));
     let (body_top, preview) = toolbar::show(app, ui, full, header.max.y, Some(cid), grid_ticks);
     // A command of the toolbar may have put the notes in another order: from here on they are as it left them.
     let Some(clip) = app.engine.session().find_clip(cid).map(|(_, c)| c.clone()) else { return };
@@ -1400,11 +1401,19 @@ fn note_count(app: &SoundApp, notes: usize, selected: usize) -> String {
     }
 }
 
-/// The header's hint, from `left` to `end`: the other tracks shown (`reference`), the note count and
+/// The header's hint, from `left` to `end`: first, how many notes start `past` the clip's end, where the roll doesn't
+/// draw them and they don't play, for as long as they do; then the other tracks shown (`reference`), the note count and
 /// what the tool does. Where the whole of it doesn't fit, what the tool does is only in its tip and
 /// in what a screen reader reads. While a note has the keyboard its keys come first, whatever the
 /// tool, and the end is cut off where it doesn't fit.
-fn draw_hint(app: &SoundApp, ui: &mut Ui, header: Rect, (left, end): (f32, f32), notes: usize, (reference, snapping): (Option<&str>, bool)) {
+fn draw_hint(
+    app: &SoundApp,
+    ui: &mut Ui,
+    header: Rect,
+    (left, end): (f32, f32),
+    notes: usize,
+    (reference, snapping, past): (Option<&str>, bool, usize),
+) {
     let t = Tokens::current();
     let s = app.engine.session();
     let fretboard = MidiEditorView::current(s) == MidiEditorView::Fretboard;
@@ -1436,6 +1445,19 @@ fn draw_hint(app: &SoundApp, ui: &mut Ui, header: Rect, (left, end): (f32, f32),
         let key = if ui.ctx().os().is_mac() { "Cmd" } else { "Ctrl" };
         format!("{whole} · {}", crate::localized_format!("{key}+wheel: zoom · Alt+wheel: row height", key = key))
     };
+    // The roll ends at the clip's end, so notes past it aren't drawn: said first, where a narrow header still has room.
+    let warning = (past > 0).then(|| {
+        if past == 1 {
+            crate::localized_format!("1 note starts past the clip's end and won't play")
+        } else {
+            crate::localized_format!("{count} notes start past the clip's end and won't play", count = past)
+        }
+    });
+    let lead = warning.map(|w| format!("{w} · "));
+    let (whole, count) = match &lead {
+        Some(lead) => (format!("{lead}{whole}"), format!("{lead}{count}")),
+        None => (whole, count),
+    };
     // The hint stops short of the header's end.
     let room = Rect::from_min_max(pos2(left, header.min.y), pos2(end - 8.0, header.max.y));
     if room.width() <= 24.0 {
@@ -1445,7 +1467,13 @@ fn draw_hint(app: &SoundApp, ui: &mut Ui, header: Rect, (left, end): (f32, f32),
     let shown = if fits || keys.is_some() { whole.clone() } else { count };
     let mut c = ui.new_child(egui::UiBuilder::new().max_rect(room).layout(egui::Layout::left_to_right(egui::Align::Center)));
     let shortened = shown != whole;
-    let resp = c.add(egui::Label::new(egui::RichText::new(shown).font(regular(11.0)).color(t.text_dim)).truncate().selectable(false));
+    // The warning in the text colour, the rest dimmer.
+    let mut job = egui::text::LayoutJob::default();
+    let (head, rest) = lead.as_deref().and_then(|lead| shown.split_at_checked(lead.len())).unwrap_or(("", &shown));
+    for (text, colour) in [(head, t.text), (rest, t.text_dim)] {
+        job.append(text, 0.0, egui::TextFormat::simple(regular(11.0), colour));
+    }
+    let resp = c.add(egui::Label::new(job).truncate().selectable(false));
     if shortened {
         ui.ctx().accesskit_node_builder(resp.id, |node| node.set_value(whole.as_str()));
         resp.on_hover_text(whole);
@@ -1920,8 +1948,8 @@ fn select_popup(app: &mut SoundApp, button: &egui::Response, cid: ClipId) -> Opt
     picked.filter(|_| open)
 }
 
-/// What Reverse Notes and Invert Pitches do, for their hover text. `None` for every other command: these two alone
-/// work on the selected notes or, with none selected, on the whole clip.
+/// What Reverse Notes, Invert Pitches, Double Length and Halve Length do, for their hover text. `None` for every other
+/// command: these alone work on the selected notes or, with none selected, on the whole clip.
 fn note_op_hint(id: &str) -> Option<&'static str> {
     match id {
         "event.reverse_notes" => Some(crate::localization::text(
@@ -1930,8 +1958,37 @@ fn note_op_hint(id: &str) -> Option<&'static str> {
         "event.invert_pitches" => {
             Some(crate::localization::text("Turn the selected notes (or the whole clip) upside down: the highest and lowest pitches swap"))
         }
+        "event.double_length" => Some(crate::localization::text(
+            "Make the selected notes (or the whole clip) take twice as long. Controller data, such as the sustain pedal, moves only with the whole clip.",
+        )),
+        "event.halve_length" => Some(crate::localization::text(
+            "Make the selected notes (or the whole clip) take half as long. Controller data, such as the sustain pedal, moves only with the whole clip.",
+        )),
         _ => None,
     }
+}
+
+/// What Double Length or Halve Length left undone, from the command's `reply`: locked clips it left unchanged, and
+/// notes it moved to or past a clip's end, where they don't play. Double Length stops at the next clip on the
+/// track, and the track's MIDI delay can carry a note past the end, so no cause is named.
+pub(crate) fn scale_result_words(reply: &Value) -> Option<String> {
+    let count = |key: &str| reply.get(key).and_then(Value::as_u64).filter(|&n| n > 0);
+    let locked = count("skipped").map(|n| {
+        if n == 1 {
+            crate::localized_format!("1 locked clip was left unchanged")
+        } else {
+            crate::localized_format!("{count} locked clips were left unchanged", count = n)
+        }
+    });
+    let past = count("past_end").map(|n| {
+        if n == 1 {
+            crate::localized_format!("1 note now starts past the clip's end and won't play")
+        } else {
+            crate::localized_format!("{count} notes now start past the clip's end and won't play", count = n)
+        }
+    });
+    let said: Vec<String> = [locked, past].into_iter().flatten().collect();
+    (!said.is_empty()).then(|| said.join(" · "))
 }
 
 /// The notes selected on the piano roll, as `{clip, indices}`, while it shows them. The Step Sequencer and the

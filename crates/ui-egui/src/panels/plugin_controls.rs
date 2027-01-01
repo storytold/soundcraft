@@ -72,9 +72,9 @@ fn line(ui: &Ui, (at, align): (Pos2, Align2), words: &str, font: egui::FontId, c
 
 /// The word on a key in `rect`, bold while the key is `on`.
 fn key_word(ui: &Ui, rect: Rect, word: &str, on: bool, ink: Color32, skin: Option<&Skin>) {
-    let (font, up) = if on { (bold(11.0), 1.0) } else { (regular(11.0), 0.0) };
+    let font = if on { bold(11.0) } else { regular(11.0) };
     let font = skin.map_or(font.clone(), |skin| skin.font(font));
-    line(ui, (rect.center() - vec2(0.0, up), Align2::CENTER_CENTER), word, font, ink, rect.width() - 4.0);
+    line(ui, (rect.center(), Align2::CENTER_CENTER), word, font, ink, rect.width() - 4.0);
 }
 
 /// One panel of a plugin's window being drawn.
@@ -380,11 +380,6 @@ impl Panel<'_> {
             ink,
             cell.width() - 4.0,
         );
-        if on {
-            // A line under the words: the choice is told by more than its colour.
-            let under = cell.center().x - 6.0..=cell.center().x + 6.0;
-            ui.painter().hline(under, cell.bottom() - 3.0, Stroke::new(1.5, ink));
-        }
     }
 
     /// A key in `rect`, lit in the panel's colour while it is `on`; `mark` draws what is on it in the ink it is given.
@@ -419,10 +414,6 @@ impl Panel<'_> {
             None => t.text_on(fill),
         };
         mark(ui, ink);
-        if on {
-            // A line under the mark: that it is on is told by more than its colour.
-            p.hline(rect.center().x - 6.0..=rect.center().x + 6.0, rect.bottom() - 3.5, Stroke::new(1.5, ink));
-        }
         if resp.has_focus() {
             focus_ring(p, rect);
         }

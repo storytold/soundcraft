@@ -1,6 +1,6 @@
 use super::{Align2, Rect, Sense, SoundApp, Tokens, Ui, json, mono, pos2, vec2};
 use crate::controls::EditorUi as _;
-use crate::keymap::{tip, tip_with};
+use crate::keymap::tip;
 use soundcraft_model::Session;
 use soundcraft_time::{Samples, TimeFormat, format_length};
 
@@ -38,7 +38,8 @@ pub(super) fn transport_window(app: &mut SoundApp, ctx: &egui::Context) {
                     ("play", "transport.play", "Play (Space)"),
                     ("ffwd", "transport.fast_forward", "Fast Forward"),
                     ("end", "transport.go_to_end", "Go to End (End)"),
-                    ("record", "transport.record", "Record (F12 or Cmd+Space)"),
+                    // Named by `record_tip`, as the Edit toolbar's Record key.
+                    ("record", "transport.record_ready", ""),
                 ] {
                     let size = vec2(34.0, 26.0);
                     if cmd == "transport.play" {
@@ -46,16 +47,18 @@ pub(super) fn transport_window(app: &mut SoundApp, ctx: &egui::Context) {
                         crate::toolbar::play_button(app, ui, size, face);
                         continue;
                     }
-                    let resp = if cmd == "transport.record" {
-                        // macOS gives Cmd+Space to Spotlight unless the user frees it, so name F12 first.
-                        let name = tip_with(name, cmd, Some("F12"), mac);
-                        crate::widgets::icon_button(ui, size, icon, app.engine.transport.recording, &name)
+                    let record = cmd == "transport.record_ready";
+                    let resp = if record {
+                        let name = crate::toolbar::record_tip(mac);
+                        let resp = crate::widgets::icon_button(ui, size, icon, crate::toolbar::record_lit(app, ui.ctx()), &name);
+                        // Its state for assistive technology holds while the button flashes.
+                        let on = app.engine.transport.recording || app.record_ready();
+                        resp.widget_info(|| egui::WidgetInfo::selected(egui::Role::Button, true, on, &*name));
+                        resp
                     } else {
                         crate::widgets::icon_action(ui, size, icon, &tip(name, cmd, mac))
                     };
-                    if cmd == "transport.record"
-                        && let Some(why) = app.record_hint()
-                    {
+                    if record && let Some(why) = app.record_hint() {
                         egui::Tooltip::for_widget(&resp).show(|ui| ui.caption(why));
                     }
                     // Rewind and Fast Forward act once when let go, even after a long hold.
@@ -502,7 +505,8 @@ mod tests {
         );
         h.run_steps(4);
         let controls = h.get_by_role_and_label(Role::Toolbar, "Transport controls");
-        for name in ["Return to Zero (Home)", "Stop (Space)", "Record (F12 or Cmd+Space)"] {
+        // Record names the record-now keys of the system it runs on (this harness: not macOS).
+        for name in ["Return to Zero (Home)", "Stop (Space)", "Record Ready (record at once: F12 or Ctrl+Space)"] {
             let name = crate::localization::text(name);
             assert!(controls.query_by_role_and_label(Role::Button, name).is_some(), "{name} is a button of the bar");
         }

@@ -226,7 +226,7 @@ pub(crate) fn load(app: &mut SoundApp, at: Slot, name: &str) -> Result<(), Strin
             // The defaults a plugin reports aren't always what it starts with.
             return apply(app, at, &Settings { plugin, preset: name.to_owned(), params: Map::new(), state: None, held: Vec::new() });
         }
-        info.params.iter().map(|p| (p.id.to_owned(), json!(p.default))).collect()
+        info.params.iter().map(|p| (p.id.to_owned(), json!(info.start(p)))).collect()
     } else {
         let saved = read(app, &plugin, name)?;
         let params = recallable(info, &saved.params);
@@ -283,7 +283,8 @@ fn edited(app: &mut SoundApp, info: &PluginInfo, ins: &Insert) -> bool {
         })
     };
     if ins.preset == FACTORY_DEFAULT {
-        return info.params.iter().any(|p| differs(p.id, p.default));
+        // An older session's insert can lack a parameter that now starts elsewhere: it was not edited for that.
+        return info.params.iter().any(|p| differs(p.id, if ins.params.contains_key(p.id) { info.start(p) } else { p.default }));
     }
     let now = app.last_frame.unwrap_or_default();
     let key = (ins.plugin.clone(), ins.preset.clone());
