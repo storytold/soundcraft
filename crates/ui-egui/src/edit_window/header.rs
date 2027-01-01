@@ -1140,28 +1140,82 @@ struct VolumePress {
     y: f32,
     document: u64,
     frame: u64,
+    /// The frame of the press. A pass repeated within it sees the same input again, so it neither ends this press with a
+    /// release that came before it nor takes it as a new one.
+    started: u64,
     start_db: f32,
+}
+
+/// Moves the track's volume by the press's vertical travel to `pos`. `events` are the input events of this pass that belong to the press:
+/// a move outside click tolerance among them turns it into a drag, even if the pointer came back. Returns whether the level changed.
+fn drag_volume_press(app: &mut SoundApp, ui: &Ui, track: &Track, p: &mut VolumePress, pos: Pos2, events: std::ops::Range<usize>, fine: bool) -> bool {
+    let mut moved = false;
+    if let Some(origin) = p.click_origin {
+        let click_dist = ui.ctx().options(|o| o.input_options.max_click_dist);
+        let outside = |pos| origin.distance(pos) > click_dist;
+        if outside(pos) || ui.input(|i| i.events[events].iter().any(|e| matches!(e, egui::Event::PointerMoved(pos) if outside(*pos)))) {
+            p.click_origin = None;
+        }
+    }
+    let dy = pos.y - p.y;
+    if p.click_origin.is_none() && dy != 0.0 {
+        let height = crate::widgets::fader_slot(Rect::from_min_size(pos2(0.0, 0.0), vec2(56.0, 170.0))).height();
+        let current = crate::mix_window::mixer_display_volume_db(app, track, track.id);
+        let value = soundcraft_model::fader_pos_to_db(
+            (soundcraft_model::fader_db_to_pos(current) - dy / height * if fine { 0.1 } else { 1.0 }).clamp(0.0, 1.0),
+        )
+        .clamp(-144.0, 12.0);
+        if (value - current).abs() > f32::EPSILON {
+            crate::mix_window::move_track_fader(app, track.id, p.start_db, value);
+            moved = true;
+        }
+        p.y = pos.y;
+    }
+    p.frame = ui.ctx().cumulative_frame_nr();
+    moved
 }
 
 fn volume_readout_fader(app: &mut SoundApp, ui: &Ui, resp: &egui::Response, track: &Track, alt: bool) {
     let key = resp.id.with("volume-press");
     let frame = ui.ctx().cumulative_frame_nr();
-    let (focused, down, pressed, pos, fine, lost, released) = ui.input(|i| {
-        let lost = i.events.iter().any(|event| matches!(event, egui::Event::PointerGone | egui::Event::WindowFocused(false)));
-        let pressed = i.events.iter().enumerate().rev().find_map(|(index, event)| match event {
-            egui::Event::PointerButton { pos, button: egui::PointerButton::Primary, pressed: true, .. } => Some((index, *pos)),
-            _ => None,
-        });
-        // The release position belongs to this press. Later moves in the same
+    let (focused, down, pressed, pos, fine, lost_before_release, lost_after_press, released, press_after_release) = ui.input(|i| {
+        let is_lost = |event: &egui::Event| matches!(event, egui::Event::PointerGone | egui::Event::WindowFocused(false));
+        let primary = |event: &egui::Event, down: bool| matches!(event, egui::Event::PointerButton { button: egui::PointerButton::Primary, pressed, .. } if *pressed == down);
+        // The release position belongs to the press it ends. Later moves in the same
         // input batch do not, even if egui's final pointer position includes them.
         let released = i.events.iter().enumerate().find_map(|(index, event)| match event {
             egui::Event::PointerButton { pos, button: egui::PointerButton::Primary, pressed: false, .. } => Some((index, *pos)),
             _ => None,
         });
-        (i.focused, i.pointer.primary_down(), pressed, i.pointer.latest_pos(), i.modifiers.command || i.modifiers.ctrl, lost, released)
+        // A press that comes after a release in the same batch is a new gesture. One before it is a tap, which shows no fader.
+        let pressed = i.events.iter().enumerate().rev().find_map(|(index, event)| match event {
+            egui::Event::PointerButton { pos, button: egui::PointerButton::Primary, pressed: true, .. }
+                if released.is_none_or(|(release, _)| index > release) =>
+            {
+                Some((index, *pos))
+            }
+            _ => None,
+        });
+        // Loss before the release cancels the press it would end; one after the release (a finger lifted ends with it) does not.
+        let lost_before_release = i.events[..released.map_or(i.events.len(), |(index, _)| index)].iter().any(is_lost);
+        let lost_after_press = pressed.is_some_and(|(index, _)| i.events[index + 1..].iter().any(is_lost));
+        let press_after_release = released.is_some_and(|(index, _)| i.events[index + 1..].iter().any(|event| primary(event, true)));
+        (
+            i.focused,
+            i.pointer.primary_down(),
+            pressed,
+            i.pointer.latest_pos(),
+            i.modifiers.command || i.modifiers.ctrl,
+            lost_before_release,
+            lost_after_press,
+            released,
+            press_after_release,
+        )
     });
     let mut press: Option<VolumePress> = ui.data(|d| d.get_temp(key)).flatten();
-    if lost
+    let held = press.is_some();
+    let fresh = press.is_some_and(|p| p.started == frame);
+    if (lost_before_release && !fresh)
         || !focused
         || (!down && released.is_none())
         || (pos.is_none() && released.is_none())
@@ -1172,14 +1226,37 @@ fn volume_readout_fader(app: &mut SoundApp, ui: &Ui, resp: &egui::Response, trac
         }
         press = None;
     }
+    // The press that ends in this pass finishes first, with the release position, so a press after it starts a gesture of its own.
+    let mut dragged = false;
+    if let (Some((index, release)), Some(mut p)) = (released, press.filter(|_| !fresh)) {
+        let moved = drag_volume_press(app, ui, track, &mut p, release, 0..index, fine);
+        dragged = p.click_origin.is_none();
+        if matches!(app.gesture, Some(crate::Gesture::Fader { track: id, .. }) if id == track.id) {
+            if moved && app.is_playing() {
+                // The automation writer runs before the widgets and has not seen this drag held if it began with the release: keep it
+                // for the next pass, which writes the level, and lets it go the pass after.
+                app.pointer_down = true;
+                ui.ctx().request_repaint();
+            } else {
+                app.gesture = None;
+            }
+        }
+        press = None;
+    }
+    // The next gesture's undo step starts after this one's last move, not before it: the pass ended the step late for this.
+    if held && !fresh && released.is_some() && press_after_release {
+        app.end_idle_merge();
+    }
     let mut first_move = 0;
-    if !lost
+    if !fresh
+        && !lost_after_press
         && focused
         && down
-        && released.is_none()
         && !alt
-        && resp.is_pointer_button_down_on()
         && let Some((index, origin)) = pressed
+        // egui clears the button-down state of a widget that saw a release in the pass, also when a press follows it.
+        && (resp.is_pointer_button_down_on()
+            || press_after_release && resp.rect.contains(origin) && ui.clip_rect().contains(origin) && ui.ctx().layer_id_at(origin) == Some(resp.layer_id))
     {
         egui::Popup::close_id(ui.ctx(), egui::Popup::default_response_id(resp));
         press = Some(VolumePress {
@@ -1187,45 +1264,19 @@ fn volume_readout_fader(app: &mut SoundApp, ui: &Ui, resp: &egui::Response, trac
             y: origin.y,
             document: app.doc_epoch,
             frame,
+            started: frame,
             start_db: crate::mix_window::mixer_display_volume_db(app, track, track.id),
         });
         first_move = index + 1;
     }
-    if let (Some(mut p), Some(pos)) = (press, released.map(|(_, pos)| pos).or(pos)) {
-        if let Some(origin) = p.click_origin {
-            let click_dist = ui.ctx().options(|o| o.input_options.max_click_dist);
-            let outside = |pos| origin.distance(pos) > click_dist;
-            if outside(pos)
-                || ui.input(|i| {
-                    let end = released.map_or(i.events.len(), |(index, _)| index);
-                    i.events[first_move..end].iter().any(|e| matches!(e, egui::Event::PointerMoved(pos) if outside(*pos)))
-                })
-            {
-                p.click_origin = None;
-            }
-        }
-        let dy = pos.y - p.y;
-        if p.click_origin.is_none() && dy != 0.0 {
-            let height = crate::widgets::fader_slot(Rect::from_min_size(pos2(0.0, 0.0), vec2(56.0, 170.0))).height();
-            let current = crate::mix_window::mixer_display_volume_db(app, track, track.id);
-            let value = soundcraft_model::fader_pos_to_db(
-                (soundcraft_model::fader_db_to_pos(current) - dy / height * if fine { 0.1 } else { 1.0 }).clamp(0.0, 1.0),
-            )
-            .clamp(-144.0, 12.0);
-            if (value - current).abs() > f32::EPSILON {
-                crate::mix_window::move_track_fader(app, track.id, p.start_db, value);
-            }
-            p.y = pos.y;
-        }
-        p.frame = frame;
+    if let (Some(mut p), Some(pos)) = (press.filter(|_| !fresh), pos) {
+        let events = ui.input(|i| i.events.len());
+        drag_volume_press(app, ui, track, &mut p, pos, first_move..events, fine);
         press = Some(p);
     }
-    let dragged = press.is_some_and(|p| p.click_origin.is_none());
-    if released.is_some() && press.is_some() {
-        if matches!(app.gesture, Some(crate::Gesture::Fader { track: id, .. }) if id == track.id) {
-            app.gesture = None;
-        }
-        press = None;
+    let dragged = dragged || press.is_some_and(|p| p.click_origin.is_none());
+    if press.is_some() {
+        app.edit_volume_press = true;
     }
     ui.data_mut(|d| d.insert_temp(key, press));
     // Keyboard, accessibility and double-click activation retain the editable popup.

@@ -1205,6 +1205,9 @@ pub struct SoundApp {
     /// The pointer/keyboard state of the last known UI phase. A hidden logic-only tick must not act
     /// on the previous pass's stale input.
     pointer_down: bool,
+    /// An Edit track's volume readout held a press at the end of the last pass. A release and a press in one pass then leave the
+    /// undo step open for that readout, which commits the release position into it before ending it.
+    edit_volume_press: bool,
     wants_keyboard: bool,
     /// Where a dropped audio file becomes an IR Reverb's response: its window, track and slot (last frame's rects).
     pub impulse_drop_targets: Vec<(egui::Rect, TrackId, usize)>,

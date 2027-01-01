@@ -1062,6 +1062,98 @@ fn queued_release_uses_its_final_position_and_ignores_later_motion() {
     assert_eq!(kick(&h).mixer.volume_db, db);
 }
 
+/// The level a drag of `rise` points upward from `db` reaches.
+fn raised(db: f32, rise: f32) -> f32 {
+    let height = soundcraft_ui_egui::widgets::fader_slot(Rect::from_min_size(pos2(0.0, 0.0), vec2(56.0, 170.0))).height();
+    soundcraft_model::fader_pos_to_db((soundcraft_model::fader_db_to_pos(db) + rise / height).clamp(0.0, 1.0)).clamp(-144.0, 12.0)
+}
+
+#[test]
+fn a_lifted_finger_keeps_its_final_position_when_the_pointer_leaves_with_the_release() {
+    let (mut h, _, row) = harness("Kick", "medium", "view.edit_io");
+    let db = kick(&h).mixer.volume_db;
+    let from = vol_at(row);
+    let (held, lifted) = (from - vec2(0.0, 30.0), from - vec2(0.0, 70.0));
+    let modifiers = Modifiers::NONE;
+    h.input_mut()
+        .events
+        .extend([Event::PointerMoved(from), Event::PointerButton { pos: from, button: PointerButton::Primary, pressed: true, modifiers }]);
+    step(&mut h);
+    h.input_mut().events.push(Event::PointerMoved(held));
+    step(&mut h);
+    // A touch end: the release at a position the finger never reported before, then the pointer is gone.
+    h.input_mut()
+        .events
+        .extend([Event::PointerButton { pos: lifted, button: PointerButton::Primary, pressed: false, modifiers }, Event::PointerGone]);
+    step(&mut h);
+    assert!((kick(&h).mixer.volume_db - raised(db, 70.0)).abs() < 0.0001, "the level follows the lift position");
+    assert!(h.query_by_role_and_label(Role::Slider, "Kick level").is_none());
+    assert!(h.state().gesture.is_none());
+}
+
+#[test]
+fn a_drag_first_recognised_at_its_release_is_written_as_touch_automation() {
+    let (mut h, id, row) = harness("Kick", "medium", "view.edit_io");
+    h.state_mut().run("mix.automation_mode", json!({"track": id.0, "mode": "touch"})).unwrap();
+    h.state_mut().engine.transport.playing = true;
+    let from = vol_at(row);
+    let release = from - vec2(0.0, 60.0);
+    let modifiers = Modifiers::NONE;
+    let play = |h: &mut Harness<'_, SoundApp>| {
+        h.state_mut().engine.transport.position += 4800;
+        step(h);
+    };
+    h.input_mut()
+        .events
+        .extend([Event::PointerMoved(from), Event::PointerButton { pos: from, button: PointerButton::Primary, pressed: true, modifiers }]);
+    play(&mut h);
+    h.input_mut()
+        .events
+        .extend([Event::PointerMoved(release), Event::PointerButton { pos: release, button: PointerButton::Primary, pressed: false, modifiers }]);
+    play(&mut h);
+    let level = kick(&h).mixer.volume_db;
+    for _ in 0..4 {
+        play(&mut h);
+    }
+    h.state_mut().engine.transport.playing = false;
+    step(&mut h);
+    let lane = kick(&h).lane(&AutoParam::Volume).cloned().expect("the ride made a lane");
+    assert!(lane.points.iter().any(|p| (p.value - level).abs() < 0.0001), "the lane holds the level the drag ended on");
+}
+
+#[test]
+fn a_press_in_the_frame_that_releases_a_drag_starts_a_second_drag_and_undo_step() {
+    let (mut h, _, row) = harness("Kick", "medium", "view.edit_io");
+    let db = kick(&h).mixer.volume_db;
+    let before = undo_steps(&h);
+    let from = vol_at(row);
+    let (first, second) = (from - vec2(0.0, 40.0), from - vec2(0.0, 30.0));
+    let modifiers = Modifiers::NONE;
+    let button = |pos, pressed| Event::PointerButton { pos, button: PointerButton::Primary, pressed, modifiers };
+    h.input_mut().events.extend([Event::PointerMoved(from), button(from, true)]);
+    step(&mut h);
+    h.input_mut().events.push(Event::PointerMoved(from - vec2(0.0, 20.0)));
+    step(&mut h);
+    // The release carries the rest of the first drag; the next press, back on the readout, comes in the same pass.
+    h.input_mut().events.extend([Event::PointerMoved(first), button(first, false), Event::PointerMoved(from), button(from, true)]);
+    step(&mut h);
+    let after_first = kick(&h).mixer.volume_db;
+    assert!((after_first - raised(db, 40.0)).abs() < 0.0001, "the release position sets the first drag's level");
+    assert_eq!(undo_steps(&h), before + 1);
+    assert!(h.query_by_role_and_label(Role::Slider, "Kick level").is_some(), "the second press shows the fader");
+    h.input_mut().events.push(Event::PointerMoved(second));
+    step(&mut h);
+    assert!((kick(&h).mixer.volume_db - raised(after_first, 30.0)).abs() < 0.0001, "the second press adjusts the level");
+    assert_eq!(undo_steps(&h), before + 2, "each drag is an undo step of its own");
+    h.input_mut().events.push(button(second, false));
+    step(&mut h);
+    assert_eq!(undo_steps(&h), before + 2);
+    assert!(h.state_mut().engine.undo());
+    assert!((kick(&h).mixer.volume_db - after_first).abs() < 0.0001);
+    assert!(h.state_mut().engine.undo());
+    assert_eq!(kick(&h).mixer.volume_db, db);
+}
+
 #[test]
 fn other_buttons_and_lost_pointer_do_not_move_the_volume() {
     let (mut h, _, row) = harness("Kick", "medium", "view.edit_io");
