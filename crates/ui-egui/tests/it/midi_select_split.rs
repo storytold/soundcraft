@@ -78,7 +78,7 @@ fn the_actions_menu_moves_the_selected_notes_to_a_new_track() {
     h.state_mut().midi.selected = soft;
     h.run_steps(2);
     open_actions(&mut h);
-    h.get_by_label("Move to New Track").click();
+    h.get_by_label("Move Selected to New Track").click();
     h.run_steps(3);
     let left = notes(&mut h, clip);
     assert!(left.iter().all(|n| n["velocity"].as_u64() >= Some(100)), "the soft notes left the clip: {left:?}");
@@ -319,7 +319,7 @@ fn delete_waits_while_the_popup_previews() {
     }
 }
 
-/// When the editor's clip changes while Move to New Track is being clicked, it moves nothing: the
+/// When the editor's clip changes while Move Selected to New Track is being clicked, it moves nothing: the
 /// selection belonged to the clip it showed before, and its indices would pick other notes in the
 /// new one.
 #[test]
@@ -332,7 +332,7 @@ fn move_to_new_track_never_sends_one_clips_notes_with_another() {
     h.run_steps(2);
     let tracks = h.state().engine.session().tracks.len();
     open_actions(&mut h);
-    let pos = h.get_by_label("Move to New Track").rect().center();
+    let pos = h.get_by_label("Move Selected to New Track").rect().center();
     let button = |pressed| egui::Event::PointerButton { pos, button: egui::PointerButton::Primary, pressed, modifiers: egui::Modifiers::NONE };
     h.event(egui::Event::PointerMoved(pos));
     h.event(button(true));

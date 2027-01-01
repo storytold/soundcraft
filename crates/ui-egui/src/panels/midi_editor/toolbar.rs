@@ -788,7 +788,7 @@ fn note_values(ui: &mut Ui, values: &[NoteValue], current: Option<NoteLength>, m
 }
 
 /// The Actions menu: operations on the whole clip, Reverse Notes and Invert Pitches on the selected notes or, with
-/// none, the whole clip, and the velocity steps and Move to New Track on the selected notes only.
+/// none, the whole clip, and the velocity steps and Move Selected to New Track on the selected notes only.
 fn actions(app: &SoundApp, ui: &mut Ui, r: Rect) -> Option<Run> {
     let has_selection = !app.midi.selected.is_empty();
     let label = text("Actions");
@@ -824,7 +824,7 @@ fn actions(app: &SoundApp, ui: &mut Ui, r: Rect) -> Option<Run> {
         }
         // Only the piano roll shows which notes would go.
         if MidiEditorView::current(app.engine.session()) == MidiEditorView::PianoRoll {
-            let resp = ui.add_enabled(has_selection, crate::controls::Action::new(text("Move to New Track")));
+            let resp = ui.add_enabled(has_selection, crate::controls::Action::new(text("Move Selected to New Track")));
             let resp = resp.on_hover_text(text("Move the selected notes to a new instrument track"));
             if resp.on_disabled_hover_text(text("Select notes to move them to a new track")).clicked() {
                 run = Some(Run::ToNewTrack);
