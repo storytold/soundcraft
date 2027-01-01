@@ -771,6 +771,81 @@ fn live_input_states_of_restored_tracks_start_disabled() {
     assert!(e.session().track(b).unwrap().mixer.input_monitor);
 }
 
+fn two_tracks() -> (Engine, TrackId, TrackId) {
+    let mut s = Session::default();
+    let a = s.add_track(TrackKind::Audio, ChannelFormat::Mono, Some("A"));
+    let b = s.add_track(TrackKind::Audio, ChannelFormat::Mono, Some("B"));
+    s.edit.selected_tracks = vec![a];
+    (Engine::new(s), a, b)
+}
+
+fn copied_insert_at(e: &Engine, t: TrackId, slot: usize) -> Option<Insert> {
+    e.session().track(t).and_then(|tr| tr.mixer.inserts.get(slot).cloned().flatten())
+}
+
+#[test]
+fn a_copied_insert_brings_its_settings_and_the_original_stays() {
+    let (mut e, a, b) = two_tracks();
+    let info = soundcraft_dsp::plugins().iter().copied().find(|p| !p.is_instrument && !p.params.is_empty()).unwrap();
+    let param = &info.params[0];
+    e.execute("mix.insert", &json!({"track": a.0, "slot": 0, "plugin": info.id})).unwrap();
+    e.execute("mix.insert_param", &json!({"track": a.0, "slot": 0, "param": param.id, "value": param.max})).unwrap();
+    e.execute("mix.insert_bypass", &json!({"track": a.0, "slot": 0, "value": true})).unwrap();
+    e.session_mut().track_mut(a).unwrap().mixer.inserts[0].as_mut().unwrap().set_state_bytes(&[7, 8, 9]);
+    let original = copied_insert_at(&e, a, 0).unwrap();
+
+    let r = e.execute("mix.insert_copy", &json!({"track": a.0, "from": 0, "to_track": b.0, "to": 2})).unwrap();
+    assert_eq!((r["track"].as_u64(), r["slot"].as_u64()), (Some(b.0), Some(2)));
+    let copy = copied_insert_at(&e, b, 2).expect("the copy is in the target slot");
+    assert_eq!(copy.plugin, original.plugin);
+    assert_eq!(copy.params, original.params, "parameters come along");
+    assert_eq!(copy.bypass, original.bypass, "bypass comes along");
+    assert_eq!(copy.state_bytes(), original.state_bytes(), "a hosted plugin's stored state comes along");
+    assert!(copied_insert_at(&e, a, 0).is_some(), "the original stays");
+    assert!(copied_insert_at(&e, b, 0).is_none(), "nothing lands elsewhere");
+}
+
+#[test]
+fn a_copied_insert_replaces_the_one_in_the_slot_and_defaults_to_the_first_free_slot() {
+    let (mut e, a, b) = two_tracks();
+    let mut plugins = soundcraft_dsp::plugins().iter().copied().filter(|p| !p.is_instrument);
+    let (first, second) = (plugins.next().unwrap(), plugins.next().unwrap());
+    e.execute("mix.insert", &json!({"track": a.0, "slot": 0, "plugin": first.id})).unwrap();
+    e.execute("mix.insert", &json!({"track": b.0, "slot": 0, "plugin": second.id})).unwrap();
+    e.execute("mix.insert_copy", &json!({"track": a.0, "from": 0, "to_track": b.0, "to": 0})).unwrap();
+    assert_eq!(copied_insert_at(&e, b, 0).unwrap().plugin, first.id, "the plugin that was there is replaced");
+    e.execute("mix.insert_copy", &json!({"track": a.0, "from": 0, "to_track": b.0})).unwrap();
+    assert!(copied_insert_at(&e, b, 1).is_some(), "without `to` the copy takes the first free slot");
+}
+
+#[test]
+fn an_insert_cannot_be_copied_onto_itself_or_from_an_empty_slot() {
+    let (mut e, a, b) = two_tracks();
+    let info = soundcraft_dsp::plugins().iter().copied().find(|p| !p.is_instrument).unwrap();
+    e.execute("mix.insert", &json!({"track": a.0, "slot": 0, "plugin": info.id})).unwrap();
+    assert!(e.execute("mix.insert_copy", &json!({"track": a.0, "from": 0, "to": 0})).is_err());
+    assert!(e.execute("mix.insert_copy", &json!({"track": a.0, "from": 3, "to_track": b.0})).is_err());
+    assert!(e.execute("mix.insert_copy", &json!({"track": a.0, "from": 0, "to_track": b.0, "to": 40})).is_err());
+    assert!(copied_insert_at(&e, b, 0).is_none(), "a refused copy changes nothing");
+}
+
+#[test]
+fn a_copied_send_brings_its_level_pan_and_mute() {
+    let (mut e, a, b) = two_tracks();
+    e.session_mut().add_bus("Verb", ChannelFormat::Stereo);
+    e.execute("mix.send", &json!({"track": a.0, "slot": 0, "bus": "Verb", "level_db": -6.0, "pre_fader": true})).unwrap();
+    e.execute("mix.send_level", &json!({"track": a.0, "slot": 0, "pan": 0.5, "mute": true})).unwrap();
+    let sends = |e: &Engine, t: TrackId| e.session().track(t).unwrap().mixer.sends.clone();
+    let original = sends(&e, a)[0].clone().unwrap();
+
+    e.execute("mix.send_copy", &json!({"track": a.0, "from": 0, "to_track": b.0, "to": 3})).unwrap();
+    let copy = sends(&e, b)[3].clone().expect("the copy is in the target slot");
+    assert_eq!(copy.target, original.target, "same destination");
+    assert_eq!((copy.level_db, copy.pan, copy.mute, copy.pre_fader), (original.level_db, original.pan, original.mute, original.pre_fader));
+    assert!(sends(&e, a)[0].is_some(), "the original stays");
+    assert!(e.execute("mix.send_copy", &json!({"track": a.0, "from": 0, "to": 0})).is_err(), "not onto itself");
+}
+
 /// During a record pass an audio track keeps its record enable, and a record-enabled one its input
 /// (its take file is open); a MIDI or instrument track changes both. A call that also names a MIDI
 /// track changes that one and lists the audio tracks it left.
@@ -3775,7 +3850,7 @@ fn a_mono_aux_becomes_stereo_with_a_mono_in_stereo_out_plugin() {
     assert_eq!((format(&e, other), &r["widened"]), (ChannelFormat::Stereo, &json!(true)), "one dragged onto a mono aux too");
 }
 
-/// The IR Reverb is a reverb like the others: on a mono aux a room recorded in stereo comes out in stereo.
+/// The Convolution Reverb is a reverb like the others: on a mono aux a room recorded in stereo comes out in stereo.
 #[test]
 fn a_mono_aux_becomes_stereo_with_the_ir_reverb() {
     let mut e = Engine::new(Session::default());
@@ -4464,6 +4539,50 @@ fn a_linked_delay_moves_both_sides_and_unlinks_without_a_change() {
 }
 
 #[test]
+fn a_reverb_type_or_size_brings_its_starting_knobs_in_one_undo_step() {
+    let mut e = Engine::new(Session::default());
+    let t = e.session_mut().add_track(TrackKind::Aux, ChannelFormat::Stereo, Some("Verb"));
+    let held = |e: &Engine| e.session().track(t).unwrap().mixer.inserts[0].as_ref().unwrap().params.clone();
+    let set = |e: &mut Engine, params: Value| e.execute("mix.insert_params", &json!({"track": t.0, "slot": 0, "params": params})).unwrap();
+    let plugin = |params: Value| json!({"track": t.0, "slot": 0, "plugin": "reverb", "params": params});
+    let brought = ["decay", "pre_delay", "damping", "lpf"];
+
+    // Back at the type and size a new Reverb has, its knobs are the ones it was added with.
+    e.execute("mix.insert", &plugin(json!({}))).unwrap();
+    let new = held(&e);
+    set(&mut e, json!({"type": "Church"}));
+    let church = held(&e);
+    assert!(brought.iter().all(|id| church[*id] != new[*id]), "{church:?}");
+    set(&mut e, json!({"type": "Hall"}));
+    assert_eq!(held(&e), new);
+
+    // The knobs dialed in come back with one Undo, and the others never move.
+    let mine =
+        json!({"decay": 9, "pre_delay": 33, "damping": 3000, "lpf": 4000, "input_gain": -3, "diffusion": 20, "low_cut": 90, "width": 40, "mix": 60});
+    set(&mut e, mine);
+    let dialed = held(&e);
+    for (param, value) in [("type", "Plate"), ("size", "Large")] {
+        e.execute("mix.insert_param", &json!({"track": t.0, "slot": 0, "param": param, "value": value})).unwrap();
+        let now = held(&e);
+        assert!(now.iter().all(|(id, v)| id == param || (dialed[id] == *v) != brought.contains(&id.as_str())), "{param}: {now:?}");
+        e.execute("edit.undo", &json!({})).unwrap();
+        assert_eq!(held(&e), dialed, "{param}");
+    }
+
+    // The same type again changes nothing, and neither does opening the song.
+    set(&mut e, json!({"type": "Hall", "size": "Medium"}));
+    assert_eq!(held(&e), dialed);
+    let reopened = Session::from_json(&e.session().to_json().unwrap()).unwrap();
+    assert_eq!(reopened.track(t).unwrap().mixer.inserts[0].as_ref().unwrap().params, dialed);
+
+    // Values given with the type win over its own, as in a preset or a new insert.
+    set(&mut e, json!({"type": "Ambient", "decay": 5}));
+    assert_eq!((held(&e)["decay"], held(&e)["lpf"] != dialed["lpf"]), (5.0, true));
+    e.execute("mix.insert", &plugin(json!({"type": "Church", "lpf": 9000}))).unwrap();
+    assert_eq!((held(&e)["decay"], held(&e)["lpf"]), (church["decay"], 9000.0));
+}
+
+#[test]
 fn a_linked_delay_is_inserted_with_both_sides_alike() {
     let mut e = Engine::new(Session::default());
     let t = e.session_mut().add_track(TrackKind::Audio, ChannelFormat::Stereo, Some("Delay"));
@@ -4537,4 +4656,22 @@ fn opening_a_legacy_mod_delay_fills_in_missing_right_settings() {
     let imported = target.session().track_by_name("Delay").unwrap().id;
     check(&target, imported);
     let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// A new EQ 1-Band has the newer filters. One from a session saved before them has no `shape`, and keeps the sound it had.
+#[test]
+fn a_new_eq_1_band_has_the_analog_filters_and_an_older_sessions_keeps_its_own() {
+    let mut e = Engine::default();
+    let t = e.execute("track.new", &json!({"kind": "audio"})).unwrap()["tracks"][0].as_u64().unwrap();
+    e.execute("mix.insert", &json!({"track": t, "slot": 0, "plugin": "eq_1band", "params": {"type": "Low Pass", "freq": 12000.0}})).unwrap();
+    let shape = |e: &Engine| {
+        let ins = e.session().track(soundcraft_model::TrackId(t)).unwrap().mixer.inserts[0].clone().unwrap();
+        let curve = |params: &[(&str, f32)]| soundcraft_dsp::eq1_response(params, &[19_000.0], 48_000.0)[0];
+        curve(&ins.params.iter().map(|(k, v)| (k.as_str(), *v)).collect::<Vec<_>>())
+    };
+    let new = shape(&e);
+    let ins = e.session_mut().track_mut(soundcraft_model::TrackId(t)).unwrap().mixer.inserts[0].as_mut().unwrap();
+    ins.params.remove("shape");
+    ins.params.remove("slope");
+    assert!(shape(&e) < new - 3.0, "squeezed: {} against {new}", shape(&e));
 }

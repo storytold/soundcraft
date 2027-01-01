@@ -91,30 +91,108 @@ fn decay_of(x: &[f32], rate: usize) -> f32 {
     (when(50.0) - when(20.0)) * 2.0 / rate as f32
 }
 
+/// A space has its own time, so Decay is not the seconds of the fall. Past that time the fall follows
+/// Decay; below it the space rings on for most of it.
 #[test]
-fn the_tail_falls_as_fast_as_decay_says() {
+fn a_long_decay_sets_the_tail_and_a_short_one_leaves_the_space_its_own() {
     let rates = [44_100, 48_000, 96_000, 192_000];
-    let all = programs().filter(|p| p.0 != NON_LINEAR).enumerate();
-    for_all(all.flat_map(|(i, p)| [(p, 1.0, rates[i % 2]), (p, 3.0, rates[(i + i / 3) % 4])]), |(program, decay, rate)| {
-        let x = click((decay * 1.6 * rate as f32) as usize);
-        let out = play(wet(program, rate, 2, &[("decay", decay)]).as_mut(), &x, 2, 512, |_, _| {});
-        let got = decay_of(&out[0], rate);
-        assert!((got / decay - 1.0).abs() < 0.2, "{program:?} at {rate} Hz: {got} s for {decay} s");
+    for_all(programs().filter(|p| p.0 != NON_LINEAR).enumerate(), |(i, program)| {
+        let own = [3.4, 6.5, 1.2, 0.75, 0.75, 0.165][program.0] * [0.67, 1.0, 1.33][program.1];
+        let fall = |part: f32, rate: usize| {
+            let decay = (own * part).clamp(0.1, 20.0);
+            let x = click(((1.0 + own * part.max(1.0) * 2.0) * rate as f32) as usize);
+            decay_of(&play(wet(program, rate, 2, &[("decay", decay)]).as_mut(), &x, 2, 512, |_, _| {})[0], rate)
+        };
+        let (short, its_own) = (fall(0.3, rates[i % 2]), fall(1.0, rates[i % 2]));
+        let (long, longer) = (fall(1.4, rates[i % 2]), fall(2.3, rates[(i + i / 3) % 4]));
+        assert!(short > 0.5 * its_own && short < 1.05 * its_own, "{program:?}: {short} s, {its_own} s at its own Decay");
+        assert!((longer / long / (2.3 / 1.4) - 1.0).abs() < 0.2, "{program:?}: {long} s, {longer} s for 1.6 times the Decay");
     });
 }
 
+/// HF Damping is a filter: it dulls the sound and leaves the length of its tail alone.
 #[test]
-fn a_non_linear_burst_holds_and_then_stops() {
+fn hf_damping_dulls_but_does_not_shorten() {
+    let rate = 48_000;
+    for kind in 0..NON_LINEAR {
+        let of = |hz: f32| {
+            let out = play(wet((kind, 1), rate, 2, &[("damping", hz)]).as_mut(), &click(8 * rate), 2, 512, |_, _| {}).remove(0);
+            (energy(&out), decay_of(&out, rate))
+        };
+        let (open, damped) = (of(20_000.0), of(1000.0));
+        assert!(db(damped.0 / open.0) < -6.0, "type {kind} is not duller");
+        assert!((damped.1 / open.1 - 1.0).abs() < 0.1, "type {kind}: {} s, damped {} s", open.1, damped.1);
+    }
+}
+
+/// Without Diffusion the echoes are sparser, but the first one comes at the same time.
+#[test]
+fn diffusion_leaves_the_first_echo_in_its_place() {
+    for kind in 0..TYPES {
+        let first = |diffusion: f32| {
+            let out = play(wet((kind, 1), 48_000, 2, &[("diffusion", diffusion)]).as_mut(), &click(24_000), 2, 512, |_, _| {}).remove(0);
+            out.iter().position(|v| v.abs() > 0.05 * peak(&out)).unwrap()
+        };
+        assert!(first(0.0).abs_diff(first(100.0)) < 10, "type {kind}: {} and {}", first(0.0), first(100.0));
+    }
+}
+
+/// A size stretches the space: with a Decay to match, its tail grows as much as its first echo comes later.
+#[test]
+fn a_size_stretches_echoes_and_tail_alike() {
+    let rate = 48_000;
+    for kind in [0, 1, 3, 4, 5] {
+        let of = |size: usize| {
+            let decay = 0.8 * [1.0, 1.5, 2.0][size];
+            let out = play(wet((kind, size), rate, 2, &[("decay", decay)]).as_mut(), &click(8 * rate), 2, 512, |_, _| {}).remove(0);
+            let first = out.iter().position(|v| v.abs() > 0.05 * peak(&out)).unwrap() as f32;
+            (first, decay_of(&out, rate), energy(&out))
+        };
+        let (small, large) = (of(0), of(2));
+        let (later, longer) = (large.0 / small.0, large.1 / small.1);
+        assert!(later > 1.3 && (longer / later - 1.0).abs() < 0.2, "type {kind}: first echo {later} times later, tail {longer} times longer");
+        assert!(db(large.2 / small.2).abs() < 1.0, "type {kind}: a size changes the level");
+    }
+}
+
+/// The first echoes and the tail differ from ear to ear, and a hall keeps a sound on its side.
+#[test]
+fn the_space_is_wide() {
+    let rate = 48_000;
+    let left = |kind: usize| {
+        let mut io = vec![click(2 * rate), vec![0.0; 2 * rate]];
+        wet((kind, 1), rate, 2, &[]).process(&mut io, 2 * rate);
+        io
+    };
+    for kind in 0..TYPES {
+        let io = left(kind);
+        for part in [0..rate / 10, rate / 10..2 * rate] {
+            let [l, r] = [&io[0][part.clone()], &io[1][part.clone()]];
+            let common: f32 = l.iter().zip(r).map(|(l, r)| l * r).sum();
+            let alike = common / (energy(l) * energy(r)).sqrt();
+            assert!(alike.abs() < 0.3, "type {kind}: both sides are {alike} alike in samples {part:?}");
+        }
+    }
+    let apart = |kind: usize| {
+        let io = left(kind);
+        db(energy(&io[0]) / energy(&io[1]))
+    };
+    let (hall, church, room) = (apart(0), apart(1), apart(3));
+    assert!(hall > church + 2.0 && church > room + 2.0 && room > -1.0, "{hall} {church} {room}");
+}
+
+#[test]
+fn a_non_linear_burst_swells_and_then_falls() {
     let rate = 48_000;
     for size in 0..SIZES {
         for decay in [0.3, 1.0, 20.0] {
             let last = reverb_seconds(NON_LINEAR as f32, decay);
-            assert!(last <= decay && (last == decay) == (decay < 2.0), "{last} s for {decay} s");
-            let out = play(wet((NON_LINEAR, size), rate, 1, &[("decay", decay)]).as_mut(), &click(3 * rate), 1, 512, |_, _| {}).remove(0);
-            let level = |from: f32| energy(&out[(from * rate as f32) as usize..][..rate / 20]);
-            let (start, end, after) = (level(0.05), level(last * 0.85 - 0.025), level(last + 0.12));
-            assert!(db(end / start) > -12.0, "size {size}, {decay} s: gone before its end, {start} {end}");
-            assert!(db(after / end) < -30.0, "size {size}, {decay} s: still there after its end, {end} {after}");
+            assert!(last <= decay && (last == decay) == (decay < 1.6), "{last} s for {decay} s");
+            let out = play(wet((NON_LINEAR, size), rate, 1, &[("decay", decay)]).as_mut(), &click(7 * rate), 1, 512, |_, _| {}).remove(0);
+            let level = |from: f32| energy(&out[(from * rate as f32) as usize..][..(last * 0.15 * rate as f32) as usize]);
+            let (start, top, end, after) = (level(0.0), level(last * 0.3), level(last), level(last * 2.5));
+            assert!(top > start, "size {size}, {decay} s: does not swell, {start} {top}");
+            assert!(db(end / top) < -10.0 && db(after / end) < -30.0, "size {size}, {decay} s: does not fall, {top} {end} {after}");
         }
     }
     assert_eq!(reverb_seconds(0.0, 20.0), 20.0, "every other type takes the longest decay");
@@ -149,14 +227,16 @@ fn fingerprint(program: (usize, usize)) -> Vec<f32> {
     print
 }
 
-/// Same knobs, 21 different spaces: a type or size is more than another default.
+/// Same knobs, different spaces: a type or size is more than another default.
 #[test]
 fn every_type_and_size_sounds_different() {
     let prints: Vec<_> = programs().map(|p| (p, fingerprint(p))).collect();
     for (i, (a, x)) in prints.iter().enumerate() {
         for (b, y) in &prints[..i] {
             let apart = energy(&x.iter().zip(y).map(|(x, y)| x - y).collect::<Vec<_>>()).sqrt();
-            assert!(apart > 0.1, "{a:?} and {b:?} are {apart} apart");
+            // The next size is only a fifth larger in most types.
+            let least = if a.0 == b.0 { 0.05 } else { 0.1 };
+            assert!(apart > least, "{a:?} and {b:?} are {apart} apart");
         }
     }
 }

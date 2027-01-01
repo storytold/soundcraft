@@ -1,30 +1,33 @@
 //! Reverb: seven types in three sizes.
 //!
-//! Every type is a [`Kind`]: the walls its first reflections come from (the image-source method for
-//! a box-shaped room), the diffusers and the delay before the tail, and the lengths, absorption and
-//! movement of a 16-line feedback delay network. A plate has no walls; its waves are dispersed
-//! instead, high before low. Non-linear has no feedback at all: a dense burst of echoes that stops.
+//! Every type is a [`Kind`]: a pattern of first echoes, different for each ear, the diffusers and
+//! the delay before the tail, and the lengths, absorption and movement of a 16-line feedback delay
+//! network whose left and right halves may share much or little. A size stretches all of it alike.
+//! Non-linear has no feedback at all: a burst of echoes that swells and falls.
 //!
 //! Type and size change while the sound plays: the new space starts empty in a second [`Tank`] and
 //! the two are crossfaded, so nothing is allocated or cleared on the audio thread.
 
-use std::f32::consts::{FRAC_PI_2, PI, SQRT_2, TAU};
+use std::f32::consts::{FRAC_PI_2, FRAC_PI_4, PI, SQRT_2, TAU};
 
 use crate::params::{Params, choice, lin, log, param_plumbing};
 use crate::util::{Rng, Smoother, Switch, flush, frames_in, ms_to_samples, sane_channels, sane_sr};
 use crate::{Category, ParamInfo, Plugin, PluginInfo, Unit, db_to_gain};
 
 const LINES: usize = 16;
-/// Diffusers per side: the first two also blur the early reflections, the rest only the tail.
-const DIFFUSERS: usize = 6;
-const EARLY_DIFFUSERS: usize = 2;
-/// Reflections kept per side of the input.
-const REFLECTIONS: usize = 16;
+/// Diffusers per side: the first four blur the later ones of the first echoes, the rest the tail.
+const DIFFUSERS: usize = 8;
+const EARLY_DIFFUSERS: usize = 4;
+/// Their lengths in a medium space.
+const BLUR_MS: [f32; EARLY_DIFFUSERS] = [1.13, 2.29, 3.71, 5.87];
+/// First echoes per side of the input, half of them for each ear.
+const REFLECTIONS: usize = 32;
 /// Echoes of a Non-linear burst.
-const BURST_TAPS: usize = 192;
-/// The longest Non-linear burst.
-const BURST_MAX_S: f32 = 2.0;
-const DISPERSERS: usize = 32;
+const BURST_TAPS: usize = 256;
+/// Over this many of them the echoes close up.
+const BURST_BUILD: usize = 12;
+/// The longest Decay a Non-linear burst follows. Its last echoes come later: see [`BURST_SHAPE`].
+const BURST_MAX_S: f32 = 1.6;
 const MAX_PREDELAY_MS: f32 = 250.0;
 /// Fade from one type or size to another.
 const TYPE_FADE_MS: f32 = 80.0;
@@ -33,7 +36,6 @@ const PRE_DELAY_FADE_MS: f32 = 30.0;
 const GAIN_GLIDE_MS: f32 = 10.0;
 /// The filters move once in this many samples, counted across blocks.
 const TICK: usize = 16;
-const SPEED_OF_SOUND: f32 = 343.0;
 
 const TYPE: usize = 0;
 const SIZE: usize = 1;
@@ -54,10 +56,10 @@ static PARAMS: [ParamInfo; 11] = [
     choice("type", "Type", &["Hall", "Church", "Plate", "Room 1", "Room 2", "Ambient", "Non-linear"], 0),
     choice("size", "Size", &["Small", "Medium", "Large"], 1),
     lin("input_gain", "Input Gain", -24.0, 12.0, 0.0, Unit::Db),
-    lin("pre_delay", "Pre-Delay", 0.0, MAX_PREDELAY_MS, 10.0, Unit::Ms),
-    log("decay", "Decay", 0.1, 20.0, 2.0, Unit::Seconds),
-    lin("diffusion", "Diffusion", 0.0, 100.0, 85.0, Unit::Percent),
-    log("damping", "HF Damping", 1000.0, 20000.0, 6000.0, Unit::Hz),
+    lin("pre_delay", "Pre-Delay", 0.0, MAX_PREDELAY_MS, 0.0, Unit::Ms),
+    log("decay", "Decay", 0.1, 20.0, 3.4, Unit::Seconds),
+    lin("diffusion", "Diffusion", 0.0, 100.0, 87.0, Unit::Percent),
+    log("damping", "HF Damping", 1000.0, 20000.0, 15100.0, Unit::Hz),
     log("lpf", "Low-Pass", 500.0, 20000.0, 20000.0, Unit::Hz),
     log("low_cut", "Low Cut", 20.0, 1000.0, 20.0, Unit::Hz),
     lin("width", "Width", 0.0, 100.0, 100.0, Unit::Percent),
@@ -74,214 +76,352 @@ pub static INFO: PluginInfo = PluginInfo {
     audiosuite: true,
 };
 
-/// How long the Reverb lasts, in seconds, for values of its `type` and `decay` parameters. This is
-/// Decay itself, except that a Non-linear burst stops after two seconds at most.
+/// The Decay that counts, in seconds, for values of the Reverb's `type` and `decay` parameters. This
+/// is Decay itself, except that a Non-linear burst grows no further past 1.6 seconds.
 pub fn reverb_seconds(kind: f32, decay: f32) -> f32 {
     let clamp = |i: usize, v: f32| PARAMS.get(i).map_or(v, |p| p.clamp(v));
     let decay = clamp(DECAY, decay);
     if clamp(TYPE, kind) as usize == NON_LINEAR { decay.min(BURST_MAX_S) } else { decay }
 }
 
-/// One type of space, with a value for each size where size changes it.
+/// The knobs a type starts with: Decay by size, in seconds, then Pre-Delay, HF Damping and Low-Pass. A medium
+/// Hall's are the defaults of the parameters.
+const STARTS: [([f32; SIZES], [f32; 3]); NON_LINEAR + 1] = [
+    ([2.2, 3.4, 4.5], [0.0, 15100.0, 20000.0]),
+    ([4.4, 6.5, 8.7], [120.0, 6140.0, 6140.0]),
+    ([0.817, 1.2, 1.6], [0.0, 13450.0, 20000.0]),
+    ([0.501, 0.751, 1.0], [0.0, 11930.0, 20000.0]),
+    ([0.501, 0.751, 1.0], [0.0, 20000.0, 11110.0]),
+    ([0.11, 0.165, 0.22], [0.0, 11110.0, 9520.0]),
+    ([0.176, 0.263, 0.351], [0.0, 11110.0, 4010.0]),
+];
+
+/// What else changes when the settings `set` are stored in a Reverb that holds `held` until then: another type or size
+/// brings its starting knobs, except those `set` has a value for.
+pub(super) fn starting_knobs(set: &[(String, f32)], held: impl Fn(&str) -> Option<f32>) -> Vec<(String, f32)> {
+    let new = |p: &ParamInfo| set.iter().rev().find(|(k, _)| k == p.id).map(|(_, v)| *v);
+    let [kind, size] = [&PARAMS[TYPE], &PARAMS[SIZE]].map(|p| {
+        let was = p.clamp(held(p.id).unwrap_or(p.default));
+        (was, p.clamp(new(p).unwrap_or(was)))
+    });
+    if kind.0 == kind.1 && size.0 == size.1 {
+        return Vec::new();
+    }
+    let Some((decay, [pre_delay, damping, lpf])) = STARTS.get(kind.1 as usize) else { return Vec::new() };
+    let decay = decay.get(size.1 as usize).copied().unwrap_or(PARAMS[DECAY].default);
+    let knobs = [(DECAY, decay), (PRE_DELAY, *pre_delay), (DAMPING, *damping), (LPF, *lpf)];
+    knobs.into_iter().map(|(i, v)| (&PARAMS[i], v)).filter(|(p, _)| new(p).is_none()).map(|(p, v)| (p.id.to_string(), v)).collect()
+}
+
+/// How long Decay is in each size for the same space.
+const DECAY_SIZES: [f32; SIZES] = [1.0 / 1.5, 1.0, 2.0 / 1.5];
+
+/// One type of space in its medium size.
 struct Kind {
-    /// Width, depth and height in metres of the room the first reflections come from; none for 0.
-    room: [[f32; 3]; SIZES],
-    /// What a wall gives back of a reflection.
-    walls: f32,
-    /// Above this the space is dull, whatever the filters.
-    tone_hz: f32,
+    /// A burst of echoes in place of first echoes and a tail.
+    burst: bool,
+    /// What a size does to every length.
+    sizes: [f32; SIZES],
+    /// The Decay this space is made for, and how long it rings there: see [`ring`].
+    decay_s: f32,
+    ring_s: f32,
+    /// The first and the last of the first echoes, how far they fall from one to the other, and how
+    /// much of that fall waits for the end (1: none).
+    early_ms: (f32, f32),
+    early_fall_db: f32,
+    early_bend: f32,
     early: f32,
     late: f32,
+    /// How much quieter the first echoes are in the other ear.
+    apart_db: f32,
+    /// How much of each half of the tail goes over to the other on every round: 0 for none, 1 for an
+    /// even mix.
+    share: f32,
     /// How long the tail waits after the sound.
-    late_ms: [f32; SIZES],
+    late_ms: f32,
+    /// From here on the first echoes are blurred, and the diffusers' coefficient for that at full
+    /// Diffusion.
+    blur_ms: f32,
+    blur: f32,
     /// Shortest and longest line of the network.
-    lines_ms: [(f32, f32); SIZES],
+    lines_ms: (f32, f32),
     /// Shortest and longest of the tail's own diffusers.
-    diffusers_ms: [(f32, f32); SIZES],
+    diffusers_ms: (f32, f32),
     /// The diffusers' coefficient at full Diffusion.
     diffusion: f32,
-    /// Decay of the lows (below `low_hz`) and of the highs (above HF Damping), as parts of Decay.
-    low: f32,
-    low_hz: f32,
-    high: f32,
+    /// What the air takes from the sound above `air_hz`: alone, it would end them in this time.
+    air_s: f32,
+    air_hz: f32,
     mod_ms: f32,
     mod_hz: f32,
-    /// How much later than the highs the lows arrive.
-    dispersion_ms: [f32; SIZES],
-    /// Evens out the loudness of the types and sizes.
-    level_db: [f32; SIZES],
+    /// The gain of what lies above `tone_hz`, whatever the filters.
+    tone_hz: f32,
+    tone: f32,
+    /// Evens out the loudness of the types.
+    level_db: f32,
 }
 
 const HALL: Kind = Kind {
-    room: [[16.0, 22.0, 9.0], [22.0, 34.0, 13.0], [30.0, 48.0, 18.0]],
-    walls: 0.8,
-    tone_hz: 7000.0,
-    early: 0.45,
-    late: 0.9,
-    late_ms: [12.0, 22.0, 34.0],
-    lines_ms: [(31.0, 67.0), (43.0, 97.0), (59.0, 139.0)],
-    diffusers_ms: [(7.0, 23.0), (11.0, 37.0), (15.0, 52.0)],
-    diffusion: 0.72,
-    low: 1.2,
-    low_hz: 250.0,
-    high: 0.35,
+    burst: false,
+    sizes: [1.0 / 1.5, 1.0, 2.0 / 1.5],
+    decay_s: 3.4,
+    ring_s: 2.06,
+    early_ms: (1.9, 55.0),
+    early_fall_db: 8.0,
+    early_bend: 1.0,
+    early: 0.64,
+    late: 1.0,
+    apart_db: 24.0,
+    share: 0.65,
+    late_ms: 1.0,
+    blur_ms: 45.0,
+    blur: 0.3,
+    lines_ms: (47.0, 137.0),
+    diffusers_ms: (5.0, 17.0),
+    diffusion: 0.27,
+    air_s: 1.25,
+    air_hz: 8000.0,
     mod_ms: 0.5,
     mod_hz: 0.45,
-    dispersion_ms: [0.0; SIZES],
-    level_db: [1.8, 2.2, 2.3],
+    tone_hz: 6000.0,
+    tone: 0.76,
+    level_db: -3.8,
 };
 
 const CHURCH: Kind = Kind {
-    room: [[12.0, 24.0, 12.0], [18.0, 45.0, 20.0], [28.0, 80.0, 30.0]],
-    walls: 0.9,
-    tone_hz: 4200.0,
-    early: 0.25,
-    late: 0.97,
-    late_ms: [20.0, 38.0, 60.0],
-    lines_ms: [(53.0, 113.0), (73.0, 157.0), (97.0, 211.0)],
-    diffusers_ms: [(14.0, 41.0), (21.0, 61.0), (29.0, 83.0)],
-    diffusion: 0.82,
-    low: 1.45,
-    low_hz: 350.0,
-    high: 0.22,
+    burst: false,
+    sizes: [1.0 / 1.5, 1.0, 2.0 / 1.5],
+    decay_s: 6.5,
+    ring_s: 3.95,
+    early_ms: (4.0, 150.0),
+    early_fall_db: 12.0,
+    early_bend: 1.0,
+    early: 0.3,
+    late: 0.88,
+    apart_db: 6.0,
+    share: 0.48,
+    late_ms: 1.0,
+    blur_ms: 45.0,
+    blur: 0.25,
+    lines_ms: (61.0, 157.0),
+    diffusers_ms: (11.0, 41.0),
+    diffusion: 0.42,
+    air_s: 0.16,
+    air_hz: 8000.0,
     mod_ms: 0.7,
     mod_hz: 0.3,
-    dispersion_ms: [0.0; SIZES],
-    level_db: [4.2, 4.9, 5.7],
+    tone_hz: 6000.0,
+    tone: 0.72,
+    level_db: 1.7,
 };
 
 const PLATE: Kind = Kind {
-    room: [[0.0; 3]; SIZES],
-    walls: 0.0,
-    tone_hz: 16000.0,
-    early: 0.0,
-    late: 1.0,
-    late_ms: [0.0; SIZES],
-    lines_ms: [(9.0, 23.0), (13.0, 37.0), (19.0, 53.0)],
-    diffusers_ms: [(2.3, 6.1), (3.1, 9.7), (4.3, 13.9)],
-    diffusion: 0.7,
-    low: 1.0,
-    low_hz: 250.0,
-    high: 0.7,
+    burst: false,
+    sizes: [1.0 / 1.2, 1.0, 1.58 / 1.2],
+    decay_s: 1.2,
+    ring_s: 1.27,
+    early_ms: (0.0, 120.0),
+    early_fall_db: 14.0,
+    early_bend: 1.0,
+    early: 0.28,
+    late: 0.95,
+    apart_db: 2.0,
+    share: 0.9,
+    late_ms: 1.0,
+    blur_ms: 200.0,
+    blur: 0.0,
+    lines_ms: (41.0, 127.0),
+    diffusers_ms: (0.7, 2.3),
+    diffusion: 0.27,
+    air_s: 12.0,
+    air_hz: 9000.0,
     mod_ms: 0.3,
     mod_hz: 1.1,
-    dispersion_ms: [3.0, 5.0, 8.0],
-    level_db: [3.5, 3.7, 3.7],
+    tone_hz: 16000.0,
+    tone: 2.3,
+    level_db: 0.1,
 };
 
-/// A furnished room: soft walls, warm.
+/// A furnished room: warm, with soft walls.
 const ROOM_1: Kind = Kind {
-    room: [[3.2, 4.1, 2.4], [4.9, 6.8, 2.9], [8.3, 11.2, 3.7]],
-    walls: 0.72,
-    tone_hz: 5000.0,
-    early: 0.7,
-    late: 0.72,
-    late_ms: [3.0, 6.0, 10.0],
-    lines_ms: [(11.0, 29.0), (17.0, 41.0), (23.0, 59.0)],
-    diffusers_ms: [(2.9, 8.3), (4.1, 11.0), (5.9, 17.0)],
-    diffusion: 0.68,
-    low: 1.1,
-    low_hz: 250.0,
-    high: 0.35,
+    burst: false,
+    sizes: [1.0 / 1.2, 1.0, 1.58 / 1.2],
+    decay_s: 0.75,
+    ring_s: 1.46,
+    early_ms: (7.5, 150.0),
+    early_fall_db: 14.0,
+    early_bend: 1.0,
+    early: 0.33,
+    late: 0.95,
+    apart_db: 1.0,
+    share: 1.0,
+    late_ms: 10.0,
+    blur_ms: 50.0,
+    blur: 0.5,
+    lines_ms: (47.0, 137.0),
+    diffusers_ms: (0.5, 1.9),
+    diffusion: 0.2,
+    air_s: 0.5,
+    air_hz: 8300.0,
     mod_ms: 0.15,
     mod_hz: 0.6,
-    dispersion_ms: [0.0; SIZES],
-    level_db: [-3.1, -1.0, -1.4],
+    tone_hz: 20000.0,
+    tone: 2.4,
+    level_db: -0.8,
 };
 
-/// A bare room: long and hard, bright, with echoes that stand out.
+/// A bare room: hard and bright.
 const ROOM_2: Kind = Kind {
-    room: [[2.1, 4.9, 2.3], [4.2, 10.9, 2.6], [7.1, 21.3, 4.3]],
-    walls: 0.93,
-    tone_hz: 14000.0,
-    early: 0.7,
-    late: 0.7,
-    late_ms: [5.0, 11.0, 19.0],
-    lines_ms: [(7.0, 27.0), (13.0, 53.0), (19.0, 97.0)],
-    diffusers_ms: [(1.1, 3.1), (1.7, 5.3), (2.3, 7.9)],
-    diffusion: 0.5,
-    low: 0.9,
-    low_hz: 300.0,
-    high: 0.8,
+    burst: false,
+    sizes: [1.0 / 1.2, 1.0, 1.58 / 1.2],
+    decay_s: 0.75,
+    ring_s: 1.13,
+    early_ms: (7.5, 200.0),
+    early_fall_db: 11.0,
+    early_bend: 1.2,
+    early: 0.33,
+    late: 0.95,
+    apart_db: 0.0,
+    share: 1.0,
+    late_ms: 14.0,
+    blur_ms: 45.0,
+    blur: 0.53,
+    lines_ms: (47.0, 137.0),
+    diffusers_ms: (0.4, 1.7),
+    diffusion: 0.2,
+    air_s: 1.9,
+    air_hz: 5500.0,
     mod_ms: 0.08,
     mod_hz: 0.5,
-    dispersion_ms: [0.0; SIZES],
-    level_db: [-2.8, -0.5, -0.3],
+    tone_hz: 5000.0,
+    tone: 0.8,
+    level_db: -1.2,
 };
 
-/// The air around a sound: mostly first reflections, with a quiet tail well behind them.
+/// The air around a sound: a cloud of echoes that holds and then falls, over a short, dark tail.
 const AMBIENT: Kind = Kind {
-    room: [[6.0, 7.0, 5.0], [11.0, 13.0, 8.0], [17.0, 23.0, 12.0]],
-    walls: 0.88,
-    tone_hz: 9000.0,
-    early: 0.93,
-    late: 0.36,
-    late_ms: [18.0, 30.0, 46.0],
-    lines_ms: [(19.0, 47.0), (29.0, 71.0), (41.0, 101.0)],
-    diffusers_ms: [(6.0, 19.0), (9.0, 29.0), (13.0, 43.0)],
-    diffusion: 0.75,
-    low: 0.9,
-    low_hz: 250.0,
-    high: 0.5,
-    mod_ms: 0.35,
+    burst: false,
+    sizes: [1.0 / 1.2, 1.0, 1.58 / 1.2],
+    decay_s: 0.165,
+    ring_s: 0.43,
+    early_ms: (7.5, 228.0),
+    early_fall_db: 24.0,
+    early_bend: 3.0,
+    early: 0.57,
+    late: 0.42,
+    apart_db: 1.0,
+    share: 1.0,
+    late_ms: 40.0,
+    blur_ms: 40.0,
+    blur: 0.49,
+    lines_ms: (17.0, 43.0),
+    diffusers_ms: (5.0, 19.0),
+    diffusion: 0.2,
+    air_s: 8.0,
+    air_hz: 9000.0,
+    mod_ms: 0.2,
     mod_hz: 0.4,
-    dispersion_ms: [0.0; SIZES],
-    level_db: [-4.5, -4.6, -2.3],
+    tone_hz: 14000.0,
+    tone: 1.45,
+    level_db: -4.8,
 };
 
 const BURST: Kind = Kind {
-    room: [[0.0; 3]; SIZES],
-    walls: 0.0,
-    tone_hz: 12000.0,
+    burst: true,
+    sizes: [0.88, 1.0, 1.15],
+    decay_s: 0.263,
+    ring_s: 0.263,
+    early_ms: (0.0, 1.0),
+    early_fall_db: 0.0,
+    early_bend: 1.0,
     early: 0.0,
     late: 1.0,
-    late_ms: [0.0; SIZES],
-    lines_ms: [(1.0, 9.0), (1.5, 14.0), (2.5, 22.0)],
-    diffusers_ms: [(2.1, 5.3), (3.7, 9.1), (5.9, 14.3)],
-    diffusion: 0.7,
-    low: 1.0,
-    low_hz: 250.0,
-    high: 0.3,
+    apart_db: 0.0,
+    share: 1.0,
+    late_ms: 7.1,
+    blur_ms: 90.0,
+    blur: 0.1,
+    lines_ms: (1.5, 7.0),
+    diffusers_ms: (9.0, 31.0),
+    diffusion: 0.0,
+    air_s: 8.0,
+    air_hz: 9000.0,
     mod_ms: 0.0,
     mod_hz: 0.0,
-    dispersion_ms: [0.0; SIZES],
-    level_db: [-1.9, -1.8, -1.9],
+    tone_hz: 14000.0,
+    tone: 1.25,
+    level_db: -10.7,
 };
 
 const KINDS: [&Kind; 7] = [&HALL, &CHURCH, &PLATE, &ROOM_1, &ROOM_2, &AMBIENT, &BURST];
 
-/// How a Non-linear burst goes from its start to its stop, in dB: a small one falls, a medium one
-/// holds its level, a large one swells.
-const BURST_SLOPE_DB: [f32; SIZES] = [-9.0, 0.0, 14.0];
-/// The first gap between its echoes; the gaps grow so that the last one falls at the longest burst.
-const BURST_GAP_MS: [f32; SIZES] = [0.7, 1.4, 2.6];
+/// The level of a Non-linear burst in dB at parts of its length: it swells, falls in two steps and
+/// trails off.
+const BURST_SHAPE: [(f32, f32); 10] = [
+    (0.0, -10.0),
+    (0.12, -9.0),
+    (0.3, 0.0),
+    (0.38, -2.0),
+    (0.6, -7.5),
+    (0.88, -25.0),
+    (1.25, -25.5),
+    (1.65, -57.0),
+    (2.1, -68.0),
+    (BURST_END, -88.0),
+];
+/// Where it is loudest. Decay moves only what comes after.
+const BURST_PEAK: f32 = 0.3;
+/// Up to this many times its own Decay a burst falls more slowly at the same length.
+const BURST_SLOW: f32 = 1.43;
+/// Where it stops.
+const BURST_END: f32 = 2.7;
+/// The first and the least gap between the echoes of a medium one. After the least they grow so that
+/// the last one falls at the end of the longest.
+const BURST_GAP_MS: (f32, f32) = (27.0, 5.0);
 
-/// An echo of one side of the input, heard left and right.
+/// An echo of one side of the input, heard in one ear.
 #[derive(Clone, Copy, Default)]
 struct Reflection {
     delay: usize,
-    left: f32,
-    right: f32,
+    gain: f32,
 }
 
 /// A type at a size, worked out for a sample rate.
 struct Layout {
     kind: &'static Kind,
     size: usize,
-    burst: bool,
     reflections: [[Reflection; REFLECTIONS]; 2],
+    /// How many echoes of a side, or of a burst, come before the blurred ones, and how much the blur
+    /// delays a side.
+    clear: usize,
+    blur: [usize; 2],
     late: usize,
     lines: [usize; LINES],
     diffusers: [[usize; DIFFUSERS]; 2],
-    /// Coefficient of the dispersing allpasses; 0 for none.
-    disperse: f32,
     tone: f32,
-    low_lp: f32,
+    /// The turn between the halves of the tail, as cosine and sine.
+    turn: (f32, f32),
+    air: f32,
     mod_depth: f32,
     mod_inc: f32,
     /// Echoes of a burst: delay and weight.
     taps: [(usize, f32); BURST_TAPS],
     level: f32,
+}
+
+/// How long a space rings in seconds, and that as a part of what it does at the Decay it is made for.
+/// A space never rings much shorter than its walls allow: a short Decay hardly shortens it, and only
+/// a long one goes up in step. In a burst these are the length of the burst and how slowly it falls:
+/// Decay slows the fall first and then, past [`BURST_SLOW`], stretches the whole.
+fn ring(kind: &Kind, size: usize, decay: f32) -> (f32, f32) {
+    let of_its_own = decay / (kind.decay_s * DECAY_SIZES[size]);
+    let slower = |x: f32| (0.28 + 0.72 * x.powi(5)).powf(0.2);
+    let long = kind.ring_s * kind.sizes[size];
+    if kind.burst {
+        (long * (of_its_own / BURST_SLOW).max(1.0), slower(of_its_own.min(BURST_SLOW)))
+    } else {
+        (long * slower(of_its_own), slower(of_its_own))
+    }
 }
 
 /// Part of the way a one-pole low-pass at `hz` goes per sample.
@@ -294,54 +434,27 @@ fn spread((lo, hi): (f32, f32), i: usize, n: usize) -> f32 {
     lo * (hi / lo).powf(i as f32 / (n - 1) as f32)
 }
 
-/// The first reflections of a box-shaped room by the image-source method, for a source on the left
-/// or right in front of the listener. The reflections of a side carry an energy of about 1.
-fn reflections([w, d, h]: [f32; 3], walls: f32, sr: f32) -> [[Reflection; REFLECTIONS]; 2] {
-    let mut out = [[Reflection::default(); REFLECTIONS]; 2];
-    if w <= 0.0 {
-        return out;
-    }
-    let ear = [0.47 * w, 0.31 * d, 0.45 * h];
-    for (side, kept) in out.iter_mut().enumerate() {
-        let source = [if side == 0 { 0.33 } else { 0.64 } * w, 0.68 * d, 0.52 * h];
-        let direct = distance(source, ear);
-        // Nearest first, by distance.
-        let mut far = [f32::INFINITY; REFLECTIONS];
-        for image in 0..27 * 8 {
-            let (cell, flips) = (image / 8, image % 8);
-            let cells = [cell % 3, cell / 3 % 3, cell / 9];
-            let (mut at, mut bounces) = ([0.0; 3], 0);
-            for axis in 0..3 {
-                let n = cells[axis] - 1;
-                let flip: i32 = (flips >> axis) & 1;
-                at[axis] = 2.0 * n as f32 * [w, d, h][axis] + if flip == 1 { -source[axis] } else { source[axis] };
-                bounces += (2 * n - flip).abs();
-            }
-            let dist = distance(at, ear);
-            let place = far.partition_point(|f| *f <= dist);
-            if bounces == 0 || place >= REFLECTIONS {
-                continue;
-            }
-            far[place..].rotate_right(1);
-            kept[place..].rotate_right(1);
-            far[place] = dist;
-            let gain = walls.powi(bounces) * direct / dist;
-            let pan = (1.3 * (at[0] - ear[0]) / dist).clamp(-0.95, 0.95);
-            kept[place] = Reflection {
-                delay: ms_to_samples((dist - direct) / SPEED_OF_SOUND * 1000.0, sr).round() as usize + 1,
-                left: gain * ((1.0 - pan) * 0.5).sqrt(),
-                right: gain * ((1.0 + pan) * 0.5).sqrt(),
-            };
+/// The first echoes of each side of the input. Every other one is for the other ear, so the ears
+/// have none in common. Those of a side carry an energy of 1.
+fn reflections(kind: &Kind, size: f32, sr: f32) -> [[Reflection; REFLECTIONS]; 2] {
+    let mut rng = Rng::new(0x7A31);
+    let (first, last) = kind.early_ms;
+    let mut sides = [[Reflection::default(); REFLECTIONS]; 2];
+    for echoes in &mut sides {
+        for (i, echo) in echoes.iter_mut().enumerate() {
+            // Each ear hears its first echo at once and the others a little off an even beat.
+            let (n, other) = (i / 2, i % 2);
+            let off = if n == 0 { 0.02 * other as f32 } else { 0.45 * rng.bipolar() };
+            let at = (n as f32 + off) / (REFLECTIONS / 2) as f32;
+            let fall = kind.early_fall_db * at.powf(kind.early_bend) + kind.apart_db * other as f32;
+            let sign = if rng.bipolar() < 0.0 { -1.0 } else { 1.0 };
+            *echo =
+                Reflection { delay: ms_to_samples((first + (last - first) * at) * size, sr).round() as usize + 1, gain: sign * db_to_gain(-fall) };
         }
+        let energy: f32 = echoes.iter().map(|e| e.gain * e.gain).sum();
+        echoes.iter_mut().for_each(|e| e.gain /= energy.sqrt());
     }
-    let energy: f32 = out.iter().flatten().map(|r| r.left * r.left + r.right * r.right).sum();
-    let scale = (2.0 / energy.max(1.0e-9)).sqrt();
-    out.iter_mut().flatten().for_each(|r| (r.left, r.right) = (r.left * scale, r.right * scale));
-    out
-}
-
-fn distance(a: [f32; 3], b: [f32; 3]) -> f32 {
-    a.iter().zip(b).map(|(a, b)| (a - b) * (a - b)).sum::<f32>().sqrt()
+    sides
 }
 
 /// Line lengths in samples, longer from one to the next, with no small common factors, so their
@@ -360,23 +473,27 @@ fn line_lengths(range: (f32, f32), sr: f32) -> [usize; LINES] {
     })
 }
 
-/// The echoes of a burst: gaps that grow by the same ratio, each off its place by chance. Where the
-/// gaps are wide the echoes weigh more, so that the burst holds its level.
-fn burst_taps(gap_ms: f32, sr: f32) -> [(usize, f32); BURST_TAPS] {
-    // The ratio that puts the last echo at the longest burst, by bisection.
-    let total = |r: f32| (0..BURST_TAPS).map(|i| gap_ms * r.powi(i as i32)).sum::<f32>();
+/// The echoes of a burst, each off its place by chance: they close up at first, and then the gaps
+/// grow by the same ratio. Where the gaps are wide the echoes weigh more, so that the burst holds its
+/// level.
+fn burst_taps(size: f32, longest_ms: f32, sr: f32) -> [(usize, f32); BURST_TAPS] {
+    let (first, least) = (BURST_GAP_MS.0 * size, BURST_GAP_MS.1 * size);
+    let gap = |i: usize, grow: f32| {
+        if i < BURST_BUILD { spread((first, least), i, BURST_BUILD) } else { least * grow.powi((i - BURST_BUILD) as i32) }
+    };
+    // The ratio that puts the last echo at the end of the longest burst, by bisection.
     let (mut lo, mut hi) = (1.0f32, 1.1f32);
     for _ in 0..24 {
         let mid = 0.5 * (lo + hi);
-        if total(mid) < BURST_MAX_S * 1000.0 { lo = mid } else { hi = mid }
+        if (0..BURST_TAPS).map(|i| gap(i, mid)).sum::<f32>() < longest_ms { lo = mid } else { hi = mid }
     }
     let mut rng = Rng::new(0xB5E7);
-    let (mut at, mut gap) = (0.0, gap_ms);
-    std::array::from_fn(|_| {
-        let ms = at + gap * 0.5 * (1.0 + 0.9 * rng.bipolar());
-        let weight = gap.sqrt();
+    let mut at = 0.0;
+    std::array::from_fn(|i| {
+        let gap = gap(i, lo);
+        let ms = if i == 0 { 0.0 } else { at + gap * 0.45 * rng.bipolar() };
         at += gap;
-        gap *= lo;
+        let weight = gap.sqrt();
         (ms_to_samples(ms, sr) as usize + 1, if rng.bipolar() < 0.0 { -weight } else { weight })
     })
 }
@@ -385,42 +502,53 @@ impl Layout {
     fn new(program: usize, sr: f32) -> Self {
         let (which, size) = (program / SIZES, program % SIZES);
         let kind = KINDS[which];
-        let burst = which == NON_LINEAR;
+        let longest = ring(kind, size, BURST_MAX_S).0 * BURST_END;
+        let (which_size, size) = (size, kind.sizes[size]);
+        let stretch = |(a, b): (f32, f32)| (a * size, b * size);
         let long = DIFFUSERS - EARLY_DIFFUSERS;
-        let diffusers = std::array::from_fn(|side| {
+        let diffusers: [[usize; DIFFUSERS]; 2] = std::array::from_fn(|side| {
             std::array::from_fn(|i| {
-                let ms = if i < EARLY_DIFFUSERS {
-                    spread(kind.diffusers_ms[size], 0, long) * [0.31, 0.53][i]
-                } else {
-                    spread(kind.diffusers_ms[size], i - EARLY_DIFFUSERS, long)
-                };
+                let ms = if i < EARLY_DIFFUSERS { BLUR_MS[i] * size } else { spread(stretch(kind.diffusers_ms), i - EARLY_DIFFUSERS, long) };
                 (ms_to_samples(ms * [1.0, 1.071][side], sr) as usize).max(1)
             })
         });
-        // An allpass z⁻¹ − a over 1 − a·z⁻¹ delays the lows by (1 + a) / (1 − a) samples.
-        let low_delay = ms_to_samples(kind.dispersion_ms[size], sr) / DISPERSERS as f32;
+        let blur: [usize; 2] = diffusers.map(|d| d.iter().take(EARLY_DIFFUSERS).sum());
+        let longest_blur = blur[0].max(blur[1]);
+        let reflections = reflections(kind, size, sr);
+        let taps = if kind.burst { burst_taps(size, longest * 1000.0, sr) } else { [(1, 0.0); BURST_TAPS] };
+        // An echo sooner than the blur itself stays clear.
+        let from = (ms_to_samples(kind.blur_ms * size, sr) as usize).max(longest_blur);
+        let clear = if kind.burst {
+            taps.iter().position(|t| t.0 > from).unwrap_or(BURST_TAPS)
+        } else {
+            (0..REFLECTIONS).step_by(2).find(|i| reflections.iter().all(|side| side[*i..].iter().all(|e| e.delay > from))).unwrap_or(REFLECTIONS)
+        };
         Self {
             kind,
-            size,
-            burst,
-            reflections: reflections(kind.room[size], kind.walls, sr),
-            late: ms_to_samples(kind.late_ms[size], sr) as usize + 1,
-            lines: line_lengths(kind.lines_ms[size], sr),
+            size: which_size,
+            reflections,
+            clear,
+            blur,
+            late: ms_to_samples(kind.late_ms * size, sr) as usize + 1,
+            lines: line_lengths(stretch(kind.lines_ms), sr),
             diffusers,
-            disperse: if low_delay > 1.0 { (low_delay - 1.0) / (low_delay + 1.0) } else { 0.0 },
-            tone: one_pole(kind.tone_hz, sr),
-            low_lp: one_pole(kind.low_hz, sr),
+            tone: low_pass(kind.tone_hz, sr),
+            turn: {
+                let (sin, cos) = (kind.share * FRAC_PI_4).sin_cos();
+                (cos, sin)
+            },
+            air: one_pole(kind.air_hz, sr),
             mod_depth: ms_to_samples(kind.mod_ms, sr),
             mod_inc: kind.mod_hz / sr,
-            taps: if burst { burst_taps(BURST_GAP_MS[size], sr) } else { [(1, 0.0); BURST_TAPS] },
-            level: db_to_gain(kind.level_db[size]),
+            taps,
+            level: db_to_gain(kind.level_db),
         }
     }
 
     /// The longest delay read from the line of the early reflections.
     fn early_reach(&self) -> usize {
         let echoes = self.reflections.iter().flatten().map(|r| r.delay);
-        let taps = self.taps.iter().map(|t| t.0);
+        let taps = self.taps.iter().map(|t| t.0 + self.late);
         echoes.chain(taps).chain([self.late]).max().unwrap_or(1)
     }
 }
@@ -487,17 +615,22 @@ impl Line {
     }
 }
 
-/// In-place normalized 16-point fast Walsh–Hadamard transform: an orthogonal mix of the lines.
+/// An orthogonal mix of the lines: a fast Walsh–Hadamard transform within the even (left) and the
+/// odd (right) ones, then a turn by `(cos, sin)` between each pair of the two.
 #[inline]
-fn hadamard(v: &mut [f32; LINES]) {
-    for shift in 0..LINES.ilog2() {
+fn mix(v: &mut [f32; LINES], (cos, sin): (f32, f32)) {
+    for shift in 1..LINES.ilog2() {
         let h = 1 << shift;
         for i in (0..LINES).filter(|i| i & h == 0) {
             let (a, b) = (v[i], v[i + h]);
             (v[i], v[i + h]) = (a + b, a - b);
         }
     }
-    v.iter_mut().for_each(|x| *x *= 0.25);
+    let norm = (2.0 / LINES as f32).sqrt();
+    for pair in v.as_chunks_mut::<2>().0 {
+        let (a, b) = (pair[0] * norm, pair[1] * norm);
+        *pair = [a * cos + b * sin, a * sin - b * cos];
+    }
 }
 
 /// Gains on their way to new values, one step a sample; still ones cost nothing.
@@ -553,15 +686,15 @@ impl Gliding {
 struct Tank {
     program: usize,
     diffusers: [[Line; DIFFUSERS]; 2],
-    dispersers: [[f32; DISPERSERS]; 2],
-    tone: [f32; 2],
+    tone: [Gentle; 2],
     early: [Line; 2],
+    /// The same, blurred.
+    blurred: [Line; 2],
     lines: [Line; LINES],
-    /// What each line's absorption remembers of the lows and of all but the highs.
-    low: [f32; LINES],
+    /// What each line's absorption remembers of all but the highs.
     mid: [f32; LINES],
-    /// The gains of all lines for the highs, for the mids over them, and for the lows over those,
-    /// then the most each diffuser may ring.
+    /// The gains of all lines for the highs and for the rest over them, then the most each diffuser
+    /// may ring.
     gains: Gliding,
     /// The gain of each echo of a burst, and how many of them are heard.
     taps: Gliding,
@@ -578,11 +711,12 @@ impl Tank {
                 line.allocate(most(&|l| l.diffusers[side][i]));
             }
             self.early[side].allocate(most(&Layout::early_reach));
+            self.blurred[side].allocate(most(&Layout::early_reach));
         }
         for (i, line) in self.lines.iter_mut().enumerate() {
             line.allocate(most(&|l| l.lines[i] + (2.0 * l.mod_depth) as usize + 3));
         }
-        self.gains = Gliding::new(3 * LINES + 2 * DIFFUSERS, sr);
+        self.gains = Gliding::new(2 * LINES + 2 * DIFFUSERS, sr);
         self.taps = Gliding::new(BURST_TAPS, sr);
         self.late.set_time(30.0, sr);
     }
@@ -590,56 +724,51 @@ impl Tank {
     /// Starts as an empty room of the given program.
     fn start(&mut self, program: usize) {
         self.program = program;
-        self.diffusers.iter_mut().flatten().chain(&mut self.early).chain(&mut self.lines).for_each(Line::clear);
-        self.dispersers = [[0.0; DISPERSERS]; 2];
-        self.tone = [0.0; 2];
-        self.low = [0.0; LINES];
+        self.diffusers.iter_mut().flatten().chain(&mut self.early).chain(&mut self.blurred).chain(&mut self.lines).for_each(Line::clear);
+        self.tone = Default::default();
         self.mid = [0.0; LINES];
         self.lfo = [0.0, 0.37];
     }
 
-    /// Sets how fast each line loses its sound, for a decay in seconds. The level evens out what
-    /// the decay does to the energy of the tail, so a long one is not much louder than a short one.
+    /// Sets how fast each line loses its sound, for a decay in seconds. The first echoes stay as they
+    /// are, and a longer tail is also a louder one.
     fn set_decay(&mut self, layout: &Layout, seconds: f32, sr: f32) {
+        let kind = layout.kind;
+        let seconds = if layout.kind.burst { seconds.min(BURST_MAX_S) } else { seconds };
+        let (long, part) = ring(kind, layout.size, seconds);
         // In samples, so that lengths and decays compare.
-        let decay = (seconds * sr).max(1.0);
+        let decay = (long * sr).max(1.0);
         // A long diffuser would ring on past a short decay.
         for (i, len) in layout.diffusers.as_flattened().iter().enumerate() {
-            self.gains.set(3 * LINES + i, 10f32.powf(-3.0 * *len as f32 / (0.6 * decay)));
+            self.gains.set(2 * LINES + i, 10f32.powf(-3.0 * *len as f32 / (0.6 * decay)));
         }
-        if layout.burst {
-            return self.set_burst(layout, decay);
-        }
-        let kind = layout.kind;
+        let air = kind.air_s * kind.sizes[layout.size] * sr;
         let after = |len: usize, decay: f32| 10f32.powf(-3.0 * len as f32 / decay);
         let mut kept = 0.0;
         for (i, len) in layout.lines.into_iter().enumerate() {
-            let (low, mid, high) = (after(len, decay * kind.low), after(len, decay), after(len, decay * kind.high));
+            // The lines pass a burst on once, so there they take nothing from it.
+            let mid = if layout.kind.burst { 1.0 } else { after(len, decay) };
+            let high = mid * after(len, air);
             self.gains.set(i, high);
             self.gains.set(LINES + i, mid - high);
-            self.gains.set(2 * LINES + i, low - mid);
             kept += mid * mid / LINES as f32;
         }
-        self.late.set(kind.late * (1.0 - kept).max(0.0).sqrt());
+        if layout.kind.burst {
+            return self.set_burst(layout, decay, part);
+        }
+        let of_its_own = (seconds / (kind.decay_s * DECAY_SIZES[layout.size])).clamp(0.2, 3.0);
+        let level = of_its_own.powf(0.25) * part.min(3.0).powf(0.35);
+        self.late.set(kind.late * level * (1.0 - kept).max(0.0).sqrt());
     }
 
-    fn set_burst(&mut self, layout: &Layout, decay: f32) {
-        let slope = BURST_SLOPE_DB[layout.size];
+    fn set_burst(&mut self, layout: &Layout, long: f32, slower: f32) {
         let mut energy = 0.0;
         for (i, (delay, weight)) in layout.taps.into_iter().enumerate() {
-            let at = delay as f32 / decay;
-            // The stop: the last twentieth.
-            let end = ((1.0 - at) * 20.0).clamp(0.0, 1.0);
-            let e = if end > 0.0 { db_to_gain(slope * (at - 0.5)) * end * end * (3.0 - 2.0 * end) } else { 0.0 };
+            let e = burst_level(delay as f32 / long, slower);
             self.taps.set(i, weight * e);
             energy += (weight * e).powi(2);
         }
         self.heard = BURST_TAPS;
-        for i in 0..LINES {
-            self.gains.set(i, layout.kind.high);
-            self.gains.set(LINES + i, 1.0 - layout.kind.high);
-            self.gains.set(2 * LINES + i, 0.0);
-        }
         // The transform spreads each echo over sixteen outputs.
         self.late.set(4.0 / energy.max(1.0e-6).sqrt());
     }
@@ -662,36 +791,35 @@ impl Tank {
     #[inline]
     fn process(&mut self, layout: &Layout, input: [f32; 2], set: &Settings, level: f32, out: &mut [f32; LINES]) {
         self.gains.advance();
-        let most = &self.gains.now[3 * LINES..];
+        let most = &self.gains.now[2 * LINES..];
+        let blur = set.diffusion * layout.kind.blur;
         let g = set.diffusion * layout.kind.diffusion;
         let mut late = [0.0; 2];
         for side in 0..2 {
-            self.tone[side] = flush(self.tone[side] + (input[side] - self.tone[side]) * layout.tone);
-            let mut v = self.tone[side];
-            for i in 0..EARLY_DIFFUSERS {
-                v = self.diffusers[side][i].allpass(v, layout.diffusers[side][i], g.min(most[side * DIFFUSERS + i]));
-            }
+            let soft = self.tone[side].process(layout.tone, input[side]);
+            let mut v = soft + layout.kind.tone * (input[side] - soft);
             self.early[side].push(v);
+            if layout.kind.blur > 0.0 {
+                for i in 0..EARLY_DIFFUSERS {
+                    v = self.diffusers[side][i].allpass(v, layout.diffusers[side][i], blur.min(most[side * DIFFUSERS + i]));
+                }
+                self.blurred[side].push(v);
+            }
             let mut v = self.early[side].tap(layout.late);
             for i in EARLY_DIFFUSERS..DIFFUSERS {
                 v = self.diffusers[side][i].allpass(v, layout.diffusers[side][i], g.min(most[side * DIFFUSERS + i]));
             }
-            if layout.disperse > 0.0 {
-                v = disperse(&mut self.dispersers[side], v, layout.disperse);
-            }
             late[side] = v;
         }
         let mut lines = self.read_lines(layout);
-        let (high, rest) = self.gains.now.split_at(LINES);
-        let (mid, low) = rest.split_at(LINES);
+        let (high, mid) = self.gains.now.split_at(LINES);
         for (i, x) in lines.iter_mut().enumerate() {
-            self.low[i] = flush(self.low[i] + (*x - self.low[i]) * layout.low_lp);
-            self.mid[i] = flush(self.mid[i] + (*x - self.mid[i]) * set.damp);
-            *x = high[i] * *x + mid[i] * self.mid[i] + low[i] * self.low[i];
+            self.mid[i] = flush(self.mid[i] + (*x - self.mid[i]) * layout.air);
+            *x = high[i] * *x + mid[i] * self.mid[i];
         }
-        hadamard(&mut lines);
+        mix(&mut lines, layout.turn);
         // The lines go round and round, except in a burst: there they pass once and blur the echoes.
-        let next = if layout.burst { self.burst(layout) } else { std::array::from_fn(|i| lines[i] + 0.5 * late[i % 2]) };
+        let next = if layout.kind.burst { self.burst(layout) } else { std::array::from_fn(|i| lines[i] + 0.5 * late[i % 2]) };
         for (line, x) in self.lines.iter_mut().zip(next) {
             line.push(flush(x));
         }
@@ -700,8 +828,10 @@ impl Tank {
         for (pair, o) in out.as_chunks_mut::<2>().0.iter_mut().take(set.pairs).enumerate() {
             let early = self.reflect(layout, pair);
             for (side, o) in o.iter_mut().enumerate() {
-                // The transform's first output is the plain sum of the lines, so it comes last.
-                let x = lines[(2 * pair + side + 1) % LINES] * tail + early[side] * layout.kind.early;
+                // Two sides of one sum of the lines sound alike, so each side takes another sum. The
+                // mix gives plain sums first, so the first pair leaves them out.
+                let sum = ((pair + 1) % (LINES / 2)) ^ (6 * side);
+                let x = lines[2 * sum + side] * tail + early[side] * layout.kind.early;
                 *o += x * level;
             }
         }
@@ -733,48 +863,48 @@ impl Tank {
         }
         let mut lines = [0.0; LINES];
         for (i, (g, (delay, _))) in self.taps.now.iter().zip(&layout.taps).take(self.heard).enumerate() {
-            lines[i % LINES] += g * self.early[i % 2].tap(*delay);
+            lines[i % LINES] += g * self.echo(layout, i % 2, i, *delay + layout.late);
         }
-        hadamard(&mut lines);
+        mix(&mut lines, layout.turn);
         lines
     }
 
-    /// The first reflections for a pair of channels. Every pair past the first turns the sign of
-    /// its own half of them, so that no two pairs sound alike.
+    /// A side of the input `delay` ago, as the `i`th echo has it: clear or blurred.
+    #[inline]
+    fn echo(&self, layout: &Layout, side: usize, i: usize, delay: usize) -> f32 {
+        if i < layout.clear { self.early[side].tap(delay) } else { self.blurred[side].tap(delay - layout.blur[side]) }
+    }
+
+    /// The first echoes for a pair of channels. Every pair past the first turns the sign of its own
+    /// half of them, so that no two pairs sound alike.
     #[inline]
     fn reflect(&self, layout: &Layout, pair: usize) -> [f32; 2] {
         let mut sum = [0.0; 2];
         if layout.kind.early == 0.0 {
             return sum;
         }
-        for (line, echoes) in self.early.iter().zip(&layout.reflections) {
+        for (side, echoes) in layout.reflections.iter().enumerate() {
             for (i, e) in echoes.iter().enumerate() {
-                let x = line.tap(e.delay);
-                let x = if (i & pair).count_ones() & 1 == 0 { x } else { -x };
-                sum[0] += e.left * x;
-                sum[1] += e.right * x;
+                let x = e.gain * self.echo(layout, side, i, e.delay);
+                sum[side ^ (i & 1)] += if ((i / 2) & pair).count_ones() & 1 == 0 { x } else { -x };
             }
         }
         sum
     }
 }
 
+/// The gain of a burst at a part of its length.
+fn burst_level(at: f32, slower: f32) -> f32 {
+    let next = BURST_SHAPE.partition_point(|p| p.0 <= at);
+    let (Some(a), Some(b)) = (BURST_SHAPE.get(next.wrapping_sub(1)), BURST_SHAPE.get(next)) else { return 0.0 };
+    let level = a.1 + (b.1 - a.1) * (at - a.0) / (b.0 - a.0);
+    db_to_gain(if at > BURST_PEAK { level / slower } else { level })
+}
+
 /// What a tank follows from sample to sample.
 struct Settings {
     diffusion: f32,
-    damp: f32,
     pairs: usize,
-}
-
-/// A chain of first-order allpasses that holds the lows back behind the highs.
-#[inline]
-fn disperse(state: &mut [f32; DISPERSERS], mut x: f32, a: f32) -> f32 {
-    for z in state {
-        let y = *z - a * x;
-        *z = flush(x + a * y);
-        x = y;
-    }
-    x
 }
 
 /// Coefficients of a second-order state-variable filter without resonance.
@@ -797,22 +927,42 @@ impl SvfCoeffs {
 struct Svf([f32; 2]);
 
 impl Svf {
-    /// The low-passed and the high-passed sample.
+    /// The high-passed sample.
     #[inline]
-    fn process(&mut self, c: &SvfCoeffs, x: f32) -> (f32, f32) {
+    fn high_pass(&mut self, c: &SvfCoeffs, x: f32) -> f32 {
         let [z1, z2] = self.0;
         let v3 = x - z2;
         let v1 = c.a1 * z1 + c.a2 * v3;
         let v2 = z2 + c.a2 * z1 + c.a3 * v3;
         self.0 = [flush(2.0 * v1 - z1), flush(2.0 * v2 - z2)];
-        (v2, x - SQRT_2 * v1 - v2)
+        x - SQRT_2 * v1 - v2
     }
 }
 
-/// The Low-Pass and Low Cut of one channel.
+/// A first-order low-pass: it dulls the highs gently. `part` is that of [`low_pass`].
+#[derive(Clone, Copy, Default)]
+struct Gentle(f32);
+
+impl Gentle {
+    #[inline]
+    fn process(&mut self, part: f32, x: f32) -> f32 {
+        let v = (x - self.0) * part;
+        let y = v + self.0;
+        self.0 = flush(y + v);
+        y
+    }
+}
+
+fn low_pass(hz: f32, sr: f32) -> f32 {
+    let g = (PI * (hz / sr).min(0.49)).tan();
+    g / (1.0 + g)
+}
+
+/// The HF Damping, Low-Pass and Low Cut of one channel.
 #[derive(Clone, Copy, Default)]
 struct Tone {
-    lpf: Svf,
+    damping: Gentle,
+    lpf: Gentle,
     low_cut: Svf,
 }
 
@@ -839,8 +989,8 @@ pub struct MultiReverb {
     damping: Smoother,
     lpf: Smoother,
     low_cut: Smoother,
-    damp: f32,
-    lpf_c: SvfCoeffs,
+    damping_part: f32,
+    lpf_part: f32,
     low_cut_c: SvfCoeffs,
     tone: Vec<Tone>,
 }
@@ -874,8 +1024,8 @@ impl MultiReverb {
             damping: glide,
             lpf: glide,
             low_cut: glide,
-            damp: 1.0,
-            lpf_c: SvfCoeffs::default(),
+            damping_part: 1.0,
+            lpf_part: 1.0,
             low_cut_c: SvfCoeffs::default(),
             tone: Vec::new(),
         };
@@ -898,8 +1048,8 @@ impl MultiReverb {
     }
 
     fn set_filters(&mut self) {
-        self.damp = one_pole(self.damping.value().exp(), self.sr);
-        self.lpf_c = SvfCoeffs::new(self.lpf.value().exp(), self.sr);
+        self.damping_part = low_pass(self.damping.value().exp(), self.sr);
+        self.lpf_part = low_pass(self.lpf.value().exp(), self.sr);
         self.low_cut_c = SvfCoeffs::new(self.low_cut.value().exp(), self.sr);
     }
 
@@ -947,7 +1097,7 @@ impl MultiReverb {
                 *late = self.pre_delay.mix(line.tap(self.pre_delay.from + 1), *late);
             }
         }
-        let set = Settings { diffusion: self.diffusion.next(), damp: self.damp, pairs };
+        let set = Settings { diffusion: self.diffusion.next(), pairs };
         let mut out = [0.0; LINES];
         // Two rooms have nothing in common, so their powers are crossfaded.
         let (new, old, rise) = if self.program.fading() {
@@ -1047,7 +1197,8 @@ impl Plugin for MultiReverb {
                 let Some(x) = b.get_mut(n) else { continue };
                 let w = wet.get(c % LINES).copied().unwrap_or(0.0);
                 let w = if ch > 1 { middle + (w - middle) * width } else { w };
-                let w = tone.low_cut.process(&self.low_cut_c, tone.lpf.process(&self.lpf_c, w).0).1;
+                let w = tone.lpf.process(self.lpf_part, tone.damping.process(self.damping_part, w));
+                let w = tone.low_cut.high_pass(&self.low_cut_c, w);
                 let dry = if x.is_finite() { *x * gain } else { 0.0 };
                 *x = dry * (1.0 - mix) + w * mix;
             }
@@ -1058,10 +1209,12 @@ impl Plugin for MultiReverb {
         let which = self.p.choice(TYPE);
         let size = self.p.choice(SIZE).min(SIZES - 1);
         let Some(kind) = KINDS.get(which) else { return 0 };
-        // Before the fall begins: the way through the walls, diffusers and lines.
-        let ms = self.p.v(PRE_DELAY) + kind.late_ms[size] + 6.0 * kind.diffusers_ms[size].1 + 2.0 * kind.lines_ms[size].1 + TYPE_FADE_MS;
-        let decay = reverb_seconds(which as f32, self.p.v(DECAY));
-        let fall = if which == NON_LINEAR { decay } else { decay * kind.low.max(1.0) * 1.3 };
+        let stretch = kind.sizes[size];
+        // Before the fall begins: the way through the first echoes, diffusers and lines.
+        let way = kind.late_ms.max(kind.early_ms.1) + 4.0 * BLUR_MS[EARLY_DIFFUSERS - 1] + 6.0 * kind.diffusers_ms.1 + 2.0 * kind.lines_ms.1;
+        let ms = self.p.v(PRE_DELAY) + way * stretch + TYPE_FADE_MS;
+        let (long, _) = ring(kind, size, reverb_seconds(which as f32, self.p.v(DECAY)));
+        let fall = long * if which == NON_LINEAR { BURST_END } else { 1.3 };
         ms_to_samples(ms + fall * 1000.0, self.sr) as usize
     }
 }

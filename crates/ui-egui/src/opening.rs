@@ -241,7 +241,7 @@ pub fn step(app: &mut SoundApp) {
         // The rest were for a session that didn't open. (One that waits for a crash notice hasn't failed: they wait
         // behind it.)
         let session = path.extension().is_some_and(|e| e.eq_ignore_ascii_case("scraft"));
-        if session && app.plugin_crash_notices.is_empty() && !app.opening.pending() && !asking(app) && app.engine.session_serial() == open {
+        if session && !crate::dialogs::plugin_crash::asking(app) && !app.opening.pending() && !asking(app) && app.engine.session_serial() == open {
             return;
         }
     }
@@ -531,6 +531,58 @@ mod tests {
         assert!(app.opening.inspect().is_null());
     }
 
+    /// Record is refused while a session is read: so are the Record button, and Play in Record Ready.
+    #[test]
+    fn no_pass_starts_from_record_ready_while_a_session_is_read() {
+        let saved = Saved::new("record-ready");
+        let mut app = app();
+        app.midi_inputs = Some(soundcraft_playback::midi::MidiInputs::with_port_names(Vec::new(), vec!["Keys".into()]));
+        app.run("track.new", json!({"name": "Mine", "kind": "instrument"})).unwrap();
+        app.run("mix.record_arm", json!({"value": true})).unwrap();
+        let send = |app: &mut SoundApp, id: &str| {
+            app.run(id, json!({})).unwrap();
+            app.handle_transport(0.0);
+        };
+        send(&mut app, "transport.record_ready");
+        assert!(app.record_ready(), "{}", app.ui.status);
+        let tx = start(&mut app, &saved.song());
+        step(&mut app);
+        assert!(app.opening.busy());
+        send(&mut app, "transport.play");
+        assert!(app.record_ready() && !app.is_playing() && !app.engine.transport.recording);
+        assert_eq!(app.ui.status, wait_for_it());
+        send(&mut app, "transport.record_ready");
+        assert!(!app.record_ready(), "Record again still leaves Record Ready");
+        send(&mut app, "transport.record_ready");
+        assert!(!app.record_ready(), "not armed for a pass that can't start");
+        tx.send(saved.read()).unwrap();
+        step(&mut app);
+        assert_eq!(app.ui.status, "Opened Song");
+    }
+
+    /// Nor does the Record button punch in while playing: `transport.record` is refused then too.
+    #[test]
+    fn the_record_button_does_not_punch_in_while_a_session_is_read() {
+        let saved = Saved::new("record-button-playing");
+        let mut app = app();
+        app.midi_inputs = Some(soundcraft_playback::midi::MidiInputs::with_port_names(Vec::new(), vec!["Keys".into()]));
+        app.run("track.new", json!({"name": "Mine", "kind": "instrument"})).unwrap();
+        app.run("mix.record_arm", json!({"value": true})).unwrap();
+        app.run("transport.play", json!({})).unwrap();
+        app.handle_transport(0.0);
+        assert!(app.is_playing(), "{}", app.ui.status);
+        let tx = start(&mut app, &saved.song());
+        step(&mut app);
+        assert!(app.opening.busy());
+        app.run("transport.record_ready", json!({})).unwrap();
+        app.handle_transport(0.0);
+        assert!(!app.engine.transport.recording && app.is_playing(), "{}", app.ui.status);
+        assert_eq!(app.ui.status, wait_for_it());
+        tx.send(saved.read()).unwrap();
+        step(&mut app);
+        assert_eq!(app.ui.status, "Opened Song");
+    }
+
     #[test]
     fn a_session_that_cannot_be_read_says_so_and_changes_nothing() {
         let saved = Saved::new("broken");
@@ -628,9 +680,15 @@ mod tests {
         let mut app = asked(&saved);
         assert_eq!(app.opening.inspect()["phase"], "save_question");
         app.remote_request = true;
-        for edit in ["track.new", "edit.undo", "session.new", "transport.record"] {
+        for edit in ["track.new", "edit.undo", "session.new", "transport.record", "transport.record_ready"] {
             assert!(app.run(edit, json!({})).unwrap_err().contains("being opened"), "{edit}");
         }
+        // Play in Record Ready starts a take as Record does.
+        app.engine.transport.record_ready = true;
+        for play in ["transport.play", "transport.toggle"] {
+            assert!(app.run(play, json!({})).unwrap_err().contains("being opened"), "{play}");
+        }
+        app.engine.transport.record_ready = false;
         app.remote_request = false;
         // Nor by the input it queued, which runs in a later pass.
         app.synthetic_batch = Some(Vec::new());
@@ -1209,32 +1267,42 @@ mod tests {
         }
     }
 
+    /// Puts up a notice about the last run: one that names a plugin, or the question after a crash during playback.
+    fn crash_notice(app: &mut SoundApp, during_playback: bool) {
+        use soundcraft_dsp::plugin_activity::{Action, Note};
+        if during_playback {
+            app.playback_crash = Some("Night Drive".to_owned());
+        } else {
+            app.plugin_crash_notices = vec![Note { plugin: "Bad Reverb".into(), format: "VST3".into(), action: Action::SetUp }];
+        }
+    }
+
     /// A session that opens drops the files that wait for a crash notice. One given while it is read belongs to it.
     #[test]
     fn a_file_opened_meanwhile_under_a_crash_notice_waits_for_the_new_session_first() {
-        use soundcraft_dsp::plugin_activity::{Action, Note};
-        let saved = Saved::new("after-notice");
-        let wav = extra(&saved);
-        let mut app = app();
-        app.plugin_crash_notices = vec![Note { plugin: "Bad Reverb".into(), format: "VST3".into(), action: Action::SetUp }];
-        let tx = start(&mut app, &saved.song());
-        // A session among them waits for the notice too, and what was given after it stays behind it.
-        crate::dialogs::open_path(&mut app, &saved.song());
-        crate::dialogs::open_path(&mut app, &wav);
-        tx.send(saved.read()).unwrap();
-        settle(&mut app);
-        assert!(app.engine.session().track_by_name("Kick").is_some());
-        assert!(app.open_after_crash_notice.iter().map(|(path, _)| path).eq([&saved.song(), &wav]), "they open once the notice is closed");
+        for during_playback in [false, true] {
+            let saved = Saved::new("after-notice");
+            let wav = extra(&saved);
+            let mut app = app();
+            crash_notice(&mut app, during_playback);
+            let tx = start(&mut app, &saved.song());
+            // A session among them waits for the notice too, and what was given after it stays behind it.
+            crate::dialogs::open_path(&mut app, &saved.song());
+            crate::dialogs::open_path(&mut app, &wav);
+            tx.send(saved.read()).unwrap();
+            settle(&mut app);
+            assert!(app.engine.session().track_by_name("Kick").is_some());
+            assert!(app.open_after_crash_notice.iter().map(|(path, _)| path).eq([&saved.song(), &wav]), "they open once the notice is closed");
+        }
     }
 
     /// A session chosen after the files that wait for the notice comes first, also while it is still being read.
     #[test]
     fn a_session_being_opened_comes_before_the_files_that_wait_for_the_crash_notice() {
-        use soundcraft_dsp::plugin_activity::{Action, Note};
         let (launch, later) = (Saved::new("notice-launch"), Saved::new("notice-later"));
-        for opens in [true, false] {
+        for (opens, during_playback) in [(true, false), (false, false), (true, true), (false, true)] {
             let mut app = app();
-            app.plugin_crash_notices = vec![Note { plugin: "Bad Reverb".into(), format: "VST3".into(), action: Action::SetUp }];
+            crash_notice(&mut app, during_playback);
             crate::dialogs::open_path(&mut app, &launch.song());
             let tx = start(&mut app, &later.song());
             let mut h = harness(app);
@@ -1242,7 +1310,7 @@ mod tests {
             // The progress window is modal: Esc is what still reaches the notice.
             h.key_press(egui::Key::Escape);
             h.run_steps(3);
-            assert!(h.state().plugin_crash_notices.is_empty() && h.state().opening.busy());
+            assert!(!crate::dialogs::plugin_crash::asking(h.state()) && h.state().opening.busy());
             tx.send(if opens { later.read() } else { Err("gone".to_owned()) }).unwrap();
             h.run_steps(3);
             settle(h.state_mut());
@@ -1311,38 +1379,41 @@ mod tests {
     /// take the question's place on the same key.
     #[test]
     fn escape_on_a_question_over_the_crash_notice_leaves_the_notice_up() {
-        use soundcraft_dsp::plugin_activity::{Action, Note};
         let (launch, picked) = (Saved::new("notice-esc-launch"), Saved::new("notice-esc-picked"));
-        let mut app = app();
-        app.run("track.new", json!({"name": "Vocal"})).unwrap();
-        app.plugin_crash_notices = vec![Note { plugin: "Bad Reverb".into(), format: "VST3".into(), action: Action::SetUp }];
-        crate::dialogs::open_path(&mut app, &launch.song());
-        crate::dialogs::run_or_ask(&mut app, "session.open", json!({"path": picked.song()})).unwrap();
-        let mut h = harness(app);
-        h.run_steps(3);
-        h.key_press(egui::Key::Escape);
-        h.run_steps(3);
-        assert!(h.state().dialogs.open.is_none(), "{:?}", h.state().dialogs.open);
-        assert_eq!((h.state().plugin_crash_notices.len(), h.state().open_after_crash_notice.len()), (1, 1));
-        h.key_press(egui::Key::Escape);
-        h.run_steps(3);
-        assert!(h.state().plugin_crash_notices.is_empty(), "the next Escape closes the notice");
+        for during_playback in [false, true] {
+            let mut app = app();
+            app.run("track.new", json!({"name": "Vocal"})).unwrap();
+            crash_notice(&mut app, during_playback);
+            crate::dialogs::open_path(&mut app, &launch.song());
+            crate::dialogs::run_or_ask(&mut app, "session.open", json!({"path": picked.song()})).unwrap();
+            let mut h = harness(app);
+            h.run_steps(3);
+            h.key_press(egui::Key::Escape);
+            h.run_steps(3);
+            assert!(h.state().dialogs.open.is_none(), "{:?}", h.state().dialogs.open);
+            assert!(crate::dialogs::plugin_crash::asking(h.state()), "the notice stays");
+            assert_eq!(h.state().open_after_crash_notice.len(), 1);
+            h.key_press(egui::Key::Escape);
+            h.run_steps(3);
+            assert!(!crate::dialogs::plugin_crash::asking(h.state()), "the next Escape closes the notice");
+        }
     }
 
     /// The Escape that closes the notice doesn't answer the question the session that waited for it asks.
     #[test]
     fn escape_on_the_crash_notice_leaves_the_question_of_the_waiting_session_up() {
-        use soundcraft_dsp::plugin_activity::{Action, Note};
-        let launch = Saved::new("notice-esc-asks");
-        let mut app = app();
-        app.run("track.new", json!({"name": "Vocal"})).unwrap();
-        app.plugin_crash_notices = vec![Note { plugin: "Bad Reverb".into(), format: "VST3".into(), action: Action::SetUp }];
-        crate::dialogs::open_path(&mut app, &launch.song());
-        let mut h = harness(app);
-        h.run_steps(3);
-        h.key_press(egui::Key::Escape);
-        h.run_steps(3);
-        assert!(h.state().plugin_crash_notices.is_empty() && h.state().open_after_crash_notice.is_empty());
-        assert_eq!(h.state().dialogs.open_name(), Some("save_changes"), "the launch file asks about the changes");
+        for during_playback in [false, true] {
+            let launch = Saved::new("notice-esc-asks");
+            let mut app = app();
+            app.run("track.new", json!({"name": "Vocal"})).unwrap();
+            crash_notice(&mut app, during_playback);
+            crate::dialogs::open_path(&mut app, &launch.song());
+            let mut h = harness(app);
+            h.run_steps(3);
+            h.key_press(egui::Key::Escape);
+            h.run_steps(3);
+            assert!(!crate::dialogs::plugin_crash::asking(h.state()) && h.state().open_after_crash_notice.is_empty());
+            assert_eq!(h.state().dialogs.open_name(), Some("save_changes"), "the launch file asks about the changes");
+        }
     }
 }

@@ -1,15 +1,18 @@
 //! Preset files of hosted plugins (`mix.plugin_presets`, `mix.load_plugin_preset`): VST3's `.vstpreset` and Audio
 //! Units' `.aupreset`, and the `.nam` files the Captured Amp plays. A preset file names its plugin, so a list goes by
-//! what the files say, not by how folders are named.
+//! what the files say, not by how folders are named. `mix.set_plugin_settings` replaces a hosted plugin's settings with
+//! ones kept elsewhere: a user preset, or the other side of A/B.
 use super::mix::{PluginSlot, linked_plugin_tracks, plugin_mut, plugin_ref, plugin_slot_index, track_plugin_slot};
 use super::plugin_params::pagination;
 use super::{CommandSpec, bad, has_selection, str_param};
 use crate::{Engine, EngineError, Result, cmd, file_access, io};
 use serde_json::{Value, json};
+use soundcraft_model::{Insert, TrackId, b64};
 use std::path::{Path, PathBuf};
 
 const LIST: &str = "mix.plugin_presets";
 const LOAD: &str = "mix.load_plugin_preset";
+const SET: &str = "mix.set_plugin_settings";
 const MAX_PRESET_BYTES: usize = 64 << 20;
 const MAX_ENTRIES: usize = 50_000;
 const MAX_SKIPPED: usize = 100;
@@ -36,6 +39,18 @@ pub fn specs() -> Vec<CommandSpec> {
             has_selection,
             load
         ),
+        CommandSpec {
+            id: SET,
+            label: "Set Plugin Settings",
+            menu: &[],
+            shortcut: None,
+            params: "{track?, slot: 0..9 | a..j | \"instrument\", plugin: id, state: base64 | null, params: {id: number}, held?: [ids], preset?: name} → {track, slot, plugin, preset, linked: [tracks whose linked insert took them too], skipped: linked tracks with another plugin there}. Replaces all of a hosted plugin's settings: `state` is what the plugin itself saved, null for the settings it starts with, and `params` are the values set over it; one left out is no longer set. `held` names those of `params` that `state` already holds: they are shown, and not sent to the plugin on top of it. The plugin in the slot has to be `plugin`. `params` keys are exact parameter ids, and values are clamped as mix.insert_params does. The plugin is not tried first: one that refuses the state says so once it is loaded. One undo step; not journaled (states can be large).",
+            enabled: has_selection,
+            run: super::CommandRun::Immediate(set),
+            journal: false,
+            undoable: true,
+            view: false,
+        },
     ]
 }
 
@@ -90,9 +105,9 @@ impl Format {
     }
 }
 
-/// Whether [`LOAD`] with `p` can get as far as reading a file for `plugin`.
-pub(super) fn can_load(plugin: &str, p: &Value) -> bool {
-    Format::of(plugin).is_ok() && str_param(p, "path").is_some()
+/// Whether `id`, [`LOAD`] or [`SET`], can get as far with `p` as replacing the settings of `plugin`.
+pub(super) fn can_replace(id: &str, plugin: &str, p: &Value) -> bool {
+    if id == SET { new_settings(plugin, p).is_ok() } else { Format::of(plugin).is_ok() && str_param(p, "path").is_some() }
 }
 
 fn name(path: &Path) -> String {
@@ -204,23 +219,103 @@ fn load(e: &mut Engine, p: &Value) -> Result<Value> {
         return Err(refuse("the plugin refused this preset"));
     }
     let preset = name(Path::new(path));
+    // The preset holds the new ones: they are not to be sent on top of it.
+    replace(
+        e,
+        LOAD,
+        (t, slot),
+        &plugin,
+        &preset,
+        |id| tried.plugin.param(id),
+        |ins| {
+            // Stored values are sent to the plugin after its state: the old ones would undo the preset.
+            // A `.nam` file has none.
+            if !matches!(format, Format::Nam) {
+                ins.params.retain(|id, value| tried.plugin.param(id).filter(|v| v.is_finite()).map(|v| *value = v).is_some());
+            }
+            ins.set_state_bytes(&state);
+        },
+    )
+}
+
+/// Gives the plugin in `slot` of `t`, and those linked to it, other settings with `give`, and their instances with it.
+/// `held` tells the value of a parameter in the state given: a stored one that is the same isn't sent on top of it.
+fn replace(
+    e: &mut Engine,
+    cmd: &str,
+    (t, slot): (TrackId, PluginSlot),
+    plugin: &str,
+    preset: &str,
+    held: impl Fn(&str) -> Option<f32>,
+    give: impl Fn(&mut Insert),
+) -> Result<Value> {
     let index = plugin_slot_index(slot);
     let (linked, skipped) = match slot {
-        PluginSlot::Insert(i) => linked_plugin_tracks(e.session(), t, i, &plugin),
+        PluginSlot::Insert(i) => linked_plugin_tracks(e.session(), t, i, plugin),
         PluginSlot::Instrument => (Vec::new(), 0),
     };
     for &track in std::iter::once(&t).chain(&linked) {
-        let ins = plugin_mut(e.session_mut(), track, slot, LOAD)?;
-        // Stored values are sent to the plugin after its state: the old ones would undo the preset.
-        // A `.nam` file has none.
-        if !matches!(format, Format::Nam) {
-            ins.params.retain(|id, value| tried.plugin.param(id).filter(|v| v.is_finite()).map(|v| *value = v).is_some());
+        let ins = plugin_mut(e.session_mut(), track, slot, cmd)?;
+        give(ins);
+        preset.clone_into(&mut ins.preset);
+        let s = e.session_mut();
+        if let Some(flag) = soundcraft_mix::settled_flag(s, track, index, &held) {
+            soundcraft_mix::note_settled(s, &flag);
         }
-        ins.set_state_bytes(&state);
-        ins.preset.clone_from(&preset);
         e.replace_plugin_state(track, index);
     }
     let slot = if index == soundcraft_mix::INSTRUMENT_SLOT { json!("instrument") } else { json!(index) };
     let linked: Vec<u64> = linked.iter().map(|t| t.0).collect();
     Ok(json!({"track": t.0, "slot": slot, "plugin": plugin, "preset": preset, "linked": linked, "skipped": skipped}))
+}
+
+type Settings = (Option<Vec<u8>>, Vec<(String, f32)>);
+
+/// The state and the values `p` has for `plugin`.
+fn new_settings(plugin: &str, p: &Value) -> Result<Settings> {
+    if !soundcraft_mix::is_third_party(plugin) {
+        return Err(bad(SET, format!("`{plugin}` is built in and has no state: set its values with mix.insert_params")));
+    }
+    let of = str_param(p, "plugin").ok_or_else(|| bad(SET, "`plugin` required"))?;
+    if of != plugin {
+        return Err(bad(SET, format!("these are settings of `{of}`, and the slot has `{plugin}`")));
+    }
+    let state = match p.get("state") {
+        Some(Value::Null) => None,
+        Some(Value::String(s)) => Some(b64::decode(s).ok_or_else(|| bad(SET, "`state` is not valid base64 (or is too large)"))?),
+        _ => return Err(bad(SET, "`state` must be a base64 string or null")),
+    };
+    let given = p.get("params").and_then(Value::as_object).ok_or_else(|| bad(SET, "`params` must be an object"))?;
+    if given.is_empty() {
+        return Ok((state, Vec::new()));
+    }
+    let info = super::clap::plugin_info(plugin).ok_or_else(|| bad(SET, super::clap::no_plugin(plugin)))?;
+    let values = given.iter().map(|(id, value)| {
+        let param = info.params.iter().find(|x| x.id == id.as_str()).ok_or_else(|| bad(SET, format!("`{plugin}` has no parameter `{id}`")))?;
+        let value = value.as_f64().filter(|v| v.is_finite()).ok_or_else(|| bad(SET, format!("`{id}` needs a number")))?;
+        Ok((id.clone(), param.clamp(value as f32)))
+    });
+    Ok((state, values.collect::<Result<_>>()?))
+}
+
+fn set(e: &mut Engine, p: &Value) -> Result<Value> {
+    let (t, slot) = track_plugin_slot(e, p, SET)?;
+    let plugin = plugin_ref(e.session(), t, slot, SET)?.plugin.clone();
+    let (state, values) = new_settings(&plugin, p)?;
+    let in_state: Vec<&str> = match p.get("held") {
+        None | Some(Value::Null) => Vec::new(),
+        Some(held) => {
+            let ids = held.as_array().and_then(|ids| ids.iter().map(Value::as_str).collect());
+            ids.ok_or_else(|| bad(SET, "`held` must be a list of parameter ids"))?
+        }
+    };
+    let held = |id: &str| values.iter().find(|(k, _)| k == id && in_state.contains(&id)).map(|(_, v)| *v);
+    let preset = str_param(p, "preset").unwrap_or_default();
+    replace(e, SET, (t, slot), &plugin, preset, held, |ins| {
+        ins.params = values.iter().cloned().collect();
+        ins.state = None;
+        if let Some(state) = &state {
+            ins.set_state_bytes(state);
+        }
+    })
 }

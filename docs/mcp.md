@@ -56,8 +56,8 @@ In the window an agent's files stay inside the agent folders: the folders saved 
 on), or `Documents/ArtCraft/Agents/SoundCraft` for one left empty. Every file a command reads or
 writes, what its queued input runs and a screenshot path go through the same checks as the
 automation roots [below](#confining-file-access), and nothing is written in SoundCraft's settings
-folder. An agent can't change the agent settings or the person's keyboard shortcuts (nor by input it
-sends to their dialogs; it can't close the shortcuts dialog over changes the person made there either), or patch UI state with `ui.set`, since UI paths can affect later file reads outside the agent folders. Unlike the separate read and write roots, the
+folder. An agent can't change the agent settings, the person's keyboard shortcuts or their sets of
+them (nor by input it sends to their dialogs; it can't close the shortcuts dialog over changes the person made there either), or patch UI state with `ui.set`, since UI paths can affect later file reads outside the agent folders. Unlike the separate read and write roots, the
 write folder is readable too: an agent may open files already in it even when they lie outside the
 read folder.
 
@@ -128,7 +128,7 @@ works across the suite) keep the agent to the folders you give it:
   without that audio and lists it under `missing`.
   `media.configure` takes only Media Folders inside a read root, and its `record_to` inside a write
   root. `session.templates` and `mix.impulse_list` list only a folder inside a read root. `track.save_preset` writes, and
-  may also read the file of a sampler's sample or an IR Reverb's impulse response to record its
+  may also read the file of a sampler's sample or a Convolution Reverb's impulse response to record its
   identity at the file's own rate. An identity SoundCraft already has for that audio is recorded
   without reading the file again, wherever the file is. Where it would have to read a file outside
   the read roots, the preset is saved without the identity, and finds that audio only in a session

@@ -59,6 +59,8 @@ pub(super) struct GuiInner {
     pub(super) visible: bool,
     /// The host window of an embedded editor (`None` for floating editors).
     pub(super) window: Option<hostwin::HostWindow>,
+    /// The place in a window of SoundCraft's the next editor opens in (see `PluginEditor::dock`).
+    pub(super) dock: Option<soundcraft_dsp::Dock>,
     /// Negotiates user resizes of `window` (`None` for floating editors).
     pub(super) sizer: Option<Arc<GuiSizer>>,
     /// The editor is closed, but its GUI is still there, or on its way out: it was closed from inside
@@ -118,6 +120,7 @@ impl Default for GuiLink {
                 created: false,
                 visible: false,
                 window: None,
+                dock: None,
                 sizer: None,
                 closing: false,
                 close_asked: false,
@@ -368,7 +371,13 @@ impl GuiLink {
     fn build(&self, plugin: *const clap_plugin, vt: clap_plugin_gui, title: &str, built: &mut Built) -> Result<(), String> {
         let api = window_api().ok_or_else(|| "plugin editors are not supported on this platform".to_string())?;
         let (Some(supported), Some(create)) = (vt.is_api_supported, vt.create) else { return Err("incomplete clap.gui extension".into()) };
+        // Only an embedded editor goes inside SoundCraft's window: where one is asked for, it comes first.
+        let docks = hostwin::SUPPORTED && self.lock().dock.is_some();
         // SAFETY: live plugin (the call is counted); `api` is a static NUL-terminated string; main thread.
+        if docks && unsafe { supported(plugin, api.as_ptr(), false) } {
+            return self.build_embedded(plugin, vt, api, title, built);
+        }
+        // SAFETY: as above.
         if !unsafe { supported(plugin, api.as_ptr(), true) } {
             // SAFETY: as above.
             if hostwin::SUPPORTED && unsafe { supported(plugin, api.as_ptr(), false) } {
@@ -429,6 +438,9 @@ impl GuiLink {
             }
         }
         let win = built.window.insert(hostwin::HostWindow::new(title, f64::from(w), f64::from(h))?);
+        if let Some(dock) = self.lock().dock.clone() {
+            win.dock(&dock);
+        }
         let parent = clap_window { api: api.as_ptr(), specific: win.handle() };
         // SAFETY: live plugin with a created embedded GUI; `parent` names our live window and
         // outlives the call.
@@ -479,6 +491,9 @@ impl GuiLink {
             if let Some(s) = &g.sizer {
                 s.set_target(None, false);
             }
+            if let Some(w) = &g.window {
+                w.undock();
+            }
             g.closing = true;
             g.visible = false;
             return g;
@@ -515,6 +530,7 @@ impl GuiLink {
         let mut kept = None;
         if let Some(w) = window {
             if in_use {
+                w.undock();
                 kept = Some(w);
             } else {
                 w.close();
@@ -637,6 +653,46 @@ impl GuiLink {
         g.alive && g.created && g.visible && !g.closing && g.window.as_ref().is_none_or(hostwin::HostWindow::is_open)
     }
 
+    /// Where the editor goes, see `PluginEditor::dock`. Main thread only.
+    pub fn dock(&self, dock: Option<&soundcraft_dsp::Dock>) {
+        let mut g = self.lock();
+        if g.dock.as_ref() == dock {
+            return;
+        }
+        g.dock = dock.cloned();
+        if !g.closing
+            && let (Some(w), Some(dock)) = (&g.window, &g.dock)
+            && w.docked().is_some()
+        {
+            w.dock(dock);
+        }
+    }
+
+    /// The size of the open editor's window inside SoundCraft's.
+    pub fn docked(&self) -> Option<soundcraft_dsp::Docked> {
+        let g = self.lock();
+        let (width, height) = g.window.as_ref().filter(|_| !g.closing)?.docked()?;
+        // Only the Windows host window takes user resizes.
+        #[cfg(windows)]
+        let resizable = g.sizer.as_ref().is_some_and(|s| s.resizable());
+        #[cfg(not(windows))]
+        let resizable = false;
+        Some(soundcraft_dsp::Docked { width, height, resizable })
+    }
+
+    /// Offers the docked editor another size: its window settles on one the plugin takes, as for a drag
+    /// of a window's border. The plugin is called without the lock.
+    pub fn resize_docked(&self, width: u32, height: u32) {
+        let raw = {
+            let mut g = self.lock();
+            let Some(raw) = g.window.as_ref().filter(|w| !g.closing && w.docked().is_some()).map(hostwin::HostWindow::raw) else { return };
+            g.calls += 1;
+            raw
+        };
+        hostwin::offer_size(raw, f64::from(width), f64::from(height));
+        self.call_returned(self.lock());
+    }
+
     /// Hides the host window of an embedded editor while SoundCraft asks something, or shows it
     /// again. A floating editor's window is the plugin's own: nothing keeps it above SoundCraft's.
     /// Main thread only.
@@ -683,7 +739,9 @@ impl GuiLink {
     /// The plugin is called without the lock, and may run a nested event loop (a dialog it opens)
     /// that closes the editor, drops the instance or gets here again: the first two wait until this
     /// returns, and a nested `idle` only hands over the edits.
-    pub fn idle(&self) -> Vec<(u32, f64)> {
+    ///
+    /// `plugin` is the name a crash in it is noted under.
+    pub fn idle(&self, plugin: &str) -> Vec<(u32, f64)> {
         if !on_main_thread() {
             return Vec::new();
         }
@@ -695,7 +753,7 @@ impl GuiLink {
             g.idling = true;
             g.calls += 1;
             drop(g);
-            self.serve();
+            self.serve(plugin);
             let mut g = self.lock();
             g.idling = false;
             self.call_returned(g);
@@ -710,7 +768,8 @@ impl GuiLink {
 
     /// The calls of one `idle`, which counts them as one in `calls`. What each needs is read under
     /// the lock just before it, as the call before may have closed the editor or dropped the instance.
-    fn serve(&self) {
+    /// A crash in one is noted under `name`.
+    fn serve(&self, name: &str) {
         let (plugin, ports, latency) = {
             let g = self.lock();
             (g.plugin, g.ports, g.latency)
@@ -718,6 +777,7 @@ impl GuiLink {
         if self.host.callback.swap(false, Ordering::Relaxed) {
             // SAFETY: `plugin` is valid while the call is counted; we copy its vtable struct.
             if let Some(f) = unsafe { (*plugin).on_main_thread } {
+                let _activity = note(crate::FORMAT, name, Action::Callback);
                 // SAFETY: live plugin, main thread, requested via `request_callback`.
                 unsafe { f(plugin) };
             }
@@ -729,7 +789,7 @@ impl GuiLink {
         // main thread.
         unsafe { super::activation::service_restart(plugin, ports, latency, &self.host) };
         #[cfg(all(unix, not(target_os = "macos")))]
-        self.dispatch(plugin);
+        self.dispatch(plugin, name);
         self.apply_requested_size(plugin);
         let mut g = self.lock();
         if !g.created || g.closing {
@@ -944,15 +1004,19 @@ impl GuiLink {
     /// `calls`). One unregistered earlier in the same pass is skipped, and so is the rest once the
     /// instance was dropped.
     #[cfg(all(unix, not(target_os = "macos")))]
-    fn dispatch(&self, plugin: *const clap_plugin) {
+    fn dispatch(&self, plugin: *const clap_plugin, name: &str) {
         let rl = &self.host.run_loop;
-        let (timer, fd) = {
+        let (timer, fd, created) = {
             let g = self.lock();
             // SAFETY: null or the plugin's static extension vtables, valid while the plugin exists.
-            unsafe { (g.timer.as_ref().and_then(|t| t.on_timer), g.fd.as_ref().and_then(|f| f.on_fd)) }
+            unsafe { (g.timer.as_ref().and_then(|t| t.on_timer), g.fd.as_ref().and_then(|f| f.on_fd), g.created) }
         };
+        // With its window open these mostly drive the window, which opens only when somebody opens it.
+        let activity = |due: bool| (due && !created).then(|| note(crate::FORMAT, name, Action::Callback));
         if let Some(on_fd) = fd {
-            for (d, flags) in rl.ready() {
+            let ready = rl.ready();
+            let _activity = activity(!ready.is_empty());
+            for (d, flags) in ready {
                 if rl.has_fd(d) && self.alive() {
                     // SAFETY: live plugin, main thread, a descriptor it registered.
                     unsafe { on_fd(plugin, d, flags) };
@@ -960,7 +1024,9 @@ impl GuiLink {
             }
         }
         if let Some(on_timer) = timer {
-            for id in rl.due(std::time::Instant::now()) {
+            let due = rl.due(std::time::Instant::now());
+            let _activity = activity(!due.is_empty());
+            for id in due {
                 if rl.has_timer(id) && self.alive() {
                     // SAFETY: live plugin, main thread, a timer it registered.
                     unsafe { on_timer(plugin, id) };
@@ -1034,7 +1100,7 @@ mod tests {
             // The drop let go of the link's lock and waits for the sizer's, which this thread holds.
             let _ = reached.recv();
             link.close();
-            let _ = link.idle();
+            let _ = link.idle("Fake");
         }
         true
     }
@@ -1156,7 +1222,7 @@ mod tests {
             let shot = link.capture_with(|_| {
                 assert!(link.busy(), "a plugin let go of on another thread would be destroyed while its window is drawn");
                 link.close();
-                let _ = link.idle();
+                let _ = link.idle("Fake");
                 assert!(!link.is_open(), "a closed editor still reads as open");
                 assert_eq!(PORTABLE_DESTROYS.load(Ordering::Relaxed), 0, "the GUI was destroyed while its window was drawn");
                 Ok((1, 1, vec![0; 4]))
@@ -1164,7 +1230,7 @@ mod tests {
             assert!(shot.is_err(), "a capture of a window closed meanwhile returned a picture");
             assert_eq!(PORTABLE_DESTROYS.load(Ordering::Relaxed), 1, "the deferred close never destroyed the GUI");
             assert!(link.lock().window.is_none(), "the host window outlived the close");
-            let _ = link.idle();
+            let _ = link.idle("Fake");
             assert_eq!(PORTABLE_DESTROYS.load(Ordering::Relaxed), 1, "the GUI was destroyed twice");
         })
         .unwrap();
@@ -1290,12 +1356,12 @@ mod tests {
                 let (nested, seen) = (link.clone(), found.clone());
                 NESTED.set(Some(Box::new(move || {
                     nested.close();
-                    let _ = nested.idle();
+                    let _ = nested.idle("Fake");
                     let waits = nested.leave_until_returned();
                     *seen.lock().unwrap_or_else(PoisonError::into_inner) =
                         Found { ran: true, destroys: NESTED_DESTROYS.get(), open: nested.is_open(), destroyed: !waits };
                 })));
-                let _ = link.idle();
+                let _ = link.idle("Fake");
                 link.service_window_with(|_| {
                     if name == "the window's messages" {
                         run_nested();
@@ -1400,7 +1466,7 @@ mod tests {
                 NESTED.set(Some(Box::new(move || {
                     let again = nested.open("plugin", "again").is_ok();
                     nested.close();
-                    let _ = nested.idle();
+                    let _ = nested.idle("Fake");
                     let waits = nested.leave_until_returned() && nested.busy();
                     *seen.lock().unwrap_or_else(PoisonError::into_inner) = Some((again, nested.is_open(), waits, NESTED_DESTROYS.get()));
                 })));
@@ -1457,11 +1523,11 @@ mod tests {
                 ("open, on screen", true, |l| assert!(l.open("plugin", "editor").is_ok())),
                 ("a show it asked for", false, |l| {
                     l.host.gui_show.store(true, Ordering::Relaxed);
-                    let _ = l.idle();
+                    let _ = l.idle("Fake");
                 }),
                 ("a hide it asked for", true, |l| {
                     l.host.gui_hide.store(true, Ordering::Relaxed);
-                    let _ = l.idle();
+                    let _ = l.idle("Fake");
                 }),
             ];
             for (name, visible, step) in steps {
@@ -1477,14 +1543,14 @@ mod tests {
                 let (nested, seen) = (link.clone(), ran.clone());
                 NESTED.set(Some(Box::new(move || {
                     nested.host.gui_show.store(true, Ordering::Relaxed);
-                    let _ = nested.idle();
+                    let _ = nested.idle("Fake");
                     let _ = nested.open("plugin", "again");
                     seen.store(1, Ordering::Relaxed);
                 })));
                 step(&link);
                 NESTED.set(None);
                 assert_eq!(ran.load(Ordering::Relaxed), 1, "{name}: the plugin wasn't called");
-                let _ = link.idle();
+                let _ = link.idle("Fake");
                 assert_eq!(SHOWN.get().1, 1, "{name}: `show` calls at once");
                 assert_eq!(link.is_open(), SHOWN.get().0 == 1, "{name}: whether it is on screen");
                 assert!(!link.lock().opening && !link.busy(), "{name}: still opening");
@@ -1577,7 +1643,7 @@ mod tests {
             let (nested, seen) = (link.clone(), found.clone());
             NESTED.set(Some(Box::new(move || {
                 nested.close();
-                let _ = nested.idle();
+                let _ = nested.idle("Fake");
                 let opened = nested.open("plugin", "again").is_ok();
                 let waits = nested.leave_until_returned();
                 *seen.lock().unwrap_or_else(PoisonError::into_inner) = Some((opened, waits));
@@ -1646,7 +1712,7 @@ mod tests {
             );
             assert!(!link.lock().alive, "the drop never killed the link");
             assert!(link.lock().window.is_none(), "the host window outlived the close");
-            let _ = link.idle();
+            let _ = link.idle("Fake");
             assert_eq!(AWAITED_DESTROYS.load(Ordering::Relaxed), 1, "the GUI wasn't destroyed exactly once");
         })
         .unwrap();
@@ -1714,7 +1780,7 @@ mod tests {
         {
             DRAWS.fetch_add(1, Ordering::Relaxed);
             link.close();
-            let _ = link.idle();
+            let _ = link.idle("Fake");
         }
         // SAFETY: default handling of a message for the window it was sent to.
         unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) }
@@ -1820,9 +1886,9 @@ mod tests {
                 sizer.user_resized(500.0, 350.0, |_, _| {});
                 assert_eq!(DESTROYS_IN_ADJUST.load(Ordering::Relaxed), 0, "the GUI was destroyed under adjust_size");
                 assert!(!link.is_open(), "a closed editor still reads as open");
-                link.idle();
+                link.idle("Fake");
                 assert_eq!(DESTROYS.load(Ordering::Relaxed), 1, "the deferred close never destroyed the GUI");
-                link.idle();
+                link.idle("Fake");
                 assert_eq!(DESTROYS.load(Ordering::Relaxed), 1, "the GUI was destroyed twice");
             })
             .expect("spawn")

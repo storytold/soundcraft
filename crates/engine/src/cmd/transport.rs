@@ -22,10 +22,19 @@ pub fn specs() -> Vec<CommandSpec> {
         }),
         cmd!(noundo "transport.stop", "Stop", [], Some("Space"), "{}", always, |e, _| { e.transport_requests.push(TransportRequest::Stop); Ok(json!({})) }),
         cmd!(noundo "transport.toggle", "Play/Stop", [], Some("Space"), "{}", always, |e, _| { e.transport_requests.push(TransportRequest::TogglePlay); Ok(json!({})) }),
-        cmd!(noundo "transport.record", "Record", [], Some("Cmd+Space"), "{seconds?: number} — without the window (`soundcraft-cli`, headless MCP) `seconds` is required: MIDI from the connected devices is recorded that long, or to the end of the timeline selection (the edit selection while linked), onto the record-enabled MIDI and instrument tracks. The default audio input is recorded onto record-enabled audio tracks the same way, in a saved session, without Loop Record or pre- and post-roll", always, |e, p| { only_without_window("transport.record", p)?; e.transport_requests.push(TransportRequest::Record); Ok(super::mix::with_refused_takes(e, json!({}))) }),
-        cmd!(noundo "transport.cancel_take", "Cancel Record Take", [], Some("Cmd+."), "{} — while recording, stops and discards the take (Loop Record: every pass); while only playing, stops; stopped, does nothing. Only the person may send it", always, |e, _| cancel_take(e)),
+        cmd!(noundo "transport.record", "Record", [], Some("Cmd+Space"), "{seconds?: number} — without the window (`soundcraft-cli`, headless MCP) `seconds` is required: MIDI from the connected devices is recorded that long, or to the end of the timeline selection (the edit selection while linked), onto the record-enabled MIDI and instrument tracks. The default audio input is recorded onto record-enabled audio tracks the same way, in a saved session, without Loop Record or pre- and post-roll. The reply's `warnings` name the armed audio tracks that can't be recorded, and say when a Record during playback leaves the audio tracks out because no punch mode is on", always, |e, p| { only_without_window("transport.record", p)?; record(e) }),
+        cmd!(noundo "transport.cancel_take", "Cancel Record Take", [], Some("Cmd+."), "{} — while recording or in the post-roll after a punch-out, stops and discards the take (Loop Record: every pass); while only playing, stops; stopped, does nothing. Only the person may send it", always, |e, _| cancel_take(e)),
         cmd!(noundo "transport.pause", "Pause", [], None, "{}", always, |e, _| { e.transport_requests.push(TransportRequest::Pause); Ok(json!({})) }),
-        cmd!(noundo "transport.half_speed", "Half-Speed Playback", [], Some("Shift+Space"), "{}", always, |e, _| { e.transport_requests.push(TransportRequest::HalfSpeed); Ok(json!({})) }),
+        // The Record buttons: from stop they arm (Record Ready); `transport.record` records now.
+        cmd!(noundo "transport.record_ready", "Record Ready", [], None, "{} — from stop, arms or disarms the transport (Play starts the pass); while playing or recording, as transport.record", always, |e, _| record_ready(e)),
+        cmd!(noundo "transport.half_speed", "Half-Speed Playback", [], Some("Shift+Space"), "{} — refused in Record Ready (half-speed recording is not available yet)", always, |e, _| {
+            // Armed, it would be a half-speed pass: refused, so scripts see it too.
+            if e.record_ready_on() {
+                return Err(crate::EngineError::Unsupported(crate::HALF_SPEED_RECORD_REFUSED.into()));
+            }
+            e.transport_requests.push(TransportRequest::HalfSpeed);
+            Ok(json!({}))
+        }),
         cmd!(noundo "transport.play_selection", "Play Edit", ["Edit", "Selection"], Some("Alt+["), "{}", always, |e, _| { e.transport_requests.push(TransportRequest::PlaySelection); Ok(json!({})) }),
         cmd!(noundo "transport.rtz", "Return to Zero", [], Some("Home"), "{}", always, |e, _| return_to_zero(e)),
         cmd!(noundo "transport.go_to_end", "Go to End", [], Some("End"), "{}", always, |e, _| { let end = e.session().content_end(); move_to(e, end, TransportRequest::GoToEnd(end)) }),
@@ -39,6 +48,26 @@ pub fn specs() -> Vec<CommandSpec> {
     ]
 }
 
+/// Queue a Record. Its reply warns of the record-enabled audio tracks that can't be recorded, and of a
+/// punch-in during playback that leaves the audio tracks out: only the punch modes punch audio in on the fly.
+/// Judged by where the transport will be once the requests already waiting have run.
+fn record(e: &mut Engine) -> Result<Value> {
+    let skips_audio =
+        super::midi::plays_on(e) && !e.records_on() && crate::io::records_audio(e) && !super::options::punches_audio_on_the_fly(&e.session().edit);
+    e.transport_requests.push(TransportRequest::Record);
+    let mut reply = super::mix::with_refused_takes(e, json!({}));
+    if skips_audio {
+        let note = json!(
+            "Punch Recording is off: Record during playback does not punch in the audio tracks. Turn on Options › Punch Recording to punch them in."
+        );
+        match reply.get_mut("warnings").and_then(Value::as_array_mut) {
+            Some(warnings) => warnings.push(note),
+            None => reply["warnings"] = json!([note]),
+        }
+    }
+    Ok(reply)
+}
+
 /// `seconds` of Play and Record is for a caller without the window, which runs the devices itself
 /// and never comes here with it. The window goes on until Stop, and says so.
 fn only_without_window(id: &str, p: &Value) -> Result<()> {
@@ -46,6 +75,12 @@ fn only_without_window(id: &str, p: &Value) -> Result<()> {
         return Err(bad(id, "`seconds` is for playing or recording without the window; here `transport.stop` ends it"));
     }
     Ok(())
+}
+
+/// The Record buttons: they name the tracks that can't be recorded, as Record does, unless they only disarm.
+fn record_ready(e: &mut Engine) -> Result<Value> {
+    e.transport_requests.push(TransportRequest::RecordReady);
+    if e.records_on() || e.record_ready_on() { Ok(super::mix::with_refused_takes(e, json!({}))) } else { Ok(json!({})) }
 }
 
 /// A cancelled take is gone for good, and its files may lie outside the folders an agent may write to: only the person
@@ -177,6 +212,37 @@ mod tests {
         assert_eq!(e.session().edit.playhead, to);
         assert_eq!(e.session().edit.selection, selection);
         assert!(matches!(e.transport_requests.as_slice(), [TransportRequest::Step(at)] if *at == to));
+    }
+
+    /// Record during playback leaves the armed audio tracks out unless a punch mode is on, and the reply says so.
+    /// Judged after the requests already waiting: a Stop before it makes it a Record from stop.
+    #[test]
+    fn record_during_playback_warns_when_the_audio_tracks_are_not_punched_in() {
+        let mut e = Engine::default();
+        let tracks = json!([e.execute("track.new", &json!({"name": "Vox"})).unwrap()["tracks"][0]]);
+        e.execute("mix.record_arm", &json!({"tracks": tracks, "value": true})).unwrap();
+        let warns = |e: &mut Engine, queued: &[TransportRequest]| {
+            e.transport_requests = queued.to_vec();
+            let reply = e.execute("transport.record", &json!({})).unwrap();
+            reply["warnings"].as_array().is_some_and(|w| w.iter().any(|w| w.as_str().is_some_and(|w| w.contains("Punch Recording"))))
+        };
+        assert!(!warns(&mut e, &[]), "stopped: Record from stop records the audio");
+        e.transport.playing = true;
+        assert!(warns(&mut e, &[]), "playing, Normal");
+        assert!(!warns(&mut e, &[TransportRequest::Stop]), "a Stop first");
+        assert!(warns(&mut e, &[TransportRequest::Stop, TransportRequest::Play]), "stopped, then playing again");
+        assert!(!warns(&mut e, &[TransportRequest::Record]), "a Record first starts a take, this one ends it");
+        e.transport.recording = true;
+        assert!(!warns(&mut e, &[]), "recording: this one is the punch-out");
+        e.transport.recording = false;
+        for id in ["options.quickpunch", "options.trackpunch", "options.destructive_punch"] {
+            e.execute(id, &json!({"value": true})).unwrap();
+            assert!(!warns(&mut e, &[]), "{id} punches audio in");
+        }
+        e.execute("options.destructive_punch", &json!({"value": false})).unwrap();
+        assert!(warns(&mut e, &[]), "Normal again");
+        e.execute("mix.record_arm", &json!({"tracks": tracks, "value": false})).unwrap();
+        assert!(!warns(&mut e, &[]), "no audio track is armed");
     }
 
     fn quarter_bar_selection() -> Engine {

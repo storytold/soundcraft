@@ -19,11 +19,30 @@ macro_rules! option {
     };
 }
 
+/// Options › MIDI Thru: on unless the session holds [`soundcraft_mix::NO_MIDI_THRU`], so it is
+/// on by default.
+fn midi_thru(e: &mut Engine, p: &Value) -> Result<Value> {
+    let s = e.session_mut();
+    let on = p.get("value").and_then(Value::as_bool).unwrap_or(!soundcraft_mix::midi_thru_enabled(s));
+    s.edit.set_flag(soundcraft_mix::NO_MIDI_THRU, !on);
+    // The flag this option was stored as before it did anything.
+    s.edit.set_flag("options.midi_thru", false);
+    Ok(json!({"value": on}))
+}
+
 const MIDI_FILTER_KINDS: [&str; 8] = ["notes", "pitch_bend", "mono_aftertouch", "poly_aftertouch", "program", "cc", "sysex", "realtime"];
 
 pub fn specs() -> Vec<CommandSpec> {
     vec![
-        option!("options.destructive_punch", "DestructivePunch", "options.destructive_punch"),
+        cmd!(noundo "options.destructive_punch", "DestructivePunch", ["Options"], None, "{value?: bool} (toggles when omitted) — one Record mode at a time: on turns the others off", always, |e, p| {
+            // As `toggle_flag` does: only a missing `value` toggles; any other non-boolean changes nothing.
+            if p.get("value").is_some_and(|v| !v.is_boolean()) {
+                return Err(bad("options.destructive_punch", "value must be true or false, or left out to toggle"));
+            }
+            let mut r = super::options::record_mode(e, p, "destructive_punch")?;
+            r["flag"] = json!("options.destructive_punch");
+            Ok(r)
+        }),
         option!("options.transport_online", "Transport Online", "options.transport_online"),
         option!(unused "options.dynamic_transport", "Dynamic Transport", "options.dynamic_transport"),
         option!(
@@ -31,7 +50,15 @@ pub fn specs() -> Vec<CommandSpec> {
             "Marker Target Follows First Selected Track",
             "options.marker_target_follows_first_selected_track"
         ),
-        option!("options.midi_thru", "MIDI Thru", "options.midi_thru"),
+        cmd!(
+            noundo "options.midi_thru",
+            "MIDI Thru",
+            ["Options"],
+            None,
+            "{value?: bool} (toggles when omitted; on by default) — live MIDI input plays through record-enabled and input-monitored MIDI and instrument tracks: their instrument and their MIDI output. Recording does not depend on it",
+            always,
+            midi_thru
+        ),
         option!(unused "options.auto_spot_clips", "Auto-Spot Clips", "options.auto_spot_clips"),
         option!("options.keyboard_lock", "Edit/Tool Mode Keyboard Lock", "options.edit_tool_mode_keyboard_lock"),
         option!(unused "options.calibration_mode", "Calibration Mode", "options.calibration_mode"),
@@ -947,14 +974,16 @@ fn import_session_data_here(e: &mut Engine, p: &Value) -> Result<Value> {
     let links: Vec<(TrackId, Option<TrackId>, Option<u64>)> = picked.iter().map(|t| (t.id, t.folder, t.mixer.vca)).collect();
     let mut needed: Vec<SourceId> =
         picked.iter().flat_map(|t| t.playlists.iter().flat_map(|pl| pl.clips.iter().filter_map(|c| c.source()))).collect();
-    // What a plugin plays (a Sampler's sample, an IR Reverb's impulse response) is session audio too.
+    // What a plugin plays (a Sampler's sample, a Convolution Reverb's impulse response) is session audio too.
     let samples: Vec<SourceId> = picked.iter().flat_map(crate::plugin_sources).collect();
     needed.extend(samples.iter().copied());
-    needed.sort_by_key(|x| (!samples.contains(x), x.0));
-    needed.dedup();
     let sr = e.session().sample_rate.hz();
+    // What can't play from disk goes before what can, as when a session opens.
+    let may_stream = |x: SourceId| other.source(x).is_some_and(|src| crate::io::may_stream(src, sr));
+    needed.sort_by_key(|x| (!samples.contains(x), may_stream(*x), x.0));
+    needed.dedup();
     let original = crate::io::backup_original(Path::new(&path), &other).unwrap_or_else(|| Path::new(&path).to_path_buf());
-    let mut reader = crate::io::SourceReader::new(e, sr);
+    let mut reader = crate::io::SourceReader::new(e, sr, crate::io::DecodedAudioUse::from_session(e.session()));
     let s = e.session_mut();
     let mut map: std::collections::BTreeMap<u64, SourceId> = Default::default();
     let mut missing = Vec::new();
@@ -996,6 +1025,7 @@ fn import_session_data_here(e: &mut Engine, p: &Value) -> Result<Value> {
     for mut tr in picked {
         let donor_id = std::mem::replace(&mut tr.id, TrackId(s.alloc()));
         s.edit.values.extend(midi_settings_of_copy(&other.edit, donor_id, tr.id, rate));
+        s.edit.flags.extend(soundcraft_mix::settled_flags(&other, donor_id));
         s.edit.flags.extend(super::key_names::key_names_of_copy(&other.edit, donor_id, tr.id));
         // The MIDI output lives in the donor's edit flags under its track id, not in the track.
         let midi_output = soundcraft_model::MidiOutput::of(&other.edit, donor_id);
@@ -1100,6 +1130,7 @@ fn import_session_data_here(e: &mut Engine, p: &Value) -> Result<Value> {
     }
     import_groups(s, &other, links.iter().zip(&out).map(|((donor, ..), id)| (donor.0, *id)));
     s.edit.selected_tracks = out.clone();
+    e.new_plugin_instances(&out);
     Ok(json!({"tracks": out, "sources": map.len() + movies.len(), "missing": missing}))
 }
 
@@ -1270,10 +1301,26 @@ mod tests {
     #[test]
     fn option_flags_toggle() {
         let mut e = Engine::default();
-        assert_eq!(e.execute("options.midi_thru", &json!({})).unwrap()["value"], true);
-        assert!(e.session().edit.flag("options.midi_thru"));
+        assert!(soundcraft_mix::midi_thru_enabled(e.session()), "MIDI Thru is on by default");
+        assert_eq!(e.execute("options.midi_thru", &json!({})).unwrap()["value"], false);
+        assert!(!soundcraft_mix::midi_thru_enabled(e.session()));
+        assert_eq!(e.execute("options.midi_thru", &json!({"value": true})).unwrap()["value"], true);
+        assert!(soundcraft_mix::midi_thru_enabled(e.session()));
+        assert_eq!(e.execute("options.midi_thru", &json!({})).unwrap()["value"], false);
+        e.execute("options.calibration_mode", &json!({})).unwrap();
+        assert!(e.session().edit.flag("options.calibration_mode"));
+    }
+
+    #[test]
+    fn undo_and_redo_keep_the_midi_thru_option() {
+        let mut e = crate::demo::demo_engine();
+        e.execute("track.new", &json!({"kind": "midi"})).unwrap();
         e.execute("options.midi_thru", &json!({"value": false})).unwrap();
-        assert!(!e.session().edit.flag("options.midi_thru"));
+        assert!(e.undo());
+        assert!(!soundcraft_mix::midi_thru_enabled(e.session()), "Undo does not switch MIDI Thru back on");
+        e.execute("options.midi_thru", &json!({"value": true})).unwrap();
+        assert!(e.redo());
+        assert!(soundcraft_mix::midi_thru_enabled(e.session()), "nor Redo off");
     }
 
     /// Renaming a bus or an output to the name it already has changes nothing, so it adds no

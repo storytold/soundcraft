@@ -79,7 +79,11 @@ impl SoundApp {
         // Stop's take is a step of its own: an edit, Undo or Redo after it must find it placed. An
         // edit that took its track away would otherwise lose the take, and its file.
         let edits = matches!(id, "edit.undo" | "edit.redo") || soundcraft_engine::find_command(id).is_some_and(|c| c.undoable);
-        if replacing || edits || ["session.save", "file.bounce", "file.export", "track.bounce", "edit.copy"].iter().any(|p| id.starts_with(p)) {
+        // Mixing doesn't need the take: while a long one waits for the end of the post-roll, it plays on, as it did
+        // while recording.
+        let mixes = id.starts_with("mix.") && self.take_tail.as_ref().is_some_and(|tail| tail.defer);
+        let uses_take = ["session.save", "file.bounce", "file.export", "track.bounce", "edit.copy"].iter().any(|p| id.starts_with(p));
+        if replacing || (edits && !mixes) || uses_take {
             self.settle_take_tail();
             // A long take the tail left is finished on a thread: it is waited for too.
             self.finish_waiting_pass();
@@ -203,6 +207,34 @@ impl SoundApp {
         self.ui.announce_status();
     }
 
+    /// Say on the status line, and through its live region, how many time- or edit-locked clips a
+    /// Separate command left whole, and how to cut them.
+    fn explain_locked_separate(&mut self, result: &Value) {
+        let count = result["skipped_locked"].as_u64().unwrap_or(0);
+        if count == 0 {
+            // A later Separate that left nothing whole takes back the message an earlier one left.
+            // Low Latency Monitoring's note behind it stays: that is still so.
+            if let Some(said) = self.separate_status.take()
+                && let Some(behind) = self.note_after(&said).map(str::to_owned)
+            {
+                self.ui.status = behind;
+                if self.document_command_status.as_deref() == Some(said.as_str()) {
+                    self.document_command_status = None;
+                }
+            }
+            return;
+        }
+        self.ui.status = if count == 1 {
+            crate::localized_format!("Separate left 1 locked clip whole: unlock it first to cut it.")
+        } else {
+            crate::localized_format!("Separate left {count} locked clips whole: unlock them first to cut them.", count = count)
+        };
+        // It describes this session's clips, so a session switch clears it like an edit command's error.
+        self.document_command_status = Some(self.ui.status.clone());
+        self.separate_status = Some(self.ui.status.clone());
+        self.ui.announce_status();
+    }
+
     /// Say what command `id` did, where the change may be away from focus.
     fn announce_result(&mut self, id: &str, params: &Value, v: &mut Value) -> Result<(), String> {
         match id {
@@ -213,7 +245,7 @@ impl SoundApp {
             "edit.heal" => self.announce_heal(v),
             "track.playlist_promote" => self.announce_promotion(v),
             "file.send_to_sibelius" => self.report_sent_score(v),
-            "mix.load_plugin_preset" => self.reopen_loaded_editors(id, params),
+            "mix.load_plugin_preset" | "mix.set_plugin_settings" => self.reopen_loaded_editors(id, params),
             "edit.invert_clip_mute" => self.announce_clip_mute_inversion(v),
             "markers.recall" => self.show_marker_gone_to(v),
             "markers.next" | "markers.previous" => {
@@ -225,6 +257,7 @@ impl SoundApp {
             }
             "track.group_suspend_all" => self.announce_group_suspension(),
             "edit.consolidate" => self.explain_video_only_consolidate(params, v),
+            "edit.separate" | "edit.separate_on_grid" | "edit.separate_at_transients" => self.explain_locked_separate(v),
             "automation.copy_to_send" => self.announce_copy_to_send(v),
             "edit.fades_create" => self.report_fades(v),
             "track.merge_to_stereo" => self.report_merge(v),
@@ -429,7 +462,10 @@ impl SoundApp {
         let agent = self.remote_request || crate::control::gesture_pending(self);
         let writes =
             ["session.", "track.", "clip.", "mix.", "midi.", "event.", "setup.", "options.", "video."].iter().any(|group| id.starts_with(group));
+        // (the Record buttons, and Play in Record Ready, start a take as Record does)
+        let records = id == "transport.record_ready" || (matches!(id, "transport.play" | "transport.toggle") && self.engine.record_ready_on());
         let edits = matches!(id, "edit.undo" | "edit.redo" | "mix.insert_state" | "transport.record")
+            || records
             || soundcraft_engine::find_command(id).is_some_and(|c| c.undoable || (c.journal && writes && !save));
         (agent && edits).then(|| "a session is being opened: wait until `ui.inspect` reports `opening` as null, or run `session.open.cancel`".into())
     }
@@ -442,9 +478,11 @@ impl SoundApp {
         // code, doesn't take this list for a way to run them.)
         let moves_plugins =
             id.strip_prefix("mix.").is_some_and(|c| matches!(c, "insert_transfer" | "insert_move" | "instrument_transfer" | "load_plugin_preset"));
+        // A/B switches often, and what the other plugins hold doesn't matter to it: only its own are asked.
+        let settings_only = id.ends_with(".set_plugin_settings");
         // An insert that makes its track stereo has the track's other plugins made again too.
         let widens = id.strip_prefix("mix.") == Some("insert") && !self.engine.plugin_slots_moved(id, params).is_empty();
-        if !moves_plugins && !widens {
+        if !moves_plugins && !widens && !settings_only {
             return Ok(false);
         }
         // A moved plugin takes its stored parameters and state with it: store the edits made in
@@ -456,8 +494,12 @@ impl SoundApp {
         } else {
             Default::default()
         };
-        self.apply_last_editor_edits();
-        let failed = self.capture_plugin_states_checked();
+        let failed = if settings_only {
+            self.capture_plugin_states_of(&self.engine.plugin_slots_moved(id, params), false)
+        } else {
+            self.apply_last_editor_edits();
+            self.capture_plugin_states_checked()
+        };
         self.keep_replaced_states(before);
         // (One that isn't asked any more goes with its last known settings if nobody touched it, and the reply says so.)
         let mut unread = self.engine.plugin_slots_moved(id, params);
@@ -469,6 +511,8 @@ impl SoundApp {
         if !unread.is_empty() {
             let why = if widens {
                 "couldn't read the current settings of the track's plugins, so nothing was inserted"
+            } else if settings_only {
+                "couldn't read the plugin's current settings, so they weren't changed"
             } else if id.ends_with("_preset") {
                 "couldn't read the plugin's current settings, so the preset wasn't loaded"
             } else {
@@ -858,7 +902,7 @@ impl SoundApp {
                     self.edit_scroll_into_view = self.edit_scroll_into_view.filter(|t| s.track(*t).is_some());
                     self.mix_scroll_into_view = self.mix_scroll_into_view.filter(|t| s.track(*t).is_some());
                 }
-                bounce::explain_what_is_missing(self, &v);
+                bounce::explain_what_is_missing(self, id, &v);
                 // Any other edit (or a replaced document) makes the next Undo something else.
                 self.expire_song_start_warning();
                 self.report_settings_not_saved(id, &unread, &mut v);
@@ -975,8 +1019,16 @@ impl SoundApp {
         self.ui.announce_status();
     }
 
-    /// The zoom commands centre the playhead while playing, else the insertion point, on the timeline, whose width
-    /// only the window knows.
+    /// The locator Left/Right Arrow last brought to the middle of the view, while the edit selection is still the one
+    /// it was brought there with: what the zoom commands keep in the middle (`locator_at`). A click elsewhere ends it.
+    pub(crate) fn centred_locator(&self) -> Option<i64> {
+        let selection = self.engine.session().edit.selection;
+        self.edit_layout.centred_locator.filter(|&(_, start, end)| (start, end) == (selection.start, selection.end)).map(|(at, _, _)| at)
+    }
+
+    /// The zoom commands centre the playhead while playing, else the insertion point (or keep in the middle what
+    /// `view.zoom_in` says stays there), on the timeline, whose width only the window knows. The locator a Left or
+    /// Right Arrow centred goes with them while the edit selection is unchanged.
     fn add_timeline_width(&self, id: &str, params: &mut Value) {
         let [x0, _, x1, _] = self.edit_layout.timeline;
         if matches!(id, "view.zoom_in" | "view.zoom_out" | "view.zoom_by")
@@ -984,6 +1036,9 @@ impl SoundApp {
             && let Some(p) = params.as_object_mut()
         {
             p.entry("width_px").or_insert(serde_json::json!(x1 - x0));
+            if let Some(at) = self.centred_locator() {
+                p.entry("locator_at").or_insert(serde_json::json!(at));
+            }
         }
     }
 

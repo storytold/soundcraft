@@ -2208,6 +2208,8 @@ mod tests {
         let (_audio, st) = mono_streams(1, 40).remove(0);
         let _paused = lock(&st.gate);
         assert!(st.load(5).is_some() && st.load(9).is_some());
+        // The clock goes in steps: an eviction chosen in the step of the load would spare block 9 too.
+        std::thread::sleep(WORKER_PERIOD);
         assert!(st.cue(5 * STREAM_BLOCK as u64));
         assert!(st.evict(&[5, 9], std::time::Instant::now()));
         assert!(st.cached(5).is_some() && st.cached(9).is_none());
@@ -2972,7 +2974,14 @@ mod tests {
             eng.set_external_instances(true);
             let mut gain = soundcraft_dsp::create("gain").unwrap();
             gain.prepare(48_000.0, 512, 1);
-            eng.adopt(vec![crate::PreparedInstance { track: vox, slot: 0, id: "clap:test.late".into(), ch: 1, plugin: Box::new(Late(gain)) }]);
+            eng.adopt(vec![crate::PreparedInstance {
+                track: vox,
+                slot: 0,
+                id: "clap:test.late".into(),
+                ch: 1,
+                plugin: Box::new(Late(gain)),
+                values: None,
+            }]);
             let mut out = vec![vec![0.0f32; 512]; 2];
             for n in 0..3 {
                 eng.render(&s, block_offset(50) + 512 * n, 512, &mut out);

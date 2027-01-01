@@ -122,13 +122,14 @@ fn every_look_has_every_control_in_sight_and_in_the_same_place() {
     }
 }
 
-/// Non-linear stops after two seconds at most, so a longer Decay says so; the other types take the whole of it.
+/// A Non-linear burst follows Decay only up to a limit, so a longer Decay says so; the other types take the whole of it.
 #[test]
 fn the_reverb_says_when_its_type_stops_before_decay() {
     let (mut h, track) = harness();
     let mut stops = |kind: &str| {
-        set(&mut h, track, json!({"decay": 9.0}));
         h.get_by_label(&format!("{kind}, Type")).click();
+        h.run_steps(3);
+        set(&mut h, track, json!({"decay": 9.0}));
         h.run_steps(3);
         h.query_by_label_contains("This type stops after").is_some()
     };

@@ -55,7 +55,8 @@ fn transport_buttons_report_play_and_record_as_toggles_and_the_rest_as_push_butt
     let mut h = harness();
     assert_eq!(toggled(&h, "Stop (Space)"), None);
     assert_eq!(toggled(&h, "Play"), Some(Toggled::False));
-    assert_eq!(toggled(&h, "Record (F12 or Cmd+Space)"), Some(Toggled::False));
+    // Record arms Record Ready; its name gives the record-now keys of the system (this harness: not macOS).
+    assert_eq!(toggled(&h, "Record Ready (record at once: F12 or Ctrl+Space)"), Some(Toggled::False));
     for momentary in ["Return to Zero (Home)", "Rewind", "Fast Forward", "Go to End (End)", "Zoom in (Cmd+])", "Zoom out (Cmd+[)"] {
         assert_eq!(toggled(&h, momentary), None, "{momentary} runs an action and has no pressed state");
     }
@@ -115,7 +116,7 @@ fn the_transport_window_names_its_buttons_as_the_toolbar_does() {
     assert_eq!(ids, 0, "no control is named by its command id");
     let controls = h.get_by_role_and_label(Role::Toolbar, "Transport controls");
     let state = |name| controls.get_by_role_and_label(Role::Button, name).accesskit_node().toggled();
-    assert_eq!(state("Record (F12 or Cmd+Space)"), Some(Toggled::False));
+    assert_eq!(state("Record Ready (record at once: F12 or Ctrl+Space)"), Some(Toggled::False));
     for momentary in ["Return to Zero (Home)", "Rewind", "Stop (Space)", "Fast Forward", "Go to End (End)"] {
         assert_eq!(state(momentary), None, "{momentary} runs an action and has no pressed state");
     }
