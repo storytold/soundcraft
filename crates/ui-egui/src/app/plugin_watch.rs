@@ -112,7 +112,7 @@ impl SoundApp {
     /// Undo or Redo of something else can bring the session back with the state from before one was
     /// picked in a window that is closed by now: the plugin still has the picked one, which is stored
     /// again. The plugin is read only then. False when it needs no more looks.
-    fn keep_picked(&self, key: (TrackId, usize), w: &mut Watched, now: Instant, changed: &mut PluginStates) -> bool {
+    fn keep_picked(&mut self, key: (TrackId, usize), w: &mut Watched, now: Instant, changed: &mut PluginStates) -> bool {
         let Some(p) = &self.player else { return false };
         if w.picked.is_none() || p.state_generation(key.0, key.1) != w.generation {
             w.rested = None;
@@ -128,7 +128,7 @@ impl SoundApp {
             return true;
         }
         let started = Instant::now();
-        let read = p.capture_states_of(&[key]).pop();
+        let read = self.look_at_plugin(key, changed);
         w.took(started.elapsed(), read.is_some());
         w.next = now + EVERY.max(w.cost * SHARE);
         // (a plugin can refuse for a moment: the same revision is looked at again)
@@ -153,7 +153,7 @@ impl SoundApp {
 
     /// Compares one plugin if it is time to, adding its state to `changed`; false when it needs no
     /// more looks.
-    fn compare_state(&self, key: (TrackId, usize), w: &mut Watched, now: Instant, closed: bool, changed: &mut PluginStates) -> bool {
+    fn compare_state(&mut self, key: (TrackId, usize), w: &mut Watched, now: Instant, closed: bool, changed: &mut PluginStates) -> bool {
         let Some(p) = &self.player else { return false };
         if p.state_generation(key.0, key.1) != w.generation || (closed && w.known.is_none()) {
             return false;
@@ -165,7 +165,7 @@ impl SoundApp {
             return true;
         }
         let started = Instant::now();
-        let read = p.capture_states_of(&[key]).pop();
+        let read = self.look_at_plugin(key, changed);
         w.took(started.elapsed(), read.is_some());
         w.next = now + EVERY.max(w.cost * SHARE);
         // A plugin can refuse for a moment: the look after its window closed is made later then.

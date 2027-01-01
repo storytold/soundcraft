@@ -236,10 +236,11 @@ pub fn clipboard_keys(ctx: &egui::Context, scripted: &[usize]) {
 /// Commands a host auto-repeat runs again, so holding a zoom key keeps zooming (#1377). Every other
 /// shortcut ignores auto-repeats (#1063): holding Cmd+Z undoes once. For the registry, decided by the
 /// command a chord resolves to, not by its keys. [`zoom_key`] repeats without this list.
-const REPEATING: [&str; 7] = [
+const REPEATING: [&str; 8] = [
     "view.zoom_in",
     "view.zoom_out",
     "view.waveform_zoom",
+    "view.midi_zoom",
     "ui.midi_zoom_in",
     "ui.midi_zoom_out",
     "ui.midi_zoom_in_vertical",
@@ -275,9 +276,10 @@ pub(crate) fn shortcuts_held(app: &SoundApp) -> bool {
 }
 
 /// Whether Tab, or with `shift` Shift+Tab, has something to do in the focused session view: the shortcuts run and
-/// `edit.tab` has a stop ahead.
+/// `edit.tab` has a stop ahead, or may have one on a selected track once it has placed the take still being finished.
 pub(crate) fn tab_has_work(app: &SoundApp, shift: bool) -> bool {
-    !dialog_open(app) && soundcraft_engine::cmd::tab_stop_ahead(app.engine.session(), shift)
+    let s = app.engine.session();
+    !dialog_open(app) && (soundcraft_engine::cmd::tab_stop_ahead(s, shift) || app.finishing.is_some() && !s.edit.selected_tracks.is_empty())
 }
 
 #[derive(Clone, Default)]
@@ -295,7 +297,7 @@ fn keys_from_tool_windows_id() -> egui::Id {
 /// the window's controls run, as [`handle`] asks. A text field or a menu there keeps every key, any other focused
 /// control the keys it acts on itself ([`passes_focus`]); Escape closes the window and Tab moves the focus in it.
 pub(crate) fn leave_keys_to_session(ctx: &egui::Context) {
-    if text_has_keyboard(ctx) || egui::Popup::is_any_open(ctx) {
+    if text_has_keyboard(ctx) || crate::framework::any_popup_open(ctx) {
         return;
     }
     let focused = crate::framework::widget_has_keyboard(ctx);
@@ -417,7 +419,7 @@ pub fn handle(app: &mut SoundApp, ctx: &egui::Context) {
     // Cmd and Ctrl are separate keys only on macOS (asked at runtime so the web build in a Mac browser agrees).
     let mac = ctx.os() == egui::os::OperatingSystem::Mac;
     let windows = ctx.os() == egui::os::OperatingSystem::Windows;
-    let popup_open = egui::Popup::is_any_open(ctx);
+    let popup_open = crate::framework::any_popup_open(ctx);
     // Read here, not while the input is changed below, which holds the context.
     let text = text_has_keyboard(ctx);
     if transport {
@@ -1207,6 +1209,12 @@ fn zoom_key(key: Key, m: Modifiers, mac: bool) -> Option<(&'static str, serde_js
         Key::OpenBracket | Key::CloseBracket if mods_match(Modifiers::COMMAND | Modifiers::ALT, m, mac) => {
             Some(("view.waveform_zoom", json!({"factor": if key == Key::CloseBracket { 2.0 } else { 0.5 }})))
         }
+        Key::OpenBracket | Key::CloseBracket | Key::OpenCurlyBracket | Key::CloseCurlyBracket
+            if mods_match(Modifiers::COMMAND | Modifiers::SHIFT, m, mac) =>
+        {
+            let zoom_in = matches!(key, Key::CloseBracket | Key::CloseCurlyBracket);
+            Some(("view.midi_zoom", json!({"factor": if zoom_in { 2.0 } else { 0.5 }})))
+        }
         _ => None,
     }
 }
@@ -1230,8 +1238,8 @@ fn roll_zoom(app: &SoundApp, Press { key, physical, mods }: Press, mac: bool) ->
         "view.zoom_in" => Some("ui.midi_zoom_in"),
         "view.zoom_out" => Some("ui.midi_zoom_out"),
         "view.zoom_fit" => Some("ui.midi_fit"),
-        // The waveform zoom's keys change the height of the rows.
-        "view.waveform_zoom" => {
+        // The vertical zooms' keys change the height of the rows.
+        "view.waveform_zoom" | "view.midi_zoom" => {
             Some(if params["factor"].as_f64().is_some_and(|f| f < 1.0) { "ui.midi_zoom_out_vertical" } else { "ui.midi_zoom_in_vertical" })
         }
         _ => None,
@@ -1450,7 +1458,7 @@ fn edit_has_keys(app: &SoundApp) -> bool {
 /// layout change since, such as a tab moved over it, has not redrawn the dock yet. Open behind
 /// another tab, its notes aren't on screen and its keys aren't read, so Delete is the Edit
 /// window's Clear there (#1627).
-fn midi_editor_drawn(app: &SoundApp) -> bool {
+pub(crate) fn midi_editor_drawn(app: &SoundApp) -> bool {
     // A key pressed in a Mix window of its own never reaches the editor.
     piano_roll_shown(app) && edit_has_keys(app) && midi_editor_front(app)
 }
@@ -2149,11 +2157,12 @@ mod tests {
     #[test]
     fn the_keys_of_a_command_run_that_command() {
         // The texts that stand for several keys; those have code of their own.
-        const SEVERAL_KEYS: [&str; 9] = [
+        const SEVERAL_KEYS: [&str; 10] = [
             "F1-F4, Alt+1-4, `",
             "Cmd+Alt+0-5",
             "Cmd+Ctrl+1-5",
             "Cmd+Alt+[ / ]",
+            "Cmd+Shift+[ / ]",
             "Shift+=/-",
             "Alt+Shift+=/-",
             "Plus/Minus",
@@ -2393,6 +2402,24 @@ mod tests {
                 }
             });
             output.textures_delta.clear();
+        }
+    }
+
+    #[test]
+    fn midi_zoom_keys_accept_brackets_and_curly_brackets() {
+        for (mac, mods) in [(true, Modifiers { shift: true, ..MAC_CMD }), (false, Modifiers { shift: true, ..PC_CTRL })] {
+            for (in_key, out_key) in [(Key::CloseBracket, Key::OpenBracket), (Key::CloseCurlyBracket, Key::OpenCurlyBracket)] {
+                let mut app = crate::SoundApp::new(soundcraft_engine::Engine::default(), None, crate::Services::default());
+                assert_eq!(soundcraft_engine::midi_zoom(&app.engine.session().edit), 1.0);
+                let (id, params) = super::zoom_key(in_key, mods, mac).expect("zoom in key");
+                assert_eq!(id, "view.midi_zoom");
+                app.run(id, params).unwrap();
+                assert_eq!(soundcraft_engine::midi_zoom(&app.engine.session().edit), 2.0);
+                let (id, params) = super::zoom_key(out_key, mods, mac).expect("zoom out key");
+                assert_eq!(id, "view.midi_zoom");
+                app.run(id, params).unwrap();
+                assert_eq!(soundcraft_engine::midi_zoom(&app.engine.session().edit), 1.0);
+            }
         }
     }
 }

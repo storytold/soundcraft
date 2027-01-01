@@ -9,6 +9,7 @@ thread_local! {
     static FOCUSED: Cell<bool> = const { Cell::new(true) };
     static SLIDER: Cell<Rect> = const { Cell::new(Rect::NOTHING) };
     static VALUE: Cell<Rect> = const { Cell::new(Rect::NOTHING) };
+    static COMMANDS: RefCell<Vec<egui::ViewportCommand>> = const { RefCell::new(Vec::new()) };
 }
 
 fn frame(ctx: &Context, app: &mut SoundApp, title: &str, events: Vec<Event>) {
@@ -30,6 +31,7 @@ fn child_frame(ctx: &Context, app: &mut SoundApp, title: &str, events: Vec<Event
         let raw = RawInput { viewport_id: id, events: INPUT.take(), focused, ..child.clone() };
         let mut output = ctx.run_ui(raw, viewport.viewport_ui_cb);
         output.textures_delta.clear();
+        COMMANDS.with_borrow_mut(|commands| commands.extend(output.viewport_output.remove(&id).into_iter().flat_map(|v| v.commands)));
         SLIDER.set(Rect::NOTHING);
         VALUE.set(Rect::NOTHING);
         for (_, node) in output.platform_output.accesskit_update.iter().flat_map(|u| &u.nodes) {
@@ -296,4 +298,39 @@ fn event_velocity_across_an_idle_frame_undoes_in_one_step() {
     assert!(!app.ui.show_event_list);
     app.engine.execute("edit.undo", &json!({})).unwrap();
     assert_eq!(velocity(&app), 100);
+}
+
+/// The AFL/PFL path prompt in its own OS window: Return opens I/O Setup with the path row to take the
+/// focus, and ⌘W closes it as Cancel does, leaving I/O Setup shut. Either way the prompt is gone.
+#[test]
+fn the_afl_pfl_path_prompt_in_its_own_window_opens_io_setup_or_cancels() {
+    for (event, opens) in [(key(Key::Enter, Modifiers::NONE), true), (key(Key::W, Modifiers::COMMAND), false)] {
+        let mut app = SoundApp::new(soundcraft_engine::demo::demo_engine(), None, Services::default());
+        app.dialogs.set(crate::dialogs::Dialog::AflPflPathPrompt);
+        let ctx = prepare(&mut app, "AFL/PFL Path");
+        assert!(super::native(&ctx));
+        assert_eq!(app.dialogs.open_name(), Some("afl_pfl_path_prompt"));
+        frame(&ctx, &mut app, "AFL/PFL Path", vec![event]);
+        // (A next frame would show I/O Setup in its own window.)
+        assert_eq!(app.dialogs.open_name(), None, "opens: {opens}");
+        assert_eq!((app.ui.show_io_setup, app.focus_afl_pfl_path), (opens, opens), "opens: {opens}");
+    }
+}
+
+/// I/O Setup already open in its own OS window (behind the main one) when the AFL/PFL prompt's OK
+/// asks for the path row: the row asks the OS to bring that window forward with the keys. A pass
+/// that asks for nothing leaves the window where it is.
+#[test]
+fn the_prompts_ok_brings_an_open_io_setup_window_forward() {
+    let mut app = SoundApp::new(soundcraft_engine::Engine::default(), None, Services::default());
+    app.ui.show_io_setup = true;
+    let ctx = prepare(&mut app, "I/O Setup");
+    assert!(super::native(&ctx));
+    COMMANDS.take();
+    frame(&ctx, &mut app, "I/O Setup", vec![]);
+    assert!(!COMMANDS.take().contains(&egui::ViewportCommand::Focus), "nothing asked");
+    app.focus_afl_pfl_path = true;
+    frame(&ctx, &mut app, "I/O Setup", vec![]);
+    assert!(!app.focus_afl_pfl_path, "the row took the request");
+    assert!(COMMANDS.take().contains(&egui::ViewportCommand::Focus), "the I/O Setup window is brought forward");
 }

@@ -490,7 +490,7 @@ fn a_session_opened_over_another_with_a_frozen_track_opens_frozen() {
     e.execute("session.open", &json!({"path": path, "replace": true})).unwrap();
     is_as_saved(&e);
     edit_and_freeze(&mut e);
-    e.execute("session.revert", &json!({})).unwrap();
+    e.execute("session.revert", &json!({"replace": true})).unwrap();
     is_as_saved(&e);
     // Saving the later freeze under another name, and over the first one, leaves the earlier file and its backup alone.
     edit_and_freeze(&mut e);

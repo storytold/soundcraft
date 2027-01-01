@@ -1,13 +1,15 @@
 //! Input Quantize in the Edit toolbar: a key that switches it, and a menu with its grid, strength and swing.
 
 use egui::accesskit::{Role, Toggled};
-use egui::{Event, Key, Modifiers, Rect, vec2};
+use egui::{Event, Key, Modifiers, vec2};
 use egui_kittest::{Harness, kittest::NodeT, kittest::Queryable};
 use serde_json::json;
 use soundcraft_ui_egui::{Services, SoundApp, menus};
 
 type AppHarness = Harness<'static, SoundApp>;
 
+/// The toolbar's key: what it shows leads its name.
+const KEY: &str = "IQ, Input Quantize";
 const SWITCH: &str = "Quantize MIDI as it is recorded";
 
 fn harness(width: f32) -> AppHarness {
@@ -68,32 +70,49 @@ fn click_at(h: &mut AppHarness, at: egui::Pos2) {
     h.run_steps(4);
 }
 
-fn toolbar_key(h: &AppHarness) -> Option<Rect> {
-    h.query_by_role_and_label(Role::Button, "Input Quantize").map(|n| n.rect())
+/// The grid the toolbar's key says it uses.
+fn key_grid(h: &AppHarness) -> Option<String> {
+    h.get_by_role_and_label(Role::Button, KEY).accesskit_node().description()
+}
+
+/// Right-clicks the toolbar's key.
+fn open_settings(h: &mut AppHarness) {
+    let at = h.get_by_role_and_label(Role::Button, KEY).rect().center();
+    h.hover_at(at);
+    for pressed in [true, false] {
+        h.event(Event::PointerButton { pos: at, button: egui::PointerButton::Secondary, pressed, modifiers: Modifiers::NONE });
+        h.run_steps(1);
+    }
+    h.run_steps(4);
+}
+
+fn shift_f10(h: &mut AppHarness) {
+    h.key_press_modifiers(Modifiers::SHIFT, Key::F10);
+    h.run_steps(4);
 }
 
 #[test]
 fn the_toolbar_key_switches_input_quantize_and_says_so() {
     let mut h = harness(2000.0);
-    let toggled = |h: &AppHarness| h.get_by_role_and_label(Role::Button, "Input Quantize").accesskit_node().toggled();
+    let toggled = |h: &AppHarness| h.get_by_role_and_label(Role::Button, KEY).accesskit_node().toggled();
     assert_eq!((on(&h), toggled(&h)), (false, Some(Toggled::False)));
-    click(&mut h, "Input Quantize");
+    click(&mut h, KEY);
     assert_eq!((on(&h), toggled(&h)), (true, Some(Toggled::True)));
-    click(&mut h, "Input Quantize");
+    click(&mut h, KEY);
     assert!(!on(&h));
 }
 
 #[test]
 fn the_menu_sets_the_grid_and_stays_open_until_a_click_outside() {
     let mut h = harness(2000.0);
-    click(&mut h, "1/16, Input Quantize settings");
+    open_settings(&mut h);
     click(&mut h, SWITCH);
     assert!(on(&h));
     // The list of grids is a popup on top of the menu: picking from it closes only the list.
     let list = h.get_by(|n| n.role() == Role::ComboBox && n.value().as_deref() == Some("1/16")).rect().center();
     click_at(&mut h, list);
     click(&mut h, "1/8t");
-    assert!(h.query_by_label("1/8t, Input Quantize settings").is_some(), "the toolbar shows the grid that was picked");
+    assert!(key_grid(&h).as_deref() == Some("1/8t"), "the toolbar shows the grid that was picked");
     assert!(h.query_by_label("1/64").is_none(), "the list is closed");
     assert!(h.query_by_label(SWITCH).is_some(), "the menu is still open");
     // And recording uses it: a third of a quarter note.
@@ -106,12 +125,10 @@ fn the_menu_sets_the_grid_and_stays_open_until_a_click_outside() {
 #[test]
 fn the_keyboard_alone_switches_it_and_changes_every_setting() {
     let mut h = harness(2000.0);
-    tab_to(&mut h, "Input Quantize");
+    tab_to(&mut h, KEY);
     press(&mut h, Key::Enter);
     assert!(on(&h), "Enter on the key");
-    press(&mut h, Key::Tab);
-    assert_eq!(focused(&h).as_deref(), Some("1/16, Input Quantize settings"), "the grid is next");
-    press(&mut h, Key::Enter);
+    shift_f10(&mut h);
     assert_eq!(focused(&h).as_deref(), Some(SWITCH), "the menu opens on its first control");
     press(&mut h, Key::Space);
     assert!(!on(&h), "Space on the switch");
@@ -123,22 +140,7 @@ fn the_keyboard_alone_switches_it_and_changes_every_setting() {
     assert!(value(&h, "swing") > 0.0, "swing {}", value(&h, "swing"));
     press(&mut h, Key::Escape);
     assert!(h.query_by_label(SWITCH).is_none(), "Escape closes the menu");
-    assert_eq!(focused(&h).as_deref(), Some("1/16, Input Quantize settings"), "and the focus goes back to the toolbar");
-}
-
-#[test]
-fn a_narrow_toolbar_shows_the_key_only_while_input_quantize_is_on() {
-    let mut h = harness(1300.0);
-    let play = |h: &AppHarness| h.get_by_role_and_label(Role::Button, "Play").rect();
-    let before = play(&h);
-    assert!(toolbar_key(&h).is_none(), "no room for it, so it doesn't push the rest off screen");
-    h.state_mut().run("event.input_quantize", json!({"enabled": true})).unwrap();
-    h.run_steps(4);
-    assert!(toolbar_key(&h).is_some(), "but it's there while it is on");
-    assert_eq!(play(&h), before, "and leaves the transport where it was");
-    h.state_mut().run("event.input_quantize", json!({"enabled": false})).unwrap();
-    h.run_steps(4);
-    assert!(toolbar_key(&h).is_none());
+    assert_eq!(focused(&h).as_deref(), Some(KEY), "and the focus goes back to the toolbar");
 }
 
 #[test]
@@ -153,14 +155,14 @@ fn the_menu_bar_opens_the_same_settings_in_a_window() {
     h.state_mut().run("event.input_quantize", json!({"grid": 100})).unwrap();
     h.run_steps(4);
     assert!(h.query_by_label(SWITCH).is_none());
-    assert!(h.query_by_label("100 ticks, Input Quantize settings").is_some(), "a grid that isn't in the list is shown in ticks");
+    assert!(key_grid(&h).as_deref() == Some("100 ticks"), "a grid that isn't in the list is shown in ticks");
 }
 
 #[test]
 fn escape_closes_the_grid_list_then_the_menu_wherever_the_focus_is() {
     let mut h = harness(2000.0);
-    tab_to(&mut h, "1/16, Input Quantize settings");
-    press(&mut h, Key::Enter);
+    tab_to(&mut h, KEY);
+    shift_f10(&mut h);
     press(&mut h, Key::Tab);
     press(&mut h, Key::Enter);
     assert!(h.query_by_label("1/64").is_some(), "Enter opens the list");
@@ -174,7 +176,7 @@ fn escape_closes_the_grid_list_then_the_menu_wherever_the_focus_is() {
     assert!(h.query_by_label(SWITCH).is_none());
 
     // With nothing focused, as after typing a value and pressing Enter.
-    press(&mut h, Key::Enter);
+    shift_f10(&mut h);
     let focus = h.ctx.memory(|m| m.focused()).expect("the menu has the focus");
     h.ctx.memory_mut(|m| m.surrender_focus(focus));
     h.run_steps(3);
@@ -189,7 +191,7 @@ fn a_dialog_or_the_mix_window_closes_the_menu() {
     h.state_mut().dialogs.open =
         Some(soundcraft_ui_egui::dialogs::Dialog::StripSilence { threshold: -40.0, min_ms: 100.0, pre_ms: 0.0, post_ms: 0.0 });
     h.run_steps(4);
-    click(&mut h, "1/16, Input Quantize settings");
+    open_settings(&mut h);
     assert!(h.query_by_label(SWITCH).is_some());
     h.state_mut().dialogs.open = None;
     h.state_mut().ui.show_preferences = true;
@@ -198,7 +200,7 @@ fn a_dialog_or_the_mix_window_closes_the_menu() {
     press(&mut h, Key::Escape);
     assert!(!h.state().ui.show_preferences, "one Escape is enough for the dialog");
 
-    click(&mut h, "1/16, Input Quantize settings");
+    open_settings(&mut h);
     assert!(h.query_by_label(SWITCH).is_some());
     let edit = h.state().ui.window;
     h.state_mut().ui.window = soundcraft_ui_egui::MainWindow::Mix;
@@ -212,7 +214,7 @@ fn a_dialog_or_the_mix_window_closes_the_menu() {
 fn opening_the_settings_changes_nothing() {
     let mut h = harness(2000.0);
     h.state_mut().run("event.input_quantize", json!({"strength": 33.4})).unwrap();
-    click(&mut h, "1/16, Input Quantize settings");
+    open_settings(&mut h);
     assert!(h.query_by_label(SWITCH).is_some());
     assert_eq!(value(&h, "strength"), 33.4);
 }
@@ -222,7 +224,7 @@ fn escape_closes_only_the_menu_when_a_floating_window_is_open() {
     let mut h = harness(2000.0);
     h.state_mut().ui.show_transport = true;
     h.run_steps(4);
-    click(&mut h, "1/16, Input Quantize settings");
+    open_settings(&mut h);
     assert!(h.query_by_label(SWITCH).is_some());
     press(&mut h, Key::Escape);
     assert!(h.query_by_label(SWITCH).is_none(), "Escape closes the menu");
@@ -264,5 +266,5 @@ fn a_grid_longer_than_the_engine_records_with_shows_the_one_it_uses() {
     h.run_steps(4);
     let ticks = reported["grid_ticks"].as_f64().unwrap();
     assert_eq!(ticks, 15_360.0, "the command reports what a take uses");
-    assert!(h.query_by_label("15360 ticks, Input Quantize settings").is_some(), "the toolbar shows it too");
+    assert!(key_grid(&h).as_deref() == Some("15360 ticks"), "the toolbar shows it too");
 }
