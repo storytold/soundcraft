@@ -151,6 +151,8 @@ impl SoundApp {
             recovery_retention: crate::RecoveryRetention::Normal,
             leftovers: Vec::new(),
             plugin_crash_notices: Vec::new(),
+            playback_crash: None,
+            playback_noted: (false, 0, 0),
             open_after_crash_notice: Vec::new(),
             panic_rev: 0,
             autosave_failure_heard: false,
@@ -602,6 +604,7 @@ impl SoundApp {
         if let Some(left) = self.poll_take_tail() {
             ctx.request_repaint_after(left);
         }
+        self.note_playback(false);
         // A state given again unchanged moves only the generations, which the player must have too.
         let releases = soundcraft_dsp::plugin_activity::releases();
         if std::mem::take(&mut self.player_due)
@@ -609,6 +612,10 @@ impl SoundApp {
             || self.engine.state_generation_count() != self.last_gen_count
             || releases != self.last_releases
         {
+            // Turned on over the control port: that answers the question after a crash during playback.
+            if releases != self.last_releases && !soundcraft_dsp::plugin_activity::all_held() {
+                self.playback_crash = None;
+            }
             self.last_releases = releases;
             self.update_player_session();
         }
@@ -818,6 +825,7 @@ impl SoundApp {
         if !self.native_menu_bar {
             menus::menu_bar(self, ui);
         }
+        plugin_crash::strip(self, ui);
         // Here and not in the Edit window, which isn't drawn while the Mix window is shown.
         crate::waveform::sweep(&ctx);
         // With the Mix window in its own native window, the main window keeps Edit.
@@ -845,7 +853,7 @@ impl SoundApp {
             input::forget_mix_press(&ctx);
         }
         let over_notice = self.dialogs.open.is_some() || self.ui.show_preferences || self.ui.show_search;
-        let window_open = self.dialogs.open.is_some() || self.ui.show_preferences || !self.plugin_crash_notices.is_empty();
+        let window_open = self.dialogs.open.is_some() || self.ui.show_preferences || plugin_crash::asking(self);
         panels::floating(self, &ctx);
         windows::show(self, &ctx);
         preferences::show(self, &ctx);

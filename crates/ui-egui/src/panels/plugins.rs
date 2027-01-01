@@ -42,9 +42,9 @@ fn clear_of_slot_panel(ctx: &egui::Context, window: egui::Rect) -> egui::Pos2 {
 fn drawn_window(plugin: &str) -> Option<(egui::Vec2, crate::skin::Window)> {
     match plugin {
         super::eq_panel::PLUGIN => Some((super::eq_panel::WINDOW, crate::skin::Window::Equalizer)),
-        super::dynamics_panel::PLUGIN => Some((super::dynamics_panel::WINDOW, crate::skin::Window::Dynamics)),
         super::eq_strip::PLUGIN => Some((super::eq_strip::WINDOW, crate::skin::Window::SingleBand)),
-        _ => None,
+        super::delay_panel::PLUGIN => Some((super::delay_panel::WINDOW, crate::skin::Window::ModDelay)),
+        _ => super::dynamics_panel::window(plugin),
     }
 }
 
@@ -55,7 +55,7 @@ pub(crate) fn has_skins(plugin: &str) -> bool {
 
 /// Whether the display in the windows of `plugin` shows a meter or a graph, as the person picks.
 pub(crate) fn has_displays(plugin: &str) -> bool {
-    plugin == super::dynamics_panel::PLUGIN
+    super::dynamics_panel::has_display(plugin)
 }
 
 /// The height of the top row's controls in a window with a drawing of its own.
@@ -143,6 +143,7 @@ fn pin(ui: &mut Ui, kept: &mut bool) -> egui::Response {
 /// window (#2242), and its first control switches that.
 pub(super) fn plugin_windows(app: &mut SoundApp, ctx: &egui::Context) {
     use crate::plugin_windows::{Role, slot_value, window_id};
+    use crate::skin::Window;
     if app.ui.plugin_windows.is_empty() {
         return;
     }
@@ -265,7 +266,7 @@ pub(super) fn plugin_windows(app: &mut SoundApp, ctx: &egui::Context) {
                     ui.horizontal(|ui| skin_and_bypass(app, ui, at, &ins, &mut popups, true));
                 }
                 ui.horizontal(|ui| {
-                    if matches!(drawn, Some((_, crate::skin::Window::Dynamics))) {
+                    if matches!(drawn, Some((_, Window::Dynamics | Window::Gate | Window::DeEsser | Window::ModDelay))) {
                         // Buttons have the body's font. The EQ 7-Band's still have its own size.
                         let font = if look == crate::skin::Look::Flat { bold(12.5) } else { regular(11.5) };
                         ui.style_mut().text_styles.insert(egui::TextStyle::Body, font);
@@ -437,7 +438,7 @@ pub(super) fn plugin_windows(app: &mut SoundApp, ctx: &egui::Context) {
                 // scrolled to, until a value applies (typed, stepped or dragged). It belongs to this window
                 // while it stays open on this plugin: one left from a closed window, or from the plugin
                 // that was in the slot before, is dropped.
-                let at_param = ParamAt { tid, slot, instrument, plugin: &ins.plugin };
+                let at_param = ParamAt { tid, slot, instrument, plugin: &ins.plugin, also: &[] };
                 let refusal_id = at_param.refusal_id();
                 let pass = ui.ctx().cumulative_pass_nr();
                 let refusal = ui.data_mut(|d| match d.get_temp::<Refusal>(refusal_id) {
@@ -457,6 +458,10 @@ pub(super) fn plugin_windows(app: &mut SoundApp, ctx: &egui::Context) {
                 }
                 if super::eq_panel::shows(&at_param) {
                     super::eq_panel::eq_panel(app, ui, &at_param, info, &ins.params, skin.as_ref());
+                    return;
+                }
+                if super::delay_panel::shows(&at_param) {
+                    super::delay_panel::delay_panel(app, ui, &at_param, info, &ins.params, skin.as_ref());
                     return;
                 }
                 if super::dynamics_panel::shows(&at_param) {
@@ -616,6 +621,8 @@ pub(super) struct ParamAt<'a> {
     pub slot: usize,
     pub instrument: bool,
     pub plugin: &'a str,
+    /// Settings that every edit made here sets too, in the same undo step.
+    pub also: &'a [(&'static str, f32)],
 }
 
 impl ParamAt<'_> {
@@ -637,7 +644,7 @@ pub(super) fn edit_param(
     [v, mut x]: [f32; 2],
     field: Option<Option<egui::Rect>>,
 ) -> f32 {
-    let ParamAt { tid, slot, instrument, plugin } = *at;
+    let ParamAt { tid, slot, instrument, plugin, also } = *at;
     let refusal_id = at.refusal_id();
     let pass = ui.ctx().cumulative_pass_nr();
     // A typed value is an undo step of its own, apart from a drag before or after it;
@@ -735,7 +742,11 @@ pub(super) fn edit_param(
             // Others the instrument moves along with this one are edits, not its own reports.
             done.inspect(|_| app.instrument_value_set(tid))
         } else {
-            app.edit_insert_param(tid, slot, p.id, x, &merge(), true)
+            let applied = app.edit_insert_param(tid, slot, p.id, x, &merge(), true);
+            for (id, value) in also.iter().filter(|_| applied.is_some()) {
+                app.edit_insert_param(tid, slot, id, *value, &merge(), true);
+            }
+            applied
         };
         if scrubbing && let Some((value, siblings)) = applied {
             ui.data_mut(|d| {
@@ -790,6 +801,8 @@ fn value_codec(ui: &Ui, p: &soundcraft_dsp::ParamInfo) -> (Option<&'static str>,
     use soundcraft_dsp::Unit;
     let (unit, most, least) = match p.unit {
         Unit::Db => (Some("dB"), 1, 1),
+        // The rate of a slow movement, not a pitch.
+        Unit::Hz if p.max <= 100.0 => (Some("Hz"), 2, 2),
         Unit::Hz => (Some("Hz"), 1, 0),
         Unit::Ms => (Some("ms"), 1, 1),
         Unit::Percent => (Some("%"), 0, 0),
@@ -822,6 +835,8 @@ pub(super) fn value_text(ui: &Ui, p: &soundcraft_dsp::ParamInfo, x: f32) -> Stri
         Unit::Hz if x >= 9_995.0 => (Some("kHz"), places(x / 1000.0, 1, 1)),
         Unit::Hz if x >= 999.95 => (Some("kHz"), places(x / 1000.0, 2, 1)),
         Unit::Ms if x >= 99.95 => (unit, places(x, 0, 0)),
+        // A long time that stands at a whole number of milliseconds.
+        Unit::Ms if p.min == 0.0 && p.max >= 200.0 && x.fract() == 0.0 => (unit, places(x, 0, 0)),
         Unit::Ms if x > 0.0 && x < 0.995 && p.min < 0.1 => (unit, places(x, 2, 2)),
         Unit::Ratio => (Some(": 1"), codec.format(&Some(f64::from(x)))),
         _ => (unit, codec.format(&Some(f64::from(x)))),
@@ -846,7 +861,8 @@ fn value_field(ui: &mut Ui, name: &str, p: &soundcraft_dsp::ParamInfo, x: f32, r
         .submits()
         .cancel_rejected_submit()
         .select_on_focus();
-    if let Some(unit) = unit {
+    // A field too narrow for the unit leaves it to the words beside it.
+    if let Some(unit) = unit.filter(|_| rect.is_none_or(|r| r.width() >= super::plugin_controls::NARROW)) {
         field = field.unit(unit);
     }
     let out = match rect {
