@@ -79,7 +79,7 @@
 //! way: whether a device keeps them rendering is not known here.
 
 use super::CtrlKind;
-use super::midi::{CHASE_PER_CHANNEL, chase_slot, cleared_by_reset, replays_without_reset};
+use super::midi::{CHASE_PER_CHANNEL, chase_slot, chooses_patch, cleared_by_reset, replays_without_reset};
 use soundcraft_dsp::Plugin;
 use soundcraft_model::{MidiInput, Track, TrackId};
 use std::sync::OnceLock;
@@ -333,7 +333,7 @@ impl LiveCtrl {
 }
 
 /// Which controller a message of live input or of the clips sets. `None` for notes and poly pressure.
-fn ctrl_kind(status: u8, data1: u8) -> Option<CtrlKind> {
+pub(crate) fn ctrl_kind(status: u8, data1: u8) -> Option<CtrlKind> {
     match status & 0xF0 {
         0xB0 => Some(CtrlKind::Cc(data1)),
         0xC0 => Some(CtrlKind::Program),
@@ -886,7 +886,7 @@ impl LiveNotes {
 
     /// Whether live input set a program or a bank that the clips have not replaced since.
     pub(crate) fn has_patch_on_top(&self) -> bool {
-        let is_patch = |c: &LiveCtrl| matches!(ctrl_kind(c.msg.status, c.msg.data1), Some(CtrlKind::Program | CtrlKind::Cc(0 | 32)));
+        let is_patch = |c: &LiveCtrl| ctrl_kind(c.msg.status, c.msg.data1).is_some_and(chooses_patch);
         self.ctrls.iter().any(|c| c.msg.status != 0 && !c.replaced && is_patch(c))
     }
 

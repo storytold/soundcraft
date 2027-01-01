@@ -1,6 +1,6 @@
 use super::clips::Key;
 use super::instances::is_third_party;
-use super::live_midi::LiveNotes;
+use super::live_midi::{LiveNotes, ctrl_kind};
 use super::parts::Offered;
 use super::strip::{PluginSlot, Strip};
 use super::{Clip, ClipContent, CtrlKind, Range, SampleSource, Samples, Session, SourceAudio, Track, TrackId};
@@ -1212,6 +1212,11 @@ pub(crate) fn replays_without_reset(kind: CtrlKind) -> bool {
     }
 }
 
+/// Whether an event chooses a patch: a program change, or a bank select, which counts at the next program change.
+pub(crate) fn chooses_patch(kind: CtrlKind) -> bool {
+    matches!(kind, CtrlKind::Program | CtrlKind::Cc(0 | 32))
+}
+
 /// The last value each control change, pitch bend, channel pressure and program change had on
 /// `t` before the clip-time position `pos`, as channel-1 messages: control changes in number
 /// order (so bank select, CC 0 and 32, comes before the program), then bend, pressure and
@@ -1386,7 +1391,7 @@ pub(crate) fn chase_controllers(
                     let skipped = moved_from.is_some() && !played(clip, base, c.tick);
                     // The programs and banks that the instrument has already are dropped below, once the latest is known.
                     let sent = restored && (c.channel == 0 || !multichannel);
-                    let patch = moved_from.is_some() && !sent && matches!(c.kind, CtrlKind::Program | CtrlKind::Cc(0 | 32));
+                    let patch = moved_from.is_some() && !sent && chooses_patch(c.kind);
                     // A reset is recorded for the filter below, not sent again.
                     if kept & (1 << c.channel) != 0 && !replays_without_reset(c.kind) && !patch && chase_slot(c.kind) != Some(121) {
                         return None;
@@ -1399,8 +1404,6 @@ pub(crate) fn chase_controllers(
     };
     const HOLDING_PEDALS: [usize; 3] = [64, 66, 69];
     let mut skipped_pedal_ups = [[false; HOLDING_PEDALS.len()]; 16];
-    // Asked before the clips' values replace the live ones in the loop below.
-    let live_patch = live.has_patch_on_top();
     // Without such a note no pedal down is sent late: asked once, not for every pedal down.
     let has_instant_notes = instant_note(s, t, None, |_, _| true);
     for (order, (c, tick, at, skipped)) in candidates() {
@@ -1413,8 +1416,9 @@ pub(crate) fn chase_controllers(
         }
         let index = channel * CHASE_PER_CHANNEL + slot;
         let message = ctrl_message(c.kind, c.value, 0);
-        // Playback would have sent what the move skipped by now, after what live input set before.
-        if skipped && (c.channel == 0 || !multichannel) {
+        // Playback would have sent what the move skipped by now, after what live input set before. Of the programs and
+        // banks not all are sent: see `drop_patches_it_has`.
+        if skipped && (c.channel == 0 || !multichannel) && !chooses_patch(c.kind) {
             live.clip_controller(message, 0);
         }
         let late = has_instant_notes && follows_instant_note(s, t, message, tick, multichannel.then_some(c.channel));
@@ -1499,7 +1503,7 @@ pub(crate) fn chase_controllers(
             }
         }
     }
-    drop_patches_it_has(s, t, last, moved_from, |channel| live_patch && (channel == 0 || !multichannel));
+    drop_patches_it_has(s, t, last, moved_from, multichannel, live);
     last.retain(|event| event.order != 0);
     last.sort_unstable_by_key(|event| (event.time, event.order));
     // The controllers the clips give the first channel a value for (every channel of an
@@ -1524,13 +1528,28 @@ struct Patch {
     waiting: [ChaseEvent; 2],
 }
 
-/// When the clips moved, [`drop_patch_it_has`] for each channel. `live_on_top` tells whether that channel has a program or
-/// a bank of live input.
-fn drop_patches_it_has(s: &Session, t: &Track, last: &mut [ChaseEvent], moved_from: Option<(Samples, i64)>, live_on_top: impl Fn(usize) -> bool) {
+/// When the clips moved, [`drop_patch_it_has`] for each channel. What is left is sent, and takes the place of the program
+/// and the banks of live input on the channel that it plays (on all, if the instrument has one part).
+fn drop_patches_it_has(
+    s: &Session,
+    t: &Track,
+    last: &mut [ChaseEvent],
+    moved_from: Option<(Samples, i64)>,
+    multichannel: bool,
+    live: &mut LiveNotes,
+) {
     let Some((played_to, delay)) = moved_from else { return };
     let played = patches_before_move(s, t, played_to, delay);
+    let live_on_top = live.has_patch_on_top();
     for (channel, (row, played)) in last.as_chunks_mut::<CHASE_PER_CHANNEL>().0.iter_mut().zip(&played).enumerate() {
-        drop_patch_it_has(row, played, live_on_top(channel));
+        let live_plays = channel == 0 || !multichannel;
+        drop_patch_it_has(row, played, live_on_top && live_plays);
+        for event in row.iter().filter(|event| live_plays && event.order != 0) {
+            let [status, data1, _] = event.message;
+            if ctrl_kind(status, data1).is_some_and(chooses_patch) {
+                live.clip_controller(event.message, 0);
+            }
+        }
     }
 }
 
