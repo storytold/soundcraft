@@ -26,6 +26,9 @@ const CLEAR: &str = "mix.impulse_clear";
 /// true stereo.
 pub(super) const MAX_IMPULSE_VALUES: usize = 192_000 * 120 * 2;
 
+/// Why a longer one is refused.
+const TOO_LONG: &str = "too long for an impulse response (at 192 kHz, two minutes of stereo or one of true stereo at most)";
+
 /// What the names of the four mono files of a true-stereo set end in, before the extension, in the
 /// order of the response's channels: the side the sound was on, then the side it was heard on.
 const SET: [&str; 4] = [".L.L", ".L.R", ".R.L", ".R.R"];
@@ -75,8 +78,8 @@ struct Response {
     audio: AudioBuffer,
 }
 
-/// Reads the audio file at `path`.
-fn read(path: &Path, room: usize) -> Result<Response> {
+/// Reads the audio file at `path` into a session with `room` left for it.
+fn read(path: &Path, room: u64) -> Result<Response> {
     let bytes = crate::io::read_file(path)?;
     let name = path.file_name().and_then(std::ffi::OsStr::to_str).unwrap_or("Impulse Response").to_string();
     let ext = Path::new(&name).extension().and_then(std::ffi::OsStr::to_str).map(str::to_ascii_lowercase);
@@ -130,8 +133,9 @@ pub(super) fn unfit(files: &[PathBuf; 4]) -> Option<String> {
     incomplete(files).or_else(|| files.iter().find_map(odd))
 }
 
-/// Reads the four files of a set as one response of four channels, as long as the longest of them.
-fn read_set(name: String, files: &[PathBuf; 4], room: usize) -> Result<Response> {
+/// Reads the four files of a set as one response of four channels, as long as the longest of them, into a
+/// session with `room` left for it.
+fn read_set(name: String, files: &[PathBuf; 4], room: u64) -> Result<Response> {
     if let Some(why) = incomplete(files) {
         return Err(EngineError::Io(why));
     }
@@ -139,7 +143,7 @@ fn read_set(name: String, files: &[PathBuf; 4], room: usize) -> Result<Response>
     let mut parts = Vec::with_capacity(files.len());
     for f in files {
         let part = read(f, left)?;
-        left = left.saturating_sub(part.audio.frames().saturating_mul(usize::from(part.audio.num_channels())));
+        left = left.saturating_sub(part.audio.channels.iter().map(|c| c.len() as u64).sum());
         parts.push(part);
     }
     let (format, rate) = parts.first().map_or((FileFormat::Wav, 0), |p| (p.format, p.audio.sample_rate));
@@ -151,6 +155,11 @@ fn read_set(name: String, files: &[PathBuf; 4], room: usize) -> Result<Response>
         )));
     }
     let frames = parts.iter().map(|p| p.audio.frames()).max().unwrap_or(0);
+    // The shorter files are filled up, so a set can take far more room than what was read.
+    let (limit, why) = crate::io::limit_within(room, crate::io::MAX_IMPORT_SAMPLES, TOO_LONG);
+    if frames.saturating_mul(files.len()) > limit {
+        return Err(EngineError::Io(format!("{name}: {why}")));
+    }
     let mut channels: Vec<Vec<f32>> = parts.into_iter().flat_map(|p| p.audio.channels).collect();
     channels.iter_mut().for_each(|c| c.resize(frames, 0.0));
     Ok(Response { name, format, audio: AudioBuffer { sample_rate: rate, channels } })
@@ -182,11 +191,7 @@ pub(super) fn load_file(e: &mut Engine, (t, slot): (TrackId, usize), path: &str,
     // As for a sampler's sample: a track preset finds the same response by this in a session at another
     // rate. For a set, which no one file holds, it is that of the four files put together.
     let own = super::track_more::file_identity(&buf.channels, buf.sample_rate);
-    let (limit, why) = crate::io::limit_within(
-        room,
-        MAX_IMPULSE_VALUES,
-        "too long for an impulse response (at 192 kHz, two minutes of stereo or one of true stereo at most)",
-    );
+    let (limit, why) = crate::io::limit_within(room, MAX_IMPULSE_VALUES, TOO_LONG);
     let buf =
         crate::io::response_at_rate(buf, e.session().sample_rate.hz(), limit).map_err(|r| EngineError::Io(format!("{name}: {}", r.message(why))))?;
     let s = e.session_mut();
@@ -543,6 +548,20 @@ mod tests {
         wav(&file("R.L"), 96_000, one());
         assert!(load(&mut e).unwrap_err().to_string().contains("96000 Hz"));
         assert_eq!(e.session().sources.len(), before, "no source was added by a refused load");
+        std::fs::remove_dir_all(&d).unwrap();
+    }
+
+    /// One long file and three short ones: what is read fits, the four channels of the long one's length don't.
+    #[test]
+    fn a_set_has_to_fit_in_the_session_with_its_shorter_files_filled_up() {
+        let d = dir("filled");
+        for (end, len) in super::SET.iter().zip([1_000, 10, 10, 10]) {
+            wav(&d.join(format!("Room{end}.wav")), 48_000, vec![vec![0.5; len]]);
+        }
+        let (name, files) = super::set_of(&d.join("Room.L.L.wav")).unwrap();
+        let why = super::read_set(name.clone(), &files, 2_000).err().unwrap().to_string();
+        assert!(why.contains("already in the session"), "{why}");
+        assert_eq!(super::read_set(name, &files, 4_000).unwrap().audio.frames(), 1_000);
         std::fs::remove_dir_all(&d).unwrap();
     }
 
