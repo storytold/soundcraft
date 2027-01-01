@@ -955,7 +955,7 @@ fn import_session_data_here(e: &mut Engine, p: &Value) -> Result<Value> {
     let links: Vec<(TrackId, Option<TrackId>, Option<u64>)> = picked.iter().map(|t| (t.id, t.folder, t.mixer.vca)).collect();
     let mut needed: Vec<SourceId> =
         picked.iter().flat_map(|t| t.playlists.iter().flat_map(|pl| pl.clips.iter().filter_map(|c| c.source()))).collect();
-    // What a plugin plays (a Sampler's sample, an IR Reverb's impulse response) is session audio too.
+    // What a plugin plays (a Sampler's sample, a Convolution Reverb's impulse response) is session audio too.
     let samples: Vec<SourceId> = picked.iter().flat_map(crate::plugin_sources).collect();
     needed.extend(samples.iter().copied());
     let sr = e.session().sample_rate.hz();

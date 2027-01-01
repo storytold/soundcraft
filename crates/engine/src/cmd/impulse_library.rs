@@ -1,4 +1,4 @@
-//! A folder of impulse responses for the IR Reverb: `mix.impulse_list` says what is in it, and
+//! A folder of impulse responses for the Convolution Reverb: `mix.impulse_list` says what is in it, and
 //! `mix.impulse_step` loads the next or the previous one in the same order, so a whole library can
 //! be tried without a file dialog for each response.
 use super::impulse::{MAX_IMPULSE_VALUES, check_channels, load_file, reverb_slot};
@@ -27,7 +27,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Browse Impulse Responses",
             [],
             None,
-            "{track?, slot, folder, by?: 1}: the IR Reverb in that insert slot plays the response `by` places further on in the folder (negative: back), in the order of mix.impulse_list, and stops at its ends. Files that can't be loaded are passed over. Steps in a row are one undo step → {track, slot, source, name, path, place, of, frames, channels, sample_rate, skipped: [reason]} (`place`: its number in the list, `of` how many there are), with `source` null when there was none to go to",
+            "{track?, slot, folder, by?: 1}: the Convolution Reverb in that insert slot plays the response `by` places further on in the folder (negative: back), in the order of mix.impulse_list, and stops at its ends. Files that can't be loaded are passed over. Steps in a row are one undo step → {track, slot, source, name, path, place, of, frames, channels, sample_rate, skipped: [reason]} (`place`: its number in the list, `of` how many there are), with `source` null when there was none to go to",
             has_selection,
             step
         ),
@@ -151,7 +151,7 @@ fn in_folder(library: &Path, files: impl Iterator<Item = PathBuf>) -> Vec<Respon
             place.pop();
             place.push(if name.is_empty() { "LL LR RL RR".to_string() } else { name });
             let name = place.last().map_or("", String::as_str);
-            let error = Some(format!("{name}: four mono files that make one true-stereo response, which the IR Reverb doesn't play yet"));
+            let error = Some(format!("{name}: four mono files that make one true-stereo response, which the Convolution Reverb doesn't play yet"));
             found.push(Response { path, place, error });
             break;
         }
@@ -388,7 +388,7 @@ mod tests {
         d
     }
 
-    /// A session with the IR Reverb in the first insert slot of its one track.
+    /// A session with the Convolution Reverb in the first insert slot of its one track.
     fn reverb() -> (Engine, u64) {
         let mut e = Engine::default();
         e.execute("track.new", &json!({"name": "Dialog"})).unwrap();

@@ -9631,25 +9631,24 @@ mod tests {
     #[test]
     fn a_pass_stopped_before_the_transport_started_makes_no_clip() {
         for (end, looped) in [(48_000, false), (96_000, false), (96_000, true)] {
-            // The audio engine runs on its own thread: now and then it is quicker than the Stop.
-            let in_time = (0..50).any(|_| {
-                let (mut app, track) = app_with_a_keyboard();
-                app.run("edit.select", json!({"start": 48_000, "end": end})).unwrap();
-                app.engine.session_mut().edit.loop_record = looped;
-                let feed = std::sync::Arc::clone(app.midi_inputs.as_ref().unwrap().feed());
-                let keys = std::sync::Arc::clone(&feed);
-                app.arm_in_test = Some(Box::new(move || {
-                    keys.receive(0, &[0x90, 60, 100]);
-                    let_the_engine_run();
-                    Ok(Vec::new())
-                }));
-                app.start_recording(None);
-                app.stop_play();
-                let stopped = feed.stopped_before_it_ran();
-                assert_eq!(app.engine.session().track(track).unwrap().clips().is_empty(), stopped, "to {end}, looped: {looped}");
-                stopped
-            });
-            assert!(in_time, "to {end}, looped: {looped}");
+            let (mut app, track) = app_with_a_keyboard();
+            app.run("edit.select", json!({"start": 48_000, "end": end})).unwrap();
+            app.engine.session_mut().edit.loop_record = looped;
+            let feed = std::sync::Arc::clone(app.midi_inputs.as_ref().unwrap().feed());
+            let keys = std::sync::Arc::clone(&feed);
+            // The audio engine runs on its own thread: it is held from the key on, so that it
+            // reads the Play and the Stop together however long the UI takes between them.
+            let hold = app.player.as_ref().unwrap().hold_callbacks_until_stop_for_tests();
+            app.arm_in_test = Some(Box::new(move || {
+                keys.receive(0, &[0x90, 60, 100]);
+                let_the_engine_run();
+                hold.store(true, std::sync::atomic::Ordering::Release);
+                Ok(Vec::new())
+            }));
+            app.start_recording(None);
+            app.stop_play();
+            assert!(feed.stopped_before_it_ran(), "to {end}, looped: {looped}");
+            assert!(app.engine.session().track(track).unwrap().clips().is_empty(), "to {end}, looped: {looped}");
         }
     }
 

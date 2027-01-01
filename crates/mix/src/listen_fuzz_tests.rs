@@ -542,8 +542,8 @@ fn recording_punching_and_offline_renders_while_soloed() {
     }
     let range = Range::new(0, 4096);
     assert_eq!(render_range(&s, range, 1024), render_range(&unsoloed(&s), range, 1024), "a bounce is the full mix");
-    let pre = render_track_pre_fader(&s, s.tracks[2].id, range);
-    let plain = render_track_pre_fader(&unsoloed(&s), s.tracks[2].id, range);
+    let pre = render_track_pre_fader(&s, s.tracks[2].id, range, range.len());
+    let plain = render_track_pre_fader(&unsoloed(&s), s.tracks[2].id, range, range.len());
     assert_eq!(pre.audio, plain.audio, "a track's own render doesn't hear the solos");
 }
 

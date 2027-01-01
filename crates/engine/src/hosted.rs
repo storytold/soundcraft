@@ -20,6 +20,7 @@ pub(crate) struct Ask {
     session: Session,
     track: TrackId,
     range: Range,
+    least: Samples,
     to: SyncSender<Part>,
 }
 
@@ -29,11 +30,12 @@ pub(crate) struct Played {
     pub failed: Vec<(TrackId, usize)>,
     pub missing: Vec<(TrackId, usize)>,
     pub late: Vec<(Samples, Samples)>,
+    pub rung_out: bool,
 }
 
 impl Played {
     fn of(render: PreFaderRender) -> Self {
-        Played { failed: render.failed_plugins(), missing: render.missing_plugins(), late: render.into_late() }
+        Played { failed: render.failed_plugins(), missing: render.missing_plugins(), rung_out: render.rung_out(), late: render.into_late() }
     }
 }
 
@@ -97,8 +99,8 @@ enum Next {
 }
 
 impl Running {
-    fn new(Ask { session, track, range, to }: Ask) -> Self {
-        match catch_unwind(AssertUnwindSafe(|| PreFaderRender::new(&session, track, range))) {
+    fn new(Ask { session, track, range, least, to }: Ask) -> Self {
+        match catch_unwind(AssertUnwindSafe(|| PreFaderRender::new(&session, track, range, least))) {
             Ok(render) => Running { render: Some(render), to, held: None },
             Err(p) => Running { render: None, to, held: Some(Part::Panicked(panic_message(&*p))) },
         }
@@ -151,11 +153,12 @@ pub(crate) fn asking<T>(asks: Option<Sender<Ask>>, work: impl FnOnce() -> T) -> 
 }
 
 /// Hands `track` over `range`, through its inserts, to `out` a block at a time: rendered here, or by the
-/// other half when there is one. Says how its plugins fared.
-pub(crate) fn render_pre_fader(s: &Session, track: TrackId, range: Range, out: &mut RenderOut) -> Result<Played> {
+/// other half when there is one. It ends after `least` samples, or later, with the track's tail
+/// ([`soundcraft_mix::render_track_pre_fader`]). Says how its plugins fared.
+pub(crate) fn render_pre_fader(s: &Session, track: TrackId, range: Range, least: Samples, out: &mut RenderOut) -> Result<Played> {
     let asks = ASKS.with_borrow(Clone::clone).filter(|_| s.track(track).is_some_and(crate::cmd::track::has_hosted_plugins));
     let Some(asks) = asks else {
-        let mut render = PreFaderRender::new(s, track, range);
+        let mut render = PreFaderRender::new(s, track, range, least);
         while let Some((block, n)) = render.next_block() {
             out(block, n)?;
         }
@@ -163,7 +166,7 @@ pub(crate) fn render_pre_fader(s: &Session, track: TrackId, range: Range, out: &
     };
     let stopped = || EngineError::Io("cancelled".into());
     let (to, parts) = sync_channel(WAITING);
-    asks.send(Ask { session: s.clone(), track, range, to }).map_err(|_| stopped())?;
+    asks.send(Ask { session: s.clone(), track, range, least, to }).map_err(|_| stopped())?;
     loop {
         match parts.recv().map_err(|_| stopped())? {
             Part::Audio(block) => out(&block, block.first().map_or(0, Vec::len))?,

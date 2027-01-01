@@ -1893,6 +1893,11 @@ impl AudioState {
     /// Fill a part of an interleaved device buffer of `device_frames` frames, whose parts are all
     /// filled in one device callback: no input arrives between them.
     pub(crate) fn fill_part(&mut self, out: &mut [f32], channels: usize, device_frames: usize) {
+        // Set by a test only (`Player::hold_callbacks_until_stop_for_tests`).
+        if self.shared.held.load(Ordering::Acquire) {
+            out.fill(0.0);
+            return;
+        }
         if let Some(at) = self.callback_at.filter(|_| self.chunk_offset == 0) {
             let latency = &self.shared.output_latency;
             latency.clock.asked_for(device_frames, at, latency.last_report());

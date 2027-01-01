@@ -288,6 +288,7 @@ When you close a gap, delete its entry (or shrink it) in the same PR, and bump t
   The notes list conversions and name any files skipped along with their edits. SoundCraft skips
   linked WAV and AIFF files at unsupported rates or too long to convert in memory (about 93 minutes
   in a 48 kHz song). It also skips MXF recordings at a different rate.
+- A linked WAV may be an RF64 or BW64 file, and larger than 4 GiB. A long one at the song's rate plays from disk.
 - **Done (2026-12-31):** DAWproject import (File > Import > Session Data (DAWproject)..., `file.import_dawproject`,
   #3673), which the app reads in the background: tracks, folders, audio clips (nested and looped ones laid out flat), clip gain, fades,
   crossfades, volume, pan, mute and markers, and into a session with nothing in it also solo, the main

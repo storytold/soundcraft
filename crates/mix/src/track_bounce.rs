@@ -248,7 +248,7 @@ pub fn plan(s: &Session, id: TrackId, range: Range, capture_end: Samples, option
         {
             audio(s, id, false)?;
             if s.pool.get(id).and_then(|sample| streamed(sample)).is_some() {
-                return Err("IR Reverb requires a fully loaded impulse response".into());
+                return Err("Convolution Reverb requires a fully loaded impulse response".into());
             }
         }
         plugins += 1;

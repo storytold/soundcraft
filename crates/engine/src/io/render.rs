@@ -1,6 +1,6 @@
 pub(crate) use super::import::{
     RENDER_BLOCK, Render, RenderOut, RenderedFiles, add_rendered, add_whole, begin_rendered, copy_blocks, end_rendered, go_on, render_audio,
-    take_rendered,
+    render_audio_and_tail, take_rendered,
 };
 use super::import::{RenderFolder, add_source, collect_blocks};
 #[cfg(test)]
@@ -484,16 +484,17 @@ pub fn commit_track(e: &mut Engine, t: TrackId, failed: &mut Vec<FailedPlugin>, 
     }
     let fmt = tr.format;
     let too_long = || EngineError::BadParams("track.commit".into(), format!("`{}` is too long to commit within the offline render limit", tr.name));
-    let end = end.checked_add(s.sample_rate.samples(2.0)).ok_or_else(too_long)?;
-    let frames = usize::try_from(end).map_err(|_| too_long())?;
+    let least = end.checked_add(s.sample_rate.samples(2.0)).ok_or_else(too_long)?;
+    let longest = end.checked_add(s.sample_rate.samples(soundcraft_mix::MAX_TAIL_SECS)).ok_or_else(too_long)?;
     // The shared renderer uses a stereo main mix for a mono track, too, and may fold it back to mono.
     // Reject requests it would truncate before rendering or replacing the source track.
-    if frames > soundcraft_mix::MAX_RENDER_SAMPLES / fmt.channels().max(2) {
+    let limit = Samples::try_from(soundcraft_mix::MAX_RENDER_SAMPLES / fmt.channels().max(2)).unwrap_or(Samples::MAX);
+    if least > limit {
         return Err(too_long());
     }
     // An instrument plays in stereo on a mono track, too.
     let fmt = soundcraft_mix::strip_processing_format(tr, fmt.channels());
-    let range = Range::new(0, end);
+    let range = Range::new(0, longest.min(limit));
     refuse_missing_audio(s, "track.commit", t, range)?;
     // An insert that is off or bypassed isn't heard, so its sample isn't needed.
     let inserts = tr.mixer.inserts.iter().flatten().filter(|i| i.active && !i.bypass);
@@ -504,11 +505,18 @@ pub fn commit_track(e: &mut Engine, t: TrackId, failed: &mut Vec<FailedPlugin>, 
     let played = std::cell::RefCell::new(crate::hosted::Played::default());
     let run = |out: &mut RenderOut| {
         checked_blocks(s, t, range, &tr.name, || {
-            played.replace(crate::hosted::render_pre_fader(s, t, range, out)?);
+            let done = crate::hosted::render_pre_fader(s, t, range, least, out)?;
+            // What still gets quieter after the longest tail ends there.
+            if !done.rung_out && longest > limit {
+                return Err(too_long());
+            }
+            played.replace(done);
             Ok(())
         })
     };
-    let audio = render_audio(s, RenderFolder::for_session(e).as_ref(), &Render { name: &name, channels: fmt.channels(), frames, run: &run })?;
+    let frames = usize::try_from(least).map_err(|_| too_long())?;
+    let render = Render { name: &name, channels: fmt.channels(), frames, run: &run };
+    let audio = render_audio_and_tail(s, RenderFolder::for_session(e).as_ref(), &render)?;
     let played = played.into_inner();
     note_failed_plugins(failed, s, &played.failed);
     note_missing_plugins(missing, s, &played.missing);
@@ -527,6 +535,7 @@ pub fn commit_track(e: &mut Engine, t: TrackId, failed: &mut Vec<FailedPlugin>, 
     }
     let s = e.session_mut();
     let src = add_rendered(s, &name, audio);
+    let length = s.source(src).and_then(|made| Samples::try_from(made.frames).ok()).unwrap_or(least);
     let nt = s.add_track(TrackKind::Audio, fmt, Some(&name));
     if let (Some(idx), Some(new_idx)) = (s.track_index(t), s.track_index(nt)) {
         let tr = s.tracks.remove(new_idx);
@@ -540,7 +549,7 @@ pub fn commit_track(e: &mut Engine, t: TrackId, failed: &mut Vec<FailedPlugin>, 
         ntr.mixer = Mixer { input, record_arm, input_monitor, trim_db, phase_invert, inserts, ..mixer };
         ntr.automation = automation;
         if let Some(pl) = ntr.playlist_mut() {
-            pl.clips.push(Clip::audio(cid, name, src, 0, 0, range.len()));
+            pl.clips.push(Clip::audio(cid, name, src, 0, 0, length));
         }
     }
     // What moves the other tracks of a group moves the new track in place of the old one, which is hidden now.
@@ -1367,6 +1376,36 @@ mod long_render_tests {
     fn offered(e: &mut Engine, command: &str, params: &Value) {
         let done = e.work(command, params).unwrap().run().unwrap();
         assert!(e.offer_work(done), "{command}");
+    }
+
+    /// The tail of a reverb goes to disk with the rest of a long commit, as long and as loud as one held in memory.
+    #[test]
+    fn the_tail_of_a_commit_is_whole_on_disk_too() {
+        let dir = Dir::new("tail");
+        let made = |saved: bool, apart: bool| {
+            let (mut e, t, _) = session_with_a_clip();
+            let reverb = json!({"track": t, "slot": 0, "plugin": "room_reverb", "params": {"decay": 4.0, "mix": 100.0}});
+            e.execute("mix.insert", &reverb).unwrap();
+            if saved {
+                save_session(&mut e, &dir.session(&format!("Song {apart}"))).unwrap();
+            }
+            let _threshold = StreamThreshold::set(1_000);
+            let commit = json!({"tracks": [t]});
+            if apart {
+                offered(&mut e, "track.commit", &commit);
+            }
+            e.execute("track.commit", &commit).unwrap();
+            let src = e.session().sources.last().unwrap();
+            let clip = e.session().track_by_name("Vox.cm").unwrap().clips()[0].range();
+            assert_eq!(clip, Range::new(0, src.frames as i64));
+            assert_eq!(soundcraft_mix::streamed(&audio(&e, src.id)).is_some(), saved);
+            samples(&e, src.id)
+        };
+        let held = made(false, false);
+        assert!(held[0].len() as i64 > LEN + 3 * 48_000, "{}", held[0].len());
+        for apart in [false, true] {
+            assert!(made(true, apart) == held, "apart: {apart}");
+        }
     }
 
     type Call = (&'static str, fn(u64, u64) -> Value);

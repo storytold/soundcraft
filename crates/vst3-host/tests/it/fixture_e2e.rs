@@ -1407,3 +1407,44 @@ fn reactivate_flushes_internal_state_while_state_survives_without_it() {
     assert_eq!(block_of(&mut p, 0.0), 0.0, "reactivate clears the fixture's internal state");
     set_fixture_echo_memory(false);
 }
+
+/// A SysEx message plays at its place, after a note-off and before a note given at the same sample, and one that waits is
+/// gone after a reset.
+#[test]
+fn a_sysex_message_reaches_the_plugin_in_order() {
+    let mut p = soundcraft_vst3_host::create(&id_of("Fixture Synth")).unwrap();
+    p.prepare(48_000.0, 64, 2);
+    let mut io = vec![vec![0.0f32; 64]; 2];
+    let half: [&[u8]; 2] = [&[0xF0], &[0x7D, 64, 0xF7]];
+    let long = vec![1; 40_000];
+    // The long messages do not fit at once, but each block makes room again.
+    for _ in 0..3 {
+        p.sysex(0, &mut [&[0xF0][..], &long, &[0xF7]].into_iter());
+        p.sysex(5, &mut half.into_iter());
+        p.sysex(20, &mut [&[0xF0, 0x7D, 0, 0xF7][..]].into_iter());
+        p.sysex(40, &mut half.into_iter());
+        p.note_on(40, 60, 127);
+        p.note_off(50, 60);
+        p.sysex(50, &mut half.into_iter());
+        p.process(&mut io, 64);
+        let level = |at: usize| io[0][at];
+        assert!((level(5) - 64.0 / 127.0).abs() < 1e-6 && level(20) == 0.0 && level(40) == 1.0, "{:?}", io[0]);
+        assert!((level(50) - 64.0 / 127.0).abs() < 1e-6, "{:?}", io[0]);
+    }
+    p.sysex(0, &mut [&[0xF0, 0x7D, 0, 0xF7][..]].into_iter());
+    p.reset();
+    p.process(&mut io, 64);
+    assert!((io[0][63] - 64.0 / 127.0).abs() < 1e-6, "a message from before the reset arrived");
+}
+
+/// A SysEx message can set any of the plugin's knobs: it may hold a whole patch.
+#[test]
+fn a_sysex_message_can_move_any_knob() {
+    let mut p = soundcraft_vst3_host::instantiate_plugin(&id_of("Fixture CC Synth")).unwrap();
+    p.prepare(48_000.0, 64, 2);
+    let knob = p.info().params.iter().position(|i| i.automatable).unwrap();
+    p.sysex(0, &mut [&[0xF0, 0x7D, 64, 0xF7][..]].into_iter());
+    assert!(p.moved_by_midi(knob));
+    p.set_param(p.info().params[knob].id, 0.5);
+    assert!(!p.moved_by_midi(knob), "the host set it since");
+}
