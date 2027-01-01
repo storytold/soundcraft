@@ -387,20 +387,24 @@ fn a_set_renamed_in_the_dialog_is_not_a_commands_to_change_until_ok() {
     click(&mut h, "Rename");
     let renamed = h.state().ui.shortcut_sets.clone();
     assert_eq!(renamed.names(), ["SoundCraft", "Sound"]);
-    for call in [json!({"set": "Sound", "rename": "Music"}), json!({"set": "Sound"}), json!({"set": "Sound", "delete": true})] {
-        let refused = h.state_mut().run("ui.shortcut_set", call.clone()).unwrap_err().to_string();
-        assert!(refused.contains("press OK or Cancel there"), "{call}: {refused}");
-        assert_eq!(h.state().ui.shortcut_sets, renamed, "{call}");
-        assert_eq!(shortcut(h.state(), "session.save").as_deref(), Some("F9"), "{call}");
-    }
     // Writing it to a file changes nothing in either state.
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("sound.json");
     set(h.state_mut(), json!({"set": "Sound", "export": path}));
     assert!(std::fs::read_to_string(&path).unwrap().contains("\"Sound\""));
+    // The set of that file would be Sound 2 beside it, and Sound after Cancel.
+    let calls =
+        [json!({"set": "Sound", "rename": "Music"}), json!({"set": "Sound"}), json!({"set": "Sound", "delete": true}), json!({"import": path})];
+    for call in calls {
+        let refused = h.state_mut().run("ui.shortcut_set", call.clone()).unwrap_err().to_string();
+        assert!(refused.contains("press OK or Cancel there"), "{call}: {refused}");
+        assert_eq!(h.state().ui.shortcut_sets, renamed, "{call}");
+        assert_eq!(shortcut(h.state(), "session.save").as_deref(), Some("F9"), "{call}");
+    }
     h.run_steps(3);
     click(&mut h, "OK");
-    assert_eq!(set(h.state_mut(), json!({"set": "Sound", "rename": "Music"}))["sets"], json!(["SoundCraft", "Music"]));
+    assert_eq!(set(h.state_mut(), json!({"import": path}))["sets"], json!(["SoundCraft", "Sound", "Sound 2"]));
+    assert_eq!(set(h.state_mut(), json!({"set": "Sound", "rename": "Music"}))["sets"], json!(["SoundCraft", "Music", "Sound 2"]));
 }
 
 /// The person's next press of a key runs a command with their own rights, so which set is in force is theirs to say.

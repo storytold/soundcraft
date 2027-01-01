@@ -149,12 +149,12 @@ impl Sets {
     }
 
     /// Adds the set of `file`, which [`checked_file`] read as `set`, and puts it in force in the place of `now`. It is no copy
-    /// of a set that looks the same here, so it holds what its file has.
-    fn import(&mut self, file: &str, set: &Rebinds, now: &mut Rebinds, mac: bool) -> Result<(), String> {
+    /// of a set that looks the same here, so it holds what its file has. Returns its name.
+    fn import(&mut self, file: &str, set: &Rebinds, now: &mut Rebinds, mac: bool) -> Result<String, String> {
         let name = self.edit(now, mac, |profiles, builtins| profiles.import(file, builtins))?;
-        self.sets.insert(name, set.clone());
+        self.sets.insert(name.clone(), set.clone());
         now.clone_from(set);
-        Ok(())
+        Ok(name)
     }
 
     /// Writes the sets as the commands keep them on this system, for [`Rebinds::check`]. Refused are shortcuts that it
@@ -326,11 +326,17 @@ fn export(app: &SoundApp, name: &str, path: &str, replace: bool, mac: bool) -> R
     io::write_file(path, file.as_bytes()).map_err(|e| e.to_string())
 }
 
-/// Adds the set of a file and puts it in force. Returns the shortcuts left out of it.
+/// Adds the set of a file and puts it in force. Returns the shortcuts left out of it. Refused while the sets of an open dialog
+/// and those Cancel goes back to would number its name differently: Cancel would rename it.
 fn import(app: &mut SoundApp, path: &str, mac: bool) -> Result<Vec<String>, String> {
     let file = io::read_text(path).map_err(|e| e.to_string())?;
     let (file, set, left_out) = checked_file(&file, mac)?;
-    change(app, |now, sets| sets.import(&file, &set, now, mac))?;
+    let first = std::cell::OnceCell::new();
+    change(app, |now, sets| {
+        let name = sets.import(&file, &set, now, mac)?;
+        let in_dialog = first.get_or_init(|| name.clone());
+        if *in_dialog == name { Ok(()) } else { Err(format!("the set would be `{in_dialog}` after OK and `{name}` after Cancel")) }
+    })?;
     Ok(left_out)
 }
 
