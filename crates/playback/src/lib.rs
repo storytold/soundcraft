@@ -340,7 +340,7 @@ enum Cmd {
     /// The next `Recording(true, _)` starts a MIDI-only pass ([`Player::set_recording_midi_only`]).
     MidiOnlyPass,
     /// The range a recording punches into ([`Player::set_punch`]).
-    Punch(Option<Range>),
+    Punch(Option<Range>, bool),
     /// The takes of busses a record pass fills ([`Player::record_busses`]).
     Busses(Arc<[record::BusTap]>),
     Play {
@@ -1810,6 +1810,18 @@ impl Player {
         Some(id)
     }
 
+    /// Silent callback clock with a known device latency for recording tests.
+    #[doc(hidden)]
+    #[cfg(not(target_arch = "wasm32"))]
+    pub fn latent_for_tests(session: Arc<Session>, latency: std::time::Duration) -> Player {
+        let (tx, rx) = channel();
+        let (gtx, grx) = channel();
+        let side = Arc::new(Mutex::new(Side::new(session.sample_rate.as_f64() as f32, grx)));
+        let shared = Shared::new();
+        shared.output_latency.observe(Some(latency), 480, session.sample_rate.hz());
+        Player::silent_clock_with(shared, tx, rx, session, side, gtx)
+    }
+
     /// A player on the silent clock whose output `name` is already lost (or, with `stalled`, has
     /// reported that it stopped asking for audio), for tests of what the UI refuses on such an
     /// output. Not for use outside tests.
@@ -1929,11 +1941,17 @@ impl Player {
     /// The range the recording under way punches into (after [`Player::set_recording`], which
     /// clears it, and before Play): record-armed tracks play their clips through the pre- and
     /// post-roll and, inside it, hear their input with Options > Monitor Input on Record-Enabled
-    /// Tracks on, or nothing with it off. The whole pass is still captured.
+    /// Tracks on, or nothing with it off. A selected bus take keeps the pre-roll and ends
+    /// at punch-out. An open-ended pass or a loop keeps recording.
     pub fn set_punch(&self, punch: Option<Range>) {
+        self.set_recording_punch(punch, false);
+    }
+
+    /// A selected MIDI pass also waits for the last punched frames to reach the output.
+    pub fn set_recording_punch(&self, punch: Option<Range>, midi: bool) {
         let mut side = self.side();
         side.seal_publication();
-        let _ = self.tx.send(Cmd::Punch(punch));
+        let _ = self.tx.send(Cmd::Punch(punch, midi));
     }
 
     /// The takes of busses ([`record::Recorder::of_bus`]) that the next record pass fills, armed; none
@@ -2110,6 +2128,12 @@ impl Player {
     /// reported. A record pass places MIDI by the heard playhead (see `AudioState::capture_midi`).
     pub fn heard_lag(&self, rate: u32) -> Samples {
         self.shared.output_latency.last_report().map_or(0, |l| (l.as_secs_f64() * f64::from(rate) * f64::from(self.speed())).round() as Samples)
+    }
+
+    /// Whether a device callback has read MIDI through the heard end of the selected punch.
+    /// The published position is already at the next buffer, whose input has yet to arrive.
+    pub fn midi_punch_read(&self) -> bool {
+        self.asked.position().is_none() && self.shared.heard.midi_punch_read.load(Ordering::Acquire)
     }
 
     /// A copy of the meters accumulated since the last [`Player::take_meters`], leaving them in

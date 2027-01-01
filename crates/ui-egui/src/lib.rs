@@ -813,12 +813,24 @@ type ArmInTest = Box<dyn FnOnce() -> Result<Vec<soundcraft_engine::io::Take>, St
 /// A punch whose transport stopped while its input still takes in what the output played up to the
 /// punch-out: the take is finished at `until` (app clock), as it would have been after waiting.
 struct TakeTail {
+    /// After the input stops, wait for post-roll to end before placing a large take.
+    defer: bool,
     until: web_time::Instant,
     /// The input frames the take must hold to cover the punch as it is placed, and how long past
     /// `until` the tail waits for them at most (see `SoundApp::poll_take_tail`).
     frames: Option<u64>,
     bound: web_time::Instant,
     end: TakeEnd,
+}
+
+/// A take an automatic punch-out has placed while its post-roll still plays: until the transport stops or goes
+/// elsewhere, Cancel Take takes it back.
+struct PostRollTake {
+    /// Its "Record" step, when it put anything in the session.
+    step: Option<u64>,
+    /// One take of this pass, to distinguish Undo from eviction of a live Record step.
+    number: Option<u64>,
+    files: Vec<std::path::PathBuf>,
 }
 
 /// How a record pass ended, as it was at that moment: a punch in its tail is finished on a later
@@ -1043,6 +1055,7 @@ pub struct SoundApp {
     arm_in_test: Option<ArmInTest>,
     /// A punch stopped but still taking in its tail (see `punch_tail`): finished on a later frame.
     take_tail: Option<TakeTail>,
+    post_roll_take: Option<PostRollTake>,
     /// The last Stop couldn't read a take back, and its status says what becomes of it.
     take_unread: bool,
     /// The status Stop (or the failure that ended the recording) left about that take: a later fault

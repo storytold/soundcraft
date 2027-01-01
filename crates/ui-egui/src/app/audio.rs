@@ -537,7 +537,10 @@ impl SoundApp {
     /// Whether the pass being recorded takes in audio. A pass that records only MIDI doesn't need
     /// the audio input, which can still be open from an earlier take or for monitoring.
     fn recording_audio(&self) -> bool {
-        self.engine.transport.recording && self.take_plan.as_ref().is_none_or(|plan| !plan.takes.is_empty())
+        // Automatic punch-out clears the transport flag while a recording
+        // can still depend on the input or writer through post-roll.
+        let pending = self.pass_ended && self.play_end.is_some() && self.take_tail.is_some();
+        (self.engine.transport.recording || pending) && self.take_plan.as_ref().is_none_or(|plan| !plan.takes.is_empty())
     }
 
     /// Stop recording, keeping the take, when the input device, the disk or the take writer fails,

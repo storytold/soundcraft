@@ -203,8 +203,9 @@ pub enum TransportRequest {
     Stop,
     TogglePlay,
     Record,
-    /// Cmd+. (Ctrl+. off macOS): while recording, stop and discard the take (in Loop Record every
-    /// pass of it), leaving no clip, file or undo step; otherwise Stop.
+    /// Cmd+. (Ctrl+. off macOS): while recording, or in the post-roll after an automatic punch-out,
+    /// stop and discard the take (in Loop Record every pass of it), leaving no clip, file or undo
+    /// step; otherwise Stop.
     CancelTake,
     /// Record, into this selection: the one that was played ([`playback_range`]) when the Record was asked. A command
     /// after it (Return to Zero) moved the selection before the host started the pass.
@@ -1779,6 +1780,12 @@ impl Engine {
         Arc::make_mut(&mut self.takes).push(take);
     }
 
+    /// Takes in the current document's history, newest first. Unlike clip ids these numbers are
+    /// never handed out again by Undo, and moving the history also moves the list.
+    pub fn recorded_take_numbers(&self) -> impl Iterator<Item = u64> {
+        self.takes.iter().rev().map(|t| t.number)
+    }
+
     /// Whether the session holds a recording that the session as last saved doesn't, so closing
     /// without saving loses it. After another session was written over the session's file
     /// ([`Self::wrote_other_session`]), nothing of what the session holds is in it until a save.
@@ -2281,6 +2288,122 @@ impl Engine {
         self.settled = Some(Arc::clone(&self.doc));
         self.undo.push(HistoryEntry { doc: past, gens, takes, before, after, played_to, ..h });
         self.join_redone_states();
+        self.revision = self.revision.wrapping_add(1);
+        self.dirty = true;
+        true
+    }
+
+    /// Takes back the take placed as step `step` ("Record", see [`Engine::undo_step`]) as if it had not been
+    /// recorded, for a Cancel Take after a punch-out has placed it: the step goes, and the clips and sources it
+    /// added leave the document and those Undo and Redo hold, while the edits made since stay. A take Undo has
+    /// taken back leaves Redo, with what was undone after it. False, changing nothing, when the step has left the
+    /// history, or a later edit changed the clips of a playlist the take went on, changed the stored timing of
+    /// a MIDI clip the take cut or added, changed settings on a clip that would go, or used the audio
+    /// elsewhere: on a clip, as the room tone, or in a plugin.
+    pub fn discard_take(&mut self, step: u64) -> bool {
+        if let Some(at) = self.redo.iter().position(|h| h.step == step) {
+            // The last entry is the next Redo: those before it were undone earlier, so they come after the take.
+            self.redo.drain(..=at);
+            self.merge_start = None;
+            return true;
+        }
+        let Some((at, entry)) = self.undo.iter().enumerate().find(|(_, h)| h.step == step) else { return false };
+        let next = self.undo.get(at + 1);
+        let before = Arc::clone(&entry.doc);
+        let after = Arc::clone(next.map_or(&self.doc, |h| &h.doc));
+        let takes: Vec<u64> = next.map_or(&self.takes, |h| &h.takes).iter().filter(|t| !entry.takes.contains(t)).map(|t| t.number).collect();
+        let sources: BTreeSet<SourceId> = after.sources.iter().filter(|s| before.sources.iter().all(|had| had.id != s.id)).map(|s| s.id).collect();
+        // The playlists the take went on, with what they held before it and right after.
+        let mut lists = Vec::new();
+        let mut added = HashMap::new();
+        for track in &after.tracks {
+            let Some(was) = before.track(track.id) else { continue };
+            for (i, (was, now)) in was.playlists.iter().zip(&track.playlists).enumerate() {
+                if was.clips != now.clips {
+                    // Flatten Performance and Step Swing can change timing kept outside the playlist.
+                    // Check both halves of a cut, including the piece that got a new id.
+                    let mut timing = Vec::new();
+                    let prior: HashMap<_, _> = was.clips.iter().map(|c| (c.id, c)).collect();
+                    for c in &now.clips {
+                        let old = prior.get(&c.id).copied();
+                        if old.is_none() {
+                            added.insert(c.id.0, track.id);
+                        }
+                        if matches!(c.content, soundcraft_model::ClipContent::Midi { .. }) && old != Some(c) {
+                            timing.push((c.id.0, clip_effects::step_swing_key(c.id)));
+                        }
+                    }
+                    lists.push((track.id, i, &was.clips, &now.clips, timing));
+                }
+            }
+        }
+        // The take and any new right-hand pieces have no clip to keep later edits on. Compare the
+        // same settings Repeat copies, without cloning the values or swing states. A deleted track
+        // has no settings to lose, but the history that can bring it back gets checked separately.
+        let settings_match = |doc: &Session| {
+            let would_go =
+                |key: &str| selection_repeat::metadata_owner(key).and_then(|id| added.get(&id)).is_some_and(|&track| doc.track(track).is_some());
+            after.edit.values.iter().filter(|(k, _)| would_go(k)).eq(doc.edit.values.iter().filter(|(k, _)| would_go(k)))
+                && after.edit.flags.iter().filter(|k| would_go(k)).eq(doc.edit.flags.iter().filter(|k| would_go(k)))
+        };
+        let untouched = |doc: &Session| {
+            // The room tone and a plugin's sample (a Sampler, an IR Reverb) play a source with no clip on it.
+            let played = |source: &SourceId| {
+                doc.room_tone.is_some_and(|tone| tone.source == *source) || doc.tracks.iter().any(|t| plugin_sources(t).any(|used| used == *source))
+            };
+            if sources.iter().any(played) {
+                return false;
+            }
+            if !added.is_empty() && !std::ptr::eq(doc, after.as_ref()) && !settings_match(doc) {
+                return false;
+            }
+            let kept = lists.iter().all(|(id, i, ..)| doc.track(*id).is_none_or(|t| t.playlists.len() > *i));
+            kept && doc.tracks.iter().all(|t| {
+                t.playlists.iter().enumerate().all(|(i, p)| match lists.iter().find(|(id, list, ..)| (*id, *list) == (t.id, i)) {
+                    Some((.., now, timing)) => {
+                        p.clips == **now
+                            && timing.iter().all(|(id, key)| {
+                                doc.midi_originals.get(id) == after.midi_originals.get(id) && doc.edit.values.get(key) == after.edit.values.get(key)
+                            })
+                    }
+                    None => !p.clips.iter().any(|c| c.source().is_some_and(|source| sources.contains(&source))),
+                })
+            })
+        };
+        let mut later = self.undo.iter().skip(at + 1).chain(&self.redo).map(|h| &h.doc).chain(std::iter::once(&self.doc));
+        if !later.all(|doc| untouched(doc)) {
+            return false;
+        }
+        let strip = |arc: &mut Arc<Session>| {
+            let with_take = Arc::clone(arc);
+            let doc = Arc::make_mut(arc);
+            for (id, i, was, now, _) in &lists {
+                if let Some(playlist) = doc.track_mut(*id).and_then(|t| t.playlists.get_mut(*i)) {
+                    playlist.clips.clone_from(was);
+                }
+                // The take's stored performance can outlive a deleted track. Remove it here too.
+                // forget_gone below drops settings for clips that are still absent.
+                clip_effects::bring_back(&before, doc, was, now);
+            }
+            doc.sources.retain(|s| !sources.contains(&s.id));
+            for id in &sources {
+                doc.pool.remove(*id);
+            }
+            clip_effects::forget_gone(&with_take, arc);
+            with_take
+        };
+        for entry in self.undo.iter_mut().skip(at + 1).chain(&mut self.redo) {
+            let with_take = strip(&mut entry.doc);
+            // Undo and Redo must not restore a render that still plays the discarded take.
+            freeze::settle(Some(&with_take), &mut entry.doc);
+            Arc::make_mut(&mut entry.takes).retain(|t| !takes.contains(&t.number));
+        }
+        let with_take = strip(&mut self.doc);
+        // A track frozen since holds the take in its render.
+        self.settle_frozen(&with_take);
+        Arc::make_mut(&mut self.takes).retain(|t| !takes.contains(&t.number));
+        self.undo.remove(at);
+        self.merge_start = None;
         self.revision = self.revision.wrapping_add(1);
         self.dirty = true;
         true

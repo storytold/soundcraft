@@ -200,7 +200,7 @@ struct Shared {
     /// The input latency the take's first sample was latched with, in nanoseconds + 1; 0 when
     /// the input had reported none (see [`Recorder::first_capture_latency`]).
     first_capture_latency: AtomicU64,
-    /// Frames the input has delivered into the armed take (see [`Recorder::taken`]).
+    /// Frames the input or bus has delivered into the armed take (see [`Recorder::taken`]).
     taken: AtomicU64,
     /// How many of them the take writer has left out so far to keep the take in time with the output
     /// (negative: added; see [`crate::drift`]).
@@ -487,8 +487,6 @@ pub(crate) struct BusTap {
     shared: Arc<Shared>,
     /// Frames the pass has played since the start of the take ([`BusTap::UNSET`] before the first block).
     played: AtomicI64,
-    /// Frames the take holds, silence that is due included.
-    held: AtomicI64,
     /// Samples due as silence (see [`Shared::capture`]).
     owed: AtomicUsize,
 }
@@ -531,11 +529,12 @@ impl BusTap {
         // changes when the delay does.
         let from = played.saturating_sub(self.behind(mix));
         let length = end.map_or(i64::MAX, |end| played.saturating_add(end.saturating_sub(pos)));
-        let held = self.held.load(Ordering::Relaxed);
+        // Only the output callback writes this recorder. As with an input, publish how much
+        // it holds (including silence owed) only once that block has been handed over.
+        let held = self.shared.taken.load(Ordering::Relaxed) as i64;
         let within = |at: i64| usize::try_from(at.saturating_sub(from)).unwrap_or(0).min(n);
         let (skip, kept) = (within(held), within(length).saturating_sub(within(held)));
         let missing = usize::try_from(from.min(length).saturating_sub(held)).unwrap_or(0);
-        self.held.fetch_add((missing + kept) as i64, Ordering::Relaxed);
         let mut owed = self.owed.load(Ordering::Relaxed).saturating_add(missing.saturating_mul(channels));
         let (heard, frames) = scratch;
         if let (Some(heard), Some(frames)) = (heard.get_mut(..channels), frames.get_mut(..kept * channels)) {
@@ -546,6 +545,7 @@ impl BusTap {
             self.shared.capture(frames, &mut owed);
         }
         self.owed.store(owed, Ordering::Relaxed);
+        self.shared.taken.fetch_add((missing + kept) as u64, Ordering::Release);
     }
 }
 
@@ -1018,7 +1018,7 @@ impl Recorder {
     pub(crate) fn tap(&self, start: Option<Samples>) -> Option<BusTap> {
         let (bus, format) = self.bus?;
         let (shared, played) = (Arc::clone(&self.shared), AtomicI64::new(BusTap::UNSET));
-        Some(BusTap { bus, format, start, shared, played, held: AtomicI64::new(0), owed: AtomicUsize::new(0) })
+        Some(BusTap { bus, format, start, shared, played, owed: AtomicUsize::new(0) })
     }
 
     /// Open the input on `device`, the ASIO output's device, whose shared driver clock runs at
@@ -1345,7 +1345,7 @@ impl Recorder {
         }
     }
 
-    /// Frames the input has delivered into the take since [`Recorder::arm`]: what the take holds
+    /// Frames the input or bus has delivered into the take since [`Recorder::arm`]: what the take holds
     /// once [`Recorder::finish`] has written it out. Input still on its way from the device (a
     /// callback not yet run) is not counted. Of a take kept in time with the output only as many
     /// frames count as its file is sure to hold.

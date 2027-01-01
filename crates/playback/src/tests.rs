@@ -4724,7 +4724,7 @@ fn low_latency_monitoring_does_not_move_a_take() {
         (0..10).for_each(|k| quiet &= callback(&mut st, k, true));
         st.shared.heard.begin_record();
         tx.send(Cmd::Recording(true, 0)).unwrap();
-        tx.send(Cmd::Punch(punch)).unwrap();
+        tx.send(Cmd::Punch(punch, false)).unwrap();
         tx.send(Cmd::Play { id: 0, from: 0, end: None, looped }).unwrap();
         (10..30).for_each(|k| quiet &= callback(&mut st, k, true));
         match during {
@@ -4967,7 +4967,7 @@ fn a_punch_reaches_the_mix_and_ends_with_its_pass() {
     // As the app starts a punch: the pass, its range, then the transport.
     let punch = Range::new(700, 1300);
     tx.send(Cmd::Recording(true, 1)).unwrap();
-    tx.send(Cmd::Punch(Some(punch))).unwrap();
+    tx.send(Cmd::Punch(Some(punch), false)).unwrap();
     tx.send(Cmd::Play { id: 0, from: 0, end: None, looped: None }).unwrap();
     // Fewer than three blocks are not enough to start reading from.
     for _ in 0..3 {
@@ -7286,6 +7286,86 @@ fn latent_keyboard_session(frames: u64) -> (AudioState, Sender<Cmd>, Arc<midi::M
     st.shared.output_latency.observe(Some(std::time::Duration::from_micros(frames * 1_000_000 / 48_000)), 480, 48_000);
     feed.set_clock(1_000);
     (st, tx, feed)
+}
+
+/// Fills `out` as one device callback does: in parts of `part` frames, each told the callback's whole frame
+/// count. A `part` of 0 fills the whole buffer in one part.
+fn fill_callback(st: &mut AudioState, out: &mut [f32], part: usize) {
+    let frames = out.len() / 2;
+    if part == 0 {
+        st.fill(out, 2);
+        return;
+    }
+    for (index, chunk) in out.chunks_mut(part * 2).enumerate() {
+        st.chunk_offset = index * part;
+        st.fill_part(chunk, 2, frames);
+    }
+    st.chunk_offset = 0;
+}
+
+/// The short post-roll drain, with the device buffer filled in parts of `part` frames.
+fn short_post_roll_drains(part: usize) {
+    let (mut st, tx, feed) = latent_keyboard_session(480);
+    tx.send(Cmd::Recording(true, 0)).unwrap();
+    tx.send(Cmd::Punch(Some(Range::new(48_000, 48_960)), true)).unwrap();
+    tx.send(Cmd::Play { id: 0, from: 48_000, end: Some(49_080), looped: None }).unwrap();
+    fill_callback(&mut st, &mut [0.0; 2400], part);
+    assert!(st.shared.playing.load(Ordering::Relaxed), "part {part}");
+    assert_eq!(st.shared.position.load(Ordering::Relaxed), 49_080);
+    feed.set_clock(18_000);
+    feed.receive(0, &[0x90, 60, 100]);
+    feed.set_clock(26_000);
+    let mut monitored = [0.0; 960];
+    fill_callback(&mut st, &mut monitored, part);
+    assert!(monitored.iter().any(|x| *x != 0.0), "live MIDI still sounds during the drain");
+    assert!(st.shared.playing.load(Ordering::Relaxed), "part {part}");
+    assert_eq!(st.shared.position.load(Ordering::Relaxed), 49_080);
+    feed.set_clock(29_000);
+    feed.receive(0, &[0x80, 60, 0]);
+    feed.set_clock(36_000);
+    fill_callback(&mut st, &mut monitored, part);
+    assert!(!st.shared.playing.load(Ordering::Relaxed));
+    assert_eq!(st.shared.position.load(Ordering::Relaxed), 49_080);
+    let mut events = Vec::new();
+    feed.take_recorded(&mut events);
+    assert_eq!(events.iter().map(|e| e.at).collect::<Vec<_>>(), [48_336, 48_864]);
+}
+
+/// The device buffer can straddle the heard punch-out even when the post-roll
+/// equals or exceeds the reported delay. Its later parts are still the same callback.
+#[test]
+fn midi_punch_keeps_the_last_event_when_one_fill_spans_the_whole_post_roll() {
+    for end in [49_440, 49_482] {
+        let (mut st, tx, feed) = latent_keyboard_session(480);
+        tx.send(Cmd::Recording(true, 0)).unwrap();
+        tx.send(Cmd::Punch(Some(Range::new(48_000, 48_960)), true)).unwrap();
+        tx.send(Cmd::Play { id: 0, from: 48_000, end: Some(end), looped: None }).unwrap();
+        fill_callback(&mut st, &mut [0.0; 3072], 480);
+        assert!(st.shared.playing.load(Ordering::Relaxed), "end: {end}");
+        assert_eq!(st.shared.position.load(Ordering::Relaxed), end);
+        feed.set_clock(27_000);
+        feed.receive(0, &[0x90, 60, 100]);
+        feed.set_clock(33_000);
+        fill_callback(&mut st, &mut [0.0; 960], 480);
+        assert!(!st.shared.playing.load(Ordering::Relaxed));
+        assert_eq!(st.shared.position.load(Ordering::Relaxed), end);
+        let mut events = Vec::new();
+        feed.take_recorded(&mut events);
+        assert_eq!(events.iter().map(|e| e.at).collect::<Vec<_>>(), [48_768]);
+    }
+}
+
+#[test]
+fn short_post_roll_drains_midi_without_moving_the_playhead_past_the_end() {
+    short_post_roll_drains(0);
+}
+
+#[test]
+fn short_post_roll_drains_midi_when_the_device_buffer_is_filled_in_parts() {
+    // Parts that end before, at and after the end of the timeline, and one longer than the whole buffer.
+    for part in [100, 256, 480, 1_000, 5_000] {
+        short_post_roll_drains(part);
+    }
 }
 
 #[test]
