@@ -1,10 +1,12 @@
 //! The process-wide Audio Unit registry: scan cache, leaked `PluginInfo`s, instantiation.
 
-use crate::ffi::{self, Instance, PARAM_FLAG_DISPLAY_LOG, PARAM_FLAG_METER_READ_ONLY, PARAM_FLAG_WRITABLE, RawParam};
+use crate::ffi::{self, Instance, PARAM_FLAG_DISPLAY_LOG, PARAM_FLAG_METER_READ_ONLY, PARAM_FLAG_NON_REAL_TIME, PARAM_FLAG_WRITABLE, RawParam};
 use crate::plugin::AuPlugin;
 use crate::{AuDescriptor, AuError, SUPPORTED_TYPES, TYPE_EFFECT, TYPE_INSTRUMENT, TYPE_MUSIC_EFFECT, parse_id};
+use soundcraft_dsp::plugin_activity::{self, Action, note};
 use soundcraft_dsp::{ParamInfo, Plugin, PluginInfo, Taper, Unit};
 use std::collections::{HashMap, HashSet};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Mutex, OnceLock, PoisonError};
 
 /// Most labels for an indexed parameter shown as a choice (more become a plain range).
@@ -68,8 +70,16 @@ fn list() -> Vec<AuDescriptor> {
     out
 }
 
+/// How many times the system's component registry has been listed.
+static LISTINGS: AtomicU64 = AtomicU64::new(0);
+
+pub fn listings() -> u64 {
+    LISTINGS.load(Ordering::Relaxed)
+}
+
 fn ensure_scanned(r: &mut Registry) -> &Vec<AuDescriptor> {
     if r.scanned.is_none() {
+        LISTINGS.fetch_add(1, Ordering::Relaxed);
         r.scanned = Some(list());
     }
     r.scanned.get_or_insert_with(Vec::new)
@@ -133,6 +143,7 @@ pub(crate) fn param_info(p: &RawParam) -> Option<ParamInfo> {
         unit: Unit::None,
         taper: Taper::Linear,
         choices: &[],
+        automatable: p.flags & PARAM_FLAG_NON_REAL_TIME == 0,
     };
     if p.unit == U_BOOLEAN && p.min == 0.0 && p.max == 1.0 {
         return Some(ParamInfo { unit: Unit::Toggle, default: default.round(), ..base });
@@ -164,6 +175,17 @@ fn build_info(d: &AuDescriptor, inst: &Instance) -> &'static PluginInfo {
     }))
 }
 
+/// The name of `id` while it is kept switched off after a crash ([`plugin_activity::hold`]).
+pub fn held_name(id: &str) -> Option<String> {
+    parse_id(id)?;
+    if !plugin_activity::any_held(crate::FORMAT) {
+        return None;
+    }
+    let mut r = registry().lock().unwrap_or_else(PoisonError::into_inner);
+    let name = ensure_scanned(&mut r).iter().find(|d| d.id == id)?.name.clone();
+    plugin_activity::is_held(crate::FORMAT, &name).then_some(name)
+}
+
 /// Finds the descriptor and creates an instance plus its (cached) info.
 fn instantiate_raw(id: &str) -> Result<(Instance, &'static PluginInfo, u32), AuError> {
     let (ty, sub, manu) = parse_id(id).ok_or_else(|| AuError::NotFound(id.to_string()))?;
@@ -174,15 +196,22 @@ fn instantiate_raw(id: &str) -> Result<(Instance, &'static PluginInfo, u32), AuE
         }
         ensure_scanned(&mut r).iter().find(|d| d.id == id).cloned().ok_or_else(|| AuError::NotFound(id.to_string()))?
     };
+    if plugin_activity::is_held(crate::FORMAT, &desc.name) {
+        return Err(AuError::Instantiate(id.to_string(), plugin_activity::held_reason().into()));
+    }
     let has_input = ty == TYPE_EFFECT || ty == TYPE_MUSIC_EFFECT;
+    let activity = note(crate::FORMAT, &desc.name, Action::Load);
     let made = Instance::new(ty, sub, manu, has_input);
+    drop(activity);
     let mut r = registry().lock().unwrap_or_else(PoisonError::into_inner);
     match made {
         Ok(inst) => {
             let info = match r.infos.get(id) {
                 Some(i) => *i,
                 None => {
+                    let reading = note(crate::FORMAT, &desc.name, Action::Load);
                     let i = build_info(&desc, &inst);
+                    drop(reading);
                     r.infos.insert(id.to_string(), i);
                     i
                 }
@@ -204,6 +233,7 @@ pub fn instantiate_plugin(id: &str) -> Result<AuPlugin, AuError> {
     let (inst, info, ty) = instantiate_raw(id)?;
     let has_input = ty == TYPE_EFFECT || ty == TYPE_MUSIC_EFFECT;
     let takes_midi = ty == TYPE_INSTRUMENT || ty == TYPE_MUSIC_EFFECT;
+    let _activity = note(crate::FORMAT, info.name, Action::SetUp);
     let mut p = AuPlugin::new(inst, info, has_input, takes_midi);
     p.prepare(48_000.0, 1024, 2);
     Ok(p)
@@ -211,6 +241,10 @@ pub fn instantiate_plugin(id: &str) -> Result<AuPlugin, AuError> {
 
 pub fn plugin_info(id: &str) -> Option<&'static PluginInfo> {
     parse_id(id)?;
+    // Before what is remembered of it: a plugin that is kept switched off doesn't play, known or not.
+    if held_name(id).is_some() {
+        return None;
+    }
     {
         let r = registry().lock().unwrap_or_else(PoisonError::into_inner);
         if let Some(i) = r.infos.get(id) {
@@ -221,7 +255,7 @@ pub fn plugin_info(id: &str) -> Option<&'static PluginInfo> {
         }
     }
     // Instantiate once to learn the parameters.
-    instantiate_raw(id).ok().map(|(_, info, _)| info)
+    crate::metadata_or_warn(id, instantiate_raw(id)).map(|(_, info, _)| info)
 }
 
 #[cfg(test)]
@@ -277,5 +311,12 @@ mod tests {
         ro.flags &= !PARAM_FLAG_WRITABLE;
         assert!(param_info(&ro).is_none());
         assert_eq!(version_string(0x0001_0203), "1.2.3");
+    }
+
+    #[test]
+    fn non_real_time_params_stay_editable_but_not_automatable() {
+        assert!(param_info(&raw(U_PERCENT, 0.0, 100.0, 50.0, 0)).unwrap().automatable);
+        let nrt = param_info(&raw(U_PERCENT, 0.0, 100.0, 50.0, PARAM_FLAG_NON_REAL_TIME)).unwrap();
+        assert!(!nrt.automatable);
     }
 }

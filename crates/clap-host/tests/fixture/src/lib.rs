@@ -1,16 +1,24 @@
 //! Test-only CLAP plugins for soundcraft-clap-host: a gain effect and a "DC synth".
 //!
 //! - `org.soundcraft.test.gain`: stereo in/out, param 7 "Gain" (0..2, default 1), param 3 "Mode"
-//!   (stepped enum A/B/C), hidden param 9, latency 3 samples.
+//!   (stepped enum A/B/C), hidden param 9, latency 3 samples. Mode C needs 16: like LSP, the
+//!   plugin finds that out in `process`, asks for `on_main_thread`, from there for a second
+//!   `on_main_thread`, and from that one for a restart; it reports 16 once activated again.
 //! - `org.soundcraft.test.synth`: instrument, stereo out, CLAP note port; outputs a constant equal
 //!   to the velocity of the held note (0 when none), switching at the event's sample offset. A
-//!   MIDI CC 7 (volume) sets the constant to its value / 127. `reset` leaves the note sounding.
+//!   MIDI CC 7 (volume) sets the constant to its value / 127. Automatable param 12 "Volume"
+//!   (0..2, default 1) scales the output. `reset` leaves the note sounding.
+//!   No fixture activates at a sample rate above 768 kHz.
 //!
-//! - `org.soundcraft.test.wide16`, `.wide17ports`, `.wide65ch`: effects advertising wide layouts
-//!   (16 ports of 64 channels, 17 ports of 2 channels, one port of 65 channels per direction).
+//! - `org.soundcraft.test.wide16`, `.wide49ports`, `.wide65ports`, `.wide65ch`: effects advertising
+//!   wide layouts (16 ports of 64 channels, 49 and 65 ports of 2 channels, one port of 65 channels per direction).
 //!   `process` writes 1.0 into every output channel it was given when the host's buffers match the
 //!   advertised layout (2.0 once the host set the offline render mode through `clap.render`), -1.0
 //!   when they do not.
+//! - `org.soundcraft.test.invalid_id`: the gain, but its "Gain" parameter reports `CLAP_INVALID_ID`.
+//! - `org.soundcraft.test.mono_in`: the gain with a mono input port and a stereo output port.
+//! - `org.soundcraft.test.menu_isolation_a` and `.menu_isolation_b`: instruments with a shared
+//!   menu-search-only name token, so UI tests can match two controlled instruments and no effects.
 //!
 //! The gain plugin also implements `clap.state` (gain and mode as two little-endian f64s) and a
 //! floating-only `clap.gui` without a real window: showing it "edits" the gain to 0.25 in the GUI,
@@ -19,7 +27,15 @@
 //! its `process` and `params.flush` calls into `<dir>/<pid>` ("process flush", decimal), where
 //! `<dir>` is the folder named by `SOUNDCRAFT_FIXTURE_COUNTERS_DIR` when the fixture was built (a
 //! private folder of the test harness; nothing is written without it), so a test in the same
-//! process can read them, and `params.flush` asserts that it never overlaps a `process` call.
+//! process can read them, and `params.flush` asserts that it never overlaps a `process` call. It
+//! implements `clap.track-info` too: told the track info changed, it asks the host for it. It logs
+//! the track name it gets and the editor titles the host suggests as warnings through the host's
+//! `clap.log`, where the editor test reads them.
+//!
+//! In mode B it saves half the gain it
+//! plays, and plays gains twice as loud once it was restored: it sounds the same after its state
+//! alone, but not with the gain it was once set to on top (as a synth that saves its octave one
+//! lower than it takes it).
 #![allow(clippy::missing_safety_doc, non_upper_case_globals)]
 
 use clap_sys::audio_buffer::clap_audio_buffer;
@@ -33,16 +49,18 @@ use clap_sys::ext::note_ports::*;
 use clap_sys::ext::params::*;
 use clap_sys::ext::render::*;
 use clap_sys::ext::state::*;
+use clap_sys::ext::timer_support::*;
+use clap_sys::ext::track_info::*;
 use clap_sys::factory::plugin_factory::*;
 use clap_sys::host::clap_host;
-use clap_sys::id::clap_id;
+use clap_sys::id::{CLAP_INVALID_ID, clap_id};
 use clap_sys::plugin::*;
 use clap_sys::process::*;
 use clap_sys::stream::*;
 use clap_sys::version::CLAP_VERSION;
 use std::ffi::{CStr, c_char, c_void};
 use std::sync::Mutex;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU32, AtomicU64, Ordering};
 
 /// Set while `process` runs; `params.flush` must never see it.
 static IN_PROCESS: AtomicBool = AtomicBool::new(false);
@@ -63,7 +81,7 @@ fn open_counters() -> Option<std::fs::File> {
 
 /// Publishes the call counters for the test that loaded this library (same process, same pid).
 fn publish_counters() {
-    use std::io::{Seek, SeekFrom, Write};
+    use std::io::{Seek, SeekFrom};
     let Ok(mut guard) = COUNTERS_FILE.lock() else { return };
     if guard.is_none() {
         *guard = open_counters();
@@ -74,6 +92,7 @@ fn publish_counters() {
         let _ = f.seek(SeekFrom::Start(0)).and_then(|_| f.write_all(text.as_bytes()));
     }
 }
+use std::io::Write;
 
 struct Features<const N: usize>([*const c_char; N]);
 unsafe impl<const N: usize> Sync for Features<N> {}
@@ -99,8 +118,11 @@ const fn wide_desc(id: &'static CStr, name: &'static CStr) -> clap_plugin_descri
 }
 
 static WIDE16_DESC: clap_plugin_descriptor = wide_desc(c"org.soundcraft.test.wide16", c"Fixture Wide 16x64");
-static WIDE17_DESC: clap_plugin_descriptor = wide_desc(c"org.soundcraft.test.wide17ports", c"Fixture Wide 17 ports");
+static WIDE49_DESC: clap_plugin_descriptor = wide_desc(c"org.soundcraft.test.wide49ports", c"Fixture Wide 49 ports");
+static WIDE65P_DESC: clap_plugin_descriptor = wide_desc(c"org.soundcraft.test.wide65ports", c"Fixture Wide 65 ports");
 static WIDE65_DESC: clap_plugin_descriptor = wide_desc(c"org.soundcraft.test.wide65ch", c"Fixture Wide 65 channels");
+
+static MONO_IN_DESC: clap_plugin_descriptor = wide_desc(c"org.soundcraft.test.mono_in", c"Fixture Mono In");
 
 static GAIN_DESC: clap_plugin_descriptor = clap_plugin_descriptor {
     clap_version: CLAP_VERSION,
@@ -128,6 +150,35 @@ static SYNTH_DESC: clap_plugin_descriptor = clap_plugin_descriptor {
     features: SYNTH_FEATURES.0.as_ptr(),
 };
 
+/// Gain and synth fixtures that tell the host their start values in the first block after loading,
+/// like plugins that announce their parameters. Changing "Mode" also moves their gain, reported too.
+static REPORTER_DESC: clap_plugin_descriptor =
+    clap_plugin_descriptor { id: c"org.soundcraft.test.reporter".as_ptr(), name: c"Fixture Reporter".as_ptr(), ..GAIN_DESC };
+static REPORTER_SYNTH_DESC: clap_plugin_descriptor =
+    clap_plugin_descriptor { id: c"org.soundcraft.test.reporter-synth".as_ptr(), name: c"Fixture Reporter Synth".as_ptr(), ..SYNTH_DESC };
+/// The gain whose "Gain" parameter reports `CLAP_INVALID_ID` as its id.
+static INVALID_ID_DESC: clap_plugin_descriptor =
+    clap_plugin_descriptor { id: c"org.soundcraft.test.invalid_id".as_ptr(), name: c"Fixture Invalid Id".as_ptr(), ..GAIN_DESC };
+const fn menu_isolation_desc(id: &'static CStr, name: &'static CStr) -> clap_plugin_descriptor {
+    clap_plugin_descriptor {
+        clap_version: CLAP_VERSION,
+        id: id.as_ptr(),
+        name: name.as_ptr(),
+        vendor: c"SoundCraft tests".as_ptr(),
+        url: std::ptr::null(),
+        manual_url: std::ptr::null(),
+        support_url: std::ptr::null(),
+        version: c"1.0.0".as_ptr(),
+        description: std::ptr::null(),
+        features: SYNTH_FEATURES.0.as_ptr(),
+    }
+}
+
+static MENU_ISOLATION_A_DESC: clap_plugin_descriptor =
+    menu_isolation_desc(c"org.soundcraft.test.menu_isolation_a", c"Fixture Menu Search Isolation Synth A");
+static MENU_ISOLATION_B_DESC: clap_plugin_descriptor =
+    menu_isolation_desc(c"org.soundcraft.test.menu_isolation_b", c"Fixture Menu Search Isolation Synth B");
+
 /// An `f64` the plugin's threads share.
 struct F64(AtomicU64);
 
@@ -149,19 +200,37 @@ struct Fx {
     plugin: clap_plugin,
     host: *const clap_host,
     synth: bool,
+    /// The saved state ends with how often it has started to process.
+    tells_starts: bool,
+    starts: AtomicU8,
+    /// The input port is mono (the output stays stereo).
+    mono_in: bool,
     /// `(ports per direction, channels per port)` for the wide fixtures.
     wide: Option<(u32, u32)>,
     gain: F64,
+    /// The gain plays this many times as loud: 2 after a state in mode B.
+    scale: F64,
     mode: F64,
     level: F64,
+    note: Mutex<Option<(i16, i16)>>,
+    /// The latency the plugin was activated with, and whether it asked for a restart to change it.
+    latency: AtomicU32,
+    restart_wanted: AtomicBool,
+    /// The first `on_main_thread` after a latency change only asks for another one.
+    second_callback_asked: AtomicBool,
     active: AtomicBool,
     processing: AtomicBool,
     gui_created: AtomicBool,
     /// The thread that created the GUI (the host's main thread).
     gui_thread: Mutex<Option<std::thread::ThreadId>>,
+    /// The thread that made it, which must also destroy it.
+    made_on: std::thread::ThreadId,
     gui_visible: AtomicBool,
     /// Set from the main thread by `gui.show`, consumed on the audio thread.
     gui_edit_pending: AtomicBool,
+    /// Reports its parameters by itself (see `REPORTER_DESC`), and for how many blocks the start values are due.
+    reporter: bool,
+    start_reports_due: AtomicU8,
     /// `clap.render` set the offline mode (wide fixtures only).
     offline: AtomicBool,
 }
@@ -183,7 +252,15 @@ unsafe extern "C" fn init(p: *const clap_plugin) -> bool {
         if !none.is_null() {
             return false;
         }
+        let timers = unsafe { ge(f.host, CLAP_EXT_TIMER_SUPPORT.as_ptr()) } as *const clap_host_timer_support;
+        if crashes_in("on_timer")
+            && let Some(add) = unsafe { timers.as_ref() }.and_then(|t| t.register_timer)
+        {
+            unsafe { add(f.host, 1, &mut 0) };
+        }
     }
+    #[cfg(windows)]
+    window::post(p as usize);
     true
 }
 
@@ -193,28 +270,51 @@ unsafe extern "C" fn destroy(p: *const clap_plugin) {
     // main-thread only), so it may leave it; on the GUI's thread it must destroy it first.
     let here = Some(std::thread::current().id());
     assert!(!f.gui_created.load(Ordering::SeqCst) || *f.gui_thread.lock().unwrap() != here, "plugin destroyed with its GUI alive");
+    let here = if f.made_on == std::thread::current().id() { c"destroyed on its own thread" } else { c"destroyed on another thread" };
+    let log = unsafe { ((*f.host).get_extension.unwrap())(f.host, CLAP_EXT_LOG.as_ptr()) } as *const clap_host_log;
+    if let Some(l) = unsafe { log.as_ref() }.and_then(|l| l.log) {
+        unsafe { l(f.host, CLAP_LOG_INFO, here.as_ptr()) };
+    }
     let data = unsafe { (*p).plugin_data } as *mut Fx;
     drop(unsafe { Box::from_raw(data) });
+    #[cfg(windows)]
+    window::gone(p as usize);
 }
 
 unsafe extern "C" fn activate(p: *const clap_plugin, sr: f64, min: u32, max: u32) -> bool {
     let f = unsafe { fx(p) };
-    if f.active.load(Ordering::SeqCst) || !(sr > 0.0) || min == 0 || max < min {
+    if f.active.load(Ordering::SeqCst) || !(sr > 0.0 && sr <= 768_000.0) || min == 0 || max < min {
         return false;
     }
+    // Slow, as real plugins are: blocks that come meanwhile must not play the dry input.
+    if f.gain.get() != 1.0 {
+        std::thread::sleep(std::time::Duration::from_millis(20));
+    }
     f.active.store(true, Ordering::SeqCst);
+    f.latency.store(latency_for(f.mode.get()), Ordering::SeqCst);
+    if crashes_in("on_main_thread") {
+        let host = unsafe { &*f.host };
+        unsafe { (host.request_callback.unwrap())(f.host) };
+    }
     true
+}
+
+fn latency_for(mode: f64) -> u32 {
+    if mode >= 2.0 { 16 } else { 3 }
 }
 
 unsafe extern "C" fn deactivate(p: *const clap_plugin) {
     let f = unsafe { fx(p) };
     assert!(!f.processing.load(Ordering::SeqCst), "deactivate while processing");
     f.active.store(false, Ordering::SeqCst);
+    #[cfg(windows)]
+    window::post(p as usize);
 }
 
 unsafe extern "C" fn start_processing(p: *const clap_plugin) -> bool {
     let f = unsafe { fx(p) };
     assert!(f.active.load(Ordering::SeqCst), "start_processing while inactive");
+    f.starts.fetch_add(1, Ordering::SeqCst);
     f.processing.store(true, Ordering::SeqCst);
     true
 }
@@ -235,32 +335,64 @@ unsafe extern "C" fn reset(p: *const clap_plugin) {
     }
 }
 
-fn apply(f: &Fx, h: &clap_event_header) {
+fn apply(f: &Fx, h: &clap_event_header) -> bool {
     if h.space_id != CLAP_CORE_EVENT_SPACE_ID {
-        return;
+        return true;
     }
     match h.type_ {
         CLAP_EVENT_PARAM_VALUE => {
             let e = unsafe { &*(h as *const clap_event_header as *const clap_event_param_value) };
             match e.param_id {
-                7 => f.gain.set(e.value),
-                3 => f.mode.set(e.value),
+                7 | 12 => f.gain.set(e.value),
+                3 => {
+                    f.mode.set(e.value);
+                    // Mode B: the plugin wants its editor hidden.
+                    if f.mode.get() == 1.0 && f.gui_visible.load(Ordering::SeqCst) {
+                        let host = unsafe { &*f.host };
+                        let hg = unsafe { (host.get_extension.unwrap())(f.host, CLAP_EXT_GUI.as_ptr()) } as *const clap_host_gui;
+                        let hg = unsafe { hg.as_ref() }.expect("host gui extension");
+                        assert!(unsafe { (hg.request_hide.unwrap())(f.host) });
+                    }
+                }
                 _ => {}
             }
         }
         CLAP_EVENT_NOTE_ON => {
             let e = unsafe { &*(h as *const clap_event_header as *const clap_event_note) };
             f.level.set(e.velocity);
+            *f.note.lock().unwrap() = Some((e.channel, e.key));
         }
-        CLAP_EVENT_NOTE_OFF => f.level.set(0.0),
+        CLAP_EVENT_NOTE_OFF => {
+            let e = unsafe { &*(h as *const clap_event_header as *const clap_event_note) };
+            let mut note = f.note.lock().unwrap();
+            if *note == Some((e.channel, e.key)) {
+                f.level.set(0.0);
+                *note = None;
+            }
+        }
+        CLAP_EVENT_MIDI_SYSEX => {
+            // The level that the test's own message gives.
+            // SAFETY: the header's type says that it starts a `clap_event_midi_sysex`.
+            let e = unsafe { &*(h as *const clap_event_header as *const clap_event_midi_sysex) };
+            // SAFETY: the host keeps `size` bytes readable at `buffer` during `process`.
+            let message = unsafe { std::slice::from_raw_parts(e.buffer, e.size as usize) };
+            if let [0xF0, 0x7D, level, 0xF7] = message {
+                f.level.set(f64::from(*level) / 127.0);
+            }
+        }
         CLAP_EVENT_MIDI => {
             let e = unsafe { &*(h as *const clap_event_header as *const clap_event_midi) };
+            if e.data == [0xB0, 119, 1] {
+                // Let the fixture abort after consuming a prefix of the input events.
+                return false;
+            }
             if e.data[0] & 0xF0 == 0xB0 && e.data[1] == 7 {
                 f.level.set(f64::from(e.data[2]) / 127.0);
             }
         }
         _ => {}
     }
+    true
 }
 
 /// Fill every output channel with `fit` when all ports have the wide layout, else -1.0.
@@ -278,8 +410,8 @@ unsafe fn fill_wide(pr: &clap_process, ports: u32, channels: u32, n: usize, fit:
     }
 }
 
-/// Push the host-visible parameter edit and an ignorable note event onto the output queue.
-unsafe fn push_gui_edit(out_events: *const clap_output_events) {
+/// Tell the host that the gain is now `value`.
+unsafe fn push_param(out_events: *const clap_output_events, param_id: u32, value: f64) {
     let e = clap_event_param_value {
         header: clap_event_header {
             size: std::mem::size_of::<clap_event_param_value>() as u32,
@@ -288,16 +420,22 @@ unsafe fn push_gui_edit(out_events: *const clap_output_events) {
             type_: CLAP_EVENT_PARAM_VALUE,
             flags: 0,
         },
-        param_id: 7,
+        param_id,
         cookie: std::ptr::null_mut(),
         note_id: -1,
         port_index: -1,
         channel: -1,
         key: -1,
-        value: 0.25,
+        value,
     };
     let out = unsafe { &*out_events };
     assert!(unsafe { (out.try_push.unwrap())(out_events, &e.header) });
+}
+
+/// Push the host-visible parameter edit and an ignorable note event onto the output queue.
+unsafe fn push_gui_edit(out_events: *const clap_output_events, gain: u32) {
+    unsafe { push_param(out_events, gain, 0.25) };
+    let out = unsafe { &*out_events };
     // Other event types are accepted and ignored by the host.
     let note = clap_event_note {
         header: clap_event_header {
@@ -359,10 +497,17 @@ unsafe fn process_block(f: &Fx, pr: &clap_process) -> clap_process_status {
         }
         Some(unsafe { &*pr.audio_inputs })
     };
+    let gain_id = if f.synth { 12 } else { 7 };
     if f.gui_edit_pending.swap(false, Ordering::SeqCst) {
         f.gain.set(0.25);
-        unsafe { push_gui_edit(pr.out_events) };
+        unsafe { push_gui_edit(pr.out_events, gain_id) };
     }
+    let due = f.start_reports_due.load(Ordering::SeqCst);
+    if due > 0 {
+        f.start_reports_due.store(due - 1, Ordering::SeqCst);
+        unsafe { push_param(pr.out_events, gain_id, 1.0) };
+    }
+    let mode = f.mode.get();
     let mut next = 0u32;
     let mut last_time = 0u32;
     for i in 0..n {
@@ -374,7 +519,9 @@ unsafe fn process_block(f: &Fx, pr: &clap_process) -> clap_process_status {
                 break;
             }
             last_time = h.time;
-            apply(f, h);
+            if !apply(f, h) {
+                return CLAP_PROCESS_ERROR;
+            }
             next += 1;
         }
         for c in 0..out.channel_count as usize {
@@ -382,12 +529,22 @@ unsafe fn process_block(f: &Fx, pr: &clap_process) -> clap_process_status {
             let v = match input {
                 Some(inp) => {
                     let x = unsafe { *(*inp.data32.add(c.min(inp.channel_count as usize - 1))).add(i) };
-                    x * f.gain.get() as f32
+                    x * (f.gain.get() * f.scale.get()) as f32
                 }
-                None => f.level.get() as f32,
+                None => (f.level.get() * f.gain.get()) as f32,
             };
             unsafe { *o.add(i) = v };
         }
+    }
+    if f.reporter && f.mode.get() != mode {
+        f.gain.set(0.25);
+        // The value it loaded with is gone, so it isn't announced again.
+        f.start_reports_due.store(0, Ordering::SeqCst);
+        unsafe { push_param(pr.out_events, gain_id, 0.25) };
+    }
+    if latency_for(f.mode.get()) != f.latency.load(Ordering::SeqCst) && !f.restart_wanted.swap(true, Ordering::SeqCst) {
+        let host = unsafe { &*f.host };
+        unsafe { (host.request_callback.unwrap())(f.host) };
     }
     CLAP_PROCESS_CONTINUE
 }
@@ -395,7 +552,7 @@ unsafe fn process_block(f: &Fx, pr: &clap_process) -> clap_process_status {
 // ---- extensions ----
 
 unsafe extern "C" fn params_count(p: *const clap_plugin) -> u32 {
-    if unsafe { fx(p) }.synth { 0 } else { 3 }
+    if unsafe { fx(p) }.synth { 1 } else { 3 }
 }
 
 fn write_name(dst: &mut [c_char], s: &CStr) {
@@ -404,9 +561,14 @@ fn write_name(dst: &mut [c_char], s: &CStr) {
     }
 }
 
-unsafe extern "C" fn params_get_info(_p: *const clap_plugin, index: u32, info: *mut clap_param_info) -> bool {
+unsafe extern "C" fn params_get_info(p: *const clap_plugin, index: u32, info: *mut clap_param_info) -> bool {
     let info = unsafe { &mut *info };
+    let synth = unsafe { fx(p) }.synth;
     let (id, name, flags, min, max, def): (clap_id, &CStr, u32, f64, f64, f64) = match index {
+        0 if synth => (12, c"Volume", CLAP_PARAM_IS_AUTOMATABLE, 0.0, 2.0, 1.0),
+        _ if synth => return false,
+        // SAFETY: `p` is the live plugin the host passed to this callback, and its `desc` points to one of the static descriptors.
+        0 if unsafe { (*(*p).desc).id } == INVALID_ID_DESC.id => (CLAP_INVALID_ID, c"Gain", CLAP_PARAM_IS_AUTOMATABLE, 0.0, 2.0, 1.0),
         0 => (7, c"Gain", CLAP_PARAM_IS_AUTOMATABLE, 0.0, 2.0, 1.0),
         1 => (3, c"Mode", CLAP_PARAM_IS_STEPPED | CLAP_PARAM_IS_ENUM, 0.0, 2.0, 0.0),
         2 => (9, c"Secret", CLAP_PARAM_IS_HIDDEN, 0.0, 1.0, 0.0),
@@ -426,8 +588,10 @@ unsafe extern "C" fn params_get_info(_p: *const clap_plugin, index: u32, info: *
 unsafe extern "C" fn params_get_value(p: *const clap_plugin, id: clap_id, out: *mut f64) -> bool {
     let f = unsafe { fx(p) };
     let v = match id {
-        7 => f.gain.get(),
-        3 => f.mode.get(),
+        7 if !f.synth => f.gain.get(),
+        12 if f.synth => f.gain.get(),
+        // A state can hold a mode between the steps, which has no value to report.
+        3 if f.mode.get().fract() == 0.0 => f.mode.get(),
         9 => 0.0,
         _ => return false,
     };
@@ -447,6 +611,21 @@ unsafe extern "C" fn params_value_to_text(_p: *const clap_plugin, id: clap_id, v
     true
 }
 
+unsafe extern "C" fn params_text_to_value(_p: *const clap_plugin, id: clap_id, text: *const c_char, out: *mut f64) -> bool {
+    if id != 3 || text.is_null() || out.is_null() {
+        return false;
+    }
+    let Ok(text) = unsafe { CStr::from_ptr(text) }.to_str() else { return false };
+    let value = match text.trim().to_ascii_uppercase().as_str() {
+        "A" => 0.0,
+        "B" => 1.0,
+        "C" => 2.0,
+        _ => return false,
+    };
+    unsafe { *out = value };
+    true
+}
+
 /// Asserts it overlaps neither `process` nor the processing state, counts the call for the plain gain
 /// fixture, reports a pending GUI edit as an output event, then applies the input parameter events.
 unsafe extern "C" fn params_flush(p: *const clap_plugin, inp: *const clap_input_events, out: *const clap_output_events) {
@@ -460,7 +639,7 @@ unsafe extern "C" fn params_flush(p: *const clap_plugin, inp: *const clap_input_
     // The GUI edit made before the host answered `request_flush` (the nice-plug pattern).
     if f.gui_edit_pending.swap(false, Ordering::SeqCst) {
         f.gain.set(0.25);
-        unsafe { push_gui_edit(out) };
+        unsafe { push_gui_edit(out, if f.synth { 12 } else { 7 }) };
     }
     let ev = unsafe { &*inp };
     let n = unsafe { (ev.size.unwrap())(inp) };
@@ -474,7 +653,7 @@ static PARAMS: clap_plugin_params = clap_plugin_params {
     get_info: Some(params_get_info),
     get_value: Some(params_get_value),
     value_to_text: Some(params_value_to_text),
-    text_to_value: None,
+    text_to_value: Some(params_text_to_value),
     flush: Some(params_flush),
 };
 
@@ -506,16 +685,17 @@ unsafe extern "C" fn ports_get(p: *const clap_plugin, index: u32, is_input: bool
     info.id = if is_input { 0 } else { 1 };
     write_name(&mut info.name, c"main");
     info.flags = CLAP_AUDIO_PORT_IS_MAIN;
-    info.channel_count = 2;
-    info.port_type = CLAP_PORT_STEREO.as_ptr();
+    let mono = is_input && unsafe { fx(p) }.mono_in;
+    info.channel_count = if mono { 1 } else { 2 };
+    info.port_type = if mono { CLAP_PORT_MONO.as_ptr() } else { CLAP_PORT_STEREO.as_ptr() };
     info.in_place_pair = clap_sys::id::CLAP_INVALID_ID;
     true
 }
 
 static PORTS: clap_plugin_audio_ports = clap_plugin_audio_ports { count: Some(ports_count), get: Some(ports_get) };
 
-unsafe extern "C" fn latency_get(_p: *const clap_plugin) -> u32 {
-    3
+unsafe extern "C" fn latency_get(p: *const clap_plugin) -> u32 {
+    unsafe { fx(p) }.latency.load(Ordering::SeqCst)
 }
 
 static LATENCY: clap_plugin_latency = clap_plugin_latency { get: Some(latency_get) };
@@ -538,16 +718,26 @@ unsafe extern "C" fn notes_get(_p: *const clap_plugin, index: u32, is_input: boo
 
 static NOTES: clap_plugin_note_ports = clap_plugin_note_ports { count: Some(notes_count), get: Some(notes_get) };
 
+/// While this file is there, the instance whose gain it holds doesn't come back from giving its state.
+fn hold_file() -> std::path::PathBuf {
+    std::env::temp_dir().join(format!("soundcraft-clap-hold-{}", std::process::id()))
+}
+
 unsafe extern "C" fn state_save(p: *const clap_plugin, stream: *const clap_ostream) -> bool {
     let f = unsafe { fx(p) };
+    while std::fs::read_to_string(hold_file()).is_ok_and(|gain| gain.parse() == Ok(f.gain.get())) {
+        std::thread::sleep(std::time::Duration::from_millis(5));
+    }
     let mut bytes = [0u8; 16];
-    bytes[..8].copy_from_slice(&f.gain.get().to_le_bytes());
+    let saved = if f.mode.get() == 1.0 { f.gain.get() * f.scale.get() / 2.0 } else { f.gain.get() };
+    bytes[..8].copy_from_slice(&saved.to_le_bytes());
     bytes[8..].copy_from_slice(&f.mode.get().to_le_bytes());
     let s = unsafe { &*stream };
     // Write in two pieces to exercise appending.
     let a = unsafe { (s.write.unwrap())(stream, bytes.as_ptr().cast(), 5) };
     let b = unsafe { (s.write.unwrap())(stream, bytes[5..].as_ptr().cast(), 11) };
-    a == 5 && b == 11
+    let told = !f.tells_starts || unsafe { (s.write.unwrap())(stream, (&raw const f.starts).cast(), 1) } == 1;
+    a == 5 && b == 11 && told
 }
 
 unsafe extern "C" fn state_load(p: *const clap_plugin, stream: *const clap_istream) -> bool {
@@ -565,7 +755,7 @@ unsafe extern "C" fn state_load(p: *const clap_plugin, stream: *const clap_istre
             break;
         }
     }
-    if got != 16 {
+    if got != 16 + usize::from(f.tells_starts) {
         return false;
     }
     let gain = f64::from_le_bytes(bytes[..8].try_into().unwrap());
@@ -575,6 +765,7 @@ unsafe extern "C" fn state_load(p: *const clap_plugin, stream: *const clap_istre
     }
     f.gain.set(gain);
     f.mode.set(mode);
+    f.scale.set(if mode == 1.0 { 2.0 } else { 1.0 });
     true
 }
 
@@ -605,33 +796,76 @@ unsafe extern "C" fn gui_set_scale(_p: *const clap_plugin, scale: f64) -> bool {
 }
 
 unsafe extern "C" fn gui_suggest_title(p: *const clap_plugin, title: *const c_char) {
-    assert!(unsafe { fx(p) }.gui_created.load(Ordering::SeqCst));
-    assert!(!unsafe { CStr::from_ptr(title) }.to_bytes().is_empty());
+    let f = unsafe { fx(p) };
+    assert!(f.gui_created.load(Ordering::SeqCst));
+    let title = unsafe { CStr::from_ptr(title) }.to_string_lossy();
+    assert!(!title.is_empty());
+    unsafe { tell_host(f, &format!("title: {title}")) };
 }
+
+/// Logs `msg` as a warning through the host's `clap.log`.
+unsafe fn tell_host(f: &Fx, msg: &str) {
+    let host = unsafe { &*f.host };
+    let log = unsafe { (host.get_extension.unwrap())(f.host, CLAP_EXT_LOG.as_ptr()) } as *const clap_host_log;
+    let log = unsafe { log.as_ref() }.and_then(|l| l.log).expect("host log extension");
+    let msg = std::ffi::CString::new(msg).unwrap();
+    unsafe { log(f.host, CLAP_LOG_WARNING, msg.as_ptr()) };
+}
+
+/// `clap.track-info`: the host says the track info changed; ask for it and log the name.
+unsafe extern "C" fn track_info_changed(p: *const clap_plugin) {
+    let f = unsafe { fx(p) };
+    let host = unsafe { &*f.host };
+    let ext = unsafe { (host.get_extension.unwrap())(f.host, CLAP_EXT_TRACK_INFO.as_ptr()) } as *const clap_host_track_info;
+    let get = unsafe { ext.as_ref() }.and_then(|t| t.get).expect("host track-info extension");
+    let mut info: clap_track_info = unsafe { std::mem::zeroed() };
+    let name = if unsafe { get(f.host, &mut info) } && info.flags & CLAP_TRACK_INFO_HAS_TRACK_NAME != 0 {
+        unsafe { CStr::from_ptr(info.name.as_ptr()) }.to_string_lossy().into_owned()
+    } else {
+        "(none)".to_string()
+    };
+    unsafe { tell_host(f, &format!("track name: {name}")) };
+}
+
+static TRACK_INFO: clap_plugin_track_info = clap_plugin_track_info { changed: Some(track_info_changed) };
 
 /// Marks the GUI visible with a pending edit, asks the host to flush it through
 /// `params.request_flush`, then exercises the host GUI extension.
 unsafe extern "C" fn gui_show(p: *const clap_plugin) -> bool {
     let f = unsafe { fx(p) };
     assert!(f.gui_created.load(Ordering::SeqCst), "show without create");
-    f.gui_visible.store(true, Ordering::SeqCst);
+    // A real plugin may start its editor's thread here, and lose the first one to a second call.
+    assert!(!f.gui_visible.swap(true, Ordering::SeqCst), "shown while it's already on screen");
     f.gui_edit_pending.store(true, Ordering::SeqCst);
     // Exercise the host GUI extension.
     let host = unsafe { &*f.host };
-    // Like nice-plug: an edit in the GUI asks the host to flush the parameter change.
+    // Like nice-plug: an edit in the GUI asks the host to flush the parameter change. The reporting
+    // fixtures ask for none: they hand their edit over with a block, as plugins that report from
+    // `process` do, and announce their start values after it.
     let hp = unsafe { (host.get_extension.unwrap())(f.host, CLAP_EXT_PARAMS.as_ptr()) } as *const clap_host_params;
-    if let Some(rf) = unsafe { hp.as_ref() }.and_then(|h| h.request_flush) {
+    if !f.reporter
+        && let Some(rf) = unsafe { hp.as_ref() }.and_then(|h| h.request_flush)
+    {
         unsafe { rf(f.host) };
     }
     let hg = unsafe { (host.get_extension.unwrap())(f.host, CLAP_EXT_GUI.as_ptr()) } as *const clap_host_gui;
     let hg = unsafe { hg.as_ref() }.expect("host gui extension");
     assert!(unsafe { (hg.request_resize.unwrap())(f.host, 300, 200) });
+    assert!(unsafe { (hg.request_show.unwrap())(f.host) });
     true
 }
 
 unsafe extern "C" fn gui_hide(p: *const clap_plugin) -> bool {
-    unsafe { fx(p) }.gui_visible.store(false, Ordering::SeqCst);
-    true
+    let f = unsafe { fx(p) };
+    // At full gain it declines, and stays on screen.
+    f.gui_visible.store(f.gain.get() == 2.0, Ordering::SeqCst);
+    // A plugin may say that its window went away, whoever hid it.
+    let host = unsafe { &*f.host };
+    let hg = unsafe { (host.get_extension.unwrap())(f.host, CLAP_EXT_GUI.as_ptr()) } as *const clap_host_gui;
+    let hg = unsafe { hg.as_ref() }.expect("host gui extension");
+    assert!(unsafe { (hg.request_hide.unwrap())(f.host) });
+    unsafe { (hg.closed.unwrap())(f.host, false) };
+    !f.gui_visible.load(Ordering::SeqCst)
 }
 
 static GUI: clap_plugin_gui = clap_plugin_gui {
@@ -666,7 +900,9 @@ static RENDER: clap_plugin_render = clap_plugin_render { has_hard_realtime_requi
 unsafe extern "C" fn get_extension(p: *const clap_plugin, id: *const c_char) -> *const c_void {
     let id = unsafe { CStr::from_ptr(id) };
     let synth = unsafe { fx(p) }.synth;
-    if id == CLAP_EXT_PARAMS {
+    if id == CLAP_EXT_TIMER_SUPPORT && crashes_in("on_timer") {
+        &TIMER as *const _ as *const c_void
+    } else if id == CLAP_EXT_PARAMS {
         &PARAMS as *const _ as *const c_void
     } else if id == CLAP_EXT_AUDIO_PORTS {
         &PORTS as *const _ as *const c_void
@@ -674,10 +910,12 @@ unsafe extern "C" fn get_extension(p: *const clap_plugin, id: *const c_char) -> 
         &LATENCY as *const _ as *const c_void
     } else if id == CLAP_EXT_NOTE_PORTS && synth {
         &NOTES as *const _ as *const c_void
-    } else if id == CLAP_EXT_STATE && !synth {
+    } else if id == CLAP_EXT_STATE && (!synth || unsafe { fx(p) }.tells_starts || unsafe { fx(p) }.reporter) {
         &STATE as *const _ as *const c_void
-    } else if id == CLAP_EXT_GUI && !synth {
+    } else if id == CLAP_EXT_GUI && (!synth || unsafe { fx(p) }.reporter) {
         &GUI as *const _ as *const c_void
+    } else if id == CLAP_EXT_TRACK_INFO && !synth {
+        &TRACK_INFO as *const _ as *const c_void
     } else if id == CLAP_EXT_RENDER && unsafe { fx(p) }.wide.is_some() {
         &RENDER as *const _ as *const c_void
     } else {
@@ -685,12 +923,47 @@ unsafe extern "C" fn get_extension(p: *const clap_plugin, id: *const c_char) -> 
     }
 }
 
-unsafe extern "C" fn on_main_thread(_p: *const clap_plugin) {}
+/// Whether the test wants the plugin to end the process in `at`: it is gone at once, and nothing of the host
+/// runs after it.
+fn crashes_in(at: &str) -> bool {
+    std::env::var("CLAP_FIXTURE_CRASH_IN").is_ok_and(|v| v == at)
+}
+
+fn crash() -> ! {
+    unsafe extern "C" {
+        fn _exit(status: i32) -> !;
+    }
+    unsafe { _exit(9) }
+}
+
+unsafe extern "C" fn on_timer(_p: *const clap_plugin, _id: clap_id) {
+    crash()
+}
+
+static TIMER: clap_plugin_timer_support = clap_plugin_timer_support { on_timer: Some(on_timer) };
+
+unsafe extern "C" fn on_main_thread(p: *const clap_plugin) {
+    if crashes_in("on_main_thread") {
+        crash()
+    }
+    let f = unsafe { fx(p) };
+    if !f.restart_wanted.load(Ordering::SeqCst) {
+        return;
+    }
+    let host = unsafe { &*f.host };
+    if f.second_callback_asked.swap(true, Ordering::SeqCst) {
+        f.restart_wanted.store(false, Ordering::SeqCst);
+        f.second_callback_asked.store(false, Ordering::SeqCst);
+        unsafe { (host.request_restart.unwrap())(f.host) };
+    } else {
+        unsafe { (host.request_callback.unwrap())(f.host) };
+    }
+}
 
 // ---- factory + entry ----
 
 unsafe extern "C" fn factory_count(_f: *const clap_plugin_factory) -> u32 {
-    5
+    12
 }
 
 unsafe extern "C" fn factory_desc(_f: *const clap_plugin_factory, i: u32) -> *const clap_plugin_descriptor {
@@ -698,9 +971,42 @@ unsafe extern "C" fn factory_desc(_f: *const clap_plugin_factory, i: u32) -> *co
         0 => &GAIN_DESC,
         1 => &SYNTH_DESC,
         2 => &WIDE16_DESC,
-        3 => &WIDE17_DESC,
+        3 => &WIDE65P_DESC,
         4 => &WIDE65_DESC,
+        5 => &MONO_IN_DESC,
+        6 => &MENU_ISOLATION_A_DESC,
+        7 => &MENU_ISOLATION_B_DESC,
+        8 => &WIDE49_DESC,
+        9 => &REPORTER_DESC,
+        10 => &REPORTER_SYNTH_DESC,
+        11 => &INVALID_ID_DESC,
         _ => std::ptr::null(),
+    }
+}
+
+/// For the tests of plugins tried in a helper process: a process that makes a plugin adds its process id to the
+/// file `PLUGIN_FIXTURE_LOG` names, and the synth crashes the process making it while `PLUGIN_FIXTURE_CRASH` is set.
+/// While `PLUGIN_FIXTURE_GATE` names a file that isn't there, making a plugin waits for it (a helper is ended after a while).
+/// While `PLUGIN_FIXTURE_HANG` names a file, making a plugin takes a minute, and the file grows as long as the process lives.
+fn note_made(synth: bool) {
+    if let Some(path) = std::env::var_os("PLUGIN_FIXTURE_LOG") {
+        let mut log = std::fs::OpenOptions::new().create(true).append(true).open(path).expect("fixture log");
+        writeln!(log, "{}", std::process::id()).expect("fixture log");
+    }
+    if let Some(path) = std::env::var_os("PLUGIN_FIXTURE_GATE") {
+        while !std::path::Path::new(&path).exists() {
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+    }
+    if let Some(path) = std::env::var_os("PLUGIN_FIXTURE_HANG") {
+        let mut beat = std::fs::OpenOptions::new().create(true).append(true).open(path).expect("fixture beat");
+        for _ in 0..1200 {
+            beat.write_all(b".").expect("fixture beat");
+            std::thread::sleep(std::time::Duration::from_millis(50));
+        }
+    }
+    if synth && std::env::var_os("PLUGIN_FIXTURE_CRASH").is_some() {
+        std::process::abort();
     }
 }
 
@@ -708,19 +1014,35 @@ unsafe extern "C" fn factory_desc(_f: *const clap_plugin_factory, i: u32) -> *co
 /// an unknown id.
 unsafe extern "C" fn factory_create(_f: *const clap_plugin_factory, host: *const clap_host, id: *const c_char) -> *const clap_plugin {
     let id = unsafe { CStr::from_ptr(id) };
+    let reporter = id == c"org.soundcraft.test.reporter" || id == c"org.soundcraft.test.reporter-synth";
     let (desc, synth, wide) = if id == c"org.soundcraft.test.gain" {
         (&GAIN_DESC as *const _, false, None)
     } else if id == c"org.soundcraft.test.synth" {
         (&SYNTH_DESC as *const _, true, None)
+    } else if id == c"org.soundcraft.test.reporter" {
+        (&REPORTER_DESC as *const _, false, None)
+    } else if id == c"org.soundcraft.test.reporter-synth" {
+        (&REPORTER_SYNTH_DESC as *const _, true, None)
+    } else if id == c"org.soundcraft.test.invalid_id" {
+        (&INVALID_ID_DESC as *const _, false, None)
+    } else if id == c"org.soundcraft.test.menu_isolation_a" {
+        (&MENU_ISOLATION_A_DESC as *const _, true, None)
+    } else if id == c"org.soundcraft.test.menu_isolation_b" {
+        (&MENU_ISOLATION_B_DESC as *const _, true, None)
     } else if id == c"org.soundcraft.test.wide16" {
         (&WIDE16_DESC as *const _, false, Some((16, 64)))
-    } else if id == c"org.soundcraft.test.wide17ports" {
-        (&WIDE17_DESC as *const _, false, Some((17, 2)))
+    } else if id == c"org.soundcraft.test.wide49ports" {
+        (&WIDE49_DESC as *const _, false, Some((49, 2)))
+    } else if id == c"org.soundcraft.test.wide65ports" {
+        (&WIDE65P_DESC as *const _, false, Some((65, 2)))
     } else if id == c"org.soundcraft.test.wide65ch" {
         (&WIDE65_DESC as *const _, false, Some((1, 65)))
+    } else if id == c"org.soundcraft.test.mono_in" {
+        (&MONO_IN_DESC as *const _, false, None)
     } else {
         return std::ptr::null();
     };
+    note_made(synth);
     let b = Box::new(Fx {
         plugin: clap_plugin {
             desc,
@@ -738,16 +1060,27 @@ unsafe extern "C" fn factory_create(_f: *const clap_plugin_factory, host: *const
         },
         host,
         synth,
+        mono_in: id == c"org.soundcraft.test.mono_in",
         wide,
         gain: F64::new(1.0),
+        scale: F64::new(1.0),
         mode: F64::new(0.0),
         level: F64::new(0.0),
+        note: Mutex::new(None),
+        latency: AtomicU32::new(3),
+        restart_wanted: AtomicBool::new(false),
+        second_callback_asked: AtomicBool::new(false),
         active: AtomicBool::new(false),
         processing: AtomicBool::new(false),
         gui_created: AtomicBool::new(false),
         gui_thread: Mutex::new(None),
+        made_on: std::thread::current().id(),
         gui_visible: AtomicBool::new(false),
         gui_edit_pending: AtomicBool::new(false),
+        tells_starts: id == c"org.soundcraft.test.menu_isolation_b",
+        starts: AtomicU8::new(0),
+        reporter,
+        start_reports_due: AtomicU8::new(if reporter { 2 } else { 0 }),
         offline: AtomicBool::new(false),
     });
     let raw = Box::into_raw(b);
@@ -771,3 +1104,76 @@ unsafe extern "C" fn entry_get_factory(id: *const c_char) -> *const c_void {
 #[unsafe(no_mangle)]
 pub static clap_entry: clap_plugin_entry =
     clap_plugin_entry { clap_version: CLAP_VERSION, init: Some(entry_init), deinit: Some(entry_deinit), get_factory: Some(entry_get_factory) };
+
+/// One hidden window for all instances, to which each posts work to finish on the main thread, as
+/// many plugins do on Windows. A message for an instance that is gone ends the process.
+#[cfg(windows)]
+mod window {
+    use std::collections::HashSet;
+    use std::ffi::c_void;
+    use std::sync::{LazyLock, Mutex};
+
+    type Handle = *mut c_void;
+    type Procedure = unsafe extern "system" fn(Handle, u32, usize, isize) -> isize;
+
+    #[link(name = "user32")]
+    unsafe extern "system" {
+        #[rustfmt::skip]
+        fn CreateWindowExW(
+            ex: u32,
+            class: *const u16,
+            title: *const u16,
+            style: u32,
+            x: i32,
+            y: i32,
+            w: i32,
+            h: i32,
+            parent: Handle,
+            menu: Handle,
+            instance: Handle,
+            param: Handle,
+        ) -> Handle;
+        fn CallWindowProcW(old: isize, window: Handle, message: u32, w: usize, l: isize) -> isize;
+        fn SetWindowLongPtrW(window: Handle, index: i32, value: isize) -> isize;
+        fn PostMessageW(window: Handle, message: u32, w: usize, l: isize) -> i32;
+    }
+    #[link(name = "kernel32")]
+    unsafe extern "system" {
+        fn GetModuleHandleExW(flags: u32, address: *const c_void, module: *mut Handle) -> i32;
+    }
+
+    const WM_APP: u32 = 0x8000;
+    const GWLP_WNDPROC: i32 = -4;
+
+    static ALIVE: Mutex<Option<HashSet<usize>>> = Mutex::new(None);
+    /// The window, and the procedure of the system class it is made from.
+    static WINDOW: LazyLock<(usize, isize)> = LazyLock::new(|| unsafe {
+        let class: Vec<u16> = "STATIC\0".encode_utf16().collect();
+        let null = std::ptr::null_mut();
+        let mut this = null;
+        // The module this code is in, found by an address, without counting a reference.
+        GetModuleHandleExW(4 | 2, procedure as Procedure as *const c_void, &mut this);
+        let h = CreateWindowExW(0, class.as_ptr(), std::ptr::null(), 0, 0, 0, 0, 0, null, null, this, null);
+        (h as usize, SetWindowLongPtrW(h, GWLP_WNDPROC, procedure as Procedure as isize))
+    });
+
+    unsafe extern "system" fn procedure(window: Handle, message: u32, w: usize, l: isize) -> isize {
+        if message == WM_APP {
+            let alive = ALIVE.lock().unwrap().as_ref().is_some_and(|a| a.contains(&w));
+            assert!(alive, "a message for a plugin that is gone");
+            return 0;
+        }
+        unsafe { CallWindowProcW(WINDOW.1, window, message, w, l) }
+    }
+
+    pub fn post(instance: usize) {
+        ALIVE.lock().unwrap().get_or_insert_default().insert(instance);
+        unsafe { PostMessageW(WINDOW.0 as Handle, WM_APP, instance, 0) };
+    }
+
+    pub fn gone(instance: usize) {
+        if let Some(a) = ALIVE.lock().unwrap().as_mut() {
+            a.remove(&instance);
+        }
+    }
+}
