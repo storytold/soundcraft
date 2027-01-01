@@ -310,7 +310,7 @@ fn engine_settings(e: &mut Engine, p: &Value, id: &str) -> Result<Value> {
     if !given.is_empty() {
         let (verb, them) = if given.len() == 1 { ("is", "it") } else { ("are", "them") };
         r["note"] = json!(format!(
-            "{} {verb} not stored headless: only the desktop app records, so it is the only one that places takes with {them}",
+            "{} {verb} not stored headless: a take recorded here (`soundcraft-cli`, headless MCP) is placed without {them}, and only the desktop app applies {them}",
             given.join(" and ")
         ));
     }

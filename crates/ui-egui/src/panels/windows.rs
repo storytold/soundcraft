@@ -2125,9 +2125,9 @@ fn plain_error(error: &str) -> &str {
 
 /// I/O Setup's input offsets: ranges of hardware inputs whose takes are placed later (earlier when
 /// negative) by a number of samples, kept with this machine's preferences. An edit that would make
-/// two ranges overlap is not taken.
+/// two ranges overlap is refused by the command and the status line says why.
 fn input_offsets(app: &mut SoundApp, ui: &mut egui::Ui) {
-    use crate::input_offsets::{InputOffset, MAX_INPUT, MAX_RANGES, next_free_input, validate};
+    use crate::input_offsets::{InputOffset, MAX_INPUT, MAX_RANGES, next_free_input};
     ui.label(egui::RichText::new(crate::localization::text("Input offsets")).strong());
     ui.label(
         egui::RichText::new(crate::localization::text(
@@ -2172,8 +2172,12 @@ fn input_offsets(app: &mut SoundApp, ui: &mut egui::Ui) {
     for row in &mut rows {
         row.last = row.last.max(row.first);
     }
-    if rows != app.ui.input_offsets && validate(&rows).is_ok() {
-        app.ui.input_offsets = rows;
+    // Through the command, as `ui.audio_device` and `setup.playback_engine` set them: an edit it
+    // refuses (two ranges overlapping) is said on the status line and the rows snap back.
+    if rows != app.ui.input_offsets
+        && let Err(e) = app.run("ui.audio_device", json!({"input_offsets": rows}))
+    {
+        app.ui.status = e;
     }
 }
 
