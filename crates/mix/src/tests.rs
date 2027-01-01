@@ -2214,6 +2214,40 @@ fn a_moved_offset_skips_note_killing_messages_when_live_controllers_are_restored
     }
 }
 
+/// When live input lets go just before, or as the offset moves, the first channel's controllers are restored in the same
+/// block. The skipped program change keeps its bank then: the move does not send it again after the bank that waits for
+/// the next one. Another channel gets its skipped program change from the move.
+#[test]
+fn a_moved_offset_keeps_the_bank_of_a_program_change_that_a_restore_sent() {
+    for lose_port in [false, true] {
+        let mut s = one_midi_clip(&[], &[(5, CtrlKind::Cc(0), 1), (5, CtrlKind::Program, 2), (100, CtrlKind::Program, 5), (110, CtrlKind::Cc(0), 3)]);
+        let ClipContent::Midi { sequence } = &mut s.tracks[0].playlist_mut().unwrap().clips[0].content else { panic!("a MIDI clip") };
+        let second: Vec<_> = sequence.ctrls.iter().map(|c| soundcraft_midi::CtrlEvent { channel: 1, ..*c }).collect();
+        sequence.ctrls.extend(second);
+        let heard = heard_from(s, "clap:test.wire", 0, |pos, s, eng| {
+            s.tracks[0].mixer.input_monitor = lose_port || pos < 2 * 512;
+            if pos == 512 {
+                eng.midi.push(LiveMidi { offset: 0, port: 0, status: 0xB0, data1: 1, data2: 90 });
+            }
+            eng.midi_lost = if lose_port && pos == 3 * 512 { midi_port_bit(0) } else { 0 };
+            if pos == 3 * 512 {
+                set_offset(s, -2048.0);
+            }
+        });
+        for channel in 0..2 {
+            let (mut bank, mut patch) = (0, (0, 0));
+            for (_, [status, data1, data2]) in heard.iter().filter(|(_, message)| message[0] & 0x0F == channel) {
+                match (status & 0xF0, data1) {
+                    (0xB0, 0) => bank = *data2,
+                    (0xC0, program) => patch = (bank, *program),
+                    _ => {}
+                }
+            }
+            assert_eq!((patch, bank), ((1, 5), 3), "port lost: {lose_port}, channel {channel}: {heard:?}");
+        }
+    }
+}
+
 /// What a clip set after live input is what the instrument keeps when the offset moves: the old live value does not go
 /// on top of it again. One that live input set after the clip does. A program or a bank is only sent when it was
 /// skipped, not again.

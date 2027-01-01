@@ -1252,8 +1252,9 @@ pub(crate) enum Chase {
     /// The clips moved under the notes that sound: the first clip-time sample the old offset would have played next,
     /// and the delay in ticks ([`rtp_delay`]) they played with. Replay ordinary controllers and bends, restoring
     /// defaults for values that are ahead again or cleared by a skipped reset. A skipped program change is sent too,
-    /// with the bank it skips.
-    Moved(Samples, i64),
+    /// with the bank it skips, but not where [`Chase::RestoreAfterMove`] sent it in this block (the last field): a newer
+    /// bank may wait for the next program by now.
+    Moved(Samples, i64, bool),
 }
 
 /// Reconcile the clip controllers at `pos`. Channels specified by [`Chase::Reset`] receive a
@@ -1280,10 +1281,10 @@ pub(crate) fn chase_controllers(
     live: &mut LiveNotes,
 ) {
     let multichannel = is_third_party(&inst.id);
-    let (channels, moved_from) = match why {
-        Chase::Reset(channels) => (channels, None),
-        Chase::RestoreAfterMove => (1, None),
-        Chase::Moved(played_to, delay) => (0, Some((played_to, delay))),
+    let (channels, moved_from, restored) = match why {
+        Chase::Reset(channels) => (channels, None, false),
+        Chase::RestoreAfterMove => (1, None, false),
+        Chase::Moved(played_to, delay, restored) => (0, Some((played_to, delay)), restored),
     };
     let restoring_after_move = matches!(why, Chase::RestoreAfterMove);
     let reset = if multichannel { channels } else { channels & 1 };
@@ -1328,7 +1329,8 @@ pub(crate) fn chase_controllers(
                     let at = event_sample(s, clip, tick);
                     let skipped = moved_from.is_some() && !played(clip, base, c.tick);
                     // A program change that the move skipped was not sent yet, nor was its bank.
-                    let patch = skipped && matches!(c.kind, CtrlKind::Program | CtrlKind::Cc(0 | 32));
+                    let sent = restored && (c.channel == 0 || !multichannel);
+                    let patch = skipped && !sent && matches!(c.kind, CtrlKind::Program | CtrlKind::Cc(0 | 32));
                     // A reset is recorded for the filter below, not sent again.
                     if kept & (1 << c.channel) != 0 && !replays_without_reset(c.kind) && !patch && chase_slot(c.kind) != Some(121) {
                         return None;

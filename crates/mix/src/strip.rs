@@ -1515,7 +1515,7 @@ fn render_instrument(s: &Session, t: &Track, strip: &mut Strip, live: &LiveInput
         }
         // Apply skipped pedal releases and reconcile the controllers at the new clip position.
         if let Some((played_to, delay)) = moved_from {
-            chase_controllers(s, t, pos, inst, &mut strip.chase_events, Chase::Moved(played_to, delay), &mut strip.live);
+            chase_controllers(s, t, pos, inst, &mut strip.chase_events, Chase::Moved(played_to, delay, restore), &mut strip.live);
             strip.live.resend_after_move(inst.plugin.as_mut());
         }
         // Live sources that went away (a port that lost input, an input the track no longer
