@@ -198,14 +198,20 @@ impl HostWindow {
 
     /// The negotiation of the size the window really has, to run once the editor lock is
     /// released (it calls into the plugin, which may pump a nested event loop). It tells the plugin
-    /// only when that size is not the last one the plugin took. It holds its own retain of the
+    /// only when that size is not the last one the plugin took, and looks for a size it accepts
+    /// that fits the window (checking the content size the window ends at). It holds its own retain of the
     /// window and the sizer; `None` when the window or its view is unavailable. Main thread only.
     pub fn settle_later(&self, sizer: &Arc<GuiSizer>) -> Option<Box<dyn FnOnce()>> {
         let window = self.get()?.retain();
         let size = window.contentView()?.frame().size;
         let sizer = Arc::clone(sizer);
         Some(Box::new(move || {
-            sizer.settle(size.width, size.height, |w, h| window.setContentSize(NSSize::new(w, h)));
+            // The window may be kept on its screen again: the sizer is told the content size it
+            // really ended at.
+            sizer.settle(size.width, size.height, |w, h| {
+                window.setContentSize(NSSize::new(w, h));
+                window.contentView().map_or((w, h), |v| (v.frame().size.width, v.frame().size.height))
+            });
         }))
     }
 
@@ -223,6 +229,16 @@ impl HostWindow {
         if let Some(w) = self.get() {
             self.aside.store(false, Ordering::Relaxed);
             w.makeKeyAndOrderFront(None);
+        }
+    }
+
+    /// Takes the window off screen because the plugin hid its editor: the window stays open (not
+    /// closed by the user), and `raise` shows it again. Not `set_aside`: a window set aside for a
+    /// question is brought back when that is answered, a hidden one is not.
+    pub fn hide(&self) {
+        if let Some(w) = self.get() {
+            self.aside.store(false, Ordering::Relaxed);
+            w.orderOut(None);
         }
     }
 

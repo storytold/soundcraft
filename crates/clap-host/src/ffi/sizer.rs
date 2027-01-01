@@ -208,13 +208,76 @@ impl GuiSizer {
     /// The host resized the window itself (a plugin's `request_resize`) and its client area ended
     /// at `w`×`h`, which the window system may have shortened to fit the screen. Does nothing
     /// when that is the size the plugin took last: the plugin asked for it, and its drag rules
-    /// (`adjust_size`) don't apply to it. Otherwise negotiated like [`GuiSizer::user_resized`].
+    /// (`adjust_size`) don't apply to it.
+    ///
+    /// Otherwise the plugin is negotiated with like in [`GuiSizer::user_resized`], but for a size
+    /// that fits the window: a plugin that rounds the proposal up to its last size (`adjust_size`)
+    /// is asked for smaller ones (see `fit`), or the window would be set back to the size it was
+    /// just shortened from and the plugin left taller than its parent. `set_window` sizes the
+    /// window's client area and returns the size it really ended at, which is checked: a window
+    /// that was shortened again is negotiated for once more, a few times at most.
     #[cfg(any(target_os = "macos", test))]
-    pub fn settle(&self, w: f64, h: f64, set_window: impl FnOnce(f64, f64)) {
+    pub fn settle(&self, w: f64, h: f64, mut set_window: impl FnMut(f64, f64) -> (f64, f64)) {
         if (px(w), px(h)) == self.last() {
             return;
         }
-        self.user_resized(w, h, set_window);
+        if !self.resizable() || self.is_applying() {
+            return;
+        }
+        let _guard = self.applying();
+        self.with_target(|t| {
+            let mut window = (px(w), px(h));
+            for _ in 0..SETTLE_ROUNDS {
+                let (aw, ah) = fit(t, window);
+                // As in `user_resized`: the editor went during `adjust_size`.
+                if self.target_replaced() {
+                    return;
+                }
+                let last = self.last();
+                let accepted = last == (aw, ah) || self.tell(t, aw, ah);
+                if self.target_replaced() {
+                    return;
+                }
+                if !accepted {
+                    // The plugin refused the size: the window goes back to the last one it took.
+                    set_window(f64::from(last.0), f64::from(last.1));
+                    return;
+                }
+                self.set_last(aw, ah);
+                if (aw, ah) == window {
+                    return;
+                }
+                let (rw, rh) = set_window(f64::from(aw), f64::from(ah));
+                let got = (px(rw), px(rh));
+                // The window has the size the plugin took, or can't be made any different.
+                if got == (aw, ah) || got == window {
+                    return;
+                }
+                window = got;
+            }
+        });
+    }
+
+    /// Tells the plugin its size is `aw`×`ah` (`set_size`), whether it took it. Under
+    /// `with_target`, in a call that checks `target_replaced` after it.
+    #[cfg(any(windows, target_os = "macos", test))]
+    fn tell(&self, t: &SizeTarget, aw: u32, ah: u32) -> bool {
+        match t.set_size {
+            Some(f) => {
+                // SAFETY: live plugin with a created, parented GUI (the editor link takes the
+                // target away before destroying it, deferred to the end of the call under
+                // `with_target` when that happens inside it); main thread.
+                let set_size = || unsafe { f(t.plugin, aw, ah) };
+                // A request for this size from inside the call (the plugin echoing it) is
+                // dropped, or the next `idle` would apply it and call `set_size` again;
+                // `tell_size` runs the closure within this call.
+                match self.host.get() {
+                    Some(host) => host.tell_size(aw, ah, true, set_size),
+                    None => set_size(),
+                }
+            }
+            None => false,
+        }
     }
 
     /// The window's client area was resized to `w`×`h` by the user (or the window manager):
@@ -236,23 +299,7 @@ impl GuiSizer {
                 return;
             }
             let last = self.last();
-            let accepted = last == (aw, ah)
-                || match t.set_size {
-                    Some(f) => {
-                        // SAFETY: live plugin with a created, parented GUI (the editor link takes the
-                        // target away before destroying it, deferred to here when that happens inside
-                        // this call); main thread.
-                        let set_size = || unsafe { f(t.plugin, aw, ah) };
-                        // A request for this size from inside the call (the plugin echoing it) is
-                        // dropped, or the next `idle` would apply it and call `set_size` again;
-                        // `tell_size` runs the closure within this call.
-                        match self.host.get() {
-                            Some(host) => host.tell_size(aw, ah, true, set_size),
-                            None => set_size(),
-                        }
-                    }
-                    None => false,
-                };
+            let accepted = last == (aw, ah) || self.tell(t, aw, ah);
             // So may `set_size`: the window is then left to the close, and the size forgotten.
             if self.target_replaced() {
                 return;
@@ -277,6 +324,39 @@ fn adjust(t: &SizeTarget, w: u32, h: u32) -> (u32, u32) {
     let (mut aw, mut ah) = (w, h);
     // SAFETY: live plugin with a created GUI (see `user_resized`); both out-pointers are locals.
     if unsafe { f(t.plugin, &mut aw, &mut ah) } && aw > 0 && ah > 0 { (aw.min(16_384), ah.min(16_384)) } else { (w, h) }
+}
+
+/// How many times `settle` negotiates for a window that the window system keeps shortening.
+#[cfg(any(target_os = "macos", test))]
+const SETTLE_ROUNDS: usize = 3;
+
+/// How many proposals `fit` makes to the plugin for one round.
+#[cfg(any(target_os = "macos", test))]
+const FIT_TRIES: usize = 6;
+
+/// The size the plugin accepts that fits a window of `w`×`h`. A plugin that rounds a proposal up
+/// (to a step, or to the size it had) answers with a size beyond the window: the proposal then
+/// goes down by what it was rounded up by (at least a sixteenth of the window), so that a plugin
+/// with steps lands on the next one below. When nothing fits within [`FIT_TRIES`] proposals (the
+/// plugin has a minimum bigger than the window), the plugin's answer to the window's own size.
+#[cfg(any(target_os = "macos", test))]
+fn fit(t: &SizeTarget, (w, h): (u32, u32)) -> (u32, u32) {
+    // One side: `proposal` went to the plugin and came back as `answer`, beyond `room`.
+    let lower = |proposal: u32, answer: u32, room: u32| {
+        if answer <= room {
+            return proposal;
+        }
+        proposal.saturating_sub((answer - proposal).max(room / 16).max(1)).max(1)
+    };
+    let mut proposal = (w, h);
+    for _ in 0..FIT_TRIES {
+        let (aw, ah) = adjust(t, proposal.0, proposal.1);
+        if aw <= w && ah <= h {
+            return (aw, ah);
+        }
+        proposal = (lower(proposal.0, aw, w), lower(proposal.1, ah, h));
+    }
+    adjust(t, w, h)
 }
 
 /// The window rect while the user drags `edge` (a Windows `WMSZ_*` value): moves only the dragged
@@ -483,9 +563,65 @@ mod tests {
         assert_eq!(sizer.last(), (300, 120));
 
         let mut set = None;
-        sizer.settle(300.0, 100.0, |w, h| set = Some((w, h)));
+        sizer.settle(300.0, 100.0, |w, h| {
+            set = Some((w, h));
+            (w, h)
+        });
         assert_eq!(set, Some((300.0, 150.0)), "a shortened window follows the plugin's rules");
         assert_eq!(*SETTLE_SIZES.lock().unwrap(), vec![(300, 150)]);
+    }
+
+    /// `adjust_size` calls of the rounding plugin below.
+    static ROUNDING_CALLS: AtomicU32 = AtomicU32::new(0);
+    /// `set_size` calls reaching the rounding plugin.
+    static ROUNDING_SIZES: Mutex<Vec<(u32, u32)>> = Mutex::new(Vec::new());
+
+    /// Rounds heights up to a multiple of 100, and takes no less than 100.
+    unsafe extern "C" fn rounding_adjust(_p: *const clap_plugin, _w: *mut u32, h: *mut u32) -> bool {
+        ROUNDING_CALLS.fetch_add(1, Ordering::Relaxed);
+        // SAFETY: the sizer passes valid out-pointers.
+        unsafe { *h = (*h).div_ceil(100).max(1) * 100 };
+        true
+    }
+
+    unsafe extern "C" fn rounding_set_size(_p: *const clap_plugin, w: u32, h: u32) -> bool {
+        ROUNDING_SIZES.lock().unwrap().push((w, h));
+        true
+    }
+
+    /// A window the screen shortened to 750 of the plugin's 800: the plugin rounds that proposal
+    /// back up to 800 but has a 700 too. The window gets the smaller one (its content size checked),
+    /// also when it is shortened again, and the plugin is told the size the window has.
+    #[test]
+    fn a_plugin_that_rounds_up_to_its_last_size_is_given_a_size_that_fits() {
+        let target = SizeTarget { plugin: std::ptr::null(), adjust_size: Some(rounding_adjust), set_size: Some(rounding_set_size) };
+        // The most height the screen leaves after each time the window is sized (none: no limit).
+        for screen in [vec![], vec![650.0]] {
+            ROUNDING_SIZES.lock().unwrap().clear();
+            let sizer = GuiSizer::new(300, 800);
+            sizer.set_target(Some(target), true);
+            let mut screen = screen.into_iter();
+            let mut given = Vec::new();
+            sizer.settle(300.0, 750.0, |w, h| {
+                given.push(h);
+                (w, h.min(screen.next().unwrap_or(f64::MAX)))
+            });
+            let told = ROUNDING_SIZES.lock().unwrap().clone();
+            let last = sizer.last();
+            let window = given.last().copied().unwrap();
+            assert!(f64::from(last.1) <= window, "the plugin ({last:?}) is taller than its window ({window})");
+            assert_eq!(told.last().copied(), Some(last), "the plugin was not told its size");
+            assert!(last.1 < 800 && last.1.is_multiple_of(100), "the plugin's size {last:?} is not one it accepts");
+        }
+
+        // A plugin with a minimum the window can't hold: a bounded number of proposals, and the
+        // plugin's own answer.
+        ROUNDING_CALLS.store(0, Ordering::Relaxed);
+        let sizer = GuiSizer::new(300, 800);
+        sizer.set_target(Some(target), true);
+        sizer.settle(300.0, 40.0, |w, h| (w, h.min(40.0)));
+        assert!(ROUNDING_CALLS.load(Ordering::Relaxed) <= 30, "the negotiation is not bounded");
+        assert_eq!(sizer.last(), (300, 100));
     }
 
     /// The sizer the fake `adjust_size` below closes the editor of, and the target it reopens

@@ -850,7 +850,17 @@ impl GuiLink {
             let hidden = unsafe { f(plugin) };
             // One that declines leaves the editor as it was: a hide never puts an editor on screen, so
             // an already hidden one stays hidden.
-            self.lock().visible &= !hidden;
+            let mut g = self.lock();
+            g.visible &= !hidden;
+            // An embedded editor's host window goes off screen with it (the editor stays created: a
+            // later show raises the window again). One closed meanwhile has no window left here.
+            if hidden
+                && !g.closing
+                && let Some(w) = &g.window
+            {
+                w.hide();
+            }
+            drop(g);
             // Asked for again from inside `hide`: kept, it would hide the editor the next click opens.
             self.host.gui_hide.store(false, Ordering::Relaxed);
         }
@@ -1428,6 +1438,46 @@ mod tests {
                 assert_eq!(told.load(Ordering::Relaxed), usize::from(open), "set_size calls with the window open: {open}");
                 link.kill();
             }
+        })
+        .unwrap();
+    }
+
+    /// `hide` and `show` calls of the fake plugin of the hide-and-show test.
+    static HIDES: AtomicUsize = AtomicUsize::new(0);
+    static SHOWS: AtomicUsize = AtomicUsize::new(0);
+    unsafe extern "C" fn counted_hide(_p: *const clap_plugin) -> bool {
+        HIDES.fetch_add(1, Ordering::Relaxed);
+        true
+    }
+    unsafe extern "C" fn counted_show(_p: *const clap_plugin) -> bool {
+        SHOWS.fetch_add(1, Ordering::Relaxed);
+        true
+    }
+
+    /// A plugin that accepts a hide request and reports no close: its embedded editor stays created
+    /// and open (the user didn't close it), and a later show brings it back.
+    #[test]
+    fn a_hidden_embedded_editor_is_shown_again_without_a_close() {
+        static GUI: clap_plugin_gui = clap_plugin_gui { show: Some(counted_show), hide: Some(counted_hide), ..counting_gui(nest_in_destroy) };
+        on_main_within(|| {
+            // SAFETY: plain data and nullable function pointers; all-zero is a valid value.
+            let plugin: clap_plugin = unsafe { std::mem::zeroed() };
+            NESTED_DESTROYS.set(0);
+            let link = open_link(&GUI, hostwin::HostWindow::stand_in(true));
+            link.lock().plugin = &plugin;
+            link.host.gui_hide.store(true, Ordering::Relaxed);
+            let _ = link.idle("Fake");
+            assert_eq!(HIDES.load(Ordering::Relaxed), 1, "the plugin wasn't asked to hide");
+            assert!(link.lock().window.is_some() && link.lock().created, "the editor went with the hide");
+            assert!(!link.is_open(), "a hidden editor counts as on screen");
+            assert_eq!(link.host.gui_closed.load(Ordering::Relaxed), 0);
+
+            link.host.gui_show.store(true, Ordering::Relaxed);
+            let _ = link.idle("Fake");
+            assert_eq!(SHOWS.load(Ordering::Relaxed), 1, "the plugin wasn't asked to show");
+            assert!(link.is_open(), "the editor isn't back");
+            assert_eq!(NESTED_DESTROYS.get(), 0, "the GUI was destroyed");
+            link.kill();
         })
         .unwrap();
     }
