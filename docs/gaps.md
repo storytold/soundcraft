@@ -288,6 +288,7 @@ When you close a gap, delete its entry (or shrink it) in the same PR, and bump t
   The notes list conversions and name any files skipped along with their edits. SoundCraft skips
   linked WAV and AIFF files at unsupported rates or too long to convert in memory (about 93 minutes
   in a 48 kHz song). It also skips MXF recordings at a different rate.
+- A linked WAV may be an RF64 or BW64 file, and larger than 4 GiB. A long one at the song's rate plays from disk.
 - **Missing:** for AAFs with only external media, clip gain, fades, transitions, markers and split channels
   (one channel of a stereo file); for embedded media, compressed essence, nested compositions with
   more than one edit or with gaps, and marker colors; transition curves other than linear and
