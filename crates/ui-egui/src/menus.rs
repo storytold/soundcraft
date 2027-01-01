@@ -148,6 +148,9 @@ pub const UI_COMMANDS: &[(&str, &str, &str, Option<&str>)] = &[
     ("ui.sends_default", "Sends Default to", "", None),
     ("ui.src_quality", "Sample Rate Conversion Quality", "", None),
     ("ui.loop_record_new_playlists", "Create New Playlists when Loop Recording", "", None),
+    ("ui.capture_all_takes", "Automatically Capture All Takes", "", None),
+    ("ui.color_alternate_takes", "Color Alternate Takes", "", None),
+    ("ui.audition_take", "Audition Take", "", None),
     ("ui.agent_settings", "Agent Settings", "", None),
 ];
 
@@ -1575,6 +1578,31 @@ pub fn run_ui_command(app: &mut SoundApp, id: &str, p: &Value) -> Option<Result<
                 Some(other) => return Some(Err(format!("`value` must be true or false, not {other}"))),
             }
             json!({"value": app.ui.loop_record_new_playlists})
+        }
+        "ui.capture_all_takes" => {
+            match p.get("value") {
+                None => {}
+                Some(Value::Bool(value)) => app.ui.capture_all_takes = *value,
+                Some(other) => return Some(Err(format!("`value` must be true or false, not {other}"))),
+            }
+            json!({"value": app.ui.capture_all_takes})
+        }
+        "ui.audition_take" => {
+            let Some(track) = p.get("track").and_then(Value::as_u64).map(soundcraft_model::TrackId) else {
+                return Some(Err("track ID required".into()));
+            };
+            let Some(playlist) = p.get("playlist").and_then(Value::as_u64).and_then(|n| usize::try_from(n).ok()) else {
+                return Some(Err("playlist index required".into()));
+            };
+            return Some(app.audition_take(track, playlist).map(|active| json!({"active": active})));
+        }
+        "ui.color_alternate_takes" => {
+            match p.get("value") {
+                None => {}
+                Some(Value::Bool(value)) => app.ui.color_alternate_takes = *value,
+                Some(other) => return Some(Err(format!("`value` must be true or false, not {other}"))),
+            }
+            json!({"value": app.ui.color_alternate_takes})
         }
         "ui.set" => match serde_json::to_value(&app.ui) {
             Ok(mut cur) => {

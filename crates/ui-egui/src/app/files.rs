@@ -686,6 +686,7 @@ fn recovery_waits_for_the_open_sessions_unplaced_take_even_if_the_session_is_cle
         record_offset: 0,
         rate: 48_000,
         new_playlists: false,
+        capture_all_takes: false,
         takes: vec![take],
     });
     let blocked = dir.path().join("Blocked");
@@ -786,6 +787,7 @@ mod tests {
             rate: 48_000,
             takes: vec![take],
             new_playlists: false,
+            capture_all_takes: false,
         });
         app.recover(&left[0]);
         assert!(app.take_plan.is_some(), "{}", app.ui.status);

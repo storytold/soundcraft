@@ -131,6 +131,8 @@ pub struct EditLayout {
     /// This frame's marker lines, worked out once for the window and every lane.
     #[serde(skip)]
     pub(super) marker_lines: super::overlay::MarkerLines,
+    #[serde(skip)]
+    pub(crate) comp_selection: Option<super::tracks::CompSelection>,
     /// Which zoom axis the active Option/Alt wheel/trackpad gesture owns.
     #[serde(skip)]
     pub(super) wheel_zoom: super::scroll::WheelZoom,

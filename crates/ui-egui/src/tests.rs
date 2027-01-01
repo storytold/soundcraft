@@ -3145,6 +3145,7 @@ fn a_file_drop_never_covers_a_take_that_is_still_being_finished() {
         rate: 48_000,
         takes: vec![Take { track: audio, path: take, channels: 2, bus: false }],
         new_playlists: false,
+        capture_all_takes: false,
     });
     app.engine.transport.recording = true;
     app.stop_play();
@@ -6026,6 +6027,7 @@ fn recover_keeps_a_plugin_change_beside_an_unplaced_take() {
         rate: 48_000,
         takes: Vec::new(),
         new_playlists: false,
+        capture_all_takes: false,
     });
     // Busy once more, then it gives its settings.
     let keys = app.engine.session().track_by_name("Keys").unwrap().id;

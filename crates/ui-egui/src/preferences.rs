@@ -216,6 +216,8 @@ struct PreferencesDraft {
     sends_default: SendsDefault,
     src_quality: soundcraft_dsp::offline::SrcQuality,
     loop_record_new_playlists: bool,
+    capture_all_takes: bool,
+    color_alternate_takes: bool,
     /// The open session's global MIDI playback offset, in samples.
     midi_offset: i64,
     theme_edited: bool,
@@ -226,6 +228,8 @@ struct PreferencesDraft {
     sends_default_edited: bool,
     src_quality_edited: bool,
     loop_record_new_playlists_edited: bool,
+    capture_all_takes_edited: bool,
+    color_alternate_takes_edited: bool,
     midi_offset_edited: bool,
 }
 
@@ -241,6 +245,8 @@ impl PreferencesDraft {
             sends_default: app.ui.sends_default,
             src_quality: src_quality(&app.ui.src_quality),
             loop_record_new_playlists: app.ui.loop_record_new_playlists,
+            capture_all_takes: app.ui.capture_all_takes,
+            color_alternate_takes: app.ui.color_alternate_takes,
             midi_offset: global_midi_offset(app),
             theme_edited: false,
             plugin_skin_edited: false,
@@ -250,6 +256,8 @@ impl PreferencesDraft {
             sends_default_edited: false,
             src_quality_edited: false,
             loop_record_new_playlists_edited: false,
+            capture_all_takes_edited: false,
+            color_alternate_takes_edited: false,
             midi_offset_edited: false,
         }
     }
@@ -280,6 +288,12 @@ impl PreferencesDraft {
         if !self.loop_record_new_playlists_edited {
             self.loop_record_new_playlists = app.ui.loop_record_new_playlists;
         }
+        if !self.capture_all_takes_edited {
+            self.capture_all_takes = app.ui.capture_all_takes;
+        }
+        if !self.color_alternate_takes_edited {
+            self.color_alternate_takes = app.ui.color_alternate_takes;
+        }
         if !self.midi_offset_edited {
             self.midi_offset = global_midi_offset(app);
         }
@@ -294,6 +308,8 @@ impl PreferencesDraft {
         self.sends_default_edited |= self.sends_default != before.sends_default;
         self.src_quality_edited |= self.src_quality != before.src_quality;
         self.loop_record_new_playlists_edited |= self.loop_record_new_playlists != before.loop_record_new_playlists;
+        self.capture_all_takes_edited |= self.capture_all_takes != before.capture_all_takes;
+        self.color_alternate_takes_edited |= self.color_alternate_takes != before.color_alternate_takes;
         self.midi_offset_edited |= self.midi_offset != before.midi_offset;
     }
 }
@@ -337,6 +353,8 @@ enum Control {
     SendsDefault,
     SrcQuality,
     LoopRecordNewPlaylists,
+    CaptureAllTakes,
+    ColorAlternateTakes,
     GlobalMidiOffset,
     MidiNoteCompensation,
 }
@@ -358,6 +376,8 @@ impl Control {
             Self::SendsDefault => "Sends Default to",
             Self::SrcQuality => "Sample Rate Conversion Quality",
             Self::LoopRecordNewPlaylists => "Create New Playlists when Loop Recording",
+            Self::CaptureAllTakes => "Automatically Capture All Takes",
+            Self::ColorAlternateTakes => "Color Alternate Takes",
             Self::GlobalMidiOffset => "Global MIDI Playback Offset",
             Self::MidiNoteCompensation => "MIDI Notes and Controllers",
         }
@@ -375,6 +395,12 @@ impl Control {
                 "How audio imported or recorded at another sample rate is converted to the session's: higher keeps more of the top of the band and lets less alias through, and takes longer.",
             ),
             Self::LoopRecordNewPlaylists => Some("Loop Record also copies each take but the last to a new playlist of its track."),
+            Self::ColorAlternateTakes => {
+                Some("Color alternate takes and mark their matching comp regions. Manually colored clips keep their colors.")
+            }
+            Self::CaptureAllTakes => {
+                Some("Keep each audio take recorded without Loop Record on its own playlist and use the newest take in the active playlist.")
+            }
             Self::GlobalMidiOffset => {
                 Some("Play every MIDI and instrument track this many samples later (earlier when negative), on top of its own MIDI Track Offset.")
             }
@@ -438,6 +464,7 @@ impl Section {
 }
 
 const DISPLAY: &[Section] = &[
+    Section { title: "Playlists", controls: &[Control::ColorAlternateTakes] },
     Section {
         title: "Basics",
         controls: &[
@@ -522,6 +549,7 @@ const OPERATION: &[Section] = &[
             Control::Check("Disable DSP Mode when Disabling Record and Input"),
             Control::Check("Console-Style Input Monitoring Indicators"),
             Control::LoopRecordNewPlaylists,
+            Control::CaptureAllTakes,
             Control::Radios("Online Recording Starts", &["At Timecode Lock", "At Insertion or Selection"]),
             Control::Value("Destructive Punch File Length", "25 minutes"),
         ],
@@ -1066,6 +1094,8 @@ pub fn show(app: &mut SoundApp, ctx: &egui::Context) {
             let _ = app.run("ui.sends_default", json!({"level": draft.sends_default.id()}));
             let _ = app.run("ui.src_quality", json!({"quality": draft.src_quality.id()}));
             let _ = app.run("ui.loop_record_new_playlists", json!({"value": draft.loop_record_new_playlists}));
+            let _ = app.run("ui.capture_all_takes", json!({"value": draft.capture_all_takes}));
+            let _ = app.run("ui.color_alternate_takes", json!({"value": draft.color_alternate_takes}));
             // A session setting: only an actual change is written, so OK alone leaves the session
             // as it was.
             if draft.midi_offset != global_midi_offset(app) {
@@ -1423,6 +1453,12 @@ fn control_ui(ui: &mut egui::Ui, page: PreferencesPage, section: &str, index: us
         }
         Control::LoopRecordNewPlaylists => {
             ui.checkbox(&mut draft.loop_record_new_playlists, label("Create New Playlists when Loop Recording"));
+        }
+        Control::ColorAlternateTakes => {
+            ui.checkbox(&mut draft.color_alternate_takes, label("Color Alternate Takes"));
+        }
+        Control::CaptureAllTakes => {
+            ui.checkbox(&mut draft.capture_all_takes, label("Automatically Capture All Takes"));
         }
         Control::GlobalMidiOffset => {
             // Within ±10,000 samples, as `event.midi_track_offsets` keeps it.
@@ -2185,6 +2221,25 @@ mod tests {
         assert_eq!(harness.state_mut().run("ui.src_quality", json!({"quality": "better"})).unwrap()["quality"], "better");
         assert_eq!(harness.state().engine.src_quality(), SrcQuality::Better);
         assert!(!harness.state().engine.is_dirty(), "a preference doesn't modify the session");
+    }
+
+    #[test]
+    fn capture_all_takes_preference_applies_on_ok() {
+        for (button, expected) in [("OK", true), ("Cancel", false)] {
+            let mut harness = preferences_harness(egui::vec2(1280.0, 1000.0));
+            harness.state_mut().ui.preferences_page = PreferencesPage::Operation;
+            harness.run_steps(4);
+            assert!(!harness.state().ui.capture_all_takes);
+            let checkbox = harness.get_by_label("Automatically Capture All Takes");
+            assert_eq!(checkbox.accesskit_node().toggled(), Some(egui::accesskit::Toggled::False));
+            checkbox.click();
+            harness.run_steps(2);
+            assert!(!harness.state().ui.capture_all_takes);
+            harness.get_by_label(button).click();
+            harness.run_steps(2);
+            assert_eq!(harness.state().ui.capture_all_takes, expected);
+            assert!(!harness.state().engine.is_dirty());
+        }
     }
 
     /// Create New Playlists when Loop Recording is a working checkbox, off by default: a click

@@ -3268,6 +3268,36 @@ pub(crate) fn trimmed_with(
     Some((c, cut))
 }
 
+pub(crate) const COMP_SOURCE: &str = "comp.source.";
+
+/// The clip originally promoted into this one. Stored as a clip-owned setting so the
+/// relationship survives Save and Undo as well as splits on the comp.
+pub fn comp_source(s: &Session, id: ClipId) -> Option<ClipId> {
+    let prefix = format!("{COMP_SOURCE}{}.", id.0);
+    s.edit.values.range(prefix.clone()..).next().and_then(|(key, _)| key.strip_prefix(&prefix)?.parse().ok()).map(ClipId)
+}
+
+pub(crate) fn note_comp_source(s: &mut Session, id: ClipId, donor: ClipId) {
+    if id != donor {
+        let prefix = format!("{COMP_SOURCE}{}.", id.0);
+        if let Some((key, _)) = s.edit.values.range(prefix.clone()..).next().filter(|(key, _)| key.starts_with(&prefix)) {
+            let key = key.clone();
+            s.edit.values.remove(&key);
+        }
+        s.edit.values.insert(format!("{prefix}{}", donor.0), 1.0);
+    }
+}
+
+/// Whether a donor provides the same timeline material throughout this comp clip.
+pub fn comp_source_matches(clip: &Clip, donor: &Clip) -> bool {
+    clip.source().is_some()
+        && clip.source() == donor.source()
+        && clip.stretch == donor.stretch
+        && donor.start <= clip.start
+        && donor.end() >= clip.end()
+        && (donor.source_offset() as f64 + (clip.start - donor.start) as f64 / donor.stretch - clip.source_offset() as f64).abs() <= 0.5
+}
+
 /// Length of the file or movie under a clip; None for MIDI, which has no end.
 fn material_len(s: &Session, c: &Clip) -> Option<Samples> {
     match c.content {

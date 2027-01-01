@@ -882,6 +882,8 @@ pub fn recall_configuration(app: &mut SoundApp, saved: &Value) -> Result<(), Str
     // The audio device choice is a per-machine preference, and the device open now stays open.
     st.audio = app.ui.audio.clone();
     st.loop_record_new_playlists = app.ui.loop_record_new_playlists;
+    st.capture_all_takes = app.ui.capture_all_takes;
+    st.color_alternate_takes = app.ui.color_alternate_takes;
     st.impulse_folder.clone_from(&app.ui.impulse_folder);
     // How the Workspace window plays files is a way of working, not part of a layout.
     st.workspace_volume = app.ui.workspace_volume;

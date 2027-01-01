@@ -327,11 +327,14 @@ fn playlist_menu(app: &mut SoundApp, ui: &mut Ui, track: &Track, head: Rect, hea
         }
         ui.separator();
         let select = free(app, "track.playlist_select");
-        for (i, p) in track.playlists.iter().enumerate() {
-            if ui.add_enabled(select, egui::Button::selectable(i == track.active_playlist, &p.name)).clicked() {
-                let _ = app.run("track.playlist_select", json!({"track": id.0, "index": i}));
+        egui::ScrollArea::vertical().id_salt(("playlist_picker", id.0)).max_height(220.0).show(ui, |ui| {
+            for (i, p) in track.playlists.iter().enumerate() {
+                if ui.add_enabled(select, egui::Button::selectable(i == track.active_playlist, &p.name)).clicked() {
+                    let _ = app.run("track.playlist_select", json!({"track": id.0, "index": i}));
+                    ui.close();
+                }
             }
-        }
+        });
     });
 }
 

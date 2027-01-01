@@ -1027,6 +1027,7 @@ fn a_recording_note_that_can_not_be_read_is_kept_and_reported() {
             rate: 48_000,
             takes: vec![take],
             new_playlists: false,
+            capture_all_takes: false,
         };
         let writer = autosave::Autosaver::new(root.clone());
         // Save As moved the session while this take was recording.
@@ -1143,6 +1144,7 @@ fn recovering_with_an_offline_media_folder_keeps_the_take_across_save_as() {
         rate: 48_000,
         takes: vec![Take { track, path: take, channels: 1, bus: false }],
         new_playlists: false,
+        capture_all_takes: false,
     };
     let writer = Autosaver::new(root.clone());
     writer.write(first.engine.session_arc(), None, Some(pending));

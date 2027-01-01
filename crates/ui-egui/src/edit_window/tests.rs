@@ -2997,6 +2997,7 @@ fn stop_a_take(app: &mut SoundApp, media: &std::path::Path, track: TrackId, name
         rate: 48_000,
         takes: vec![Take { track, path, channels: 1, bus: false }],
         new_playlists: false,
+        capture_all_takes: false,
     });
     app.engine.transport.recording = true;
     app.stop_play();
@@ -5811,6 +5812,7 @@ fn a_selection_made_while_recording_leaves_the_live_take_where_it_records() {
             rate: 48_000,
             takes: Vec::new(),
             new_playlists: false,
+            capture_all_takes: false,
         });
         let before = super::clips::live_take_span(&app, 1_500);
         assert!(before.is_some_and(|(_, shown)| shown.start == 2_000), "pass: {pass:?}");
@@ -6427,20 +6429,17 @@ fn a_drag_on_a_take_ends_when_the_take_or_the_main_playlist_is_replaced() {
 }
 
 #[test]
-fn a_click_or_enter_on_a_take_uses_the_selection_there_or_else_the_clip() {
-    for way in ["a click", "a click that slips off the lane", "Enter"] {
+fn double_click_uses_the_whole_take_and_enter_uses_the_selection() {
+    for way in ["double click", "Enter"] {
         let (mut h, lane) = a_take("slip", "smart");
-        let press = |h: &mut Harness<SoundApp>| match way {
-            "a click" => click(h, lane.center()),
-            "Enter" => {
+        let press = |h: &mut Harness<SoundApp>| {
+            if way == "double click" {
+                double_click(h, lane.center());
+            } else {
                 h.get_by_role_and_label(Role::Button, "Take 2, alternate playlist of Vocal").focus();
                 h.run_steps(1);
                 h.key_press(egui::Key::Enter);
                 h.run_steps(2);
-            }
-            _ => {
-                let at = pos2(lane.center().x, lane.min.y + 1.0);
-                drag(h, at, at + vec2(2.0, -3.0));
             }
         };
         let (end, mid) = (main_playlist(&h)[0].2, sample_at(h.state().engine.session(), timeline(&h), lane.center().x));
@@ -6448,17 +6447,105 @@ fn a_click_or_enter_on_a_take_uses_the_selection_there_or_else_the_clip() {
         let track = h.state().engine.session().tracks[0].id.0;
         h.state_mut().run("edit.select", json!({"tracks": [track], "start": part.start, "end": part.end})).unwrap();
         press(&mut h);
-        assert_eq!(main_playlist(&h), with_the_take_in(part, end), "the selection, with {way}");
+        let expected = if way == "double click" { vec![("take".to_owned(), 0, end)] } else { with_the_take_in(part, end) };
+        assert_eq!(main_playlist(&h), expected, "{way}");
+        h.run_steps(30);
         h.state_mut().run("edit.select", json!({"start": part.start})).unwrap();
         press(&mut h);
-        assert_eq!(main_playlist(&h), [("take".to_owned(), 0, end)], "the whole clip, with {way}");
-        assert!(announced(&h, "Copied 1 clip to the main playlist"), "{way}");
-        if way == "Enter" {
-            h.state_mut().run("edit.select", json!({"start": end})).unwrap();
-            press(&mut h);
-            assert!(announced(&h, "No clip there: the main playlist stays as it is"));
-        }
+        assert_eq!(main_playlist(&h), [("take".to_owned(), 0, end)], "{way}");
     }
+}
+
+#[test]
+fn take_clicks_and_arrows_follow_the_comp_range() {
+    let (mut h, lane) = a_take("slip", "smart");
+    let s = h.state_mut().engine.session_mut();
+    let mut next = s.tracks[0].playlists[1].clips[0].clone();
+    next.id = s.new_clip_id();
+    next.name = "next".into();
+    s.tracks[0].playlists.push(soundcraft_model::Playlist { name: "Take 3".into(), clips: vec![next] });
+    h.run_steps(2);
+    let end = main_playlist(&h)[0].2;
+    let part = Range::new(end / 8, end / 4);
+    let track = h.state().engine.session().tracks[0].id.0;
+    h.state_mut().run("edit.select", json!({"tracks": [track], "start": part.start, "end": part.end})).unwrap();
+    let x_at = |h: &Harness<SoundApp>, sample| super::layout::x_of(h.state().engine.session(), timeline(h), sample);
+    let x = x_at(&h, (part.start + part.end) / 2);
+    click(&mut h, pos2(x, lane.center().y));
+    assert_eq!(main_playlist(&h), with_the_take_in(part, end));
+    assert_eq!(h.state().engine.session().edit.selection, part);
+    let transport_was_playing = h.state().is_playing();
+    h.key_press(egui::Key::Space);
+    h.run_steps(2);
+    assert_ne!(h.state().is_playing(), transport_was_playing);
+    assert_eq!(main_playlist(&h), with_the_take_in(part, end));
+    assert_eq!(h.state().engine.session().edit.selection, part);
+
+    h.key_press(egui::Key::ArrowDown);
+    h.run_steps(2);
+    let mut switched = with_the_take_in(part, end);
+    switched[1].0 = "next".to_owned();
+    assert_eq!(main_playlist(&h), switched);
+    assert_eq!(h.state().engine.session().edit.selection, part);
+    h.key_press(egui::Key::ArrowUp);
+    h.run_steps(2);
+    assert_eq!(main_playlist(&h), with_the_take_in(part, end));
+    assert_eq!(h.state().engine.session().edit.selection, part);
+
+    // Click on the first lane at the time of a different comp region sourced from the second lane.
+    let later = Range::new(end / 2, end * 3 / 4);
+    h.state_mut().run("track.playlist_promote", json!({"track": track, "playlist": 2, "start": later.start, "end": later.end})).unwrap();
+    h.run_steps(2);
+    let comp = main_playlist(&h);
+    let x = x_at(&h, (later.start + later.end) / 2);
+    click(&mut h, pos2(x, lane.center().y));
+    assert_eq!(main_playlist(&h), comp);
+    assert_eq!(h.state().engine.session().edit.selection, later);
+
+    // The arrow is handled by the actual source lane of the new region.
+    h.key_press(egui::Key::ArrowUp);
+    h.run_steps(2);
+    assert!(main_playlist(&h).contains(&("take".to_owned(), later.start, later.end)));
+    assert_eq!(h.state().engine.session().edit.selection, later);
+}
+
+#[test]
+fn clicking_and_resizing_a_focused_take_applies_its_range_to_the_comp() {
+    let (mut h, lane) = a_take("slip", "smart");
+    let tl = timeline(&h);
+    let s = h.state().engine.session_arc();
+    let end = main_playlist(&h)[0].2;
+    let track = s.tracks[0].id;
+    let left = tl.min.x + 130.0;
+    let right = tl.min.x + 360.0;
+    let part = Range::new(sample_at(&s, tl, left), sample_at(&s, tl, right));
+    h.state_mut().run("edit.select", json!({"tracks": [track.0], "start": part.start, "end": part.end})).unwrap();
+    super::tracks::select_take(h.state_mut(), track, 1, part);
+    h.run_steps(2);
+    assert_eq!(main_playlist(&h), [("main".to_owned(), 0, end)]);
+
+    click(&mut h, pos2((left + right) * 0.5, lane.center().y));
+    let comp = with_the_take_in(part, end);
+    assert_eq!(main_playlist(&h), comp);
+    let main = lane_rect(&s, s.track(track).unwrap(), row(&h, 0), tl);
+    let lines = edge_lines(&h);
+    assert!(lines.iter().any(|p| lane.contains(*p)), "the source take shows the range");
+    assert!(!lines.iter().any(|p| main.contains(*p)), "the main lane does not show a second selection");
+
+    let farther_left = left - 50.0;
+    drag(&mut h, pos2(left, lane.center().y), pos2(farther_left, lane.center().y));
+    let start = sample_at(&s, tl, farther_left);
+    let extended_left = Range::new(start, part.end);
+    assert_eq!(h.state().engine.session().edit.selection, extended_left);
+    assert_eq!(main_playlist(&h), with_the_take_in(extended_left, end));
+
+    let farther_right = right + 50.0;
+    drag(&mut h, pos2(right, lane.center().y), pos2(farther_right, lane.center().y));
+    let extended_both = Range::new(start, sample_at(&s, tl, farther_right));
+    assert_eq!(h.state().engine.session().edit.selection, extended_both);
+    assert_eq!(main_playlist(&h), with_the_take_in(extended_both, end));
+    h.state_mut().run("edit.undo", json!({})).unwrap();
+    assert_eq!(main_playlist(&h), with_the_take_in(extended_left, end));
 }
 
 /// The edit cursor stands still beside the moving playback line while playing: in both themes

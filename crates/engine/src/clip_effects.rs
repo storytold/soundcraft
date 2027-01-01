@@ -340,7 +340,7 @@ fn owner(key: &str) -> Option<ClipId> {
 
 /// Whole lengths saved by session import go away with the clips they describe.
 fn setting_owner(key: &str) -> Option<ClipId> {
-    if let Some(rest) = key.strip_prefix(crate::edit::IMPORT_SPAN) {
+    if let Some(rest) = key.strip_prefix(crate::edit::IMPORT_SPAN).or_else(|| key.strip_prefix(crate::edit::COMP_SOURCE)) {
         return rest.split_once('.').and_then(|(id, _)| id.parse().ok()).map(ClipId);
     }
     owner(key)
@@ -414,6 +414,9 @@ pub(crate) fn id_for_part(s: &mut Session, clip: ClipId, from: Samples) -> ClipI
 pub(crate) fn share(s: &mut Session, pairs: impl IntoIterator<Item = (ClipId, ClipId)>) {
     for (clip, new) in pairs {
         ClipEffects::of(s, clip).give(s, new);
+        if let Some(donor) = crate::edit::comp_source(s, clip) {
+            crate::edit::note_comp_source(s, new, donor);
+        }
         // A copy starts at the same file and stretch. A later cut compares its own length to this span.
         let prefix = format!("{}{id}.", crate::edit::IMPORT_SPAN, id = clip.0);
         if let Some((key, &length)) = s.edit.values.range(prefix.clone()..).next()
@@ -428,6 +431,9 @@ pub(crate) fn share(s: &mut Session, pairs: impl IntoIterator<Item = (ClipId, Cl
 pub(crate) fn share_copy(s: &mut Session, pairs: impl IntoIterator<Item = (ClipId, ClipId)>, from: Samples) {
     for (clip, new) in pairs {
         ClipEffects::of_copy(s, clip, from).give(s, new);
+        if let Some(donor) = crate::edit::comp_source(s, clip) {
+            crate::edit::note_comp_source(s, new, donor);
+        }
     }
 }
 

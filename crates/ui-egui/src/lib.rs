@@ -259,6 +259,10 @@ pub struct UiState {
     /// Playlists when Loop Recording). Off by default: the takes stay in the Clip List, with only
     /// the last on the track.
     pub loop_record_new_playlists: bool,
+    /// Keep each non-loop audio recording on an alternate playlist.
+    pub capture_all_takes: bool,
+    /// Give alternate takes and their comp regions a consistent accent.
+    pub color_alternate_takes: bool,
     /// This computer's Media Folders (Preferences › Operation).
     #[cfg(any(unix, windows))]
     pub media_catalog: soundcraft_engine::managed::Settings,
@@ -440,6 +444,8 @@ impl Default for UiState {
             undo_levels: 64,
             sends_default: preferences::SendsDefault::default(),
             loop_record_new_playlists: false,
+            capture_all_takes: false,
+            color_alternate_takes: false,
             #[cfg(any(unix, windows))]
             media_catalog: Default::default(),
             audio: soundcraft_playback::AudioConfig::default(),
@@ -627,6 +633,8 @@ pub enum Gesture {
         from: Samples,
         anchor: Samples,
         to: Option<Samples>,
+        /// Handle-to-pointer offset while resizing the comp range.
+        resize_offset: Option<Samples>,
     },
     MoveClips(edit_window::ClipDrag),
     /// A block on a closed folder's lane, or one of its edges.
@@ -909,6 +917,9 @@ pub struct SoundApp {
     /// The selection that is played was moved during the record pass (a marker recall, Tab): Stop leaves
     /// the insertion there instead of where the transport stopped.
     selection_cued: bool,
+    /// A donor clip identifies each track's auditioned playlist, for the playback view only.
+    auditioning_takes: std::collections::BTreeMap<TrackId, soundcraft_model::ClipId>,
+    audition_playback: bool,
     /// [`soundcraft_engine::playback_range`] when the record pass started. One changed by the end of the pass (a
     /// drag in the track area) counts as moved: Stop leaves it there too.
     record_selection: Option<Range>,

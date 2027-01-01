@@ -79,6 +79,7 @@ pub(crate) use track_markers::position_line;
 pub(crate) use tracks::track_menu_item_enabled;
 pub(crate) use tracks::{click_track, height_targets, track_context_menu_among};
 use tracks::{in_edit_window, track_row};
+pub(crate) use tracks::{step_focused_take, take_has_keyboard};
 use universe::universe;
 
 pub fn show(app: &mut SoundApp, ui: &mut Ui) {

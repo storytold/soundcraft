@@ -386,7 +386,8 @@ pub fn handle(app: &mut SoundApp, ctx: &egui::Context) {
                 || crate::panels::fret_has_keyboard(ctx)
                 || crate::panels::workspace_list_has_keyboard(ctx)));
     let panner = wants_keys && crate::widgets::surround_panner_has_keyboard(ctx);
-    let transport = note_grid || panner || (wants_keys && crate::panels::plugin_window_has_keyboard(app, ctx));
+    let take_lane = root && wants_keys && !covered(app, ctx) && crate::edit_window::take_has_keyboard(app, ctx);
+    let transport = take_lane || note_grid || panner || (wants_keys && crate::panels::plugin_window_has_keyboard(app, ctx));
     // Every focused control keeps the keys it could use itself and leaves the chords (Undo, Save, a window's
     // key) to the session (#2975). A text field, and anything [`covered`] finds over the window, keeps them all.
     let chords = wants_keys && !text_has_keyboard(ctx) && !covered(app, ctx);
@@ -460,6 +461,11 @@ pub fn handle(app: &mut SoundApp, ctx: &egui::Context) {
                 }
             }
             break;
+        }
+        if take_lane && !popup_open && !covered(app, ctx) && mods.is_none() && matches!(key, Key::ArrowUp | Key::ArrowDown) {
+            crate::edit_window::step_focused_take(app, ctx, key == Key::ArrowUp);
+            take_key(ctx, key, mods, kept.iter().filter(|press| **press == (key, mods)).count());
+            continue;
         }
         // Single keys go to the Clip List or the Groups list while it has the Keyboard Focus. Asked for each key,
         // as the one before may have opened a dialog.

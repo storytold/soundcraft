@@ -341,6 +341,11 @@ pub fn specs() -> Vec<CommandSpec> {
                 // last, leave the main playlist's material where it is.
                 let ids = crate::edit::paste(s, t, r.start, &clips, r.len(), false).unwrap_or_default();
                 crate::clip_effects::share_copy(s, clips.iter().map(|c| c.id).zip(ids.iter().copied()), r.start);
+                for (clip, &id) in clips.iter().zip(&ids) {
+                    if clip.source().is_some() {
+                        crate::edit::note_comp_source(s, id, clip.id);
+                    }
+                }
                 Ok(json!({"clips": ids}))
             }
         ),

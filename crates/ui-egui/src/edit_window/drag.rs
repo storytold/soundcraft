@@ -263,11 +263,11 @@ fn follow_pointer(app: &mut SoundApp, ctx: &egui::Context, p: Pos2, held: bool) 
                 *tracks = s.tracks.iter().map(|t| t.id).filter(|t| wanted.contains(&t.0)).collect();
             }
         }
-        Some(Gesture::Comp { from_x, from, to, .. }) => {
+        Some(Gesture::Comp { from_x, from, to, resize_offset, .. }) => {
             let away = |x: f32| (p.x - x).abs() > ctx.options(|o| o.input_options.max_click_dist);
             *from_x = from_x.filter(|x| !away(*x));
             // The view may have scrolled or zoomed since the press.
-            *to = (from_x.is_none() && away(x_of(&s, tl, *from))).then(|| snap(&s, at));
+            *to = (from_x.is_none() && away(x_of(&s, tl, *from))).then(|| snap(&s, at.saturating_add(resize_offset.unwrap_or(0)).max(0)));
         }
         Some(Gesture::MoveClips(drag)) => steer_clips(drag, ctx, &s, app.engine.revision, to_track, at),
         Some(Gesture::Block(_)) => {}
@@ -396,10 +396,13 @@ pub(super) fn edit_group_members(s: &Session, of: &std::collections::HashSet<u64
 fn finish_drag(app: &mut SoundApp, s: &Session, tl: Rect, p: Option<Pos2>) {
     match app.gesture.take() {
         Some(Gesture::MoveClips(drag)) => drop_clips(app, &drag),
-        Some(Gesture::Comp { track, playlist, anchor, to: Some(to), .. }) if to != anchor => {
+        Some(Gesture::Comp { track, playlist, anchor, to: Some(to), resize_offset, .. }) if to != anchor || resize_offset.is_some() => {
             let (start, end) = (anchor.min(to), anchor.max(to));
             let _ = app.run("edit.select", json!({"tracks": [track.0], "start": start, "end": end, "exact": true}));
-            let _ = app.run("track.playlist_promote", json!({"track": track.0, "playlist": playlist, "start": start, "end": end}));
+            let range = Range::new(start, end);
+            if (range.is_empty() || !super::tracks::promote_take(app, track, playlist, range)) && resize_offset.is_some() {
+                super::tracks::select_take(app, track, playlist, range);
+            }
         }
         Some(Gesture::Block(drag)) => super::folder_block::release(app, &drag),
         Some(Gesture::Fade { clip, fade_in, to, .. }) => {

@@ -549,14 +549,34 @@ fn clip_selected(s: &Session, track: &Track, clip: &Clip) -> bool {
 }
 
 /// `cut`: how the clip meets its neighbours in its playlist (see [`clip_cuts`]).
+pub(super) struct ClipSelection {
+    pub clips: bool,
+    pub range: Option<Range>,
+}
+
 pub(super) fn draw_clip(cl: &ClipLane<'_>, clip: &Clip, cut: ClipCut, dim: bool) {
+    let selection = ClipSelection { clips: true, range: super::tracks::shown_selection(cl.app, cl.s, cl.track) };
+    draw_clip_with_selection(cl, clip, cut, dim, selection, None, true);
+}
+
+/// Alternate playlists show the range only on the focused take.
+pub(super) fn draw_clip_with_selection(
+    cl: &ClipLane<'_>,
+    clip: &Clip,
+    cut: ClipCut,
+    dim: bool,
+    selection: ClipSelection,
+    lane_color: Option<[u8; 3]>,
+    editable_gain: bool,
+) {
     let ClipLane { app, painter, s, track, tl, lane, backdrop, .. } = *cl;
     let r = clip_rect(s, tl, lane, clip);
     let (x0, x1) = (r.min.x, r.max.x);
-    let range = super::tracks::shown_selection(app, s, track);
-    let selected = s.edit.selected_clips.contains(&clip.id) || range.is_some_and(|sel| sel.start <= clip.start && sel.end >= clip.end());
+    let range = selection.range;
+    let selected =
+        (selection.clips && s.edit.selected_clips.contains(&clip.id)) || range.is_some_and(|sel| sel.start <= clip.start && sel.end >= clip.end());
     let greyed = clip.muted || dim;
-    let color = clip.color.unwrap_or(track.color);
+    let color = clip.color.or(lane_color).unwrap_or(track.color);
     let paint = |selected: bool| {
         let (mut body, _, mut wave) = clip_colors(color, selected);
         if greyed {
@@ -623,9 +643,11 @@ pub(super) fn draw_clip(cl: &ClipLane<'_>, clip: &Clip, cut: ClipCut, dim: bool)
         }
     }
     draw_crossfade_tail(cl, &g);
-    draw_gain_line(cl, clip, &g);
+    if editable_gain {
+        draw_gain_line(cl, clip, &g);
+    }
     draw_fades(cl, clip, &g);
-    draw_clip_overlays(cl, clip, &g);
+    draw_clip_overlays(cl, clip, &g, editable_gain);
 }
 
 /// How opaque a clip body is with Clip Transparency on.
@@ -910,7 +932,7 @@ fn draw_fades(cl: &ClipLane<'_>, clip: &Clip, g: &ClipGeom<'_>) {
 }
 
 /// Optional clip overlays (View › Clip).
-fn draw_clip_overlays(cl: &ClipLane<'_>, clip: &Clip, g: &ClipGeom<'_>) {
+fn draw_clip_overlays(cl: &ClipLane<'_>, clip: &Clip, g: &ClipGeom<'_>, editable_gain: bool) {
     let ClipLane { painter, s, clips, sorted, tl, lane, on_top, .. } = *cl;
     let ClipGeom { r, cut, dim, .. } = *g;
     // Optional clip overlays (View › Clip).
@@ -926,7 +948,7 @@ fn draw_clip_overlays(cl: &ClipLane<'_>, clip: &Clip, g: &ClipGeom<'_>) {
     }
     // The gain pill drawn at the clip's bottom-left (see `draw_gain_line`), which the other marks
     // there keep clear of.
-    let gain = if dim { None } else { gain_pill(painter, s, tl, lane, clip).map(|(_, _, pill)| pill) };
+    let gain = if editable_gain && !dim { gain_pill(painter, s, tl, lane, clip).map(|(_, _, pill)| pill) } else { None };
     // The time label and the FX pill share the bottom row with the gain pill, laid out together.
     let fx = (s.edit.flag("view.clip.effects_status") && s.edit.values.keys().any(|k| k.starts_with(&format!("clip_fx.{}.", clip.id.0))))
         .then(|| painter.layout_no_wrap("FX".to_owned(), bold(9.0), FX_MARK).size() + vec2(2.0 * PILL_PAD, 2.0));

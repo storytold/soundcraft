@@ -1,6 +1,7 @@
 use super::automation::draw_automation;
 use super::clips::{
-    ClipCut, ClipLane, GridLines, clip_cuts, clip_rect, draw_clip, draw_live_midi_take, draw_live_take, draw_strip_silence, trim_lane_preview,
+    ClipCut, ClipLane, ClipSelection, GridLines, clip_cuts, clip_rect, draw_clip, draw_live_midi_take, draw_live_take, draw_strip_silence,
+    trim_lane_preview,
 };
 use super::drag::move_lane_preview;
 use super::header::{header_column, insert_list_columns, track_header};
@@ -11,7 +12,8 @@ use super::{
     Align2, AutoParam, Clip, Gesture, Pos2, Range, Rect, Sense, Session, SoundApp, Stroke, Tokens, Tool, Track, TrackHeight, TrackId, TrackKind, Ui,
     json, ops, pos2, regular, rgb, vec2,
 };
-use soundcraft_model::TrackPlugins;
+use soundcraft_model::{ClipId, Playlist, SourceId, TRACK_COLORS, TrackPlugins};
+use std::collections::HashMap;
 
 /// How see-through a clip drag draws the clips it carries, so the lane under them still shows.
 const MOVE_PREVIEW_OPACITY: f32 = 0.6;
@@ -344,6 +346,8 @@ pub(super) fn track_row(app: &mut SoundApp, ui: &mut Ui, id: TrackId, row: Rect,
     let selected = s.edit.selected_tracks.contains(&id);
     let head_w = tl.min.x - row.min.x - cols.iter().map(|c| c.3).sum::<f32>();
     let head = Rect::from_min_max(row.min, pos2(row.min.x + head_w, row.max.y));
+    let main_h = app.engine.shown_height(track).points();
+    let main_head = Rect::from_min_max(head.min, pos2(head.max.x, (head.min.y + main_h).min(head.max.y)));
     let (head_bg, lane_bg) = crate::theme::track_backgrounds(track.color, selected, app.ui.track_tint);
     let mut x = head.max.x;
     let list = app.ui.insert_slots == crate::mix_window::InsertLayout::List;
@@ -352,16 +356,15 @@ pub(super) fn track_row(app: &mut SoundApp, ui: &mut Ui, id: TrackId, row: Rect,
         if list && is_insert_column(col) {
             // One list over all the insert columns, drawn with the first.
             if inserts > 0 {
-                insert_list_columns(app, ui, track, inserts, Rect::from_min_size(pos2(x, row.min.y), vec2(w * inserts as f32, row.height())));
+                insert_list_columns(app, ui, track, inserts, Rect::from_min_size(pos2(x, row.min.y), vec2(w * inserts as f32, main_head.height())));
             }
             inserts = 0;
             x += w;
             continue;
         }
-        header_column(app, ui, track, col, Rect::from_min_size(pos2(x, row.min.y), vec2(w, row.height())), head_bg);
+        header_column(app, ui, track, col, Rect::from_min_size(pos2(x, row.min.y), vec2(w, main_head.height())), head_bg);
         x += w;
     }
-    let main_h = app.engine.shown_height(track).points();
     let lane = lane_rect(&s, track, row, tl);
     let bounds = lane.intersect(ui.clip_rect());
     let spans = (track.is_folder() && !track.folder_open).then(|| cached_folder_spans(app, ui.ctx(), &s));
@@ -379,7 +382,7 @@ pub(super) fn track_row(app: &mut SoundApp, ui: &mut Ui, id: TrackId, row: Rect,
         paint_folder_shape(ui, head, strip_rect(&s, track, head).max.x, head_bg);
     }
     let omitted_rows = folder.as_ref().map_or(0, |(preview, _)| preview.omitted.len());
-    track_header(app, ui, track, head, selected, head_bg, omitted_rows);
+    track_header(app, ui, track, main_head, selected, head_bg, omitted_rows);
     // Lane.
     ui.painter().vline(tl.min.x - 0.5, row.y_range(), Stroke::new(1.0, t.border));
     let painter = ui.painter().with_clip_rect(bounds);
@@ -413,9 +416,14 @@ pub(super) fn track_row(app: &mut SoundApp, ui: &mut Ui, id: TrackId, row: Rect,
     }
     let sorted = clips.is_sorted_by_key(|c| c.start);
     let cut_of = clip_cuts(&clips);
+    let show_playlists = track.view == "playlists";
+    let in_take =
+        show_playlists && (selected_take(app, &s, track).is_some() || matches!(app.gesture, Some(Gesture::Comp { track: from, .. }) if from == id));
+    let main_selection = (!in_take).then(|| shown_selection(app, &s, track)).flatten();
+    let main_span = (!in_take).then(|| selection_span(app, &s, track, tl, lane)).flatten();
     // Empty lane inside the time selection gets a neutral veil; clips draw over it in their own
     // selected colours.
-    if let Some(span) = selection_span(app, &s, track, tl, lane) {
+    if let Some(span) = main_span {
         draw_selection_veil(
             &painter,
             &t,
@@ -437,10 +445,26 @@ pub(super) fn track_row(app: &mut SoundApp, ui: &mut Ui, id: TrackId, row: Rect,
     }
     let lane_clips = ClipLane { app, painter: &painter, s: &s, track, clips: &clips, on_top, sorted, tl, lane, backdrop: lane_bg };
     let clip_list = ui.scope_id().with(("timeline_clips", id.0));
-    let show_playlists = track.view == "playlists";
     let playlist_name = if show_playlists { track.playlist().map(|playlist| playlist.name.as_str()) } else { None };
+    let origins = CompOrigins::visible(&s, track, &drawn);
     for clip in &drawn {
-        draw_clip(&lane_clips, clip, cut_of(clip), auto_view.is_some());
+        let selection = ClipSelection { clips: !in_take, range: main_selection };
+        super::clips::draw_clip_with_selection(&lane_clips, clip, cut_of(clip), auto_view.is_some(), selection, None, true);
+        if let Some(&donor) = origins.by_clip.get(&clip.id) {
+            let playlist = &track.playlists[donor];
+            let rect = clip_rect(&s, tl, lane, clip).intersect(lane);
+            if rect.width() >= 24.0 && rect.height() >= 14.0 {
+                let label = pos2(rect.max.x - 4.0, rect.max.y - 3.0);
+                let word = painter.layout_no_wrap(playlist.name.clone(), regular(9.5), t.text);
+                let width = word.size().x.min(rect.width() - 8.0);
+                let badge = Rect::from_min_max(pos2(label.x - width - 3.0, label.y - word.size().y), pos2(label.x, label.y));
+                let painter = painter.with_clip_rect(badge);
+                let fill =
+                    if app.ui.color_alternate_takes { t.playlist_lane.lerp_to_gamma(rgb(take_color(playlist, donor)), 0.2) } else { t.playlist_lane };
+                painter.rect_filled(badge, 2.0, fill);
+                painter.galley(badge.min + vec2(2.0, 0.0), word, t.text);
+            }
+        }
         // The temporary trim preview shares its clip ID with the settled clip.
         if preview.as_ref().is_none_or(|(transient, _)| !std::ptr::eq(*clip, transient)) {
             super::clips::describe_settled_clip(&lane_clips, ui, clip_list, playlist_name, clip);
@@ -474,7 +498,7 @@ pub(super) fn track_row(app: &mut SoundApp, ui: &mut Ui, id: TrackId, row: Rect,
         draw_automation(&painter, &s, track, &p, tl, lane, stroke);
     }
     // The time selection's edge on this track, over the clips (see `draw_clip` for their colours).
-    if let Some(span) = selection_span(app, &s, track, tl, lane) {
+    if let Some(span) = main_span {
         draw_selection_edge(&painter, &t, lane, span);
     }
     let strip = crate::dialogs::strip_silence_rectangles(app, ui.ctx());
@@ -488,7 +512,7 @@ pub(super) fn track_row(app: &mut SoundApp, ui: &mut Ui, id: TrackId, row: Rect,
         marker_lane(app, ui, track, Rect::from_min_max(pos2(tl.min.x, y), pos2(tl.max.x, y + marker_h)), tl);
     }
     if show_playlists {
-        playlist_lanes(app, ui, track, row, main_h + marker_h, tl);
+        playlist_lanes(app, ui, track, head, main_h + marker_h, tl, &origins);
     }
 }
 
@@ -574,35 +598,246 @@ fn draw_selection_veil(painter: &egui::Painter, t: &Tokens, lane: Rect, (x0, x1)
     }
 }
 
-/// Alternate playlists as lanes under the main one; dragging across one, or clicking a clip, promotes that part (comping).
-fn playlist_lanes(app: &mut SoundApp, ui: &mut Ui, track: &Track, row: Rect, main_h: f32, tl: Rect) {
+/// Which take and time range have keyboard focus in the expanded playlists.
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct CompSelection {
+    track: TrackId,
+    main: usize,
+    donor_clip: ClipId,
+    range: Range,
+    edit_range: Range,
+}
+
+struct CompOrigins {
+    by_clip: HashMap<ClipId, usize>,
+    used: Vec<Vec<Range>>,
+}
+
+impl CompOrigins {
+    fn visible(s: &Session, track: &Track, drawn: &[&Clip]) -> Self {
+        let mut out = Self { by_clip: HashMap::new(), used: vec![Vec::new(); track.playlists.len()] };
+        if track.playlists.len() < 2 {
+            return out;
+        }
+        let mut by_source = HashMap::<SourceId, Vec<(usize, &Clip)>>::new();
+        for (index, playlist) in track.playlists.iter().enumerate().filter(|(i, _)| *i != track.active_playlist) {
+            for clip in &playlist.clips {
+                if let Some(source) = clip.source() {
+                    by_source.entry(source).or_default().push((index, clip));
+                }
+            }
+        }
+        for clip in drawn {
+            let Some(candidates) = clip.source().and_then(|source| by_source.get(&source)) else { continue };
+            let explicit = ops::comp_source(s, clip.id).and_then(|id| candidates.iter().find(|(_, donor)| donor.id == id));
+            let donor = if let Some(&(index, donor)) = explicit {
+                ops::comp_source_matches(clip, donor).then_some(index)
+            } else {
+                let mut matching = candidates.iter().filter(|(_, donor)| ops::comp_source_matches(clip, donor)).map(|(i, _)| *i);
+                matching.next().filter(|i| matching.all(|other| other == *i))
+            };
+            if let Some(i) = donor {
+                out.by_clip.insert(clip.id, i);
+                out.used[i].push(clip.range());
+            }
+        }
+        out
+    }
+}
+
+fn take_color(playlist: &Playlist, index: usize) -> [u8; 3] {
+    let id = playlist.clips.iter().find_map(Clip::source).map_or(index as u64, |source| source.0);
+    TRACK_COLORS[(id % TRACK_COLORS.len() as u64) as usize]
+}
+
+pub(super) fn promote_take(app: &mut SoundApp, track: TrackId, playlist: usize, range: Range) -> bool {
+    let result = app.run("track.playlist_promote", json!({"track": track.0, "playlist": playlist, "start": range.start, "end": range.end}));
+    if !result.is_ok_and(|reply| reply["clips"].as_array().is_some_and(|clips| !clips.is_empty())) {
+        return false;
+    }
+    select_take(app, track, playlist, range);
+    true
+}
+
+pub(super) fn select_take(app: &mut SoundApp, track: TrackId, playlist: usize, range: Range) {
+    let s = app.engine.session();
+    app.edit_layout.comp_selection = s.track(track).and_then(|t| {
+        let clips = &t.playlists.get(playlist)?.clips;
+        let donor_clip = clips.iter().find(|clip| clip.range().overlaps(&range)).or_else(|| clips.first())?.id;
+        Some(CompSelection { track, main: t.active_playlist, donor_clip, range, edit_range: s.edit.selection })
+    });
+}
+
+fn selected_take(app: &SoundApp, s: &Session, track: &Track) -> Option<(usize, Range)> {
+    let focus = app.edit_layout.comp_selection?;
+    if focus.track != track.id || focus.main != track.active_playlist || focus.edit_range != s.edit.selection {
+        return None;
+    }
+    let index = track.playlists.iter().position(|playlist| playlist.clip(focus.donor_clip).is_some())?;
+    (index != track.active_playlist).then_some((index, focus.range))
+}
+
+fn focused_take(app: &SoundApp, s: &Session, track: &Track, origins: &CompOrigins) -> Option<(usize, Range)> {
+    if let Some(selection) = selected_take(app, s, track) {
+        return Some(selection);
+    }
+    if s.edit.selected_tracks.as_slice() == [track.id] && !s.edit.selection.is_empty() {
+        let mut clips = track.clips().iter().filter(|clip| clip.range().overlaps(&s.edit.selection));
+        let clip = clips.next()?;
+        if clips.next().is_none() {
+            return origins.by_clip.get(&clip.id).map(|&index| (index, s.edit.selection));
+        }
+    }
+    None
+}
+
+fn neighboring_take(track: &Track, from: usize, range: Range, up: bool) -> Option<usize> {
+    let usable = |index: &usize| *index != track.active_playlist && track.playlists[*index].clips.iter().any(|clip| clip.range().overlaps(&range));
+    if up { (0..from).rev().find(usable) } else { (from + 1..track.playlists.len()).find(usable) }
+}
+
+fn take_lane_id(app: &SoundApp, track: TrackId, index: usize) -> egui::Id {
+    egui::Id::unique(("edit_playlist_lane", app.doc_epoch, track.0, index))
+}
+
+fn take_focus_slot() -> egui::Id {
+    egui::Id::unique("edit_playlist_keyboard_focus")
+}
+
+const TAKE_KEYS: egui::EventFilter = egui::EventFilter { vertical_arrows: true, horizontal_arrows: false, tab: false, escape: false };
+
+fn register_take_focus(app: &SoundApp, ctx: &egui::Context, id: egui::Id) {
+    ctx.data_mut(|data| data.insert_temp(take_focus_slot(), (app.doc_epoch, id)));
+}
+
+fn request_take_focus(app: &SoundApp, ctx: &egui::Context, id: egui::Id) {
+    register_take_focus(app, ctx, id);
+    ctx.memory_mut(|m| m.request_focus_with_filter(id, TAKE_KEYS));
+    ctx.request_repaint();
+}
+
+pub(crate) fn take_has_keyboard(app: &SoundApp, ctx: &egui::Context) -> bool {
+    if app.ui.window != crate::MainWindow::Edit && !app.ui.mix_separate {
+        return false;
+    }
+    let target = ctx.data(|data| data.get_temp::<(u64, egui::Id)>(take_focus_slot()));
+    target.is_some_and(|(document, id)| document == app.doc_epoch && ctx.memory(|m| m.has_focus(id)))
+}
+
+/// Route an arrow in the same input pass as the transport and ahead of painting any lanes.
+pub(crate) fn step_focused_take(app: &mut SoundApp, ctx: &egui::Context, up: bool) {
+    let Some(selection) = app.edit_layout.comp_selection else { return };
+    let s = app.engine.session_arc();
+    let Some(track) = s.track(selection.track).filter(|t| t.view == "playlists") else { return };
+    let Some((index, range)) = selected_take(app, &s, track) else { return };
+    if !ctx.memory(|m| m.has_focus(take_lane_id(app, track.id, index))) || app.gesture.is_some() {
+        return;
+    }
+    if let Some(destination) = neighboring_take(track, index, range, up) {
+        promote_take(app, track.id, destination, range);
+        if selected_take(app, app.engine.session(), track).is_some_and(|(i, _)| i == destination) {
+            request_take_focus(app, ctx, take_lane_id(app, track.id, destination));
+        }
+    } else {
+        let message = if up { "No earlier take overlaps the selected range" } else { "No later take overlaps the selected range" };
+        app.ui.say(crate::localization::text(message).into());
+    }
+}
+
+/// Keep the used and selected material clear. Dim the rest against the current lane background.
+fn dim_unused_take(painter: &egui::Painter, lane: Rect, background: egui::Color32, clear: impl Iterator<Item = (f32, f32)>) {
+    let mut clear: Vec<_> = clear.collect();
+    clear.sort_by(|left, right| left.0.total_cmp(&right.0));
+    let veil = egui::Color32::from_rgba_unmultiplied(background.r(), background.g(), background.b(), 100);
+    let mut left = lane.min.x;
+    for (start, end) in clear.into_iter().chain(std::iter::once((lane.max.x, lane.max.x))) {
+        let right = start.clamp(lane.min.x, lane.max.x);
+        if right > left {
+            painter.rect_filled(Rect::from_x_y_ranges(left..=right, lane.y_range()), 0.0, veil);
+        }
+        left = left.max(end.clamp(lane.min.x, lane.max.x));
+    }
+}
+
+fn playlist_lanes(app: &mut SoundApp, ui: &mut Ui, track: &Track, header: Rect, main_h: f32, tl: Rect, origins: &CompOrigins) {
     let t = Tokens::current();
     let s = app.engine.session_arc();
-    let mut y = row.min.y + main_h;
+    let mut y = header.min.y + main_h;
     let drags = matches!(s.edit.tool, Tool::Smart | Tool::Selector | Tool::Grabber) && !app.edit_layout.middle_pan_frame;
     let source = match app.gesture {
         Some(Gesture::Comp { track: from, playlist, to: Some(_), .. }) if from == track.id => Some(playlist),
         _ => None,
     };
+    let focused = focused_take(app, &s, track, origins);
+    let edit_range = (s.edit.selected_tracks.contains(&track.id) && !s.edit.selection.is_empty()).then_some(s.edit.selection);
+    let wanted = focused.map(|(_, range)| range).filter(|range| !range.is_empty()).or(edit_range);
+    let has_used_takes = !origins.by_clip.is_empty();
+    let auditioned = app.auditioned_playlist(track);
+    let mut focus_after_click = None;
     for (i, pl) in track.playlists.iter().enumerate() {
         if i == track.active_playlist {
             continue;
         }
         let lane = Rect::from_min_max(pos2(tl.min.x, y), pos2(tl.max.x, y + LANE_H));
-        let head = Rect::from_min_max(pos2(row.min.x + 12.0, y), pos2(tl.min.x, y + LANE_H));
+        let head = Rect::from_min_max(pos2((header.min.x + 12.0).min(header.max.x), y), pos2(header.max.x, y + LANE_H));
         ui.painter().rect_filled(lane, 0.0, t.playlist_lane);
         // A file dragged in from outside and released on an alternate lane lands on its track's active playlist.
         app.file_drops.alternate_lane(track, lane);
-        ui.painter().text(pos2(head.min.x + 4.0, head.center().y), Align2::LEFT_CENTER, &pl.name, regular(10.5), t.text_dim);
+        let color = app.ui.color_alternate_takes.then(|| take_color(pl, i));
+        let head_painter = ui.painter().with_clip_rect(head);
+        if let Some(color) = color {
+            head_painter.rect_filled(head, 0.0, t.playlist_lane.lerp_to_gamma(rgb(color), 0.25));
+        }
+        let speaker = Rect::from_center_size(pos2(head.max.x - 11.0, head.center().y), vec2(20.0, 20.0));
+        let active = auditioned == Some(i);
+        let enabled = !app.engine.transport.recording && !pl.clips.is_empty();
+        let speaker_id = take_lane_id(app, track.id, i).with("audition");
+        let speaker_options = egui::InteractOptions { enabled, activate_on_space: false, ..Default::default() };
+        let speaker_response = ui.interact_opt(speaker, speaker_id, Sense::click(), speaker_options);
+        if speaker_response.has_focus() {
+            register_take_focus(app, ui.ctx(), speaker_id);
+        }
+        let label = if active { crate::localized_format!("Stop auditioning {}", pl.name) } else { crate::localized_format!("Audition {}", pl.name) };
+        speaker_response.widget_info(|| egui::WidgetInfo::selected(egui::Role::Button, enabled, active, &label));
+        if active || speaker_response.hovered() {
+            head_painter.rect_filled(speaker, 2.0, t.header_selected);
+        }
+        let ink = if active {
+            t.accent
+        } else if enabled {
+            t.text
+        } else {
+            t.text_dim
+        };
+        crate::icons::draw(&head_painter, speaker.shrink(2.0), "speaker", ink);
+        crate::widgets::show_focus(&head_painter, speaker, &speaker_response);
+        let speaker_response = speaker_response.on_hover_text(label);
+        if speaker_response.clicked() {
+            let _ = app.run("ui.audition_take", json!({"track": track.id.0, "playlist": i}));
+            if speaker_response.clicked_by(egui::PointerButton::Primary)
+                && let Some((index, _)) = selected_take(app, &s, track)
+            {
+                focus_after_click = Some(index);
+            }
+        }
+        let label_right = (speaker.min.x - 2.0).max(head.min.x);
+        let label_area = Rect::from_min_max(head.min, pos2(label_right, head.max.y));
+        head_painter.with_clip_rect(label_area).text(pos2(head.min.x + 5.0, head.center().y), Align2::LEFT_CENTER, &pl.name, regular(10.5), t.text);
         let painter = ui.painter().with_clip_rect(lane.intersect(ui.clip_rect()));
         app.edit_layout.marker_lines.draw(&painter, lane);
         let sorted = pl.clips.is_sorted_by_key(|c| c.start);
         let view = Range::new(sample_at(&s, tl, tl.min.x), sample_at(&s, tl, tl.max.x));
         let cut_of = clip_cuts(&pl.clips);
-        // The selection shows on every lane of a selected track: clicking inside it here promotes
-        // that range of this take. During a drag, the other takes are greyed out.
+        // Only the source being dragged or the focused take shows a local selection.
         let other = source.is_some_and(|from| from != i);
-        let span = selection_span(app, &s, track, tl, lane).filter(|_| !other);
+        let selected = if source == Some(i) {
+            shown_selection(app, &s, track)
+        } else if !other {
+            focused.filter(|(from, _)| *from == i).map(|(_, range)| range)
+        } else {
+            None
+        };
+        let span = selected.map(|range| (x_of(&s, tl, range.start), x_of(&s, tl, range.end)));
         if let Some(span) = span {
             draw_selection_veil(
                 &painter,
@@ -620,54 +855,127 @@ fn playlist_lanes(app: &mut SoundApp, ui: &mut Ui, track: &Track, row: Rect, mai
         // Alternate lanes use their existing playlist slots; the main lane keeps its track ID.
         let clip_list = ui.scope_id().with(("timeline_clips", track.id.0, i));
         for c in pl.clips.iter().filter(|c| c.range().overlaps(&view)) {
-            draw_clip(&clip_lane, c, cut_of(c), other);
+            let selection = ClipSelection { clips: false, range: selected };
+            super::clips::draw_clip_with_selection(&clip_lane, c, cut_of(c), other, selection, color, false);
             super::clips::describe_settled_clip(&clip_lane, ui, clip_list, Some(&pl.name), c);
+        }
+        if has_used_takes && !other {
+            let visible = origins.used[i].iter().copied().chain(selected).filter_map(|range| range.intersect(&view));
+            dim_unused_take(&painter, lane, t.playlist_lane, visible.map(|range| (x_of(&s, tl, range.start), x_of(&s, tl, range.end))));
         }
         if let Some(span) = span {
             draw_selection_edge(&painter, &t, lane, span);
         }
-        let resp = ui.interact(lane, ui.scope_id().with(("pl_lane", track.id.0, i)), Sense::click_and_drag());
+        let id = take_lane_id(app, track.id, i);
+        let options = egui::InteractOptions { activate_on_space: false, ..Default::default() };
+        let resp = ui.interact_opt(lane, id, Sense::click_and_drag(), options);
         resp.widget_info(|| {
             let name = crate::localized_format!("{playlist}, alternate playlist of {track}", playlist = pl.name, track = track.name);
-            egui::WidgetInfo::labeled(egui::Role::Button, ui.is_enabled(), name)
+            let mut info = egui::WidgetInfo::labeled(egui::Role::Button, ui.is_enabled(), name);
+            info.selected = Some(selected.is_some());
+            info
         });
         if resp.has_focus() {
-            crate::widgets::focus_ring(&painter, lane.shrink(3.0));
+            register_take_focus(app, ui.ctx(), id);
+            ui.memory_mut(|m| m.set_focus_lock_filter(id, TAKE_KEYS));
+            if selected.is_none() {
+                crate::widgets::focus_ring(&painter, lane.shrink(3.0));
+            }
         }
         if drags && resp.hovered() {
             ui.ctx().set_cursor_icon(egui::CursorIcon::Text);
         }
-        if drags
-            && resp.drag_started_by(egui::PointerButton::Primary)
+        let mut resize = None;
+        if let (Some(range), Some((left, right))) = (selected, span) {
+            // Keep both handle hit areas usable when the selection is narrower than the handles.
+            let middle = (left + right) * 0.5;
+            for (name, x, center, edge, anchor) in [
+                ("Resize selection start", left, left.min(middle - 6.0), range.start, range.end),
+                ("Resize selection end", right, right.max(middle + 6.0), range.end, range.start),
+            ] {
+                if !lane.x_range().contains(x) {
+                    continue;
+                }
+                let grip = Rect::from_center_size(pos2(center, lane.center().y), vec2(7.0, 16.0));
+                let hit = grip.expand2(vec2(2.0, 4.0)).intersect(lane);
+                let sense = Sense::click_and_drag().difference(Sense::focusable_noninteractive());
+                let handle = ui.interact(hit, id.with(name), sense).on_hover_cursor(egui::CursorIcon::ResizeHorizontal);
+                handle.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Slider, ui.is_enabled(), crate::localization::text(name)));
+                painter.rect(grip, 2.0, t.selection_edge_inner, Stroke::new(1.0, t.selection_edge), egui::StrokeKind::Inside);
+                if handle.drag_started_by(egui::PointerButton::Primary) {
+                    resize = Some((edge, anchor));
+                } else if handle.clicked_by(egui::PointerButton::Primary) {
+                    focus_after_click = Some(i);
+                }
+            }
+        }
+        if (resize.is_some() || drags && resp.drag_started_by(egui::PointerButton::Primary))
             && let Some(p) = ui.input(|i| i.pointer.press_origin())
         {
             let from = sample_at(&app.edit_layout.at_press(&app.engine).0, tl, p.x).max(0);
-            let (main, clips, anchor) = (track.active_playlist, pl.clips.iter().map(|c| c.id).collect(), snap(&s, from));
-            app.gesture = Some(Gesture::Comp { track: track.id, main, playlist: i, clips, from_x: Some(p.x), from, anchor, to: None });
+            request_take_focus(app, ui.ctx(), id);
+            let main = track.active_playlist;
+            let clips = pl.clips.iter().map(|c| c.id).collect();
+            let anchor = resize.map_or_else(|| snap(&s, from), |(_, anchor)| anchor);
+            let resize_offset = resize.map(|(edge, _)| edge.saturating_sub(from));
+            app.gesture = Some(Gesture::Comp { track: track.id, main, playlist: i, clips, from_x: Some(p.x), from, anchor, to: None, resize_offset });
         }
-        if resp.clicked() {
-            let sel = s.edit.selection;
-            // Pressed from the keyboard, the lane acts at the edit selection.
-            let at = resp.interact_pointer_pos().map_or(sel.start, |p| sample_at(&s, tl, p.x));
-            let (start, end) = if !sel.is_empty() && sel.contains(at) {
-                (sel.start, sel.end)
+        let primary = resp.clicked_by(egui::PointerButton::Primary);
+        if primary || resp.clicked() {
+            let at = resp.interact_pointer_pos().map_or(s.edit.selection.start, |p| sample_at(&s, tl, p.x)).max(0);
+            let double = resp.double_clicked_by(egui::PointerButton::Primary);
+            if primary && !double && !wanted.is_some_and(|span| span.contains(at)) {
+                let hit = super::input::clip_at(track, at);
+                let range = hit.map_or(Range::point(at), Clip::range);
+                let origin = hit.and_then(|clip| origins.by_clip.get(&clip.id).copied());
+                let _ = app.run("edit.select", json!({"tracks": [track.id.0], "start": range.start, "end": range.end, "exact": true}));
+                app.edit_layout.comp_selection = None;
+                if let Some(index) = origin {
+                    select_take(app, track.id, index, range);
+                    focus_after_click = Some(index);
+                } else {
+                    request_take_focus(app, ui.ctx(), id);
+                }
             } else {
-                // With no clip there, the command changes nothing and says so.
-                pl.clips.iter().find(|c| c.range().contains(at)).map_or((at, at.saturating_add(1)), |c| (c.start, c.end()))
-            };
-            let _ = app.run("track.playlist_promote", json!({"track": track.id.0, "playlist": i, "start": start, "end": end}));
+                let range = wanted.unwrap_or_else(|| pl.clips.iter().find(|c| c.range().contains(at)).map_or(Range::point(at), Clip::range));
+                let ready = if double {
+                    pl.clips.iter().map(|clip| clip.start).min().is_some_and(|start| promote_take(app, track.id, i, Range::new(start, pl.end())))
+                } else {
+                    // A take can have edit focus without providing the comp's material. Only skip
+                    // a copy when the main playlist actually plays this take throughout the range.
+                    let mut playing = track.clips().iter().filter(|clip| clip.range().overlaps(&range));
+                    let already_used = playing.next().is_some_and(|clip| {
+                        clip.start <= range.start
+                            && clip.end() >= range.end
+                            && origins.by_clip.get(&clip.id) == Some(&i)
+                            && ops::comp_source(&s, clip.id).is_some_and(|donor| pl.clip(donor).is_some())
+                    }) && playing.next().is_none();
+                    already_used || promote_take(app, track.id, i, range)
+                };
+                if ready {
+                    select_take(app, track.id, i, range);
+                    focus_after_click = Some(i);
+                } else {
+                    focus_after_click = focused.map(|(index, _)| index);
+                }
+            }
         }
-        let mut hints = vec![crate::localization::text("Click a take (or the selection) to promote it to the main playlist")];
+        let mut hints = vec![
+            crate::localization::text("Click within the selection to use this take for the selected range"),
+            crate::localization::text("Click outside the selection to select the comp clip at that time"),
+            crate::localization::text("Double-click to copy the entire take to the main playlist"),
+            crate::localization::text("While this take has focus, press Up or Down to use the same range from another take"),
+            crate::localization::text("Drag either selection handle to apply the new range to the main playlist"),
+        ];
         if drags {
             hints.insert(0, crate::localization::text("Drag across a take to use that part in the main playlist"));
         }
         resp.ctx.accesskit_node_builder(resp.id, |node| node.set_description(hints.join(". ")));
-        resp.on_hover_ui(|ui| {
-            for hint in hints {
-                ui.label(hint);
-            }
-        });
         y += LANE_H;
+    }
+    // A lane drawn later would otherwise surrender focus because the click was outside it.
+    if let Some(index) = focus_after_click {
+        request_take_focus(app, ui.ctx(), take_lane_id(app, track.id, index));
     }
 }
 
@@ -981,4 +1289,59 @@ pub(crate) fn track_context_menu_among(app: &mut SoundApp, ui: &mut Ui, id: Trac
             }
         }
     });
+}
+
+#[cfg(test)]
+mod comp_tests {
+    use super::*;
+
+    #[test]
+    fn comp_workflow_steps_through_short_and_full_takes() {
+        let mut engine = soundcraft_engine::demo::demo_engine();
+        let (track, original) = engine
+            .session()
+            .tracks
+            .iter()
+            .find_map(|track| track.clips().iter().find(|clip| clip.source().is_some() && clip.length > 8).map(|clip| (track.id, clip.clone())))
+            .unwrap();
+        let range = Range::new(original.start + 1, original.end() - 1);
+        let s = engine.session_mut();
+        let mut ids = Vec::new();
+        for name in ["Take 1", "Incomplete", "Take 3"] {
+            let mut donor = original.clone();
+            donor.id = s.new_clip_id();
+            ids.push(donor.id);
+            if name == "Incomplete" {
+                donor.trim_start_to(original.start + original.length / 2);
+            }
+            let mut take = Playlist::new(name);
+            take.clips.push(donor);
+            s.track_mut(track).unwrap().playlists.push(take);
+        }
+        engine.execute("edit.select", &json!({"tracks": [track.0], "start": range.start, "end": range.end, "exact": true})).unwrap();
+        let mut app = SoundApp::new(engine, None, crate::Services::default());
+        promote_take(&mut app, track, 1, range);
+        let s = app.engine.session();
+        let t = s.track(track).unwrap();
+        let clips: Vec<_> = t.clips().iter().collect();
+        let first = t.clips().iter().find(|clip| clip.range() == range).unwrap();
+        let origins = CompOrigins::visible(s, t, &clips);
+        assert_eq!(origins.by_clip.get(&first.id), Some(&1), "the direct donor wins even when another lane uses the same source");
+        assert_eq!(focused_take(&app, s, t, &origins), Some((1, range)));
+        let next = neighboring_take(t, 1, range, false).unwrap();
+        assert_eq!(next, 2);
+        promote_take(&mut app, track, next, range);
+        let s = app.engine.session();
+        let t = s.track(track).unwrap();
+        assert_eq!(ops::comp_source(s, t.clips().iter().find(|clip| clip.start == range.start).unwrap().id), Some(ids[0]));
+        let next = neighboring_take(t, next, range, false).unwrap();
+        assert_eq!(next, 3);
+        promote_take(&mut app, track, next, range);
+        let s = app.engine.session();
+        let track = s.track(track).unwrap();
+        let after = track.clips().iter().find(|clip| clip.range() == range).unwrap();
+        assert_eq!(ops::comp_source(s, after.id), Some(ids[2]));
+        assert_eq!(track.playlists[1].clips[0].id, ids[0]);
+        assert_eq!(track.playlists[3].clips[0].id, ids[2]);
+    }
 }
