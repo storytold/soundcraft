@@ -865,7 +865,6 @@ pub(super) fn translate(source: &str) -> Option<&'static str> {
         "Reconnect it, then use Reconnect audio device in Setup › Playback Engine." => "请重新连接，然后使用“设置 › 播放引擎”中的“重新连接音频设备”。",
         "Record" => "录音",
         "Record (Cmd+Space)" => "录音（Cmd+Space）",
-        "Record (F12 or Cmd+Space)" => "录音（F12 或 Cmd+Space）",
         "Record Enable" => "启用录音",
         "Record enable for {}" => "{} 的录音启用",
         "Recorded {} clip(s)" => "已录制 {} 个片段",
