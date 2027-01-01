@@ -3,7 +3,7 @@ use super::gain_line::SLIDE;
 use super::input::{new_midi_clip, snap};
 use super::layout::{lane_rect, rect, sample_at, x_of};
 use super::{
-    Arc, Clip, ClipId, Dialog, EditMode, Gesture, HashSet, Pos2, Range, Rect, Samples, Session, SoundApp, Spot, Track, TrackId, json, ops, pos2,
+    Arc, Clip, ClipId, Dialog, EditMode, Gesture, HashSet, Pos2, Range, Rect, Samples, Session, SoundApp, Spot, Tool, Track, TrackId, json, ops, pos2,
 };
 use std::borrow::Cow;
 use std::collections::BTreeMap;
@@ -165,6 +165,11 @@ fn steer_released_clips(drag: &mut ClipDrag, ctx: &egui::Context, s: &Session, r
 /// Runs before anything is painted, against the last frame's layout.
 pub(super) fn drive_drag(app: &mut SoundApp, ctx: &egui::Context) {
     if app.gesture.is_none() || matches!(app.gesture, Some(Gesture::Fader { .. } | Gesture::SendFader { .. })) {
+        return;
+    }
+    // Escape reaches a Zoom drag as an egui key or, with a framework control focused, as the window's cancel.
+    if matches!(app.gesture, Some(Gesture::ZoomBox { .. })) && (crate::framework::take_escape(ctx) || app.engine.session().edit.tool != Tool::Zoom) {
+        app.gesture = None;
         return;
     }
     let (s, tl) = (app.engine.session_arc(), rect(app.edit_layout.timeline));
@@ -350,6 +355,10 @@ fn follow_pointer(app: &mut SoundApp, ctx: &egui::Context, p: Pos2, held: bool) 
                 }
             }
         }
+        Some(Gesture::ZoomBox { .. }) => {
+            app.zoom_drag.current = inside.x;
+            ctx.request_repaint();
+        }
         _ => {}
     }
     if invalid_fade {
@@ -438,17 +447,32 @@ fn finish_drag(app: &mut SoundApp, s: &Session, tl: Rect, p: Option<Pos2>) {
             }
         }
         Some(Gesture::ZoomBox { start }) => {
-            let Some(p) = p else { return };
-            let a = sample_at(s, tl, start.min(p.x));
-            let b = sample_at(s, tl, start.max(p.x));
-            if b > a {
-                let spp = ((b - a) as f64 / f64::from(tl.width())).max(0.25);
-                let _ = app.run("view.zoom_set", json!({"samples_per_px": spp}));
-                let _ = app.run("view.scroll", json!({"to": a}));
+            let crate::ZoomDrag { out, current, .. } = std::mem::take(&mut app.zoom_drag);
+            if out {
+                // The pressed spot stays under the pointer, as for an Alt-click.
+                let x = start.clamp(tl.min.x, tl.max.x) - tl.min.x;
+                let _ = app.run("view.zoom_by", json!({"factor": 0.5, "x": x}));
+            } else {
+                let release_x = p.map_or(current, |point| point.x.clamp(tl.min.x, tl.max.x));
+                let (a, b) = zoom_drag_samples(s, tl, start, release_x);
+                if b > a {
+                    let spp = ((b - a) as f64 / f64::from(tl.width())).max(0.25);
+                    let _ = app.run("view.zoom_set", json!({"samples_per_px": spp}));
+                    let _ = app.run("view.scroll", json!({"to": a}));
+                }
             }
+            // A box that covers no samples still ends the gesture, as a click does.
+            let _ = app.run("edit.zoom_complete", json!({}));
         }
         _ => {}
     }
+}
+
+/// Converts the clamped drag rectangle used by the preview into its committed sample range.
+pub(super) fn zoom_drag_samples(s: &Session, timeline: Rect, start_x: f32, release_x: f32) -> (Samples, Samples) {
+    let start_x = start_x.clamp(timeline.min.x, timeline.max.x);
+    let x = release_x.clamp(timeline.min.x, timeline.max.x);
+    (sample_at(s, timeline, start_x.min(x)), sample_at(s, timeline, start_x.max(x)))
 }
 
 /// The curve that a Pencil stroke leaves: where it went back over itself, only its later part.

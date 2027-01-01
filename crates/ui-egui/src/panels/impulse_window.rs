@@ -137,7 +137,7 @@ fn response_picture(app: &SoundApp, ui: &mut Ui, ins: &Insert) {
     let t = Tokens::current();
     let (r, _) = ui.allocate_exact_size(vec2(ui.available_width().max(300.0), 72.0), Sense::hover());
     let p = ui.painter_at(r);
-    p.rect_filled(r, 4.0, t.playlist_bg);
+    p.rect_filled(r, 4.0, t.waveform_ground);
     p.rect_stroke(r, 4.0, Stroke::new(1.0, t.border), StrokeKind::Inside);
     let Some(audio) = ins.sample.and_then(|id| app.engine.session().pool.get(id)) else {
         p.text(r.center(), Align2::CENTER_CENTER, crate::localization::text("Drop an impulse response here"), regular(12.0), t.text_dim);
@@ -148,7 +148,7 @@ fn response_picture(app: &SoundApp, ui: &mut Ui, ins: &Insert) {
     crate::sampler_window::waveform(&p, r, audio, frames, t.text.gamma_multiply(0.8));
     let cut = r.min.x + r.width() * heard_share(ins);
     if cut < r.max.x - 0.5 {
-        p.rect_filled(Rect::from_min_max(pos2(cut, r.min.y), r.max), 0.0, t.playlist_bg.gamma_multiply(0.75));
+        p.rect_filled(Rect::from_min_max(pos2(cut, r.min.y), r.max), 0.0, t.waveform_ground.gamma_multiply(0.75));
         p.line_segment([pos2(cut, r.min.y), pos2(cut, r.max.y)], Stroke::new(1.5, t.accent));
     }
 }

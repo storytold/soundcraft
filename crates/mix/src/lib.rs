@@ -93,6 +93,7 @@ pub use path_pdc::PreparedPathPdc;
 mod priority;
 mod routing;
 mod send_automation;
+mod settled;
 pub use send_automation::PreparedSendSession;
 #[cfg(not(target_arch = "wasm32"))]
 mod stream;
@@ -149,6 +150,7 @@ use routing::{FolderSolo, active_vca, any_solo, processing_order, solo_muted_tra
 pub use routing::{
     can_play_bus, feeds_itself, hears_audio_input, midi_output_muted, plays_its_bus, plays_live_input, reads_bus, returns_behind, solo_mutes,
 };
+pub use settled::{LiveValues, SETTLED_FLAG, note_settled, settled_flag, settled_flags, settled_values};
 pub use stream::disk_trouble;
 pub use stream::playback_reading;
 #[cfg(not(target_arch = "wasm32"))]
@@ -219,27 +221,40 @@ pub(crate) struct Wait {
     waited: std::time::Duration,
     /// Whether the log says that the limit was reached.
     warned: bool,
-    /// How often the process had read from files, and when that was last seen to go up.
+    /// How much the process had read from files, and when it was last seen to load something.
     reads: Option<u64>,
     read: Option<std::time::Instant>,
+    /// How much memory it took up at the last sign of loading, or the least since.
+    memory: Option<u64>,
 }
+
+/// How much more memory is a sign of loading: more than what drawing the window makes it go up and down by (some 6 MB).
+const LOADED_BYTES: u64 = 16 << 20;
 
 impl Wait {
     pub(crate) fn new(settle: std::time::Duration, quiet: std::time::Duration, limit: std::time::Duration) -> Self {
-        Wait { settle, quiet, for_files: true, limit, waited: std::time::Duration::ZERO, warned: false, reads: None, read: None }
+        Wait { settle, quiet, for_files: true, limit, waited: std::time::Duration::ZERO, warned: false, reads: None, read: None, memory: None }
     }
 
     /// Files read from now on count.
     pub(crate) fn watch_files(&mut self) {
         self.reads = soundcraft_vst3_host::reads_of_process();
+        self.memory = soundcraft_vst3_host::memory_of_process();
+        // Where memory is counted, a file that the system still had in it isn't, and a plugin's second copy may load into
+        // what the first let go of. So making the plugins counts as loading there, as it nearly always does on Windows.
+        self.read = self.memory.map(|_| std::time::Instant::now());
     }
 
     /// Whether a wait that began at `round` goes on.
     fn goes_on(&mut self, round: std::time::Instant) -> bool {
         let reads = soundcraft_vst3_host::reads_of_process();
-        if reads != self.reads {
+        let memory = soundcraft_vst3_host::memory_of_process();
+        let grew = memory.zip(self.memory).is_some_and(|(now, before)| now >= before.saturating_add(LOADED_BYTES));
+        if reads != self.reads || grew {
             (self.reads, self.read) = (reads, Some(std::time::Instant::now()));
+            self.memory = memory;
         }
+        self.memory = self.memory.min(memory);
         match self.read.filter(|_| self.for_files) {
             Some(read) => read.max(round).elapsed() < self.quiet,
             None => round.elapsed() < self.settle,
@@ -428,7 +443,8 @@ pub struct MixEngine {
     pub monitor_only: bool,
     /// Recording: plug-ins see a recording transport. Input-monitored tracks hear their input;
     /// record-armed tracks do too with Options > Monitor Input on Record-Enabled Tracks, and are
-    /// silent where they record with it off (see `punch`).
+    /// silent where they record with it off (see `punch`), except the audio tracks of a
+    /// [`Self::midi_only`] pass.
     pub recording: bool,
     /// Recording into this range (a punch with pre/post-roll). Record-armed tracks play their clips
     /// before and after it and never the take it replaces inside it: with Options > Monitor Input
@@ -438,6 +454,9 @@ pub struct MixEngine {
     /// naturally into the punch. `None`: they hear their input for the whole
     /// recording with the option on, and are silent with it off (input captured, never the old take).
     pub punch: Option<Range>,
+    /// The record pass records MIDI only (no audio track is punched in): record-armed audio tracks
+    /// play their clips as during playback instead of hearing their input.
+    pub midi_only: bool,
     /// Mix the metronome (Options > Click) into the output. Playback turns this on; offline renders
     /// (bounces, stems, exports) leave it off so the click is never printed into a file.
     pub metronome: bool,
@@ -635,6 +654,7 @@ impl MixEngine {
             audition_lost: false,
             monitor_only: false,
             recording: false,
+            midi_only: false,
             punch: None,
             metronome: false,
             external: false,
@@ -706,6 +726,17 @@ impl MixEngine {
         }
         self.unload.extend_from_slice(slots);
         self.synced = (usize::MAX, usize::MAX, usize::MAX);
+    }
+
+    /// Sends a plugin its own value of a parameter the session no longer stores. A plugin whose
+    /// window shares its values with this instance can have one that was set and undone before the
+    /// next block, so no session this engine rendered held it. Does not allocate.
+    pub fn give_own(&mut self, track: TrackId, slot: usize, id: &str) {
+        let Some(strip) = self.strips.get_mut(&track) else { return };
+        let live = if slot == INSTRUMENT_SLOT { strip.instrument.as_mut() } else { strip.plugins.get_mut(slot).and_then(Option::as_mut) };
+        if let Some(live) = live {
+            strip::give_own(live, id);
+        }
     }
 
     /// Sends the value `s` stores for a parameter to its plugin again in the next block. A plugin that
@@ -1142,6 +1173,7 @@ impl MixEngine {
             mb,
             external: self.external,
             offline: self.offline,
+            session: s,
             adopt: &mut self.adopt,
             unload: &self.unload,
             retired: &mut self.retired,
@@ -1461,7 +1493,7 @@ impl MixEngine {
 
     /// Where record-armed tracks hear their input in the block of `frames` at `pos`.
     fn armed_input(&self, pos: Samples, frames: usize) -> ArmedInput {
-        ArmedInput::of_block(self.recording, self.punch, pos, frames)
+        ArmedInput::of_block(self.recording && !self.midi_only, self.punch, pos, frames)
     }
 
     /// Render `frames` (≤ max_block) samples starting at `pos` into `out` (≥ 2 channels).
@@ -1490,7 +1522,7 @@ impl MixEngine {
             self.solo_muted.iter_mut().for_each(|muted| *muted = false);
         }
         let main_device = self.main_device_outputs(self.device_channels);
-        self.listen.armed_hear = self.monitor_only || self.recording;
+        self.listen.armed_hear = self.monitor_only || (self.recording && !self.midi_only);
         self.listen.begin(s, &self.folder_solo, frames, (self.device_channels, main_device), self.lfe_lowpass_hz);
         // In AFL and PFL (and while what was listened fades out) the strips keep their pre-fader
         // signal lined up, so PFL, or a switch to it, finds it ready.
@@ -1536,7 +1568,7 @@ impl MixEngine {
             for (i, st) in &work {
                 if let Some(t) = s.tracks.get(*i)
                     && st.listening
-                    && !strip::listens(s, t, live_in.monitor_only || live_in.recording)
+                    && !strip::listens(s, t, live_in.armed_listens())
                 {
                     p.forget_track(t.id);
                 }
@@ -1670,6 +1702,7 @@ impl MixEngine {
             audition_lost: self.audition_lost,
             monitor_only: self.monitor_only,
             recording: self.recording,
+            midi_only: self.midi_only,
             armed_input,
             bus_pos,
         }

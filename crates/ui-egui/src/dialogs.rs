@@ -24,7 +24,7 @@ mod strip_silence;
 use audiosuite::SPEED_RAMP_CHOICES;
 use audiosuite::audiosuite_window;
 pub(crate) use audiosuite::title as audiosuite_title;
-pub use files::{NotUnicode, ask_to_save, open_path, open_session_bytes, opens_session, run_or_ask, takes_path, unicode};
+pub use files::{NotUnicode, ask_to_save, open_dropped_files, open_path, open_session_bytes, opens_session, run_or_ask, takes_path, unicode};
 use files::{OPEN_PENDING, open_pending_session, path_dialog, templates_folder};
 pub(crate) use files::{default_dir, opened};
 use strip_silence::{AUTO_NAME_LABELS, STRIP_NAME_LABELS, StripRectangles, StripValues, auto_rename_action, strip_name_fields, strip_silence_action};
@@ -126,6 +126,14 @@ pub enum Dialog {
     },
     // Track › Delete: the tracks `track.delete` takes, their names when it opened, and the question that names them.
     DeleteTracks {
+        tracks: Vec<TrackId>,
+        names: Vec<String>,
+        message: String,
+    },
+    // Track › Commit (`cmd`) of `tracks` that hold a plugin kept switched off after a crash, and the
+    // question that names it.
+    CommitWithout {
+        cmd: String,
         tracks: Vec<TrackId>,
         names: Vec<String>,
         message: String,
@@ -444,6 +452,7 @@ impl Dialogs {
             Dialog::Unloop { .. } => "unloop",
             Dialog::AflPflPathPrompt => "afl_pfl_path_prompt",
             Dialog::DeleteTracks { .. } => "delete_tracks",
+            Dialog::CommitWithout { .. } => "commit_without",
             Dialog::DeletePlaylists { .. } => "delete_unused_playlists",
             Dialog::PathPrompt { .. } => "path",
             Dialog::AafExport(_) => "aaf_export",
@@ -519,6 +528,7 @@ impl Dialogs {
                     | Dialog::Unloop { .. }
                     | Dialog::AflPflPathPrompt
                     | Dialog::DeleteTracks { .. }
+                    | Dialog::CommitWithout { .. }
                     | Dialog::DeletePlaylists { .. }
                     | Dialog::AutoRename { .. }
                     | Dialog::Elastic { .. }
@@ -660,6 +670,15 @@ impl Dialogs {
         true
     }
 
+    /// Track › Commit (`cmd`): asks first when `tracks` hold a plugin kept switched off after a crash,
+    /// whose sound the new track would miss. False when there is nothing to ask.
+    pub fn open_commit(&mut self, e: &Engine, cmd: &str, tracks: Vec<TrackId>) -> bool {
+        let Some(message) = commit_without_message(e, &tracks) else { return false };
+        let names = tracks.iter().map(|id| e.session().track(*id).map_or_else(String::new, |t| t.name.clone())).collect();
+        self.set(Dialog::CommitWithout { cmd: cmd.into(), tracks, names, message });
+        true
+    }
+
     /// Undo or Redo ran. They roll the session's id counter back, so a track, clip or group made afterwards can take the
     /// id of one an open Delete Track, Clear or older preset question, rename form or group dialog (Create, Modify or Duplicate)
     /// names: close it rather than let it delete, remove, rename or change the wrong one, and drop an OK a host client
@@ -671,6 +690,7 @@ impl Dialogs {
             Some(
                 Dialog::RelinkAudio { .. }
                     | Dialog::DeleteTracks { .. }
+                    | Dialog::CommitWithout { .. }
                     | Dialog::ClearClips { .. }
                     | Dialog::DeletePlaylists { .. }
                     | Dialog::Group { .. }
@@ -848,6 +868,7 @@ impl Dialogs {
             "clip.unloop" => Dialog::Unloop { clips: unloop_clips },
             "file.export_aaf" => Dialog::AafExport(aaf_export::AafExport::new(e, &home)),
             "track.delete" => return self.open_delete_tracks(e, e.target_tracks()),
+            "track.commit" => return self.open_commit(e, id, e.target_tracks()),
             // The command says why there is nothing to scroll to.
             "track.scroll_to" if e.session().tracks.is_empty() => return false,
             "track.scroll_to" => Dialog::ScrollToTrack(scroll_to_track::ScrollToTrack::new(e.session())),
@@ -984,8 +1005,30 @@ fn group_dialog_command(id: Option<GroupId>, duplicate_of: Option<GroupId>, para
     }
 }
 
-/// Whether every track the Delete Track question named is still in the session under the name it showed.
-fn delete_tracks_unchanged(s: &Session, tracks: &[TrackId], names: &[String]) -> bool {
+/// Draws a question about `tracks` with the button `ok`. None until it is answered; then the command's parameters, or
+/// None with `changed` said when something replaced the named tracks while the question was open.
+fn named_tracks_question(
+    app: &mut SoundApp,
+    ui: &mut egui::Ui,
+    (tracks, names, message): (&[TrackId], &[String], &str),
+    (ok, changed): (&str, &str),
+    enter: bool,
+    first_frame: bool,
+) -> Option<Option<Value>> {
+    ui.set_max_width(340.0);
+    ui.add(crate::controls::report_text(message));
+    if !buttons_focused(ui, ok, enter, first_frame) {
+        return None;
+    }
+    if named_tracks_unchanged(app.engine.session(), tracks, names) {
+        return Some(Some(json!({"tracks": tracks.iter().map(|t| t.0).collect::<Vec<_>>()})));
+    }
+    app.ui.say(changed.to_owned());
+    Some(None)
+}
+
+/// Whether every track the Delete Track or Commit question named is still in the session under the name it showed.
+fn named_tracks_unchanged(s: &Session, tracks: &[TrackId], names: &[String]) -> bool {
     tracks.len() == names.len() && tracks.iter().zip(names).all(|(id, name)| s.track(*id).is_some_and(|t| &t.name == name))
 }
 
@@ -1012,6 +1055,40 @@ fn delete_tracks_message(s: &Session, tracks: &[TrackId]) -> Option<String> {
     if s.tracks.iter().any(|t| !tracks.contains(&t.id) && t.folder.is_some_and(|f| tracks.contains(&f))) {
         text += crate::localization::text(" The tracks inside the folder stay in the session.");
     }
+    Some(text)
+}
+
+/// The Commit question for tracks with a plugin that is kept switched off, or None when none of `tracks` has one.
+fn commit_without_message(e: &Engine, tracks: &[TrackId]) -> Option<String> {
+    let mut names = std::collections::BTreeSet::new();
+    let mut silent = Vec::new();
+    for t in tracks.iter().filter_map(|id| e.session().track(*id)) {
+        for (name, instrument) in e.switched_off_on(t.id) {
+            names.insert(name);
+            if instrument {
+                silent.push(t.name.as_str());
+            }
+        }
+    }
+    if names.is_empty() {
+        return None;
+    }
+    let quoted = |names: Vec<&str>| names.iter().map(|n| format!("“{n}”")).collect::<Vec<_>>().join(", ");
+    let plugins = quoted(names.iter().map(String::as_str).collect());
+    let mut text = if soundcraft_dsp::plugin_activity::all_held() {
+        crate::localized_format!("Installed plugins are off because SoundCraft closed unexpectedly during playback: {plugins}.", plugins = plugins)
+    } else if names.len() == 1 {
+        crate::localized_format!("{plugin} is switched off because SoundCraft closed unexpectedly while using it.", plugin = plugins)
+    } else {
+        crate::localized_format!("{plugins} are switched off because SoundCraft closed unexpectedly while using them.", plugins = plugins)
+    };
+    text.push(' ');
+    text += &match silent.as_slice() {
+        [] if names.len() == 1 => crate::localization::text("What you commit will be without it.").to_owned(),
+        [] => crate::localization::text("What you commit will be without them.").to_owned(),
+        [track] => crate::localized_format!("Committing “{track}” gives you a silent track, because its instrument is off.", track = track),
+        _ => crate::localized_format!("Committing {tracks} gives you silent tracks, because their instruments are off.", tracks = quoted(silent)),
+    };
     Some(text)
 }
 
@@ -1281,7 +1358,13 @@ fn path_prompt_form(
             file.file_name().unwrap_or_default().to_string_lossy()
         )));
     }
-    if buttons(ui, crate::localization::text(if replaces { "Replace" } else { "OK" }), enter && !replaces) {
+    #[cfg(target_arch = "wasm32")]
+    let ready = true;
+    #[cfg(not(target_arch = "wasm32"))]
+    let ready = cmd != "file.export_clips" || !app.clip_export.busy();
+    // Leave default focus in the path while a busy export disables OK.
+    let focus_ok = ready && !focus_is_in_dialog(ui.ctx(), ui.layer_id());
+    if dialog_buttons(ui, if replaces { "Replace" } else { "OK" }, enter && !replaces, ready, focus_ok, ConfirmKeys::Fresh) {
         params[key] = json!(path);
         if replaces {
             params["replace"] = json!(true);
@@ -1526,6 +1609,7 @@ fn dialog_title(d: &Dialog) -> &str {
         Dialog::AflPflPathPrompt => "AFL/PFL Path",
         Dialog::DeleteTracks { tracks, .. } if tracks.len() == 1 => "Delete Track",
         Dialog::DeleteTracks { .. } => "Delete Tracks",
+        Dialog::CommitWithout { .. } => "Commit Without a Plugin",
         Dialog::DeletePlaylists { .. } => "Delete Unused Playlists",
         Dialog::PathPrompt { title, .. } | Dialog::Number { title, .. } => title.as_str(),
         Dialog::TempoChange { .. } => "Tempo Change (BPM)",
@@ -1613,6 +1697,8 @@ pub fn show(app: &mut SoundApp, ui: &mut egui::Ui) {
     crate::bounce::show(app, ctx);
     crate::freeze::show(app, ctx);
     crate::import::show(app, ctx);
+    #[cfg(not(target_arch = "wasm32"))]
+    crate::clip_export::show(app, ctx);
     let working = crate::work::show(app, ctx);
     // Whichever window shows, closing Strip Silence drops its rectangles and stops their scan.
     if !matches!(app.dialogs.open, Some(Dialog::StripSilence { .. } | Dialog::StripSilenceRename { .. })) {
@@ -1830,17 +1916,18 @@ pub fn show(app: &mut SoundApp, ui: &mut egui::Ui) {
                 *shown = drawn;
             }
             Dialog::DeleteTracks { tracks, names, message } => {
-                ui.set_max_width(340.0);
-                ui.add(crate::controls::report_text(message.as_str()));
                 // The keyboard focus starts on Delete, so Enter deletes, Tab reaches Cancel and Escape cancels.
-                if buttons_focused(ui, "Delete", enter, first_frame) {
-                    if delete_tracks_unchanged(app.engine.session(), tracks, names) {
-                        action = Some(("track.delete".into(), json!({"tracks": tracks.iter().map(|t| t.0).collect::<Vec<_>>()})));
-                    } else {
-                        // Something replaced the named tracks while the question was open: delete nothing.
-                        keep = false;
-                        app.ui.say(crate::localization::text("The tracks changed since Delete was chosen; nothing was deleted.").to_owned());
-                    }
+                let changed = crate::localization::text("The tracks changed since Delete was chosen; nothing was deleted.");
+                if let Some(answer) = named_tracks_question(app, ui, (tracks, names, message), ("Delete", changed), enter, first_frame) {
+                    keep = answer.is_some();
+                    action = answer.map(|params| ("track.delete".into(), params));
+                }
+            }
+            Dialog::CommitWithout { cmd, tracks, names, message } => {
+                let changed = crate::localization::text("The tracks changed since Commit was chosen; nothing was committed.");
+                if let Some(answer) = named_tracks_question(app, ui, (tracks, names, message), ("Commit Anyway", changed), enter, first_frame) {
+                    keep = answer.is_some();
+                    action = answer.map(|params| (cmd.clone(), params));
                 }
             }
             Dialog::ScrollToTrack(form) => {
@@ -2062,6 +2149,7 @@ pub fn show(app: &mut SoundApp, ui: &mut egui::Ui) {
         _ => {}
     }
     if esc || ctx.memory(|m| m.data.get_temp::<bool>(egui::Id::unique("dlg_cancel")).unwrap_or(false)) {
+        cancel_deferred_quit_for_dialog(app, &d);
         keep = false;
         action = None;
         bounce_params = None;
@@ -2167,6 +2255,16 @@ fn forget_refusal(app: &mut SoundApp, ctx: &egui::Context) {
     }
 }
 
+/// Withdrawing Quit on Cancel or Escape stops a close waiting for a running clip export.
+fn cancel_deferred_quit_for_dialog(app: &mut SoundApp, d: &Dialog) {
+    #[cfg(not(target_arch = "wasm32"))]
+    if matches!(d, Dialog::SaveChanges { then } if then.0 == "app.quit") || app.dialogs.after_save.as_ref().is_some_and(|(id, _)| id == "app.quit") {
+        app.clip_export.cancel_deferred_quit();
+    }
+    #[cfg(target_arch = "wasm32")]
+    let _ = (app, d);
+}
+
 /// Quitting without saving: the session still being read isn't opened. (Save can still be backed out of.)
 fn cancel_opening_for_quit(app: &mut SoundApp, d: &Dialog, answered: bool) {
     if answered && matches!(d, Dialog::SaveChanges { then } if then.0 == "app.quit") {
@@ -2268,6 +2366,11 @@ fn save_beside(e: &Engine, cmd: &str) -> Dialog {
 }
 
 fn submit_dialog(app: &mut SoundApp, ctx: &egui::Context, d: &mut Dialog, cmd: &str, params: Value) -> (bool, bool) {
+    #[cfg(not(target_arch = "wasm32"))]
+    if cmd == "file.export_clips" {
+        crate::clip_export::start(app, ctx, &params);
+        return (d.floats(), true);
+    }
     let Dialog::TrackBounce(request) = d else {
         return run_dialog_action(app, d, cmd, params);
     };
@@ -3276,6 +3379,8 @@ mod tests {
         std::fs::write(&file, &bytes).unwrap();
         save_and_close(&mut app);
         assert!(app.engine.session().sources.is_empty(), "nothing was left out, so it closes: {}", app.ui.status);
+        // The saved copy plays from disk, and its overview is written beside it on another thread.
+        assert!(soundcraft_engine::io::finish_overviews(std::time::Duration::from_secs(60)));
         std::fs::remove_dir_all(&dir).unwrap();
     }
 

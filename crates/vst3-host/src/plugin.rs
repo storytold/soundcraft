@@ -6,7 +6,7 @@ use crate::ffi::{
     PITCH_BEND, ProcessInput, ProgramParams,
 };
 use soundcraft_dsp::plugin_activity::{Action, note};
-use soundcraft_dsp::{ParamAdmission, Plugin, PluginEditor, PluginInfo, Transport, Unit};
+use soundcraft_dsp::{MidiMoved, ParamAdmission, Plugin, PluginEditor, PluginInfo, Transport, Unit};
 use std::collections::HashMap;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
@@ -263,6 +263,8 @@ pub struct Vst3Plugin {
     /// Values waiting for the next block: (param id, normalized value, call order). Coalesced per
     /// id; bounded.
     pending: Vec<(u32, f64, u64)>,
+    /// A value did not reach the plugin: there was no room for it, or it failed to process.
+    param_lost: bool,
     /// Host-set normalized values the controller has not seen yet (same order as `ids`; the bits
     /// of an `f64`, or [`SYNCED`]). `set_param` may run on the audio thread, so it never calls the
     /// controller; the state reader, which already does, hands them over first.
@@ -273,6 +275,8 @@ pub struct Vst3Plugin {
     midi_driven: Vec<bool>,
     /// Parameters `set_param` has written since the last state load (same order as `ids`).
     host_set: Vec<bool>,
+    /// The plugin loaded a state, so its processor has the values of its knobs from there.
+    state_loaded: bool,
     /// A MIDI controller message has gone to the plugin, so its MIDI-driven parameters may no
     /// longer be at the values we hold.
     controller_played: bool,
@@ -287,6 +291,8 @@ pub struct Vst3Plugin {
     note_order: Vec<(u32, usize)>,
     /// The parameter each MIDI controller drives (see `Instance::midi_mapping`).
     midi_map: Vec<Option<u32>>,
+    /// Whether MIDI can have moved each param (same order as `ids`) since the host last set it.
+    midi_moved: MidiMoved,
     /// What Program Change drives on each channel; shared with the editor, which reads it again
     /// when the plugin reports a change.
     programs: Arc<ProgramSlots>,
@@ -353,16 +359,19 @@ impl Vst3Plugin {
             values: info.params.iter().map(|p| p.default).collect(),
             normalized: vec![None; ids.len()],
             pending: Vec::with_capacity(ids.len().min(PARAM_QUEUE_CAP)),
+            param_lost: false,
             unsynced: ids.iter().map(|_| AtomicU64::new(SYNCED)).collect(),
             edits: Arc::new(EditorEdits::new(ids.len())),
             midi_driven: vec![false; ids.len()],
             host_set: vec![false; ids.len()],
+            state_loaded: false,
             controller_played: false,
             driven_waiting: false,
             written: vec![0; ids.len()],
             notes: Vec::with_capacity(EVENT_CAP),
             note_order: vec![(0, 0); EVENT_CAP],
             midi_map: Vec::new(),
+            midi_moved: MidiMoved::new(ids.len()),
             programs: Arc::default(),
             program_times: Vec::with_capacity(EVENT_CAP),
             controls: Vec::with_capacity(EVENT_CAP),
@@ -395,9 +404,8 @@ impl Vst3Plugin {
     /// block starts as if no audio had passed through it. Stops processing (only if it had
     /// started), runs `setActive(false)` then `setActive(true)`, and resumes processing if it was
     /// on; otherwise the next block starts it. The bus layout and the setup from `prepare` are
-    /// kept, and every parameter value is sent again with the next block, because a plugin may
-    /// reset its parameters while activating. Only a parameter a MIDI controller drives is left out,
-    /// while it is at its default and the host never set it.
+    /// kept, and every value the host set is sent again with the next block, because a plugin may
+    /// reset its parameters while activating.
     ///
     /// Not realtime-safe: plugins free and allocate memory in `setActive`, and some take locks.
     /// Call it from the control thread while the plugin is not being processed, never from the
@@ -412,7 +420,7 @@ impl Vst3Plugin {
             return Err(Vst3Error::Process("not prepared".into()));
         }
         self.inst.reactivate()?;
-        self.requeue_all_values();
+        self.requeue_host_values();
         Ok(())
     }
 
@@ -489,9 +497,13 @@ impl Vst3Plugin {
         for i in 0..self.ids.len() {
             self.read_value(i);
         }
-        self.pending.clear();
-        self.driven_waiting = false;
+        // From here on the values are the plugin's own again.
         self.host_set.fill(false);
+        self.state_loaded = true;
+        self.midi_moved.state_loaded();
+        self.pending.clear();
+        self.param_lost = false;
+        self.driven_waiting = false;
         self.edits.clear();
         // A controller point queued before the load would overwrite the loaded value.
         self.controls.clear();
@@ -509,24 +521,28 @@ impl Vst3Plugin {
         self.programs.set(&self.inst.program_params());
     }
 
-    /// Queues every parameter value for the next block, so a re-activated plugin matches the
+    /// Queues every value the host set for the next block, so a re-activated plugin matches the
     /// session even when it reset its parameters while activating. Each keeps the call order of
     /// its last write, so a controller point that came in after that write still wins at a shared
-    /// sample. One the plugin could never report is left out: there is only its reported default,
-    /// and sending that would overwrite the plugin's own value.
+    /// sample. The plugin's own values are left out (see `host_set`), so a plugin that forgets a
+    /// loaded state while activating is not helped.
     ///
-    /// Not the controller stand-ins still at their default that the host never set. JUCE has a stand-in parameter for every
-    /// controller of every channel and plays each change to one as that message, so re-sending the
-    /// untouched ones would play CC 121 "reset all controllers" and CC 123 "all notes off" at the
-    /// start of the block, after anything the host sends in it.
-    fn requeue_all_values(&mut self) {
+    /// A parameter a MIDI controller drives is sent as well while it is away from its default: its
+    /// processor may not have the value. At its default it is left out: JUCE has a parameter for every
+    /// controller of every channel and plays each change to one as that message, so re-sending them would
+    /// play CC 121 "reset all controllers" and CC 123 "all notes off" at the start of the block. One that can be
+    /// automated is a knob, no stand-in: after a state load it is left out as well, like the other knobs.
+    fn requeue_host_values(&mut self) {
         self.pending.clear();
-        // Every parameter, stopping only when the queue is full: the ones left out do not use up room.
+        self.param_lost = false;
+        // Every one of them, stopping only when the queue is full: the ones left out do not use up room.
         for i in 0..self.ids.len() {
             if self.pending.len() >= PARAM_QUEUE_CAP {
                 break;
             }
-            if !self.is_known(i) || self.untouched_stand_in(i) {
+            let from_state = self.state_loaded && self.info.params.get(i).is_some_and(|p| p.automatable);
+            let away = !from_state && self.is_known(i) && self.is_stand_in(i) && !self.untouched_stand_in(i);
+            if !flag(&self.host_set, i) && !away {
                 continue;
             }
             if let (Some(&id), Some(n)) = (self.ids.get(i), self.values.get(i).and_then(|&v| self.normalized_for(i, v))) {
@@ -599,6 +615,7 @@ impl Vst3Plugin {
             if let Some(set) = self.host_set.get_mut(i) {
                 *set = true;
             }
+            self.midi_moved.host_set(i);
             self.driven_waiting |= flag(&self.midi_driven, i);
             if let Some(slot) = self.normalized.get_mut(i) {
                 *slot = normalized;
@@ -807,7 +824,7 @@ impl Plugin for Vst3Plugin {
                 self.inst.host().latency.store(0, Ordering::Relaxed);
             }
         }
-        self.requeue_all_values();
+        self.requeue_host_values();
     }
 
     fn is_ready(&self) -> bool {
@@ -844,6 +861,14 @@ impl Plugin for Vst3Plugin {
 
     fn admit_restored_param(&mut self, id: &str, value: f32) -> ParamAdmission {
         self.admit(id, value, true)
+    }
+
+    fn has_params_set(&self) -> bool {
+        !self.param_lost && self.pending.is_empty()
+    }
+
+    fn moved_by_midi(&self, index: usize) -> bool {
+        self.midi_moved.get(index)
     }
 
     fn param(&self, id: &str) -> Option<f32> {
@@ -938,6 +963,7 @@ impl Plugin for Vst3Plugin {
                 project_time: self.position,
                 transport: self.transport.as_ref(),
             });
+            self.param_lost |= r.is_err() && !self.pending.is_empty();
             // The processor can return an error after consuming a prefix of the block.
             // Remember possible attacks and leave unconfirmed releases available for reset.
             let complete = r.is_ok();
@@ -1070,6 +1096,7 @@ impl Plugin for Vst3Plugin {
                 {
                     let order = self.next_call();
                     self.controls.push(ControlPoint { time, id, value, order, program: true });
+                    self.midi_moved.message(msg);
                 }
                 return;
             }
@@ -1084,6 +1111,11 @@ impl Plugin for Vst3Plugin {
         {
             let order = self.next_call();
             self.controls.push(ControlPoint { time, id, value, order, program: false });
+            match self.ids.iter().position(|i| *i == id) {
+                Some(i) if self.info.params.get(i).is_some_and(|p| p.automatable) => self.midi_moved.drive(i),
+                // A stand-in for the controller, not a knob: the plugin gets the message.
+                _ => self.midi_moved.message(msg),
+            }
         }
     }
 
