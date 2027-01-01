@@ -6308,6 +6308,26 @@ pub(crate) fn media_file_path(path: &str, media_dir: &MediaFolder) -> Result<Str
     Ok(given.join(name).to_string_lossy().into_owned())
 }
 
+/// Refuses a WAV that ends before its audio does, such as one that was copied only in part: its header still tells the
+/// whole length.
+#[cfg(not(target_arch = "wasm32"))]
+pub(crate) fn check_whole_wav(path: &Path) -> Result<()> {
+    use std::io::{Read, Seek, SeekFrom};
+    let named = |e: &dyn std::fmt::Display| EngineError::Io(format!("{}: {e}", path.display()));
+    let mut file = std::io::BufReader::new(std::fs::File::open(path).map_err(|e| named(&e))?);
+    // It stops where the audio begins, right after the audio's size.
+    soundcraft_interchange::aaf::wav_info(&mut file).map_err(|e| named(&e))?;
+    let mut size = [0; 4];
+    file.seek(SeekFrom::Current(-4)).and_then(|_| file.read_exact(&mut size)).map_err(|e| named(&e))?;
+    let size = u64::from(u32::from_le_bytes(size));
+    let begins = file.stream_position().map_err(|e| named(&e))?;
+    let there = file.get_ref().metadata().map_err(|e| named(&e))?.len().saturating_sub(begins);
+    if there < size {
+        return Err(named(&format!("the file is cut short, with {there} of the {size} bytes of its audio")));
+    }
+    Ok(())
+}
+
 /// Bounded, root-checked media read for interchange imports.
 pub(crate) fn read_interchange_file(path: &Path, limit: u64) -> Result<Vec<u8>> {
     use std::io::Read;
@@ -6391,12 +6411,10 @@ pub(crate) fn read_aaf_plan(path: &str, media_dir: &str, composition: Option<&st
     if file.metadata().map_err(|e| EngineError::Io(e.to_string()))?.len() > 512 * 1024 * 1024 {
         return Err(EngineError::Io("choose an AAF file (at most 512 MiB) and its media folder".into()));
     }
-    let media_dir = std::fs::canonicalize(media_dir).map_err(|e| EngineError::Io(e.to_string()))?;
     let base = aaf.parent().map(Path::to_path_buf).unwrap_or_default();
     let stem = aaf.file_stem().map(|s| s.to_string_lossy().into_owned()).unwrap_or_default();
     let options = AafOptions { composition, base_dir: &base, default_name: &stem, session_rate };
-    let audio_folder = std::fs::canonicalize(&base).is_ok_and(|own| own == media_dir).then(|| format!("{stem}{AAF_AUDIO_FOLDER}"));
-    let mut media = BesideAaf { media_dir, audio_folder };
+    let mut media = BesideAaf::new(&aaf, media_dir)?;
     let reader = file.try_clone().map_err(|e| EngineError::Io(e.to_string()))?;
     let plan = match read_turnover_from(reader, &options, &mut media) {
         Ok(plan) => Ok(plan),
@@ -6415,7 +6433,7 @@ pub(crate) fn read_aaf_plan(path: &str, media_dir: &str, composition: Option<&st
 /// own folder, each file is also looked for in the audio folder beside the AAF: the one its locator
 /// names, which stays right when the AAF is renamed, or the one named after the AAF.
 #[cfg(not(target_arch = "wasm32"))]
-struct BesideAaf {
+pub(crate) struct BesideAaf {
     /// Canonical.
     media_dir: PathBuf,
     /// The name of the folder named after the AAF, when `media_dir` is where the AAF is.
@@ -6424,6 +6442,14 @@ struct BesideAaf {
 
 #[cfg(not(target_arch = "wasm32"))]
 impl BesideAaf {
+    /// For the AAF at `aaf` and the media folder chosen for it.
+    pub(crate) fn new(aaf: &Path, media_dir: &str) -> Result<Self> {
+        let media_dir = std::fs::canonicalize(media_dir).map_err(|e| EngineError::Io(e.to_string()))?;
+        let beside = std::fs::canonicalize(aaf.parent().unwrap_or(Path::new(""))).is_ok_and(|own| own == media_dir);
+        let audio_folder = beside.then(|| format!("{}{AAF_AUDIO_FOLDER}", aaf.file_stem().unwrap_or_default().to_string_lossy()));
+        Ok(Self { media_dir, audio_folder })
+    }
+
     /// The audio folder `name` in the media folder, unless it is a link or leads elsewhere.
     fn folder(&self, name: &str) -> Option<LocalMedia> {
         Some(LocalMedia { media_dir: Some(aaf_audio_folder(&self.media_dir, OsStr::new(name))?) })
