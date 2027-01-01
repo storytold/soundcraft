@@ -205,10 +205,13 @@ fn tab_reaches_the_new_group_button_and_the_keyboard_works_a_groups_menu() {
     let mut h = harness(session(5));
     h.get_by_label("<ALL>").focus();
     h.run_steps(1);
-    // Back past the button to the control before it, then forward again with Tab.
+    // Back over the search box and past the button to the control before it, then forward again with Tab.
     h.key_press_modifiers(Modifiers::SHIFT, Key::Tab);
     h.run_steps(1);
-    assert!(h.get_by_label_contains("New Group").is_focused(), "Shift+Tab from <ALL> reaches the button");
+    assert!(h.get_by_role_and_label(Role::TextInput, "Find groups").is_focused(), "the box is between the two");
+    h.key_press_modifiers(Modifiers::SHIFT, Key::Tab);
+    h.run_steps(1);
+    assert!(h.get_by_label_contains("New Group").is_focused(), "Shift+Tab from the box reaches the button");
     h.key_press_modifiers(Modifiers::SHIFT, Key::Tab);
     h.run_steps(1);
     assert!(!h.get_by_label_contains("New Group").is_focused());
@@ -216,7 +219,9 @@ fn tab_reaches_the_new_group_button_and_the_keyboard_works_a_groups_menu() {
     h.run_steps(1);
     assert!(h.get_by_label_contains("New Group").is_focused(), "Tab reaches the button from the control before it");
 
-    // On to the group's row, open its menu with Shift+F10, Tab to an action and choose it with Enter.
+    // On over the box and <ALL> to the group's row, open its menu with Shift+F10, Tab to an action and choose it with Enter.
+    h.key_press(Key::Tab);
+    h.run_steps(1);
     h.key_press(Key::Tab);
     h.run_steps(1);
     h.key_press(Key::Tab);
@@ -544,5 +549,32 @@ fn delete_active_groups_says_how_many_went_and_how_many_the_list_was_not_showing
         let status = h.state().ui.status.clone();
         assert!(!status.is_empty(), "{display}: the status line says something");
         assert_eq!(status.contains("not shown"), display == "edit", "{display}: {status}");
+    }
+}
+
+/// A double click selects a suspended group's tracks and leaves the group to come back with the others. Two clicks apart
+/// switch it on and off by hand, and it stays off.
+#[test]
+fn a_double_click_on_a_suspended_group_leaves_it_to_be_resumed() {
+    for (steps_between, back) in [(1, true), (60, false)] {
+        let mut h = harness(session(4));
+        h.state_mut().run("track.group_suspend_all", json!({})).unwrap();
+        h.run_steps(2);
+        let at = h.get_by_role_and_label(Role::CheckBox, "Pair").rect().center();
+        h.hover_at(at);
+        for _ in 0..2 {
+            for pressed in [true, false] {
+                h.event(Event::PointerButton { pos: at, button: PointerButton::Primary, pressed, modifiers: Modifiers::NONE });
+                h.step();
+            }
+            h.run_steps(steps_between);
+        }
+        let active = |h: &Harness<'_, SoundApp>| h.state().engine.session().groups[0].active;
+        assert!(!active(&h));
+        let selected: Vec<_> = h.state().engine.session().edit.selected_tracks.iter().map(|t| t.0).collect();
+        let expected = if back { vec![id(&h, "T02"), id(&h, "T04")] } else { vec![] };
+        assert_eq!(selected, expected, "{steps_between} steps between the clicks");
+        h.state_mut().run("track.group_suspend_all", json!({})).unwrap();
+        assert_eq!(active(&h), back, "{steps_between} steps between the clicks");
     }
 }
