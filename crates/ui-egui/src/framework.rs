@@ -159,6 +159,8 @@ struct ViewportOverlayState {
     top_popup: Option<egui::Id>,
     active: bool,
     space_activates: bool,
+    /// A check box or radio button has the keyboard, and no popup is over another ([`tick_box_focused`]).
+    tick_box: bool,
 }
 
 #[derive(Clone, Default)]
@@ -185,6 +187,8 @@ struct OverlayOverPopupShared {
 /// `input.viewport_id`, queues plain Escape to close the top Craft popup once that viewport is current (via
 /// [`OverlayOverPopupPass`]), and rewrites a fresh plain Enter on a Space-activatable Craft stop to Space so Craft
 /// executes the row cleanly without closing or submitting the underlying egui popup.
+///
+/// Enter on a focused check box or radio button becomes a whole Space press too, popup or not ([`tick_box_focused`]).
 #[derive(Default)]
 struct OverlayOverPopupKeys {
     shared: Arc<Mutex<OverlayOverPopupShared>>,
@@ -209,6 +213,7 @@ impl egui::Plugin for OverlayOverPopupKeys {
         }
         let state = self.shared.lock().unwrap_or_else(PoisonError::into_inner).viewports.get(&viewport).copied().unwrap_or_default();
         let mut close_escape = false;
+        let mut space_ends = false;
 
         input.events.retain_mut(|event| {
             match event {
@@ -257,11 +262,24 @@ impl egui::Plugin for OverlayOverPopupKeys {
                         self.enter_as_space.insert(viewport);
                         return true;
                     }
+                    if state.tick_box && modifiers.is_none() {
+                        if *repeat {
+                            return false;
+                        }
+                        *key = egui::Key::Space;
+                        *physical_key = None;
+                        space_ends = true;
+                    }
                 }
                 _ => {}
             }
             true
         });
+        // Space goes up in the same batch: the focus may move while Enter is held, and its repeats then go there.
+        if space_ends {
+            let modifiers = egui::Modifiers::NONE;
+            input.events.push(egui::Event::Key { key: egui::Key::Space, physical_key: None, pressed: false, repeat: false, modifiers });
+        }
         if close_escape && let Some(top) = state.top_popup {
             let mut shared = self.shared.lock().unwrap_or_else(PoisonError::into_inner);
             shared.pending_escape_close.insert(viewport, top);
@@ -306,6 +324,60 @@ fn focused_craft_popup_layer(ctx: &egui::Context, focused_id: egui::Id) -> Optio
         (layer, m.top_modal_layer() == Some(layer))
     });
     (root.order == egui::Order::Foreground && !is_modal && !egui::Popup::is_id_open(ctx, root.id)).then_some(root.id)
+}
+
+/// The keys held at each scroll event of one viewport's batch, in order, from before Craft's input hook to after it.
+///
+/// Craft counts a whole swipe with the keys it began with. SoundCraft's tracks follow the keys as they change: Shift in
+/// the middle of a swipe pans the timeline, and Cmd or Ctrl zooms it. The tracks decide for themselves what a swipe's
+/// inertia keeps.
+#[derive(Clone, Default)]
+struct WheelKeys(Arc<Mutex<Vec<egui::Modifiers>>>);
+
+/// The modifiers of the scroll events in `input`.
+fn wheel_modifiers(input: &mut egui::RawInput) -> impl Iterator<Item = &mut egui::Modifiers> {
+    input.events.iter_mut().filter_map(|event| if let egui::Event::MouseWheel { modifiers, .. } = event { Some(modifiers) } else { None })
+}
+
+/// Notes [`WheelKeys`]; registered before Craft's input hook.
+struct NoteWheelKeys(WheelKeys);
+
+impl egui::Plugin for NoteWheelKeys {
+    fn debug_name(&self) -> &'static str {
+        "soundcraft.note_wheel_keys"
+    }
+
+    fn input_hook(&mut self, _ctx: &egui::Context, input: &mut egui::RawInput) {
+        *self.0.0.lock().unwrap_or_else(PoisonError::into_inner) = wheel_modifiers(input).map(|held| *held).collect();
+    }
+}
+
+/// Gives egui and the app the noted [`WheelKeys`] back; registered after Craft's input hook.
+struct KeepWheelKeys(WheelKeys);
+
+impl egui::Plugin for KeepWheelKeys {
+    fn debug_name(&self) -> &'static str {
+        "soundcraft.keep_wheel_keys"
+    }
+
+    fn input_hook(&mut self, _ctx: &egui::Context, input: &mut egui::RawInput) {
+        let noted = std::mem::take(&mut *self.0.0.lock().unwrap_or_else(PoisonError::into_inner));
+        // A batch whose scroll events Craft added to or dropped from keeps Craft's keys: the noted ones have no place.
+        if wheel_modifiers(input).count() == noted.len() {
+            for (modifiers, held) in wheel_modifiers(input).zip(noted) {
+                *modifiers = held;
+            }
+        }
+    }
+}
+
+/// Whether a check box or radio button of this viewport has the keyboard. Craft's answer Space alone and leave Enter to
+/// the dialog's default button. SoundCraft's answer Enter too, as its buttons do: its panels have
+/// no default button, and its older dialogs press theirs only when no control has the keyboard.
+fn tick_box_focused(ctx: &egui::Context) -> bool {
+    use craft_ui::contract::Component;
+    const KEYS: craft_ui::runtime::focus::KeyUse = <craft_ui::choice::Checkbox<'static> as Component>::KEYS;
+    craft_ui::runtime::focus::focused_rec(ctx).is_some_and(|rec| !rec.stop.host && !rec.stop.text && rec.stop.keys == KEYS)
 }
 
 /// Companion to [`OverlayOverPopupKeys`], registered after Craft's runtime plugin so `on_begin_pass` runs once Craft
@@ -359,11 +431,12 @@ impl egui::Plugin for OverlayOverPopupPass {
         });
         let active = popup_and_not_text && top_popup.is_some() && focused.as_ref().is_none_or(|rec| !rec.stop.text);
         let space_activates = active && focused.is_some_and(|rec| !rec.stop.host && rec.stop.keys.activate.space());
+        let tick_box = !active && tick_box_focused(ctx);
         self.shared
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
             .viewports
-            .insert(viewport, ViewportOverlayState { top_popup, active, space_activates });
+            .insert(viewport, ViewportOverlayState { top_popup, active, space_activates, tick_box });
     }
 }
 
@@ -374,13 +447,16 @@ pub(crate) fn install_with(ctx: &egui::Context, shell: ShellInfo, system: Arc<dy
     let windows = Arc::new(ScriptedWindows { system, scripted });
     let spec = craft_ui::InstallSpec::new(shell, windows).app_id(crate::os_window::app_id());
     let overlay_keys = Arc::new(Mutex::new(OverlayOverPopupShared::default()));
+    let wheel_keys = WheelKeys::default();
     ctx.add_plugin(ConfirmKeyRepeats::default());
+    ctx.add_plugin(NoteWheelKeys(wheel_keys.clone()));
     #[cfg(target_os = "macos")]
     ctx.add_plugin(crate::os_dialog::Escape::default());
     ctx.add_plugin(OverlayOverPopupKeys { shared: Arc::clone(&overlay_keys), ..OverlayOverPopupKeys::default() });
     let result = embed::install(ctx, spec, &ui_fonts()).map(drop).map_err(|error| format!("the UI runtime could not be installed: {error}"));
     if result.is_ok() {
         ctx.add_plugin(OverlayOverPopupPass { shared: overlay_keys });
+        ctx.add_plugin(KeepWheelKeys(wheel_keys));
     }
     result
 }

@@ -2149,6 +2149,7 @@ impl Engine {
             let was = Arc::clone(&h.doc);
             if let Some(ins) = plugin_at_mut(Arc::make_mut(&mut h.doc), at) {
                 ins.state.clone_from(&state);
+                ins.own_params.clone_from(&now.own_params);
             }
             if let Some(flag) = settled(&h.doc) {
                 soundcraft_mix::note_settled(Arc::make_mut(&mut h.doc), &flag);

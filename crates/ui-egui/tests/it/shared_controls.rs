@@ -125,12 +125,16 @@ fn toolbar_keyboard_activation_changes_tools_without_transport_or_marker_actions
     // The key is named for the OS the context reports, as the toolbar names it: under the test harness that is
     // not the OS the test was built for.
     let pencil = format!("Pencil ({})", soundcraft_ui_egui::shortcuts::display_shortcut("Cmd+6", h.ctx.os().is_mac()));
+    // By role: the hint of a focused tool has the tool's name too.
+    fn button<'t>(h: &'t Harness<'_, SoundApp>, label: &'t str) -> egui_kittest::Node<'t> {
+        h.get_by_role_and_label(egui::accesskit::Role::Button, label)
+    }
     for (label, tool, key) in
         [(pencil.as_str(), soundcraft_model::Tool::Pencil, Key::Enter), ("Grabber (F8)", soundcraft_model::Tool::Grabber, Key::Space)]
     {
-        h.get_by_label(label).focus();
+        button(&h, label).focus();
         h.run_steps(2);
-        assert!(h.get_by_label(label).is_focused());
+        assert!(button(&h, label).is_focused());
         h.key_press(key);
         h.run_steps(3);
         assert_eq!(h.state().engine.session().edit.tool, tool);

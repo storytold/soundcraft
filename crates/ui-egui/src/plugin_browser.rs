@@ -114,30 +114,37 @@ struct Line {
 /// window at once, and egui keeps focus per window, so a request made in one window waits for that window; one made
 /// on opening goes to whichever window draws the panel first.
 #[derive(Debug, Clone, Copy, Default, PartialEq)]
-pub(crate) struct SearchFocus(Option<Option<egui::ViewportId>>);
+pub(crate) struct SearchFocus {
+    asked: Option<Option<egui::ViewportId>>,
+    /// The window whose search field was given the keyboard in its last pass.
+    given: Option<egui::ViewportId>,
+}
 
 impl SearchFocus {
     /// For the first window that draws the panel.
     pub(crate) fn anywhere(&mut self) {
-        self.0 = Some(None);
+        self.asked = Some(None);
     }
 
     /// For the window drawing now.
     pub(crate) fn here(&mut self, ctx: &egui::Context) {
-        self.0 = Some(Some(ctx.viewport_id()));
+        self.asked = Some(Some(ctx.viewport_id()));
     }
 
-    /// Whether the window drawing now should take the request; taking it clears it.
-    pub(crate) fn take(&mut self, ctx: &egui::Context) -> bool {
-        let ours = match self.0 {
-            Some(None) => true,
-            Some(Some(v)) => v == ctx.viewport_id(),
-            None => false,
-        };
-        if ours {
-            self.0 = None;
+    /// Gives `search` the keyboard when the window drawing now was asked to. A floating panel that opens from the
+    /// keyboard has the dock put it on the panel's own controls at the end of that pass, so the next pass gives it once more.
+    pub(crate) fn give(&mut self, search: &egui::Response) {
+        let here = search.ctx.viewport_id();
+        if self.asked.is_some_and(|window| window.is_none_or(|window| window == here)) {
+            (self.asked, self.given) = (None, Some(here));
+            search.request_focus();
+            search.ctx.request_repaint();
+        } else if self.given == Some(here) {
+            self.given = None;
+            if !search.has_focus() {
+                search.request_focus();
+            }
         }
-        ours
     }
 }
 
@@ -1135,16 +1142,13 @@ fn list(app: &mut SoundApp, ui: &mut Ui, t: &Tokens, asks: &mut Vec<Ask>) {
     const MAKER: f32 = 130.0;
     const FORMAT: f32 = 66.0;
     const ROW: f32 = 30.0;
-    let focus = app.plugin_browser.focus.take(ui.ctx());
     ui.spacing_mut().item_spacing = vec2(6.0, 6.0);
     let field = egui::TextEdit::singleline(&mut app.plugin_browser.search)
         .id(search_id())
         .hint_text(crate::localization::text("Search plugins and presets"))
         .desired_width(f32::INFINITY);
     let search = crate::widgets::named_text_field(ui.add(field), crate::localization::text("Search plugins and presets"));
-    if focus {
-        search.request_focus();
-    }
+    app.plugin_browser.focus.give(&search);
     let scan_said = std::mem::take(&mut app.plugin_browser.scan_said);
     let recount = app.plugin_browser.recount.take().filter(|_| !app.plugin_browser.search.trim().is_empty());
     if search.changed() || recount.is_some() {

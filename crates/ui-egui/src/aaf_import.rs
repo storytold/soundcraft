@@ -838,7 +838,7 @@ mod tests {
                 offset: Tick::ZERO,
                 start_tc: None,
                 tc_rate: FrameRate::FPS_25,
-                markers: Vec::new(),
+                markers: [].into(),
                 embedded: None,
                 nested: None,
             });

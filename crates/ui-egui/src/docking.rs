@@ -906,6 +906,10 @@ struct ViewFocus {
     overlay: bool,
     /// The view kept Tab.
     kept_tab: bool,
+    /// The floating windows of the last pass, by id.
+    floating: Vec<u64>,
+    /// A floating window opens in this pass.
+    opens: bool,
 }
 
 impl LiveDocks {
@@ -1010,6 +1014,13 @@ impl DockPanels<Panel> for Panels<'_> {
             crate::mix_window::content(self.app, ui);
         }
         focus_session_view(self.app, ui, self.edit, rect);
+        // The dock puts the keyboard into a floating window that opens while a control has it. The view isn't such a
+        // control: a panel opened by its shortcut leaves the keys to the session, so Space still plays. Without the focus
+        // as the window opens, the view keeps it: it takes it back in the next pass.
+        if std::mem::take(&mut self.app.docks.view_focus(self.edit).opens) && ui.memory(|memory| memory.has_focus(id)) {
+            ui.memory_mut(|memory| memory.surrender_focus(id));
+            ui.ctx().request_repaint();
+        }
         let kept_tab = keeps_tab(self.app);
         self.app.docks.view_focus(self.edit).kept_tab = kept_tab.0;
         crate::framework::host_canvas(ui.ctx(), id, kept_tab);
@@ -1044,6 +1055,10 @@ pub fn show(app: &mut crate::SoundApp, ui: &mut egui::Ui, window: crate::MainWin
     let corner = area.min.to_vec2();
     let fitted = fit_floating(&workspace, area);
     let shown = app.docks.shown(edit, fitted.as_ref().unwrap_or(&workspace), corner);
+    let floating: Vec<u64> = workspace.layout().floating.iter().map(|window| window.id).collect();
+    let view = app.docks.view_focus(edit);
+    view.opens = floating.iter().any(|id| !view.floating.contains(id));
+    view.floating = floating;
     // The specs leave the app while its panels borrow it, and come back with their revision.
     let specs = std::mem::take(&mut app.docks.specs);
     // Floating windows stay inside the app window; a drop at an empty window edge makes a dock there, and the top and
