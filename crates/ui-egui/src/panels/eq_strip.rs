@@ -184,7 +184,7 @@ impl Panel<'_> {
             let face = cell.shrink2(vec2(0.5, 0.0));
             let p = ui.painter();
             let ink = if let Some(skin) = self.skin.filter(|_| hardware) {
-                skin.key(p, face, [on, true], t.text)
+                skin.key(p, (face, CornerRadius::same(2)), [on, true], t.text)
             } else {
                 let fill = match (on, resp.hovered()) {
                     (true, _) => self.color,

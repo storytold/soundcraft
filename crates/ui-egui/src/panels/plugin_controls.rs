@@ -11,7 +11,7 @@ use crate::knob::Knob;
 use crate::localization::text;
 use crate::skin::{self, Skin};
 use crate::theme::{is_light, mono};
-use crate::widgets::{focus_ring, shade};
+use crate::widgets::{focus_ring, shade, show_focus_round};
 
 /// The parameter values a window shows.
 pub(super) type Values = std::collections::BTreeMap<String, f32>;
@@ -33,6 +33,8 @@ fn value_box(p: &egui::Painter, rect: Rect, value: &str, skin: Option<&Skin>, le
 pub(super) const INSET: f32 = 12.0;
 /// A value's box narrower than this leaves out the unit.
 pub(super) const NARROW: f32 = 44.0;
+/// How round the outer ends of a strip of choices are.
+const STRIP: u8 = 8;
 /// How many segments a level's bar has.
 const SEGMENTS: u8 = 60;
 
@@ -223,9 +225,10 @@ impl Panel<'_> {
         }
         for db in LEVELS {
             let (y, mark) = (egui::lerp(bars.min..=bars.max, level_place(db)), Stroke::new(1.0, t.text));
-            ui.painter().hline(left + 10.0..=left + 13.0, y, mark);
-            ui.painter().hline(right - 13.0..=right - 10.0, y, mark);
-            ui.painter().text(pos2((left + right) / 2.0, y), Align2::CENTER_CENTER, minus(db), self.font(regular(10.0)), t.text);
+            ui.painter().hline(left + 9.5..=left + 12.0, y, mark);
+            ui.painter().hline(right - 12.0..=right - 9.5, y, mark);
+            // A little to the right, so the mark and the minus stay apart.
+            ui.painter().text(pos2((left + right) / 2.0 + 1.0, y), Align2::CENTER_CENTER, minus(db), self.font(regular(10.0)), t.text);
         }
     }
 
@@ -364,7 +367,7 @@ impl Panel<'_> {
         }
         let number = choice.split(' ').next().filter(|n| n.parse::<u8>().is_ok());
         let ink = match self.skin {
-            Some(skin) if skin.hardware => skin.key(ui.painter(), face, [on, self.lit], t.text),
+            Some(skin) if skin.hardware => skin.key(ui.painter(), (face, CornerRadius::same(2)), [on, self.lit], t.text),
             Some(skin) if skin.flat && !on => t.text,
             Some(skin) => {
                 skin.sheen(ui.painter(), face, 2.0);
@@ -382,8 +385,17 @@ impl Panel<'_> {
         );
     }
 
-    /// A key in `rect`, lit in the panel's colour while it is `on`; `mark` draws what is on it in the ink it is given.
-    fn key(&self, ui: &Ui, (id, role): (egui::Id, egui::Role), rect: Rect, name: &str, on: bool, mark: impl FnOnce(&Ui, Color32)) -> egui::Response {
+    /// A key in `rect`, lit in the panel's colour while it is `on`; `mark` draws what is on it in the ink it is given. In a
+    /// `strip` it has that one's corners and no edge.
+    fn key(
+        &self,
+        ui: &Ui,
+        (id, role): (egui::Id, egui::Role),
+        (rect, strip): (Rect, Option<CornerRadius>),
+        name: &str,
+        on: bool,
+        mark: impl FnOnce(&Ui, Color32),
+    ) -> egui::Response {
         let t = Tokens::current();
         let resp = ui.interact(rect, id, Sense::click());
         resp.widget_info(|| egui::WidgetInfo::selected(role, ui.is_enabled(), on, name));
@@ -398,25 +410,28 @@ impl Panel<'_> {
             _ => t.button,
         };
         let p = ui.painter();
+        let corners = strip.unwrap_or(CornerRadius::same(4));
         // The Flat look has plain keys without an edge.
-        let edge = if self.skin.is_some_and(|skin| skin.flat) { Stroke::NONE } else { Stroke::new(1.0, t.border) };
-        p.rect(rect, 4.0, fill, edge, StrokeKind::Inside);
+        let bare = strip.is_some() || self.skin.is_some_and(|skin| skin.flat);
+        let edge = if bare { Stroke::NONE } else { Stroke::new(1.0, t.border) };
         let ink = match self.skin {
             Some(skin) if skin.hardware => {
-                // A gap round the key, in the metal.
-                p.rect_filled(rect.expand(1.5), 4.0, Color32::from_gray(7));
-                skin.key(p, rect, [on, self.lit], t.text)
+                if strip.is_none() {
+                    // A gap round the key, in the metal.
+                    p.rect_filled(rect.expand(1.5), 4.0, Color32::from_gray(7));
+                }
+                skin.key(p, (rect, corners), [on, self.lit], t.text)
             }
-            Some(skin) => {
-                skin.sheen(p, rect, 4.0);
+            skin => {
+                p.rect(rect, corners, fill, edge, StrokeKind::Inside);
+                if let Some(skin) = skin {
+                    skin.sheen(p, rect, corners);
+                }
                 t.text_on(fill)
             }
-            None => t.text_on(fill),
         };
         mark(ui, ink);
-        if resp.has_focus() {
-            focus_ring(p, rect);
-        }
+        show_focus_round(p, rect, corners, &resp);
         resp.on_hover_text(name)
     }
 
@@ -430,7 +445,7 @@ impl Panel<'_> {
         on: bool,
         mark: impl FnOnce(&Ui, Color32),
     ) -> bool {
-        self.key(ui, (ui.scope_id().with(("lit button", salt)), egui::Role::CheckBox), rect, name, on, mark).clicked()
+        self.key(ui, (ui.scope_id().with(("lit button", salt)), egui::Role::CheckBox), (rect, None), name, on, mark).clicked()
     }
 
     /// The toggle `p` as a key in `rect` that says `word`; `name` starts with the word.
@@ -460,7 +475,52 @@ impl Panel<'_> {
             let name = format!("{}, {of}", text(choice));
             let (on, skin) = (i == now, self.skin);
             let mark = |ui: &Ui, ink| key_word(ui, *cell, text(choice), on, ink, skin);
-            if self.key(ui, (id, egui::Role::RadioButton), *cell, &name, on, mark).clicked() {
+            if self.key(ui, (id, egui::Role::RadioButton), (*cell, None), &name, on, mark).clicked() {
+                picked = Some(if ui.input(|i| i.modifiers.alt) { p.default } else { i as f32 });
+            }
+        }
+        if let Some(x) = picked {
+            self.set(ui, p, x);
+        }
+    }
+
+    /// The choices of `p`, which belongs to `of`, as one strip in `rect`, since one of them is on at a time: keys joined side
+    /// by side, only its outer ends round. A longer word gets a wider key.
+    pub(super) fn choice_strip(&mut self, ui: &mut Ui, p: &ParamInfo, of: &str, rect: Rect) {
+        let t = Tokens::current();
+        // The Flat look has plain keys without an edge.
+        match self.skin {
+            Some(skin) if skin.flat => {}
+            Some(skin) if skin.hardware => _ = ui.painter().rect_filled(rect.expand(1.5), STRIP + 1, Color32::from_gray(7)),
+            _ => _ = ui.painter().rect_filled(rect.expand(1.0), STRIP + 1, t.border),
+        }
+        let wide = |word: &str| ui.painter().layout_no_wrap(text(word).to_owned(), bold(11.0), t.text).size().x;
+        let words: Vec<f32> = p.choices.iter().map(|word| wide(word)).collect();
+        let spare = (rect.width() - words.iter().sum::<f32>()) / words.len().max(1) as f32;
+        let mut left = rect.left();
+        let last = words.len().saturating_sub(1);
+        let cells: Vec<(Rect, CornerRadius)> = words
+            .iter()
+            .enumerate()
+            .map(|(i, word)| {
+                let from = left;
+                left += (word + spare).max(1.0);
+                // A line of what is under the strip shows between two keys.
+                let to = if i < last { left - 1.0 } else { rect.right() };
+                let [west, east] = [i == 0, i == last].map(|end| if end { STRIP } else { 0 });
+                (Rect::from_x_y_ranges(from..=to, rect.y_range()), CornerRadius { nw: west, sw: west, ne: east, se: east })
+            })
+            .collect();
+        let now = self.value(p.id).round().max(0.0) as usize;
+        let mut picked = None;
+        for (i, (choice, cell)) in p.choices.iter().zip(&cells).enumerate() {
+            let id = ui.scope_id().with(("segment", p.id, i));
+            let name = format!("{}, {of}", text(choice));
+            let word = |ui: &Ui, ink: Color32| {
+                let font = if i == now { bold(11.0) } else { regular(11.0) };
+                line(ui, (cell.0.center(), Align2::CENTER_CENTER), text(choice), self.font(font), ink, cell.0.width() - 4.0);
+            };
+            if self.key(ui, (id, egui::Role::RadioButton), (cell.0, Some(cell.1)), &name, i == now, word).clicked() {
                 picked = Some(if ui.input(|i| i.modifiers.alt) { p.default } else { i as f32 });
             }
         }

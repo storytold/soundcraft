@@ -80,7 +80,7 @@ here. The subset uses default_fonts; the parent face uses monochrome_emoji_fonts
 | `assets/fonts/NotoSansSC-SoundCraftSubset.ttf` | Google LLC / Noto Project Authors | Noto Sans SC variable font, subset to the UI glyph set and pinned at weight 400 (generated with fontTools by `docs/i18n/tools/subset_web_font.py`) | SIL Open Font License 1.1 (`assets/fonts/OFL.txt`) |
 | `assets/fonts/OFL.txt` | Noto Project Authors / SIL | SIL Open Font License 1.1 text | OFL-1.1 |
 | `assets/app-icon/icon.svg` | SoundCraft contributors | original (hand-placed SVG paths; placeholder app icon) | MIT OR Apache-2.0 |
-| `assets/skins/` (all files) | SoundCraft contributors | original (knobs, faceplates, wear, needle meter, lever, lamps and screws of the EQ 7-Band, EQ 1-Band, Compressor, Expander/Gate, De-Esser and Mod Delay windows' looks; 3D knobs and textures made by our own scripts, no photos) | MIT OR Apache-2.0 |
+| `assets/skins/` (all files) | SoundCraft contributors | original (knobs, faceplates, wear, needle meter, lever, lamps and screws of the EQ 7-Band, EQ 1-Band, Compressor, Expander/Gate, De-Esser, Mod Delay and Reverb windows' looks; 3D knobs and textures made by our own scripts, no photos) | MIT OR Apache-2.0 |
 | `packaging/macos/dmg/` (all files) | @XusBadia | original (macOS DMG window background and layout, from the app icon; see `packaging/macos/dmg/README.md`) | MIT OR Apache-2.0 |
 | `assets/app-icon/soundcraft-1024.png` | SoundCraft contributors | original, rendered from `icon.svg` | MIT OR Apache-2.0 |
 | `assets/app-icon/soundcraft-macos-512.png` | SoundCraft contributors | original, rendered from `icon.svg` | MIT OR Apache-2.0 |

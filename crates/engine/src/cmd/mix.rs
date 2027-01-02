@@ -2046,7 +2046,8 @@ fn insert_param(e: &mut Engine, p: &Value) -> Result<Value> {
     Ok(json!({"value": v, "param": pi.id, "id": pi.id, "name": pi.name, "linked": linked, "skipped": skipped}))
 }
 
-/// `set`, and after it the settings of `ins` that move along with those (Mod Delay's linked sides).
+/// `set`, and after it the settings of `ins` that move along with those (Mod Delay's linked sides, the knobs a
+/// Reverb's type starts with).
 fn with_linked_sides(ins: &Insert, mut set: Vec<(String, f32)>) -> Vec<(String, f32)> {
     let also = soundcraft_dsp::linked_sides(&ins.plugin, &set, |id| ins.params.get(id).copied());
     set.extend(also);
