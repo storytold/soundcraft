@@ -465,7 +465,14 @@ pub(crate) fn render_warning(id: &str, reply: &Value) -> Option<String> {
     let audio = missing_audio(&listed("missing_audio", "audio"));
     let missing = missing_plugins(&listed("missing_plugins", "plugin"));
     let failed = failed_plugins(&listed("failed_plugins", "plugin"));
-    let status: Vec<String> = [audio, missing, failed, left_out(id, reply)].into_iter().flatten().collect();
+    let silent: Vec<&str> = reply["silent_inputs"].as_array().into_iter().flatten().filter_map(Value::as_str).collect();
+    let silent = (!silent.is_empty()).then(|| {
+        crate::localized_format!(
+            "The instrument no longer plays into {tracks}. To keep that sound, undo and record it first.",
+            tracks = silent.join(", ")
+        )
+    });
+    let status: Vec<String> = [audio, missing, failed, left_out(id, reply), silent].into_iter().flatten().collect();
     (!status.is_empty()).then(|| status.join(" "))
 }
 

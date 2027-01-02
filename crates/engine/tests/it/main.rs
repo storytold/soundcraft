@@ -1,6 +1,7 @@
 //! Integration tests, built as one test binary: each file is a module.
 
 mod aaf_export;
+mod aaf_import;
 mod armed_input_monitoring;
 mod automation_follows_slip;
 mod autosave_kill;
@@ -75,10 +76,12 @@ mod tap_tempo;
 mod time_key_signatures;
 mod track_name_collisions;
 mod track_palette_color;
+mod track_preset_buses;
 mod trim_to_selection;
 mod undo_midi_settings;
 mod width_pan;
 
 #[cfg(any(unix, windows))]
 mod media_relink;
+mod send_automation;
 mod track_bounce;

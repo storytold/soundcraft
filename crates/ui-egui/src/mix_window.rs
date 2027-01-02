@@ -4,13 +4,14 @@ use crate::SoundApp;
 use crate::controls::EditorUi as _;
 use crate::theme::{Tokens, bold, regular, rgb};
 use crate::widgets::{
-    PannerEdit, PannerSpeaker, SelectorLabels, db_text, fader, fader_slot, groove, inset, meter, meter_scale, multi_meter, pan_knob, pan_text,
-    raised_key, rec_toggle, record_safe_button, selector_box_hovering, selector_box_named, shade, surround_panner, text_toggle, track_fader,
-    vgradient,
+    PannerEdit, PannerSpeaker, SelectorLabels, SliderPass, db_text, fader_response, fader_slot, groove, inset, meter, meter_scale, multi_meter,
+    pan_knob, pan_text, raised_key, rec_toggle, record_safe_button, selector_box_hovering, selector_box_named, shade, surround_panner, text_toggle,
+    track_fader, track_fader_response, vgradient,
 };
 use egui::{Align2, Color32, CornerRadius, Rect, Sense, Stroke, StrokeKind, Ui, pos2, vec2};
 use serde_json::json;
 use soundcraft_engine::cmd::{INSERT_SECTIONS, SECTION_SLOTS};
+use soundcraft_engine::midi_learn::{Parameter, Target};
 use soundcraft_model::{AutoParam, ChannelFormat, INSERT_SLOTS, Route, Session, SurroundPan, Track, TrackId, TrackKind};
 
 pub(crate) mod drop_notice;
@@ -103,6 +104,9 @@ pub fn show_separate(app: &mut SoundApp, ctx: &egui::Context) {
             // The main window's pass saw only its own pointer. A fader held here is held too: it stays one undo
             // step and writes automation.
             app.pointer_down |= ui.ctx().input(|i| i.pointer.any_down());
+            if app.pointer_down {
+                app.end_key_hold();
+            }
             app.end_step_at_new_gesture(ui.ctx());
             // After the pointer, as in the main window: a key pressed with a fader held finds it held, and one
             // pressed with a new press makes a step of its own.
@@ -1430,10 +1434,12 @@ fn pan_section(app: &mut SoundApp, ui: &mut Ui, cx: &StripCtx<'_>, mut y: f32) -
             let mut c = ui.new_child(egui::UiBuilder::new().max_rect(kr));
             let mut v = track.mixer.pan.get(i).copied().unwrap_or(0.0);
             let before = v;
-            pan_knob(&mut c, ks, &mut v, &crate::localized_format!("{} pan {} (drag; double-click centres)", track.name, i + 1));
-            if (v - before).abs() > f32::EPSILON {
-                let _ = app.engine.execute_merged("mix.pan", &json!({"track": id.0, "pan": v, "index": i}), &format!("pan:{}:{i}", id.0));
+            let (resp, pass) = pan_knob(&mut c, ks, &mut v, &crate::localized_format!("{} pan {} (drag; double-click centres)", track.name, i + 1));
+            if resp.dragged() {
+                app.gesture = Some(crate::Gesture::Pan { track: id, index: i });
             }
+            pan_edit(app, id, i, (v - before).abs() > f32::EPSILON, v, &pass);
+            app.midi_learn_menu(&resp, Target { track: id, parameter: Parameter::Pan(i) });
             // Two readouts side by side stay inside the controls' width, clear of the margin folder frames run in.
             let pr = Rect::from_center_size(pos2(cx, y + 42.0), vec2((ks + 8.0).min(inner_w / n as f32 - 2.0), 13.0));
             inset(ui.painter(), pr, t.counter_bg);
@@ -1504,11 +1510,14 @@ fn toggle_rows(app: &mut SoundApp, ui: &mut Ui, cx: &StripCtx<'_>, mut y: f32) -
             crate::solo_mute::mark_solo_safe(&row, &solo, track.mixer.solo);
         }
         crate::solo_mute::solo_press(app, &solo);
+        app.midi_learn_menu(&solo, Target { track: id, parameter: Parameter::Solo });
         if solo.clicked() {
             crate::solo_mute::solo_click(app, id, row.input(|i| i.modifiers));
         }
         let mute_label = crate::localized_format!("Mute for {}", track.name);
-        if text_toggle(&mut row, vec2(bw, 18.0), "M", track.mixer.mute, t.mute, &mute_label).clicked() {
+        let mute = text_toggle(&mut row, vec2(bw, 18.0), "M", track.mixer.mute, t.mute, &mute_label);
+        app.midi_learn_menu(&mute, Target { track: id, parameter: Parameter::Mute });
+        if mute.clicked() {
             crate::solo_mute::mute_click(app, id, row.input(|i| i.modifiers));
         }
     }
@@ -1527,9 +1536,10 @@ fn fader_and_meter(app: &mut SoundApp, ui: &mut Ui, cx: &StripCtx<'_>, y: f32) {
     let display_db = mixer_display_volume_db(app, track, id);
     // A record-enabled audio track's fader is on its record level, drawn red with an "R".
     let record = app.engine.on_record_level(track);
-    if let Some(db) = track_fader(ui, fr, display_db, ui.scope_id().with(("fader", id.0)), &format!("{} level", track.name), record) {
-        move_track_fader(app, id, display_db, db);
-    }
+    let (response, db, pass) =
+        track_fader_response(ui, fr, display_db, ui.scope_id().with(("fader", id.0)), &format!("{} level", track.name), record);
+    app.midi_learn_menu(&response, Target { track: id, parameter: Parameter::Volume });
+    track_fader_edit(app, ui, id, display_db, db, &pass);
     let md = app.meters.get(&id).copied().unwrap_or_default();
     let slot = fader_slot(fr);
     let mr = Rect::from_min_max(pos2(fr.max.x + 4.0, slot.min.y - 5.0), pos2(x0 + inner_w - 2.0, slot.max.y + if wide_meter { 17.0 } else { 1.0 }));
@@ -1705,14 +1715,31 @@ pub(crate) fn mixer_display_volume_db(app: &SoundApp, track: &Track, id: TrackId
     )
 }
 
+/// How far a ride of `lead` to `db` moves it on screen when that is the level it has `stored`, as when a second ride in
+/// Touch ends where the first one did. The group counts that as no move, which is right for a member that stayed where the
+/// first ride left it; one that starts from its curve again takes this move along.
+fn move_back_to_stored(lead: &Track, stored: f32, shown: f32, db: f32) -> f32 {
+    use soundcraft_model::AutomationMode as M;
+    let rides = matches!(lead.mixer.automation_mode, M::Touch | M::Latch | M::TouchLatch);
+    if rides && stored == db { db - shown } else { 0.0 }
+}
+
 /// Sample the displayed level before grabbing the fader switches it to its stored value. The members of its group whose
 /// automation is written along move from the level they show too, also before Play: the fader may still be held then.
+/// Until the move is made, a fader that the ride of another one carries counts as held with it: assistive technology can
+/// move both in one frame, before the automation has the level of the first.
 pub(crate) fn move_track_fader(app: &mut SoundApp, id: TrackId, start_db: f32, db: f32) {
-    if !matches!(app.gesture, Some(crate::Gesture::Fader { track, .. }) if track == id) {
-        app.carried.clear();
-    }
+    let another = !matches!(app.gesture, Some(crate::Gesture::Fader { track, .. }) if track == id);
+    let lead = app.engine.session().track(id);
+    let back = lead.map_or(0.0, |t| move_back_to_stored(t, t.mixer.volume_db, mixer_display_volume_db(app, t, id), db));
     let (members, levels): (Vec<_>, Vec<_>) = ridden_members(app, id, None)
-        .map(|t| (t.id, json!({"track": t.id.0, "db": mixer_display_volume_db(app, t, t.id).clamp(-144.0, 12.0)})))
+        .map(|t| {
+            let set = fader_overrides_automation(false, t.mixer.automation_mode, app.touched.contains(&t.id))
+                || !app.is_playing() && app.stopped_volume_overrides.contains(&t.id);
+            let on_curve = !set && t.lane(&soundcraft_model::AutoParam::Volume).is_some_and(|lane| !lane.points.is_empty());
+            let level = mixer_display_volume_db(app, t, t.id) + if on_curve { back } else { 0.0 };
+            (t.id, json!({"track": t.id.0, "db": level.clamp(-144.0, 12.0)}))
+        })
         .unzip();
     let before = app.engine.session_arc();
     if commit_volume_with(app, id, db, levels) {
@@ -1726,10 +1753,140 @@ pub(crate) fn move_track_fader(app: &mut SoundApp, id: TrackId, start_db: f32, d
                 app.stopped_volume_overrides.hold(t, step);
             }
         }
+    } else if another {
+        app.carried.clear();
     }
     let record = app.engine.session().track(id).is_some_and(|t| app.engine.on_record_level(t));
     app.gesture = Some(crate::Gesture::Fader { track: id, start_db, record });
     app.fader_gesture_in_mix = pass_is_separate(app);
+}
+
+/// Seconds after the last step of the arrow keys or of assistive technology in which its fader still counts as held, so
+/// that Touch writes a run of presses as one ride and lets go after it. A key held down holds the fader for as long.
+pub(crate) const KEY_REST: f64 = 0.5;
+
+/// A fader that the keyboard or assistive technology holds: neither lets go of it as a mouse button does.
+#[derive(Clone, Copy)]
+pub(crate) struct KeyHold {
+    control: egui::Id,
+    /// When it is let go (app uptime, seconds).
+    until: f64,
+    /// An arrow key was down on it when it was last drawn.
+    down: bool,
+    /// Its time was up with the key down: it stays held for the next frame, in which the fader looks again.
+    asked: bool,
+}
+
+impl SoundApp {
+    /// Whether the fader in `gesture` is held: by a mouse button, or by the keyboard for a while after each step.
+    pub(crate) fn fader_held(&self) -> bool {
+        self.pointer_down || self.key_hold.is_some()
+    }
+
+    /// Lets go of the fader the keyboard holds, if it does.
+    pub(crate) fn end_key_hold(&mut self) {
+        if self.key_hold.take().is_some() {
+            if matches!(self.gesture, Some(crate::Gesture::Fader { .. } | crate::Gesture::SendFader { .. })) {
+                self.gesture = None;
+            }
+            // What is grabbed next was not held over a loop wrap.
+            self.write_pass.held_over_wrap = false;
+        }
+    }
+
+    /// The same unless a key is still down on it. The rest between two presses is for a ride under way: a pass that goes
+    /// on elsewhere finds the fader let go, as after a drag.
+    pub(crate) fn end_key_rest(&mut self) {
+        if self.key_hold.is_some_and(|hold| !hold.down) {
+            self.end_key_hold();
+        }
+    }
+
+    /// The same once the keys have rested for [`KEY_REST`]. After a gap that long between two frames a key may still be
+    /// down: the fader then looks first, in the frame that follows. While stopped no key holds a fader, also one that is
+    /// down: only a step made while playing starts a ride.
+    pub(crate) fn expire_key_hold(&mut self, ctx: &egui::Context) {
+        if !self.is_playing() {
+            self.end_key_hold();
+        }
+        let Some(hold) = self.key_hold.as_mut().filter(|hold| self.uptime >= hold.until) else { return };
+        if hold.down && !std::mem::replace(&mut hold.asked, true) {
+            ctx.request_repaint();
+        } else {
+            self.end_key_hold();
+        }
+    }
+}
+
+/// Makes the `edit` of a fader or pan knob after its pass `pass`, with the undo step `key`. The steps of the arrow keys
+/// while the control keeps the focus are one undo step, and none of what comes before or after joins it. A step that
+/// assistive technology makes without moving the focus there is an undo step of its own.
+fn slider_edit(app: &mut SoundApp, pass: &SliderPass, key: &str, edit: impl FnOnce(&mut SoundApp)) {
+    let alone = pass.stepped && !pass.focused && !app.pointer_down;
+    // While a track may write automation every step has the key of the pass, which goes on once it has written.
+    let ours = |app: &SoundApp| app.engine.merge_key().is_some_and(|open| open == key || open == crate::app::PASS);
+    // A first step starts one, however the focus came: an arrow key and another window bring it without a pass that says so.
+    let first = pass.stepped && !app.pointer_down && !is_visit(app, pass.id);
+    if first && ours(app) || pass.left && is_visit(app, pass.id) {
+        app.end_idle_merge();
+    }
+    edit(app);
+    if alone || pass.clicked {
+        if ours(app) {
+            app.end_idle_merge();
+        }
+    } else if pass.stepped {
+        app.key_visit = app.engine.merge_step().map(|step| (pass.id, step));
+    }
+    // The main window doesn't see the focus of the separate Mix window, and would end the step between two presses.
+    app.keep_merge |= pass.focused && is_visit(app, pass.id);
+}
+
+/// Whether the open undo step is the one the arrow keys made on `control`.
+fn is_visit(app: &SoundApp, control: egui::Id) -> bool {
+    app.key_visit.is_some_and(|(id, step)| id == control && app.engine.merge_step() == Some(step))
+}
+
+/// [`slider_edit`] for a fader, which also holds it for the automation.
+pub(crate) fn fader_edit(app: &mut SoundApp, ui: &Ui, pass: &SliderPass, key: &str, edit: impl FnOnce(&mut SoundApp)) {
+    slider_edit(app, pass, key, edit);
+    // The mouse holds what is dragged, and lets go of it.
+    if app.pointer_down {
+        return;
+    }
+    if pass.stepped || pass.key_down && app.key_hold.is_some_and(|hold| hold.control == pass.id) {
+        if pass.pressed {
+            // Pressed again after a loop wrap, it is grabbed again.
+            app.write_pass.held_over_wrap = false;
+        }
+        app.key_hold = Some(KeyHold { control: pass.id, until: app.uptime + KEY_REST, down: pass.key_down, asked: false });
+        ui.ctx().request_repaint_after_for(std::time::Duration::from_secs_f64(KEY_REST), egui::ViewportId::ROOT);
+    } else if let Some(hold) = app.key_hold.as_mut().filter(|hold| hold.control == pass.id) {
+        hold.down = false;
+        // Held over a loop wrap it writes nothing more: the next press grabs it again, at the level that plays then.
+        if app.write_pass.held_over_wrap {
+            app.end_key_hold();
+        }
+    }
+}
+
+/// What a pass of a track's fader did, in Mix, an Output window or the Edit window: `db` is where it moved, from `start_db`.
+pub(crate) fn track_fader_edit(app: &mut SoundApp, ui: &Ui, id: TrackId, start_db: f32, db: Option<f32>, pass: &SliderPass) {
+    fader_edit(app, ui, pass, &format!("fader:{}", id.0), |app| {
+        if let Some(db) = db {
+            move_track_fader(app, id, start_db, db);
+        }
+    });
+}
+
+/// What a pass of a track's pan knob did: whether it `moved`, to `pan`.
+fn pan_edit(app: &mut SoundApp, id: TrackId, index: usize, moved: bool, pan: f32, pass: &SliderPass) {
+    let key = format!("pan:{}:{index}", id.0);
+    slider_edit(app, pass, &key, |app| {
+        if moved {
+            let _ = app.engine.execute_merged("mix.pan", &json!({"track": id.0, "pan": pan, "index": index}), &key);
+        }
+    });
 }
 
 /// Mix, Output and Edit controls use the same group movement and undo key. While stopped,

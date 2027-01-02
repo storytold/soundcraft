@@ -48,6 +48,8 @@ thread_local! {
     /// Whether the Mix window's last pass asked for the focus, and the comments field of Kick's strip in it.
     static MIX_ASKED: Cell<bool> = const { Cell::new(false) };
     static COMMENTS: Cell<Option<NodeId>> = const { Cell::new(None) };
+    /// Kick's fader in it, and its middle.
+    static MIX_FADER: Cell<Option<(NodeId, Pos2)>> = const { Cell::new(None) };
     /// Live AccessKit tree snapshot for the native Mix viewport (nodes by id, root id, focused id).
     static MIX_TREE: RefCell<(std::collections::HashMap<NodeId, egui::accesskit::Node>, Option<NodeId>, Option<NodeId>)> =
         RefCell::new((std::collections::HashMap::new(), None, None));
@@ -91,6 +93,10 @@ pub(crate) fn native_windows(ctx: &egui::Context) {
         if let Some(update) = update {
             let comments = update.nodes.iter().find(|(_, node)| node.label() == Some("Comments for Kick"));
             COMMENTS.set(comments.map(|(id, _)| *id).or(COMMENTS.get()));
+            let fader = update.nodes.iter().find(|(_, node)| node.label() == Some("Kick level"));
+            let fader = fader.and_then(|(id, node)| Some((*id, node.bounds()?)));
+            let middle = |r: egui::accesskit::Rect| pos2((r.x0 + r.x1) as f32 / 2.0, (r.y0 + r.y1) as f32 / 2.0);
+            MIX_FADER.set(fader.map(|(id, r)| (id, middle(r))).or(MIX_FADER.get()));
             if id == mix() {
                 MIX_TREE.with(|tree| {
                     let (nodes, root, focus) = &mut *tree.borrow_mut();
@@ -690,6 +696,44 @@ fn plugin_panels_come_in_front_of_mix_when_both_are_asked_for_and_from_a_docked_
     for panel in &h.state().ui.docking.layout().floating {
         // Mix, which comes under the menus, reaches their lower part.
         assert_ne!(h.ctx.layer_id_at(panel.rect.center_bottom() - vec2(0.0, 10.0)), mix, "arranged from Mix: {panel:?}");
+    }
+}
+
+/// The main window can't see the focus in the Mix window, yet the arrow keys pressed there on one fader are one undo step,
+/// and a drag of that fader between two visits is another.
+#[test]
+fn a_visit_to_a_fader_in_a_separate_mix_window_is_one_undo_step() {
+    let mut w = Windows::new();
+    w.click(mix());
+    let (level, at) = MIX_FADER.get().expect("Kick's fader is in the Mix window");
+    let db = |w: &Windows| w.kick().mixer.volume_db;
+    let steps = |w: &Windows| w.app.engine.undo_history().len();
+    let (start, before) = (db(&w), steps(&w));
+    let mut seen = vec![start];
+    for part in 0..3 {
+        if part == 1 {
+            w.frame(vec![Event::PointerMoved(at)]);
+            w.frame(vec![button(at, true)]);
+            for dy in [10.0, 20.0, 30.0] {
+                w.frame(vec![Event::PointerMoved(at + vec2(0.0, dy))]);
+            }
+            w.frame(vec![button(at + vec2(0.0, 30.0), false)]);
+        } else {
+            let request = ActionRequest { action: Action::Focus, target_tree: TreeId::ROOT, target_node: level, data: None };
+            w.frame(vec![Event::AccessKitActionRequest(request)]);
+            w.frames(3);
+            for _ in 0..3 {
+                w.press(Modifiers::NONE, Key::ArrowDown);
+                w.frames(3);
+            }
+        }
+        assert!(db(&w) < seen[part], "part {part} moves the fader");
+        assert_eq!(steps(&w), before + part + 1, "part {part} is one undo step");
+        seen.push(db(&w));
+    }
+    for was in seen.iter().rev().skip(1) {
+        w.press(Modifiers::COMMAND, Key::Z);
+        assert_eq!(db(&w), *was);
     }
 }
 

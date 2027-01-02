@@ -474,17 +474,14 @@ impl SoundApp {
         }
         changes.input_ended.retain(|t| live.iter().any(|input| input.track() == *t));
         // Whether `track`, recording from `input`, goes on: false ends its take here.
-        let goes_on = |track: TrackId, input: &soundcraft_model::Route, ended: &mut Vec<TrackId>| match live
-            .iter()
-            .chain(&kept)
-            .find(|now| now.track() == track)
-        {
+        let goes_on = |track: TrackId, input: &soundcraft_model::Route, ended: &mut Vec<TrackId>| match live.iter().find(|now| now.track() == track) {
             Some(now) if now.route() == input => true,
             Some(_) => {
                 ended.push(track);
                 false
             }
-            None => false,
+            // Out of record already: put back in record, it records at once, whatever its input is then.
+            None => kept.iter().any(|now| now.track() == track && now.route() == input),
         };
         let mut ended_from_start = Vec::new();
         self.midi_take_inputs.retain(|input| {
@@ -786,7 +783,9 @@ impl SoundApp {
         };
         match &mut self.midi_inputs {
             None => {
-                let m = MidiInputs::open(self.ui.midi_inputs_off.clone());
+                let feed = std::sync::Arc::new(soundcraft_playback::midi::MidiFeed::default());
+                feed.set_control_sources(self.midi_sources(), self.midi_learn_target.is_some());
+                let m = MidiInputs::open_with_feed(self.ui.midi_inputs_off.clone(), feed);
                 // The window may be open already: the audio thread gets a feed that says so.
                 m.feed().set_keyboard_open(self.ui.show_midi_keyboard);
                 p.set_midi(std::sync::Arc::clone(m.feed()));
@@ -3363,6 +3362,35 @@ mod tests {
         assert_eq!(a.len(), 1, "{a:?}");
         assert_eq!(a[0].2, [24_000, 72_000, 90_000], "what was played up to the end of its take: {a:?}");
         assert!(a[0].1 <= out + 1_000, "it ends where it was taken out of record: {a:?}");
+    }
+
+    /// A track that records on in Record Safe is out of record: given another input and put back in
+    /// record it records from there, also with no frame between the two commands.
+    #[test]
+    fn a_released_track_given_another_input_records_it_once_it_is_armed() {
+        for frame_between in [true, false] {
+            let mut app = recording(&["A"]);
+            let id = app.engine.session().tracks[0].id.0;
+            app.run("track.input", serde_json::json!({"tracks": [id], "input": "MIDI:1:Keys"})).unwrap();
+            arm(&mut app, 0, true);
+            app.run("transport.record", serde_json::json!({})).unwrap();
+            app.handle_transport(0.0);
+            note(&mut app, 24_000, 0);
+            play_to(&mut app, 48_000);
+            for on in [true, false] {
+                app.run("mix.record_safe", serde_json::json!({"tracks": [id], "value": on})).unwrap();
+            }
+            app.run("track.input", serde_json::json!({"tracks": [id], "input": "MIDI:2:Keys"})).unwrap();
+            if frame_between {
+                app.handle_transport(0.0);
+            }
+            arm(&mut app, 0, true);
+            note(&mut app, 72_000, 1);
+            play_to(&mut app, 120_000);
+            stop_pass(&mut app);
+            let notes: Vec<i64> = clips(&app, 0).into_iter().flat_map(|c| c.2).collect();
+            assert_eq!(notes, [24_000, 72_000], "a frame between: {frame_between}");
+        }
     }
 
     /// In a loop pass a MIDI track put in record keeps what was played from then on, round the

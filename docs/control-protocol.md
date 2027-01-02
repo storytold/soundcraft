@@ -212,11 +212,13 @@ picker exposes: the `none` and `main` aliases, an existing bus, a numbered input
 range (`In 1`, `In 9`, `In 1-12`, … — the picker lists the first eight, but any channel the open
 device provides can be named), an output path configured in I/O Setup, or a MIDI input in the
 `MIDI:<channel 1-16 or *>:<device or *>` form. The MIDI device part is not connection-checked, so a
-session can keep a device that is temporarily unplugged. Unless bus creation is explicitly
+session can keep a device that is temporarily unplugged. `inst:<track>:<output>` is an output of
+an instrument with several (a drum sampler's snare, say): `<track>` is the instrument's track by id or
+name, and output 0 is its main one, which its own track plays. Aux, folder and audio tracks take it. Unless bus creation is explicitly
 requested, an unknown or malformed name is an error and leaves the track unchanged. With
 `"hardware": true` the name is taken as an input even when a bus has it; it must still be a
-numbered input or MIDI selector, and it never becomes a bus. A name that reads as a hardware input
-or MIDI selector (`in 9x`, `MIDI:99:*`) never becomes a bus either, even with `create_bus`.
+numbered input or MIDI selector, and it never becomes a bus. A name that reads as a hardware input,
+an instrument's output or a MIDI selector (`in 9x`, `inst:Kit:one`, `MIDI:99:*`) never becomes a bus either, even with `create_bus`.
 
 Automation compatibility: before the #1859 fix, an unknown name silently created a bus because
 `create_bus` defaulted to true. That made a typo take a track off the main mix without an error,
@@ -255,8 +257,8 @@ craft-ui's widgets from the next frame.
 
 `ui.plugin_skin {"plugin":"eq_7band","skin":"metal"}` sets how every window of that built-in plugin looks: `flat`,
 `stock`, `metal` or `hardware`, or `preferences` to take the plugin's own skin away. EQ 7-Band (`eq_7band`), the
-Compressor (`compressor`), the Expander/Gate (`expander_gate`), the De-Esser (`de_esser`), Mod Delay (`mod_delay`)
-and Reverb (`reverb`) have skins. Without `plugin` it sets the skin of the plugins without one of their own, and without `skin` it only reads.
+Compressor (`compressor`), the Expander/Gate (`expander_gate`), the De-Esser (`de_esser`), Mod Delay (`mod_delay`),
+Reverb (`reverb`) and the Convolution Reverb (`ir_reverb`) have skins. Without `plugin` it sets the skin of the plugins without one of their own, and without `skin` it only reads.
 It returns `{"plugin","skin","same_as_preferences"}`, or `{"skin"}` without `plugin`. The choice is saved with the
 settings, not in the session.
 
@@ -265,6 +267,12 @@ settings, not in the session.
 each skin shows by itself: the graph in Flat and Stock, the meter in Metal and Hardware. Without `display` it only reads.
 It returns `{"plugin","display","same_as_skin"}`. A right-click on the display, or Shift+F10 or Enter on it, offers the same. The
 choice is saved with the settings, not in the session, and never changes the sound.
+
+`ui.reverb_advanced {"value":true}` turns on Advanced in the Convolution Reverb's windows: the graph of how long each
+band rings, in place of the response's picture. Without `value` it only reads. It returns `{"value"}`. The picture is the
+image (`.jpg`, `.jpeg` or `.png`) with the response's name beside its file, or the only image in that folder; without one
+the window draws the response's sound. The graph's circles set the parameters `lf_decay`, `lmf_decay`, `mf_decay`,
+`hmf_decay` and `hf_decay`, which `mix.insert_param` sets too, as it does each band's `_level` and `_on`.
 
 `view.scroll_into_view {"track":"Bass"}` (a track id or name; without it, the first selected
 track) brings the track to the top of the Edit window and the left of the Mix window, the same as
