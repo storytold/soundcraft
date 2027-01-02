@@ -8,7 +8,7 @@ use super::more_util::{clip_db, env_db, new_playlist_name, render_stretched, rep
 use crate::edit as ops;
 use crate::{Clipboard, Engine, Result, TransportRequest, cmd};
 use serde_json::{Value, json};
-use soundcraft_model::{AutoParam, AutomationLane, Clip, ClipContent, ClipId, EditMode, Playlist, Session};
+use soundcraft_model::{AutoParam, AutomationKind, AutomationLane, Clip, ClipContent, ClipId, EditMode, Playlist, Session};
 use soundcraft_time::{Range, Samples};
 
 #[derive(Clone, Copy, PartialEq)]
@@ -275,7 +275,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Trim to All Enabled",
             ["Edit", "Automation"],
             None,
-            "{tracks?, start?, end?} — offsets every enabled lane in the selection so it starts at the current control value → {lanes, left_out?} as automation.write_to_all gives it",
+            "{tracks?, start?, end?} — offsets every enabled lane in the selection so it starts at the current control value (skips the parameters automation.enable switched off) → {lanes, left_out?} as automation.write_to_all gives it",
             has_range,
             |e, p| trim_glide(e, p, false, false, "edit.automation_trim_to_all")
         ),
@@ -284,7 +284,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Glide to All Enabled",
             ["Edit", "Automation"],
             None,
-            "{tracks?, start?, end?} — ramps every enabled lane from its value at the start to the current value at the end → {lanes, left_out?} as automation.write_to_all gives it",
+            "{tracks?, start?, end?} — ramps every enabled lane from its value at the start to the current value at the end (skips the parameters automation.enable switched off) → {lanes, left_out?} as automation.write_to_all gives it",
             has_range,
             |e, p| trim_glide(e, p, true, false, "edit.automation_glide_to_all")
         ),
@@ -1272,7 +1272,18 @@ fn trim_glide_lanes(e: &mut Engine, p: &Value, glide: bool, id: &str, params: im
 }
 
 fn trim_glide(e: &mut Engine, p: &Value, glide: bool, pan_only: bool, id: &str) -> Result<Value> {
-    trim_glide_lanes(e, p, glide, id, |tr| trim_params(tr, pan_only))
+    // Glide Pan Only names its parameter, so the switches are not for it.
+    if pan_only {
+        return trim_glide_lanes(e, p, glide, id, |tr| trim_params(tr, true));
+    }
+    let enabled = super::mix::enabled_kinds(e.session());
+    let on = |param: &AutoParam| enabled.contains(&AutomationKind::of(param));
+    let tracks = tracks_required(e, id, p)?;
+    let lanes: Vec<AutoParam> = tracks.iter().filter_map(|t| e.session().track(*t)).flat_map(|tr| trim_params(tr, false)).collect();
+    if enabled.is_empty() || (!lanes.is_empty() && !lanes.iter().any(on)) {
+        return Err(bad(id, super::mix::ALL_SWITCHED_OFF));
+    }
+    trim_glide_lanes(e, p, glide, id, |tr| trim_params(tr, false).into_iter().filter(on).collect())
 }
 
 /// [`trim_glide`] for the one parameter each track shows, as Write to Current picks it.

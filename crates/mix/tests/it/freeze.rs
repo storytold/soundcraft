@@ -3,7 +3,8 @@ use craft_audio::AudioBuffer;
 use soundcraft_midi::{Note, Sequence};
 use soundcraft_mix::{FreezeError, FreezeRender, MAX_RENDER_SAMPLES, MixEngine, render_range, same_freeze, set_frozen_late, set_frozen_source};
 use soundcraft_model::{
-    AutoParam, AutomationLane, AutomationMode, ChannelFormat, Clip, Insert, Route, SendSlot, Session, SourceAudio, SourceId, TrackId, TrackKind,
+    AutoParam, AutomationKind, AutomationLane, AutomationMode, ChannelFormat, Clip, Insert, Route, SendSlot, Session, SourceAudio, SourceId, TrackId,
+    TrackKind,
 };
 use soundcraft_time::Range;
 use std::sync::Arc;
@@ -362,6 +363,20 @@ fn only_changes_that_were_rendered_make_a_freeze_stale() {
     .into_iter()
     {
         assert_eq!((same(vox, change), same(verb, change)), (vox_same, verb_same));
+    }
+}
+
+/// A track in Write mode is heard at its fader, and at its volume lane while Volume is switched off in the Automation window.
+#[test]
+fn the_volume_switch_makes_a_freeze_stale_while_a_feeder_writes() {
+    let Song { mut s, keys, verb, .. } = song(ChannelFormat::Stereo);
+    for (mode, same) in [(AutomationMode::Read, true), (AutomationMode::Write, false)] {
+        s.track_mut(keys).unwrap().mixer.automation_mode = mode;
+        let mut off = s.clone();
+        off.edit.set_flag(AutomationKind::Volume.off_flag(), true);
+        assert_eq!(difference(&frozen(&s, verb), &frozen(&off, verb)) == 0.0, same, "{mode:?}: the sound");
+        assert_eq!((same_freeze(&s, &off, verb), same_freeze(&off, &s, verb)), (same, same), "{mode:?}");
+        assert!(same_freeze(&s, &off, keys), "{mode:?}: a track's own volume is not in its render");
     }
 }
 

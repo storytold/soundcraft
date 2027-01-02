@@ -2497,7 +2497,13 @@ impl SoundApp {
         {
             self.settle_params();
             self.last_write_at = i64::MIN;
-            self.write_pass = crate::WritePass::default();
+            if self.write_pass.levels.is_empty() {
+                self.write_pass = crate::WritePass::default();
+            } else {
+                // Every parameter was switched off, so the pass has its starting levels and nothing more: a Write
+                // track goes to Latch all the same.
+                self.finish_pass(&[], self.engine.transport.position, i64::MIN);
+            }
             if self.engine.merge_key() == Some(PASS) {
                 self.engine.end_merge();
             }
@@ -2722,6 +2728,7 @@ impl SoundApp {
             first: pass.first.remove(&key),
             level: pass.levels.remove(&key),
             began: pass.began.remove(&key),
+            newest: pass.newest.remove(&key),
             returning: Vec::new(),
             touched: self.touched_sends.remove(&(t, slot)),
             carried: pass.carried.remove(&key),
@@ -2748,6 +2755,9 @@ impl SoundApp {
         if let Some(at) = held.began {
             pass.began.insert(key.clone(), at);
         }
+        if let Some(at) = held.newest {
+            pass.newest.insert(key.clone(), at);
+        }
         pass.returning.extend(held.returning.into_iter().map(|(lane, back)| (key.clone(), lane, back)));
         if held.carried {
             pass.carried.insert(key);
@@ -2771,9 +2781,10 @@ impl SoundApp {
     }
 
     /// The lanes this pass writes now, each with its track's level and mode, by the rules of
-    /// [`Self::write_automation`]. Marks them touched, so Latch keeps writing them.
+    /// [`Self::write_automation`]. Marks them touched, so Latch keeps writing them. Volume or send
+    /// levels switched off in the Automation window are not written.
     fn pass_points(&mut self) -> Vec<(TrackId, String, f32, soundcraft_model::AutomationMode)> {
-        use soundcraft_model::AutomationMode as M;
+        use soundcraft_model::{AutomationKind, AutomationMode as M};
         // The gesture state cached from the known UI phase, never hidden-tick stale input.
         let dragging = self.pointer_down && !self.write_pass.held_over_wrap;
         // A group rides with the held fader on either level; only the play level of the lead itself is a touch.
@@ -2802,6 +2813,8 @@ impl SoundApp {
             let riding: Vec<TrackId> = crate::mix_window::ridden_members(self, lead, send).map(|m| m.id).collect();
             self.carried.retain(|t, _| riding.contains(t) || send.is_some() && *t == lead);
         }
+        let edit = &self.engine.session().edit;
+        let (volume_on, send_level_on) = (AutomationKind::Volume.enabled(edit), AutomationKind::SendLevel.enabled(edit));
         use soundcraft_engine::midi_learn::{Parameter, Target};
         let moved_by_midi = |track, parameter| self.midi_moves.iter().any(|(target, _)| *target == Target { track, parameter });
         let writes = |m: M, touched_now: bool, touched: bool| match m {
@@ -2816,7 +2829,8 @@ impl SoundApp {
             let m = t.mixer.automation_mode;
             let member = fader_group.contains(&t.id);
             // A fader on its record level sets the monitor level, not the automated play level.
-            if !self.engine.on_record_level(t)
+            if volume_on
+                && !self.engine.on_record_level(t)
                 && writes(
                     m,
                     dragging && (fader_track == Some(t.id) || member) || moved_by_midi(t.id, Parameter::Volume),
@@ -2837,7 +2851,7 @@ impl SoundApp {
                 let lead = send_fader == Some((t.id, slot));
                 let moved = matches!(s.target, soundcraft_model::Route::Bus(bus) if moved_by_midi(t.id, Parameter::SendLevel { slot, bus }));
                 let held = self.touched_sends.get(&(t.id, slot)) == Some(&s.target);
-                if writes(m, dragging && (lead || member) || moved, held) {
+                if send_level_on && writes(m, dragging && (lead || member) || moved, held) {
                     points.push((t.id, send_lane(slot), s.level_db, m));
                     self.touched_sends.insert((t.id, slot), s.target.clone());
                     if member {
@@ -3156,6 +3170,25 @@ impl SoundApp {
         true
     }
 
+    /// A jump or Stop can come before the next writing frame sees a switch go off. Keep the last
+    /// point the pass wrote and step back to the old curve without reading the fader again.
+    fn close_switched_off_lanes(&mut self, from: Samples) {
+        let edit = &self.engine.session().edit;
+        let switched_off = |lane: &soundcraft_model::AutomationLane| !soundcraft_model::AutomationKind::of(&lane.param).enabled(edit);
+        let off: Vec<_> = self.write_pass.writing.iter().filter(|(_, lane)| switched_off(lane)).map(|(key, _)| key.clone()).collect();
+        for key in off {
+            let (t, param) = &key;
+            // Not from the playhead: the sound can be later now than when that point was written.
+            let after = self.write_pass.newest.get(&key).map(|last| last.saturating_add(1));
+            if let Some(after) = after.filter(|_| from != i64::MIN)
+                && let Some(curve) = self.curve_before(*t, param, after)
+            {
+                self.put_point(*t, param, after, curve, i64::MIN);
+            }
+            self.write_pass.writing.remove(&key);
+        }
+    }
+
     /// Stop at `pos`: a lane let go of since the last write (still being written, but no longer
     /// touched) holds its value to `pos`, from `from`, so it then steps back like a Latch lane.
     fn release_at_stop(&mut self, points: &[(TrackId, String, f32, soundcraft_model::AutomationMode)], pos: Samples, from: Samples) {
@@ -3182,6 +3215,7 @@ impl SoundApp {
         use soundcraft_model::AutomationMode as M;
         let mode = |s: &soundcraft_model::Session, t: TrackId| s.track(t).map(|tr| tr.mixer.automation_mode);
         self.forget_replaced_sends();
+        self.close_switched_off_lanes(from);
         let end = round.end;
         let mut keys: Vec<(TrackId, String, Samples)> =
             self.write_pass.writing.keys().map(|(t, param)| (*t, param.clone(), self.heard(*t, param, from))).collect();
@@ -3227,6 +3261,7 @@ impl SoundApp {
             from = i64::MIN;
         }
         self.forget_replaced_sends();
+        self.close_switched_off_lanes(from);
         self.drop_replaced_params(at);
         self.cut_glides(at);
         let mode = |s: &soundcraft_model::Session, t: TrackId| s.track(t).map(|tr| tr.mixer.automation_mode);
@@ -3263,6 +3298,7 @@ impl SoundApp {
     /// there), and Write tracks switch to Latch so the next pass doesn't write over everything.
     fn finish_pass(&mut self, points: &[(TrackId, String, f32, soundcraft_model::AutomationMode)], pos: Samples, from: Samples) {
         use soundcraft_model::AutomationMode as M;
+        self.close_switched_off_lanes(from);
         self.release_at_stop(points, pos, from);
         // The sample after the one heard last, as for the lanes still written: soon after a start, `heard(pos + 1)`
         // can be that one still.
@@ -3270,7 +3306,6 @@ impl SoundApp {
             let step = self.heard(t, &param, pos).saturating_add(1);
             self.cut_glide(t, &param, &lane, back, step);
         }
-        let mut written = Vec::new();
         for (t, param, _, m) in points {
             let after = self.heard(*t, param, pos).saturating_add(1);
             if *m == M::Write {
@@ -3280,6 +3315,12 @@ impl SoundApp {
                 }
             } else if let Some(curve) = self.curve_before(*t, param, after) {
                 self.put_point(*t, param, after, curve, i64::MIN);
+            }
+        }
+        // Not only those in `points`: what a track wrote can have been switched off since.
+        for t in &self.engine.session().tracks {
+            if t.mixer.automation_mode == M::Write && !written.contains(&t.id) {
+                written.push(t.id);
             }
         }
         for t in written {

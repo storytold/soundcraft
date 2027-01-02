@@ -667,6 +667,7 @@ pub(crate) struct SendPass {
     pub(crate) first: Option<soundcraft_model::AutomationLane>,
     pub(crate) level: Option<f32>,
     pub(crate) began: Option<soundcraft_time::Samples>,
+    pub(crate) newest: Option<soundcraft_time::Samples>,
     pub(crate) returning: Vec<(soundcraft_model::AutomationLane, soundcraft_time::Samples)>,
     pub(crate) touched: Option<soundcraft_model::Route>,
     pub(crate) carried: bool,

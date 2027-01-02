@@ -1790,14 +1790,14 @@ fn run_inserts(t: &Track, strip: &mut Strip, blk: Block, transport: &Transport, 
 
 /// The levels a strip's fader applies: its volume and that of `vca`, its active VCA Master, and the trim
 /// automation (an offset on top of the volume curve).
-fn fader_levels<'a>(t: &'a Track, vca: Option<&'a Track>) -> ([Level<'a>; 2], Level<'a>) {
-    ([volume_level(t), vca.map_or(Level::Fixed(0.0), volume_level)], trim_level(t))
+fn fader_levels<'a>(s: &Session, t: &'a Track, vca: Option<&'a Track>) -> ([Level<'a>; 2], Level<'a>) {
+    ([volume_level(s, t), vca.map_or(Level::Fixed(0.0), |v| volume_level(s, v))], trim_level(t))
 }
 
 /// Fader gain (volume, trim and VCA automation), read at every sample of the block. `vca` is the active VCA Master:
 /// its fader offsets the member's, and its mute mutes the member.
-fn apply_fader(t: &Track, vca: Option<&Track>, strip: &mut Strip, frames: usize) {
-    let (faders, trim) = fader_levels(t, vca);
+fn apply_fader(s: &Session, t: &Track, vca: Option<&Track>, strip: &mut Strip, frames: usize) {
+    let (faders, trim) = fader_levels(s, t, vca);
     strip.muted |= vca.is_some_and(|v| v.mixer.mute);
     if strip.bounce_skip_fader && !strip.muted {
         return;
@@ -2080,7 +2080,7 @@ pub(crate) fn refill_alignment(s: &Session, t: &Track, strip: &mut Strip, blk: B
             return;
         }
         super::freeze::play(audio, from(n.saturating_add(late)), n, bufs);
-        let (faders, trim) = fader_levels(t, vca);
+        let (faders, trim) = fader_levels(s, t, vca);
         // By the clock the fader has in every block: that of the sound.
         let clock = Block { pos: from(n), ..blk }.clock(strip.frozen_age.delayed(late));
         apply_gain(&[faders[0], trim, faders[1]], clock, n, crate::FADER_MAX_DB, bufs);
@@ -2181,7 +2181,7 @@ fn finish_strip(s: &Session, t: &Track, strip: &mut Strip, blk: Block) {
     // A frozen track's sound is as late as its render plays, whatever its plugins' delay was.
     strip.clock = blk.clock(strip.send_post_age);
     let vca = active_vca(s, t);
-    apply_fader(t, vca, strip, frames);
+    apply_fader(s, t, vca, strip, frames);
     gate_mute_automation(t, vca, strip.clock, frames, &mut strip.buf);
     if !strip.muted && (from != 1.0 || to != 1.0) {
         fade_by_solo(strip, (from, to, step), frames);

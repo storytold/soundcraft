@@ -2540,12 +2540,12 @@ impl Engine {
         }
     }
 
-    /// The `options.*` commands, the MIDI and click setup, MIDI Track Offsets and MIDI Real-Time
-    /// Properties make no undo step, so Undo and Redo keep each of these settings as it is now,
-    /// unless the step itself changed it. Then it moves with the step: a track's MIDI settings
-    /// always, the others (Create Click Track turns Click on) only while they are still as the step
-    /// left them. The step goes from `from` to `to`; `midi_moved` collects the tracks' MIDI settings
-    /// it changed.
+    /// The `options.*` commands, `automation.enable`, the MIDI and click setup, MIDI Track Offsets
+    /// and MIDI Real-Time Properties make no undo step, so Undo and Redo keep each of these settings
+    /// as it is now, unless the step itself changed it. Then it moves with the step: a track's MIDI
+    /// settings always, the others (Create Click Track turns Click on) only while they are still as
+    /// the step left them. The step goes from `from` to `to`; `midi_moved` collects the tracks' MIDI
+    /// settings it changed.
     /// Return the actual destination and source so reversing this step only reverses settings
     /// it moved. A manual override preserved here must survive the return trip too.
     fn keep_options(

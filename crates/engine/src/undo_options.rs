@@ -2,13 +2,13 @@
 //! an undo step keeps from each of its ends, so Undo and Redo move only the settings the step itself
 //! changed.
 
-use soundcraft_model::{EditState, Session, TrackId};
+use soundcraft_model::{AutomationKind, EditState, Session, TrackId};
 use soundcraft_time::Samples;
 use std::collections::{BTreeMap, BTreeSet};
 
-/// The flags of the `options.*` toggles in `cmd/setup_more.rs` and of Wait for Note
-/// (`cmd/options.rs`), and which groups the Groups list shows.
-const FLAGS: [&str; 13] = [
+/// The flags of the `options.*` toggles in `cmd/setup_more.rs`, Wait for Note (`cmd/options.rs`),
+/// the Groups list filters, and `automation.enable`.
+const FLAGS: [&str; 20] = [
     "groups_display_edit",
     "groups_display_mix",
     "options.destructive_punch",
@@ -22,6 +22,13 @@ const FLAGS: [&str; 13] = [
     "options.midi_live_mode",
     "options.low_latency_monitoring",
     crate::cmd::WAIT_FOR_NOTE,
+    AutomationKind::Volume.off_flag(),
+    AutomationKind::Pan.off_flag(),
+    AutomationKind::Mute.off_flag(),
+    AutomationKind::SendLevel.off_flag(),
+    AutomationKind::SendPan.off_flag(),
+    AutomationKind::SendMute.off_flag(),
+    AutomationKind::Plugin.off_flag(),
 ];
 
 /// The `values` of the AFL and PFL listen levels: monitoring levels, kept as the Options are.
@@ -212,7 +219,7 @@ impl Setup {
 
 macro_rules! options {
     ($($field:ident: $ty:ty),* $(,)?) => {
-        /// The settings the `options.*` commands change, the settings of the Setup menu, and the tracks' MIDI settings.
+        /// The settings for Options, Setup, the Groups list and enabled automation parameters, and the tracks' MIDI settings.
         #[derive(Debug, Clone, PartialEq)]
         pub(crate) struct Options {
             $($field: $ty,)*

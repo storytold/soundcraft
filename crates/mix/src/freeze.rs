@@ -6,6 +6,7 @@
 //! only [`Track::frozen`]; which source it is, and what delay is left in it, sit in the session's
 //! named values ([`frozen_source`], [`set_frozen_late`]).
 
+use super::automation::{Level, volume_level};
 use super::clips::Key;
 use super::offline::{RangeRender, Tap};
 use super::send_automation::SignalAge;
@@ -168,7 +169,7 @@ pub fn same_freeze(a: &Session, b: &Session, track: TrackId) -> bool {
         return false;
     }
     // By id: moving a track up or down changes no sound.
-    ta.iter().all(|x| tb.iter().find(|y| y.id == x.id).is_some_and(|y| same_sound(a, x, b, y) && (x.id == track || same_mix(x, y))))
+    ta.iter().all(|x| tb.iter().find(|y| y.id == x.id).is_some_and(|y| same_sound(a, x, b, y) && (x.id == track || same_mix(a, x, b, y))))
 }
 
 /// The busses the aux and folder tracks among `tracks` read, each with its format.
@@ -235,7 +236,9 @@ fn same_clip(c: &Clip, d: &Clip) -> bool {
 }
 
 /// The faders and routing of a track that feeds a frozen one.
-fn same_mix(x: &Track, y: &Track) -> bool {
+fn same_mix(a: &Session, x: &Track, b: &Session, y: &Track) -> bool {
+    // In Write mode the Automation window's volume switch decides whether the fader or the automation line is heard.
+    let by_lane = |s: &Session, t: &Track| matches!(volume_level(s, t), Level::Lane(..));
     let (mx, my) = (&x.mixer, &y.mixer);
     mx.volume_db == my.volume_db
         && mx.pan == my.pan
@@ -246,6 +249,7 @@ fn same_mix(x: &Track, y: &Track) -> bool {
         && mx.sends == my.sends
         && mx.automation_mode == my.automation_mode
         && x.automation == y.automation
+        && by_lane(a, x) == by_lane(b, y)
         && x.inactive == y.inactive
 }
 
