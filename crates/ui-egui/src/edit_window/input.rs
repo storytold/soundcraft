@@ -1,12 +1,13 @@
-use super::automation::{automation_id, breakpoint_at, plugin_range, shown_automation};
+use super::automation::{automation_id, breakpoint_at, lane_range, plugin_range, shown_automation, trim_delta};
 use super::clips::fade_control_position;
 use super::drag::{ClipDrag, crossfade_drag_range, crossfade_drag_span, drag_snap, fade_curve_drag_value, fade_drag_range, refuse_drop, spot_or_run};
 use super::gain_line::{self, GainHit, GainLane};
-use super::layout::{sample_at, x_of};
+use super::layout::{lane_rect, sample_at, x_of};
 use super::{
-    Align2, Arc, AutoParam, Clip, ClipContent, ClipId, Color32, Dialog, EditMode, Gesture, GridValue, NoteValue, Pos2, Range, Rect, Samples, Sense,
-    Session, SoundApp, Spot, Stroke, StrokeKind, Tokens, Tool, Track, TrackId, Ui, json, ops, pos2, regular, vec2,
+    Align2, Arc, AutoParam, Clip, ClipContent, ClipId, Dialog, EditMode, Gesture, GridValue, NoteValue, Pos2, Range, Rect, Samples, Sense, Session,
+    SoundApp, Spot, Stroke, StrokeKind, Tokens, Tool, Track, TrackId, Ui, json, ops, pos2, regular, vec2,
 };
+use crate::controls::EditorUi as _;
 
 // ---- interaction -----------------------------------------------------------------------------
 
@@ -22,6 +23,22 @@ pub(super) fn snapping(s: &Session) -> bool {
 
 pub(super) fn clip_at(track: &Track, at: Samples) -> Option<&Clip> {
     track.clips().iter().rev().find(|c| c.range().contains(at))
+}
+
+/// The position under the pointer at `p` over the tracks or their rulers, and the clip there with its track.
+pub(crate) fn at_pointer(app: &SoundApp, p: Pos2) -> Option<(Samples, Option<(&Track, &Clip)>)> {
+    let s = app.engine.session();
+    let tl = super::layout::rect(app.edit_layout.timeline);
+    let rulers = super::layout::rect(app.edit_layout.body).y_range();
+    if !tl.is_positive() || !tl.x_range().contains(p.x) || !(rulers.min..=tl.max.y).contains(&p.y) {
+        return None;
+    }
+    let at = sample_at(s, tl, p.x);
+    let track = app.edit_layout.rows.iter().filter(|_| tl.contains(p)).find_map(|&(id, row)| {
+        let track = s.track(TrackId(id))?;
+        lane_rect(s, track, super::layout::rect(row), tl).contains(p).then_some(track)
+    });
+    Some((at, track.and_then(|track| Some((track, clip_at(track, at)?)))))
 }
 
 /// The unity-gain end of each existing fade, at the top of the clip body.
@@ -83,17 +100,18 @@ pub fn clip_gain_icon(s: &Session, tl: Rect, lane: Rect, clip: &Clip) -> Option<
 /// Draw the read-only clip-gain fader tooltip at `pos`.
 fn clip_gain_popup(ctx: &egui::Context, fader_bottom: Pos2, pos: f32) {
     let t = Tokens::current();
+    let c = t.readouts;
     let p = ctx.layer_painter(egui::LayerId::new(egui::Order::Tooltip, egui::Id::unique("clip_gain_fader")));
     let track = Rect::from_min_max(pos2(fader_bottom.x - 2.0, fader_bottom.y - CLIP_FADER_TRAVEL), pos2(fader_bottom.x + 2.0, fader_bottom.y));
     let panel = Rect::from_min_max(pos2(track.min.x - 22.0, track.min.y - 26.0), pos2(track.max.x + 22.0, track.max.y + 8.0));
-    p.rect(panel, 3.0, Color32::from_rgb(38, 38, 40), Stroke::new(1.0, Color32::from_rgb(10, 10, 10)), StrokeKind::Inside);
+    p.rect(panel, 3.0, c.fader_panel, Stroke::new(1.0, c.fader_panel_edge), StrokeKind::Inside);
     p.rect_filled(track, 2.0, t.fader_track);
     let zero = track.max.y - CLIP_FADER_TRAVEL * crate::widgets::clip_gain_to_pos(0.0);
-    p.line_segment([pos2(track.min.x - 8.0, zero), pos2(track.min.x - 2.0, zero)], Stroke::new(1.0, Color32::from_rgb(150, 150, 150)));
+    p.line_segment([pos2(track.min.x - 8.0, zero), pos2(track.min.x - 2.0, zero)], Stroke::new(1.0, c.fader_zero));
     let cap = Rect::from_center_size(pos2(track.center().x, track.max.y - CLIP_FADER_TRAVEL * pos), vec2(22.0, 9.0));
-    p.rect(cap, 2.0, Color32::from_rgb(210, 210, 210), Stroke::new(1.0, Color32::from_rgb(20, 20, 20)), StrokeKind::Inside);
+    p.rect(cap, 2.0, c.fader_cap, Stroke::new(1.0, c.fader_cap_edge), StrokeKind::Inside);
     let db = crate::widgets::clip_gain_from_pos(pos);
-    p.text(pos2(panel.center().x, panel.min.y + 12.0), Align2::CENTER_CENTER, format!("{db:+.1}"), regular(10.5), t.counter_text);
+    p.text(pos2(panel.center().x, panel.min.y + 12.0), Align2::CENTER_CENTER, format!("{db:+.1}"), regular(10.5), c.text);
 }
 
 /// What a lane interaction knows before it hit-tests: the lane, the session and the press point. When a drag starts,
@@ -126,6 +144,8 @@ struct LaneCtx<'a> {
     at: Samples,
     eff: Tool,
     fade_corner: Option<bool>,
+    /// The automation a drag from here moves up and down.
+    trim: Option<(AutoParam, Option<Range>)>,
     /// The clips a drag from here crossfades.
     crossfade: Option<(ClipId, ClipId)>,
     selector_press: bool,
@@ -185,14 +205,22 @@ fn lane_menu_and_drops(app: &mut SoundApp, ui: &mut Ui, track: &Track, lane: Rec
         } else {
             let at = drag_snap(s, sample_at(s, tl, p.x).max(0), ui.input(|i| i.modifiers.command));
             let spot = Spot::source(s, source, track.id, at);
-            spot_or_run(app, spot);
+            let length = s.source(source).map_or(0, |f| i64::try_from(f.frames).unwrap_or(i64::MAX)).max(1);
+            // Shuffle makes room for the file; the other modes put it over what lies there. Spot asks where first, but its
+            // dialog says nothing about a take that isn't drawn yet.
+            let covers = s.edit.edit_mode != EditMode::Shuffle;
+            if covers && app.would_cover_unshown_take(&[(track.id, Range::new(at, at.saturating_add(length)))]) {
+                super::drag::refuse_changed_drop(app);
+            } else {
+                spot_or_run(app, spot);
+            }
         }
     }
     // Outlined only where the file can land.
     if let Some(src) = resp.dnd_hover_payload::<crate::DragSource>()
         && ops::source_refusal(app.engine.session(), soundcraft_model::SourceId(src.0), track.id).is_none()
     {
-        ui.painter().rect_stroke(lane, 0.0, Stroke::new(2.0, Tokens::current().accent), StrokeKind::Inside);
+        ui.painter().rect_stroke(lane, 0.0, Stroke::new(2.0, super::drop_mark(&Tokens::current())), StrokeKind::Inside);
     }
     // Audio files dropped from outside onto an instrument track load its sampler.
     if track.kind == soundcraft_model::TrackKind::Instrument {
@@ -332,6 +360,18 @@ fn fade_corner_at(inp: &LaneInput<'_>, hits: &LaneHits<'_>) -> Option<bool> {
     }
 }
 
+/// The automation the Smart tool trims where it points, with the part of it: the top quarter of a lane that shows
+/// automation, away from its breakpoints. Inside a selection on the track only that moves, elsewhere the whole line.
+fn trim_automation_at(inp: &LaneInput<'_>, hits: &LaneHits<'_>) -> Option<(AutoParam, Option<Range>)> {
+    if inp.tool != Tool::Smart || hits.point_hit.is_some() || inp.origin.y > inp.lane.min.y + inp.lane.height() * 0.25 {
+        return None;
+    }
+    let param = shown_automation(inp.track)?;
+    let e = &inp.s.edit;
+    let within = e.selected_tracks.contains(&inp.track.id) && e.selection.contains(inp.at_origin);
+    Some((param, within.then_some(e.selection)))
+}
+
 /// The two audio clips that touch where the Smart tool points: at the bottom of the boundary between them, where a drag
 /// pulls out a crossfade. Clips too narrow to hold both that and the trim edges have none.
 fn crossfade_at(inp: &LaneInput<'_>, hits: &LaneHits<'_>) -> Option<(ClipId, ClipId)> {
@@ -356,6 +396,31 @@ fn crossfade_at(inp: &LaneInput<'_>, hits: &LaneHits<'_>) -> Option<(ClipId, Cli
     };
     // Where other fades or clips leave no room for one, the edge trims.
     pair.filter(|pair| crossfade_drag_range(inp.track, *pair, soundcraft_time::MAX_POSITION).is_some())
+}
+
+/// The cursor over the boundary a drag crossfades: the longest pull tells whether either clip has audio past the
+/// boundary, for on a stretched clip one sample can round to no change in the file.
+fn crossfade_cursor(ui: &Ui, s: &Session, track: TrackId, clips: (ClipId, ClipId), p: Pos2) {
+    if crossfade_drag_span(s, track, clips, soundcraft_time::MAX_POSITION).is_some() {
+        crate::icons::crossfade_cursor(ui.ctx(), p);
+    } else {
+        ui.ctx().set_cursor_icon(egui::CursorIcon::NotAllowed);
+    }
+}
+
+/// The automation trim a press here starts, if any. Command adds a breakpoint there instead and Shift extends the
+/// selection. A clip's fades and edges (`clip_control`) take the drag first. A lane the command would refuse is not offered.
+fn offered_trim(
+    app: &SoundApp,
+    track: TrackId,
+    inp: &LaneInput<'_>,
+    hits: &LaneHits<'_>,
+    mods: egui::Modifiers,
+    clip_control: bool,
+) -> Option<(AutoParam, Option<Range>)> {
+    trim_automation_at(inp, hits)
+        .filter(|_| !mods.command && !mods.shift && !clip_control && hits.curve_handle.is_none())
+        .filter(|(param, _)| soundcraft_engine::cmd::trimmable(&app.engine, track, param))
 }
 
 /// What the press grabs on the clip gain line, unless a fade handle, a Smart-tool trim edge or the clip gain
@@ -421,6 +486,19 @@ fn start_gesture(app: &mut SoundApp, ui: &mut Ui, c: &LaneCtx<'_>, resp: &egui::
         });
         ui.ctx().request_repaint();
     } else if resp.drag_started()
+        && let Some((param, range)) = &c.trim
+    {
+        let delta = trim_delta(lane, lane_range(track, param), origin.y - p.y);
+        app.gesture = Some(Gesture::TrimAutomation {
+            track: track.id,
+            param: param.clone(),
+            range: *range,
+            was: super::drag::trim_source(app, track.id, param),
+            from: origin.y,
+            delta,
+        });
+        ui.ctx().request_repaint();
+    } else if resp.drag_started()
         && let Some(clips) = *crossfade
     {
         app.gesture = Some(Gesture::Crossfade { track: track.id, clips, to: at });
@@ -455,7 +533,11 @@ fn start_gesture(app: &mut SoundApp, ui: &mut Ui, c: &LaneCtx<'_>, resp: &egui::
                     super::automation::auto_value(lane, super::automation::lane_range(track, &param), origin.y),
                 )],
             }),
-            Tool::Zoom => Some(Gesture::ZoomBox { start: x_of(app.engine.session(), inp.tl, at_origin) }),
+            Tool::Zoom => {
+                let start = x_of(app.engine.session(), inp.tl, at_origin);
+                app.zoom_drag = crate::ZoomDrag { out: mods.alt, current: start, lane_y: [lane.min.y, lane.max.y] };
+                Some(Gesture::ZoomBox { start })
+            }
         };
     }
 }
@@ -535,6 +617,7 @@ fn lane_click(app: &mut SoundApp, ui: &mut Ui, c: &LaneCtx<'_>, resp: &egui::Res
                 // The clicked spot stays under the pointer, as with wheel and pinch zoom.
                 let x = p.x.clamp(c.inp.tl.min.x, c.inp.tl.max.x) - c.inp.tl.min.x;
                 let _ = app.run("view.zoom_by", json!({"factor": if mods.alt { 0.5 } else { 2.0 }, "x": x}));
+                let _ = app.run("edit.zoom_complete", json!({}));
             }
             Tool::Pencil => {
                 if let Some(param) = auto_view {
@@ -639,6 +722,7 @@ struct LaneHover {
     track: TrackId,
     p: Pos2,
     eff: Tool,
+    zoom_out: bool,
     trim_icon: Option<egui::CursorIcon>,
     fade_corner: bool,
     vertical_resize: bool,
@@ -651,7 +735,13 @@ fn set_lane_hover_cursor(app: &SoundApp, ui: &Ui, s: &Session, hover: LaneHover)
         Tool::Scrubber => egui::CursorIcon::ResizeHorizontal,
         Tool::Grabber => egui::CursorIcon::Grab,
         Tool::Selector => egui::CursorIcon::Text,
-        Tool::Zoom => egui::CursorIcon::ZoomIn,
+        // A running Zoom gesture keeps the cursor of the gesture chosen when the drag started.
+        Tool::Zoom => match app.gesture {
+            Some(Gesture::ZoomBox { .. }) if app.zoom_drag.out => egui::CursorIcon::ZoomOut,
+            Some(Gesture::ZoomBox { .. }) => egui::CursorIcon::ZoomIn,
+            _ if hover.zoom_out => egui::CursorIcon::ZoomOut,
+            _ => egui::CursorIcon::ZoomIn,
+        },
         Tool::Pencil => egui::CursorIcon::Crosshair,
         _ => egui::CursorIcon::Default,
     };
@@ -665,13 +755,7 @@ fn set_lane_hover_cursor(app: &SoundApp, ui: &Ui, s: &Session, hover: LaneHover)
     if let Some(clips) = hover.crossfade
         && app.gesture.is_none()
     {
-        // The longest pull tells whether either clip has audio past the boundary: on a stretched clip one sample can
-        // round to no change in the file.
-        if crossfade_drag_span(s, hover.track, clips, soundcraft_time::MAX_POSITION).is_some() {
-            crate::icons::crossfade_cursor(ui.ctx(), hover.p);
-        } else {
-            ui.ctx().set_cursor_icon(egui::CursorIcon::NotAllowed);
-        }
+        crossfade_cursor(ui, s, hover.track, clips, hover.p);
     }
 }
 
@@ -713,6 +797,7 @@ pub(super) fn lane_interaction(app: &mut SoundApp, ui: &mut Ui, track: &Track, l
     let fade_corner = if ctrl_scrub { None } else { fade_corner_at(&inp, &hits) };
     // A Smart-tool trim edge keeps its press too, so neither a drag nor a Ctrl/Cmd-click there edits the gain line.
     let trim_edge = inp.tool == Tool::Smart && hits.hit.as_ref().is_some_and(|c| near_edge(&inp, c).is_some());
+    let trim_auto = if ctrl_scrub { None } else { offered_trim(app, track.id, &inp, &hits, mods, trim_edge || fade_corner.is_some()) };
     let crossfade = if ctrl_scrub { None } else { crossfade_at(&inp, &hits).filter(|_| gain_icon_at(origin).is_none()) };
     let gain_blocked = ctrl_scrub || fade_corner.is_some() || trim_edge || gain_icon_at(origin).is_some();
     let gain = gain_hit_at(&inp, &hits, gain_blocked, command_click);
@@ -734,9 +819,10 @@ pub(super) fn lane_interaction(app: &mut SoundApp, ui: &mut Ui, track: &Track, l
             track: track.id,
             p,
             eff,
+            zoom_out: mods.alt,
             trim_icon: trim.map(|(icon, _)| icon),
             fade_corner: fade_corner.is_some(),
-            vertical_resize: curve_handle.is_some() || matches!(gain, Some(GainHit::Line { .. })) || gain_icon_at(p).is_some(),
+            vertical_resize: curve_handle.is_some() || matches!(gain, Some(GainHit::Line { .. })) || gain_icon_at(p).is_some() || trim_auto.is_some(),
             crossfade,
         };
         set_lane_hover_cursor(app, ui, &s, hover);
@@ -751,7 +837,9 @@ pub(super) fn lane_interaction(app: &mut SoundApp, ui: &mut Ui, track: &Track, l
         && fade_corner.is_none()
         && curve_handle.is_none()
         && gain_icon_at(p).is_none();
-    let selector_press = eff == Tool::Selector && fade_corner.is_none() && curve_handle.is_none() && gain_icon_at(origin).is_none();
+    // The press leaves the selection alone where a drag trims it; a click still places the insertion point.
+    let selector_press =
+        trim_auto.is_none() && eff == Tool::Selector && fade_corner.is_none() && curve_handle.is_none() && gain_icon_at(origin).is_none();
     let primary_pressed = resp.is_pointer_button_down_on() && ui.input(|i| i.pointer.primary_pressed());
     let scrub_pressed =
         primary_pressed || (ctrl_scrub && (resp.is_pointer_button_down_on() || resp.hovered()) && ui.input(|i| i.pointer.secondary_pressed()));
@@ -773,7 +861,7 @@ pub(super) fn lane_interaction(app: &mut SoundApp, ui: &mut Ui, track: &Track, l
         place_insertion(app, ui, &s, track.id, at, mods.shift);
     }
     let gain_drag = if resp.drag_started() { gain_icon_at(origin) } else { None };
-    let cx = LaneCtx { inp, hits, mods, p, at, eff, fade_corner, crossfade, selector_press, command_point, gain };
+    let cx = LaneCtx { inp, hits, mods, p, at, eff, fade_corner, trim: trim_auto, crossfade, selector_press, command_point, gain };
     match gain.filter(|_| resp.drag_started() && gain_drag.is_none()) {
         Some(h) => gain_line::start_drag(app, &gain_lane, h, origin),
         None => start_gesture(app, ui, &cx, &resp, gain_drag),
@@ -888,22 +976,26 @@ pub(super) fn midi_clip_span(s: &Session, track: TrackId, from: Samples, to: Sam
 }
 
 pub(super) fn new_midi_clip(app: &mut SoundApp, s: &Session, track: TrackId, from: Samples, to: Samples) {
-    if let Some(r) = midi_clip_span(s, track, from, to)
-        && let Ok(v) = app.run("midi.new_clip", json!({"track": track.0, "start": r.start, "end": r.end}))
-    {
+    let Some(r) = midi_clip_span(s, track, from, to) else { return };
+    // The new clip takes the place of what lies there.
+    if app.would_cover_unshown_take(&[(track, r)]) {
+        super::drag::refuse_changed_drop(app);
+        return;
+    }
+    if let Ok(v) = app.run("midi.new_clip", json!({"track": track.0, "start": r.start, "end": r.end})) {
         let _ = app.run("edit.select", json!({"clips": [v["clip"]]}));
     }
 }
 
 fn clip_context_menu(app: &mut SoundApp, ui: &mut Ui, clip: Option<ClipId>) {
     let Some(c) = clip else {
-        if ui.button(crate::localization::text("Paste")).clicked() {
+        if ui.action(crate::localization::text("Paste")).clicked() {
             let _ = app.run("edit.paste", json!({}));
         }
         return;
     };
     if crate::dialogs::audio_clip(app.engine.session(), c).is_some()
-        && ui.button(crate::localization::text(crate::menus::CLIP_GAIN_DIALOG_LABEL)).clicked()
+        && ui.action(crate::localization::text(crate::menus::CLIP_GAIN_DIALOG_LABEL)).clicked()
     {
         app.dialogs.open_clip_gain(app.engine.session(), c);
         ui.close();
@@ -926,21 +1018,21 @@ fn clip_context_menu(app: &mut SoundApp, ui: &mut Ui, clip: Option<ClipId>) {
         ("Send to Back", "clip.send_to_back"),
     ] {
         if menu_button(ui, label, cmd, same_clips) {
-            let _ = app.run(cmd, target.clone());
+            let _ = crate::work::run(app, cmd, target.clone());
         }
     }
     // Split and join act on the edit selection, as their Edit menu items do; each is offered only
     // when it would change something there.
     let edits = clip_edit_items(app.engine.session(), c);
     if !edits.is_empty() {
-        ui.separator();
+        ui.rule();
         for (label, cmd) in edits {
             if menu_button(ui, label, cmd, true) {
-                let _ = app.run(cmd, json!({}));
+                let _ = crate::work::run(app, cmd, json!({}));
             }
         }
     }
-    ui.separator();
+    ui.rule();
     // Rename's shortcut renames the first of those clips.
     if menu_button(ui, "Rename...", "clip.rename", shortcut_clips.first() == Some(&c)) {
         let name = app.engine.session().find_clip(c).map(|(_, x)| x.name.clone()).unwrap_or_default();
@@ -972,7 +1064,7 @@ fn clip_context_menu(app: &mut SoundApp, ui: &mut Ui, clip: Option<ClipId>) {
 /// `cmd` does, it shows that shortcut as the menu bar does; otherwise it shows none, so the menu promises nothing the
 /// keys would not do.
 fn menu_button(ui: &mut Ui, label: &str, cmd: &str, same_as_shortcut: bool) -> bool {
-    let mut button = egui::Button::new(crate::localization::text(label));
+    let mut button = crate::controls::Action::new(crate::localization::text(label));
     let mac = ui.ctx().os().is_mac();
     let shortcut = crate::keymap::shortcut_on(cmd, mac).map(|s| crate::shortcuts::display_shortcut(&s, mac));
     // No empty shortcut text (no shortcut, or a Mac Control chord off a Mac): it would leave a trailing space in the

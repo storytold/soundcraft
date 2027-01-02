@@ -40,6 +40,9 @@ pub const WORKER_ARG: &str = "--plugin-scan-worker";
 const FORMAT: &str = "vst3";
 /// After the format: make one plugin rather than list a file's, `<exe> --plugin-scan-worker vst3 --try <id> <path>`.
 const TRY_ARG: &str = "--try";
+/// After the file to scan: the standard input is held by the app, so end with it ([`end_with_the_app`]). Said, not
+/// guessed: the running app may be older than the one an update left on disk, and give its helper no standard input.
+const WATCH_ARG: &str = "--end-with-app";
 /// Marks the result line, so whatever a plugin prints to standard output is ignored.
 const RESULT_PREFIX: &str = "SOUNDCRAFT-PLUGIN-SCAN ";
 /// A helper still running after this is killed and its file skipped. Generous on purpose: some
@@ -84,7 +87,7 @@ pub fn enable_for_cli(exe: PathBuf, cache: Option<PathBuf>) {
     let _ = CONFIG.set(Config { exe, confirm_first_load: cache.is_some(), cache });
 }
 
-pub(crate) fn enabled() -> bool {
+pub fn enabled() -> bool {
     CONFIG.get().is_some()
 }
 
@@ -158,7 +161,7 @@ pub(crate) fn stop_helpers() {
 static DONE: AtomicUsize = AtomicUsize::new(0);
 static TOTAL: AtomicUsize = AtomicUsize::new(0);
 
-pub(crate) fn progress() -> (usize, usize) {
+pub fn progress() -> (usize, usize) {
     (DONE.load(Ordering::Relaxed), TOTAL.load(Ordering::Relaxed))
 }
 
@@ -329,7 +332,12 @@ pub fn worker_main(args: &[std::ffi::OsString]) -> Option<i32> {
             crate::register_ui_thread();
             crate::registry::try_out(Path::new(bundle), id).map(|d| vec![d])
         }
-        _ => crate::registry::load_bundle(Path::new(path)),
+        (watch, _) => {
+            if watch == Some(WATCH_ARG) {
+                end_with_the_app();
+            }
+            crate::registry::load_bundle(Path::new(path))
+        }
     };
     let outcome = match read {
         // The path is left out: the parent knows which file it asked about, and a path that is not
@@ -506,11 +514,11 @@ fn wait_readable(_out: &impl Read, _timeout: Duration) -> std::io::Result<bool> 
     Ok(true)
 }
 
-/// In a helper that tries a plugin: ends this process once the app is gone, crashed or killed, whatever the plugin is
+/// In a helper: ends this process once the app is gone, crashed or killed, whatever the plugin is
 /// doing. The app holds the other end of the standard input and never writes to it. Waited for in short turns, not in
 /// one read: on Windows a pending read would block a plugin whose runtime looks at the standard input as it loads.
 fn end_with_the_app() {
-    // Its own handle, taken before the plugin loads: one that closes or replaces the standard input doesn't end the try.
+    // Its own handle, taken before the plugin loads: one that closes or replaces the standard input doesn't end the helper.
     #[cfg(unix)]
     let input = std::os::fd::AsFd::as_fd(&std::io::stdin()).try_clone_to_owned();
     #[cfg(windows)]
@@ -518,16 +526,23 @@ fn end_with_the_app() {
     #[cfg(any(unix, windows))]
     let watching = input.and_then(|input| {
         let mut input = std::fs::File::from(input);
+        let (started, running) = mpsc::channel::<()>();
         let watch = move || {
+            let _ = started.send(());
             loop {
-                match wait_readable(&input, Duration::from_millis(500)) {
+                let ready = wait_readable(&input, Duration::from_millis(500));
+                match ready.and_then(|ready| if ready { input.read(&mut [0u8; 16]).map(|n| n == 0) } else { Ok(false) }) {
+                    Ok(true) => crate::ffi::end_now(),
                     Ok(false) => {}
-                    Ok(true) if matches!(input.read(&mut [0u8; 16]), Ok(n) if n > 0) => {}
-                    _ => crate::ffi::end_now(),
+                    // Only the end of the input says the app is gone. A failed look doesn't.
+                    Err(_) => std::thread::sleep(Duration::from_millis(500)),
                 }
             }
         };
-        std::thread::Builder::new().name("plugin-try-watch".into()).spawn(watch)
+        std::thread::Builder::new().name("plugin-helper-watch".into()).spawn(watch)?;
+        // On Windows no new thread gets going while a file that hangs in its start-up code is loaded, so this one has to be.
+        let _ = running.recv();
+        Ok(())
     });
     #[cfg(any(unix, windows))]
     if let Err(e) = watching {
@@ -609,6 +624,13 @@ impl Outcome {
             }
         }
         self
+    }
+
+    /// Whether the next start may use this without reading the file again. A clean refusal may not: it can come from a
+    /// missing dependency, which the user may install later without changing the plugin file. Nor may a helper that
+    /// could not be started, which says nothing about the file.
+    fn is_kept(&self) -> bool {
+        !matches!(self, Self::Failed(_) | Self::NotStarted(_))
     }
 }
 
@@ -883,7 +905,8 @@ fn confirm_descriptor(desc: &mut Vst3Descriptor, answer: Outcome) -> Result<(), 
 /// Runs one helper on `bundle`.
 fn scan_in_helper(exe: &Path, bundle: &Path) -> Outcome {
     let mut cmd = Command::new(exe);
-    cmd.arg(WORKER_ARG).arg(FORMAT).arg(bundle).stdin(Stdio::null());
+    // Nothing is written to it: it closes when this process ends (`end_with_the_app`).
+    cmd.arg(WORKER_ARG).arg(FORMAT).arg(bundle).arg(WATCH_ARG).stdin(Stdio::piped());
     run_helper(cmd, bundle)
 }
 
@@ -986,6 +1009,79 @@ fn run_helper(mut cmd: Command, bundle: &Path) -> Outcome {
     }
 }
 
+/// How often a running scan saves what it read so far.
+const SAVE_EVERY: Duration = Duration::from_secs(2);
+
+/// Saves what a scan read so far into the cache at `path`, beside the entries it holds for the other files, so an app that is
+/// killed during a long scan reads only the rest again at its next start. `read` is in the order the helpers ended. Crashes since
+/// the last file that was read well are left out: when the computer shuts down, the helpers may be ended before the app, and
+/// that says nothing about their plugins. Files in `read` whose new outcome is not written drop any old entry on disk so a
+/// killed rescan never leaves a stale answer behind.
+fn save_so_far(path: &Path, read: &[(usize, Outcome)], bundles: &[PathBuf], stamps: &[Option<Stamp>]) {
+    let mut entries = read_cache(path);
+    for (i, _) in read {
+        if let Some(bundle) = bundles.get(*i) {
+            entries.remove(bundle);
+        }
+    }
+    let sure = read.iter().rposition(|(_, o)| matches!(o, Outcome::Found(_))).map_or(0, |last| last.saturating_add(1));
+    for (i, outcome) in read.iter().take(sure).filter(|(_, o)| o.is_kept()) {
+        if let (Some(bundle), Some(Some(stamp))) = (bundles.get(*i), stamps.get(*i)) {
+            entries.insert(bundle.clone(), CacheEntry { path: NativePath(bundle.clone()), stamp: *stamp, outcome: outcome.clone() });
+        }
+    }
+    write_cache(path, entries.into_values().collect());
+}
+
+/// Shared state between scan workers and the periodic cache-save timer thread.
+struct SaveState {
+    read: Vec<(usize, Outcome)>,
+    saved: usize,
+    done: bool,
+}
+
+/// Marks the periodic save timer stopped and wakes it when dropped, even if the scope unwinds.
+struct StopTimer<'a> {
+    state: &'a Mutex<SaveState>,
+    wake: &'a Condvar,
+}
+
+impl Drop for StopTimer<'_> {
+    fn drop(&mut self) {
+        self.state.lock().unwrap_or_else(PoisonError::into_inner).done = true;
+        self.wake.notify_all();
+    }
+}
+
+/// Calls `save` with newly finished results at most once per `every` until `state.done` is set,
+/// so results completing shortly before workers stall on hanging plugins still reach disk promptly.
+fn run_save_timer(every: Duration, state: &Mutex<SaveState>, wake: &Condvar, mut save: impl FnMut(&[(usize, Outcome)])) {
+    let mut last = Instant::now();
+    loop {
+        let snapshot = {
+            let mut st = state.lock().unwrap_or_else(PoisonError::into_inner);
+            loop {
+                if st.done {
+                    return;
+                }
+                if st.read.len() == st.saved {
+                    st = wake.wait(st).unwrap_or_else(PoisonError::into_inner);
+                    continue;
+                }
+                let elapsed = last.elapsed();
+                if elapsed >= every {
+                    st.saved = st.read.len();
+                    break st.read.clone();
+                }
+                let (next, _) = wake.wait_timeout(st, every.saturating_sub(elapsed)).unwrap_or_else(PoisonError::into_inner);
+                st = next;
+            }
+        };
+        save(&snapshot);
+        last = Instant::now();
+    }
+}
+
 /// How a scan uses the cache on disk.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum CacheUse {
@@ -1043,8 +1139,19 @@ pub(crate) fn scan_each(bundles: &[PathBuf], cache_use: CacheUse) -> Vec<Result<
     // No worker for a scan the cache answers whole.
     let workers = workers().min(todo.len());
     let next = AtomicUsize::new(0);
-    let fresh: Mutex<Vec<(usize, Outcome)>> = Mutex::new(Vec::new());
+    let state = Mutex::new(SaveState { read: Vec::new(), saved: 0, done: false });
+    let wake = Condvar::new();
+    let cache_path = config.cache.as_deref().filter(|_| cache_use != CacheUse::None && workers > 0);
     std::thread::scope(|s| {
+        let timer = cache_path.and_then(|path| {
+            std::thread::Builder::new()
+                .name("plugin-scan-save".into())
+                .spawn_scoped(s, || {
+                    run_save_timer(SAVE_EVERY, &state, &wake, |read| save_so_far(path, read, bundles, &stamps));
+                })
+                .ok()
+        });
+        let stop_timer = StopTimer { state: &state, wake: &wake };
         let work = || {
             while let Some(&i) = todo.get(next.fetch_add(1, Ordering::Relaxed)) {
                 // Quitting: leave the rest unread rather than log each file as not started.
@@ -1058,18 +1165,28 @@ pub(crate) fn scan_each(bundles: &[PathBuf], cache_use: CacheUse) -> Vec<Result<
                 if took >= crate::registry::SLOW_LOAD {
                     log::warn!("VST3 plugin {} took {:.1} s to scan", bundle.display(), took.as_secs_f64());
                 }
-                fresh.lock().unwrap_or_else(PoisonError::into_inner).push((i, o));
+                state.lock().unwrap_or_else(PoisonError::into_inner).read.push((i, o));
                 step_progress();
+                wake.notify_one();
             }
         };
+        let mut handles = Vec::with_capacity(workers);
         for _ in 0..workers {
-            if std::thread::Builder::new().name("plugin-scan".into()).spawn_scoped(s, work).is_err() {
+            match std::thread::Builder::new().name("plugin-scan".into()).spawn_scoped(s, work) {
+                Ok(handle) => handles.push(handle),
                 // No thread to be had: do the rest here.
-                work();
+                Err(_) => work(),
             }
         }
+        for handle in handles {
+            let _ = handle.join();
+        }
+        drop(stop_timer);
+        if let Some(handle) = timer {
+            let _ = handle.join();
+        }
     });
-    for (i, o) in fresh.into_inner().unwrap_or_else(PoisonError::into_inner) {
+    for (i, o) in state.into_inner().unwrap_or_else(PoisonError::into_inner).read {
         if let Some(slot) = outcomes.get_mut(i) {
             *slot = Some(o);
         }
@@ -1120,9 +1237,7 @@ pub(crate) fn scan_each(bundles: &[PathBuf], cache_use: CacheUse) -> Vec<Result<
                 results.push(Err(why));
             }
         }
-        // A clean refusal is not kept: it can come from a missing dependency, which the user may
-        // install later without changing the plugin file, so the next launch tries it again.
-        if matches!(outcome, Outcome::Failed(_)) {
+        if !outcome.is_kept() {
             continue;
         }
         if let Some(stamp) = stamp {
@@ -1274,6 +1389,69 @@ mod tests {
         let (_, todo) = from_cache(&bundles[..1], &cache, &stamps[..1]);
         assert!(todo.is_empty(), "a scan the cache answers reads nothing");
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// What a running scan saves holds the files it read, a crash included, beside the ones it didn't get to. A clean
+    /// refusal isn't kept, as at a scan's end.
+    #[test]
+    fn a_running_scan_saves_what_it_read_beside_the_rest() {
+        let dir = std::env::temp_dir().join(format!("soundcraft-vst3-running-scan-{}", std::process::id()));
+        let cache = dir.join("cache.json");
+        let bundles: Vec<PathBuf> = ["read", "unread", "crashed", "refused"].map(PathBuf::from).to_vec();
+        let stamps = vec![Some(Stamp { size: 1, modified_ns: 2 }); bundles.len()];
+        let found = |id: &str, i: usize| Outcome::Found(vec![descriptor(id, &bundles[i])]);
+        save_so_far(&cache, &[(0, found("old", 0)), (1, found("kept", 1))], &bundles, &stamps);
+        let read = [(2, Outcome::Crashed("signal 11".into())), (3, Outcome::Failed("no library".into())), (0, found("new", 0))];
+        save_so_far(&cache, &read[..2], &bundles, &stamps);
+        assert_eq!(read_cache(&cache).len(), 2, "a crash with nothing read well after it may be the computer shutting down");
+        save_so_far(&cache, &read, &bundles, &stamps);
+        let (outcomes, todo) = from_cache(&bundles, &read_cache(&cache), &stamps);
+        let id = |i: usize| matches!(&outcomes[i], Some(Outcome::Found(d)) if d[0].name == ["new", "kept"][i]);
+        assert!(id(0) && id(1), "{outcomes:?}");
+        assert!(matches!(outcomes[2], Some(Outcome::Crashed(_))), "{outcomes:?}");
+        assert_eq!(todo, [3], "only the refused file is read again");
+        // Rescanning files that already had entries drops them if the new outcome is refused (even before `sure`) or past `sure`.
+        let rescan = [(1, Outcome::Failed("missing lib".into())), (2, found("rebuilt", 2)), (0, Outcome::Crashed("signal 6".into()))];
+        save_so_far(&cache, &rescan, &bundles, &stamps);
+        let (outcomes, todo) = from_cache(&bundles, &read_cache(&cache), &stamps);
+        assert!(matches!(&outcomes[2], Some(Outcome::Found(d)) if d[0].name == "rebuilt"), "{outcomes:?}");
+        assert_eq!(todo, [0, 1, 3], "old entries for files read again without a kept result are removed");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Results pushed shortly before workers stall on hanging plugins still flush on the timer,
+    /// and finishing wakes the timer immediately without stalling for another interval.
+    #[test]
+    fn a_running_scan_flushes_on_the_timer_when_workers_stall() {
+        let state = Mutex::new(SaveState { read: Vec::new(), saved: 0, done: false });
+        let wake = Condvar::new();
+        let (tx, rx) = mpsc::channel();
+        std::thread::scope(|s| {
+            s.spawn(|| {
+                run_save_timer(Duration::from_millis(50), &state, &wake, |read| {
+                    let _ = tx.send(read.len());
+                });
+            });
+            state.lock().unwrap_or_else(PoisonError::into_inner).read.push((0, Outcome::Found(Vec::new())));
+            wake.notify_one();
+            assert_eq!(rx.recv_timeout(Duration::from_secs(2)), Ok(1));
+            state.lock().unwrap_or_else(PoisonError::into_inner).read.push((1, Outcome::Found(Vec::new())));
+            wake.notify_one();
+            assert_eq!(rx.recv_timeout(Duration::from_secs(2)), Ok(2));
+            state.lock().unwrap_or_else(PoisonError::into_inner).done = true;
+            wake.notify_all();
+        });
+        let stopped = Instant::now();
+        let state = Mutex::new(SaveState { read: Vec::new(), saved: 0, done: false });
+        let wake = Condvar::new();
+        std::thread::scope(|s| {
+            s.spawn(|| run_save_timer(Duration::from_secs(30), &state, &wake, |_| {}));
+            state.lock().unwrap_or_else(PoisonError::into_inner).read.push((0, Outcome::Found(Vec::new())));
+            wake.notify_one();
+            state.lock().unwrap_or_else(PoisonError::into_inner).done = true;
+            wake.notify_all();
+        });
+        assert!(stopped.elapsed() < Duration::from_secs(5), "timer stalled shutdown: {:?}", stopped.elapsed());
     }
 
     /// A scan of every file cut short by a quit keeps what the cache held for the files it didn't get to.

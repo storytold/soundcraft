@@ -3,7 +3,7 @@
 
 use crate::osc::{Osc, Waveform};
 use crate::params::{Params, choice, lin, log, param_plumbing};
-use crate::util::{Smoother, frames_in, ms_to_samples, note_hz, sane_channels, sane_sr, sort_events};
+use crate::util::{Smoother, Svf, frames_in, ms_to_samples, note_hz, sane_channels, sane_sr, sort_events};
 use crate::{Category, ParamInfo, Plugin, PluginInfo, Unit, db_to_gain};
 
 pub(crate) const MAX_EVENTS: usize = 512;
@@ -231,38 +231,6 @@ impl Adsr {
             }
         }
         self.level
-    }
-}
-
-/// Topology-preserving-transform state-variable low-pass.
-#[derive(Debug, Clone, Copy, Default)]
-struct Svf {
-    ic1: f32,
-    ic2: f32,
-}
-
-impl Svf {
-    /// What [`Self::step`] needs for the filter gain `g` and the damping `k`.
-    #[inline]
-    fn coefs(g: f32, k: f32) -> [f32; 3] {
-        let a1 = 1.0 / (1.0 + g * (g + k));
-        let a2 = g * a1;
-        [a1, a2, g * a2]
-    }
-
-    #[inline]
-    fn step(&mut self, x: f32, [a1, a2, a3]: [f32; 3]) -> f32 {
-        let v3 = x - self.ic2;
-        let v1 = a1 * self.ic1 + a2 * v3;
-        let v2 = self.ic2 + a2 * self.ic1 + a3 * v3;
-        self.ic1 = crate::util::flush(2.0 * v1 - self.ic1);
-        self.ic2 = crate::util::flush(2.0 * v2 - self.ic2);
-        if v2.is_finite() {
-            v2
-        } else {
-            *self = Svf::default();
-            0.0
-        }
     }
 }
 

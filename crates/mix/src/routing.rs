@@ -1,3 +1,4 @@
+use super::parts::swap_larger_vec;
 use super::{AutoParam, BusId, Range, Route, Session, Track, TrackId, TrackKind, send_automation, strip};
 use crate::automation::{Level, ever_opens, trim_level, volume_level};
 use soundcraft_model::SendSlot;
@@ -55,10 +56,16 @@ fn is_audio_input_name(name: &str) -> bool {
     digits(first) && last.is_none_or(digits)
 }
 
+/// The channel, counted from zero, at which the live input of an aux or folder track on `name` starts: `None` for a name
+/// that is no audio input, which plays nothing ([`plays_live_input`]).
+pub fn live_input_start(name: &str) -> Option<usize> {
+    is_audio_input_name(name).then(|| input_channel(name)).flatten()
+}
+
 /// Whether a track plays a hardware input of the audio device at all times, without a monitor or record button: an
 /// aux or folder track that has one as its input. A name that isn't one of the device's inputs plays nothing.
 pub fn plays_live_input(t: &Track) -> bool {
-    reads_bus(t) && !t.inactive && matches!(&t.mixer.input, Route::Hardware(name) if is_audio_input_name(name) && input_channel(name).is_some())
+    reads_bus(t) && !t.inactive && matches!(&t.mixer.input, Route::Hardware(name) if live_input_start(name).is_some())
 }
 
 /// Whether a track is heard with its audio input while the transport is stopped. Record-enable alone does not do that
@@ -421,6 +428,17 @@ impl FolderSolo {
         self.reach.reserve(tracks);
     }
 
+    /// Room for a session of `tracks` tracks, and nothing in it.
+    pub(crate) fn with_room(tracks: usize) -> Self {
+        FolderSolo { places: Vec::with_capacity(tracks), reach: Vec::with_capacity(tracks) }
+    }
+
+    /// Goes on in `larger`, which holds nothing yet, when that has more room.
+    pub(crate) fn swap_larger(&mut self, larger: &mut FolderSolo) {
+        swap_larger_vec(&mut self.places, &mut larger.places);
+        swap_larger_vec(&mut self.reach, &mut larger.reach);
+    }
+
     /// Works out which tracks of `s` a soloed folder holds.
     pub(crate) fn update(&mut self, s: &Session) {
         self.places.clear();
@@ -584,22 +602,29 @@ fn muted_with_feeders(s: &Session, i: usize, t: &Track, any_solo: bool, folders:
     })
 }
 
-/// Whether `t`'s external MIDI output is silent at `at`. On a MIDI track that is its Mute, the
-/// solo of other tracks (not when Solo Safe; never in AFL or PFL, where a solo mutes nothing) and
-/// its mute automation, as for the audio. An
-/// instrument track's Mute and solo act on its audio only, so its MIDI output keeps playing.
-/// An inactive track sends nothing.
+/// Whether `t`'s external MIDI output is silent at `at`: by its Mute, the solo of other tracks (not
+/// when Solo Safe; never in AFL or PFL, where a solo mutes nothing), its mute automation, and the
+/// Mute and mute automation of its VCA Master, as for its audio. An inactive track sends nothing.
 pub fn midi_output_muted(s: &Session, t: &Track, at: soundcraft_time::Samples) -> bool {
+    midi_output_muted_at(s, t, Some(at))
+}
+
+/// [`midi_output_muted`] without the mute automation. It does not change with the play position,
+/// so a track that stops being muted this way came from a change of the session, while one that
+/// is unmuted by its automation was routed and playing all along.
+pub fn midi_output_muted_fixed(s: &Session, t: &Track) -> bool {
+    midi_output_muted_at(s, t, None)
+}
+
+fn midi_output_muted_at(s: &Session, t: &Track, at: Option<soundcraft_time::Samples>) -> bool {
     if t.inactive {
         return true;
     }
-    if t.kind != TrackKind::Midi {
-        return false;
-    }
+    let vca = active_vca(s, t);
     t.mixer.mute
+        || vca.is_some_and(|v| v.mixer.mute)
         || super::listen::solo_shades(s, t)
-        || (t.mixer.automation_mode.reads()
-            && t.lane(&soundcraft_model::AutoParam::Mute).is_some_and(|lane| !lane.points.is_empty() && lane.value_at(at, 0.0) >= 0.5))
+        || at.is_some_and(|at| crate::strip::mute_automation_at(t, vca).is_some_and(|muted| muted(at)))
 }
 
 #[cfg(test)]

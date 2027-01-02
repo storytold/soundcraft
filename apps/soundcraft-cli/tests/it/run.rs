@@ -354,6 +354,20 @@ fn play_and_record_say_they_need_the_window() {
     assert_eq!((got.code, got.stderr.as_str()), (0, ""), "{}", got.stdout);
 }
 
+/// With `seconds` Record reaches the devices, which know why they can't record this session.
+#[cfg(feature = "devices")]
+#[test]
+fn record_for_some_seconds_goes_to_the_devices() {
+    let got = invoke(&["run", "--cmd", r#"transport.record={"seconds":1}"#]);
+    assert_eq!(got.code, 1, "{}", got.stdout);
+    assert!(got.stderr.contains("no audio, MIDI or instrument track is record-enabled"), "{}", got.stderr);
+    // An audio track records here too, into the folder of its session.
+    let track = r#"track.new={"name":"Voice","kind":"audio","format":"mono"}"#;
+    let got = invoke(&["run", "--cmd", track, "--cmd", r#"mix.record_arm={"value":true}"#, "--cmd", r#"transport.record={"seconds":1}"#]);
+    assert_eq!(got.code, 1, "{}", got.stdout);
+    assert!(got.stderr.contains("save it first"), "{}", got.stderr);
+}
+
 #[test]
 fn run_command_failures() {
     assert_fails(&invoke(&["run", "--cmd", "nosuch.cmd"]), "nosuch.cmd: unknown command `nosuch.cmd`");

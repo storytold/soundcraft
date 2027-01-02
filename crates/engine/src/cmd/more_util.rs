@@ -9,6 +9,7 @@ use serde_json::{Value, json};
 use soundcraft_model::FileFormat;
 use soundcraft_model::{Clip, ClipContent, EditState, Session, SourceId, Track, TrackId};
 use soundcraft_time::{Range, Samples};
+use std::collections::BTreeSet;
 
 /// Toggle (or set from `value`) a flag in `edit.flags`; returns the new state. Toggles only when
 /// `value` is left out: any other non-boolean (`"false"`, `0`, `null`) is an error that changes nothing.
@@ -94,13 +95,38 @@ pub fn track_key(prefix: &str, t: TrackId, name: &str) -> String {
     format!("{prefix}.{}.{name}", t.0)
 }
 
-/// What the edit state keeps by the number of track `t` and playback applies to its MIDI (Real-Time Properties and Track
-/// Offset), under the keys of track `copy`. `rate`: how many samples of the copy's session make one of the track's.
+/// What the edit state keeps by the number of track `t` and playback applies to it (Real-Time Properties and Track Offset
+/// of its MIDI, and its record level), under the keys of track `copy`. `rate`: how many samples of the copy's session
+/// make one of the track's.
 pub fn midi_settings_of_copy(edit: &EditState, t: TrackId, copy: TrackId, rate: f64) -> Vec<(String, f64)> {
     let offset = edit.values.get(&format!("midi.offset.{}", t.0)).map(|v| (format!("midi.offset.{}", copy.0), (v * rate).round()));
     let of_track = track_key("rtp", t, "");
     let properties = edit.values.iter().filter_map(|(k, v)| Some((track_key("rtp", copy, k.strip_prefix(&of_track)?), *v)));
-    offset.into_iter().chain(properties).collect()
+    let record_level = edit.values.get(&crate::record_level::record_level_key(t)).map(|v| (crate::record_level::record_level_key(copy), *v));
+    offset.into_iter().chain(properties).chain(record_level).collect()
+}
+
+/// Drops the settings kept by the number of a track that isn't in the session. Those of Restore Previously Shown Tracks
+/// stay: it needs the number of the newest track it knew, also when that track is gone. Those of Freeze stay for
+/// `freeze::settle`, which drops the frozen audio by them.
+pub fn drop_settings_without_a_track(s: &mut Session) {
+    let settings = [
+        "disk.track.",
+        "midi.key_name.",
+        "midi.offset.",
+        "midi.out.",
+        "midi_editor.reference.",
+        "object.",
+        "playlist.recent.",
+        "playlist.target.",
+        "rtp.",
+        "track.record_safe.",
+    ];
+    let tracks: BTreeSet<u64> = s.tracks.iter().map(|t| t.id.0).collect();
+    let track_of = |key: &str| settings.iter().find_map(|setting| key.strip_prefix(setting))?.split(['.', '=']).next()?.parse::<u64>().ok();
+    let stays = |key: &str| track_of(key).is_none_or(|track| tracks.contains(&track));
+    s.edit.flags.retain(|key| stays(key));
+    s.edit.values.retain(|key, _| stays(key));
 }
 
 /// The track's designated target playlist index, if valid.
@@ -193,7 +219,7 @@ fn max_render(s: &Session) -> Samples {
 }
 
 /// Render the audio a clip plays, time-stretched (pitch preserved) to `out_len` samples, into a new
-/// source, played from `folder` when it is long ([`crate::io::add_rendered`]). Returns `Ok(None)`
+/// source, played from `folder` when it is long ([`crate::io::add_whole`]). Returns `Ok(None)`
 /// for MIDI clips or missing audio.
 pub(crate) fn render_stretched(
     s: &mut Session,
@@ -234,7 +260,7 @@ pub(crate) fn render_stretched(
         o.resize(want, 0.0);
     }
     let buf = AudioBuffer { sample_rate: sr.hz(), channels: out };
-    Ok(Some(crate::io::add_rendered(s, folder, &format!("{}-TCE", c.name), buf)))
+    Ok(Some(crate::io::add_whole(s, folder, &format!("{}-TCE", c.name), buf)))
 }
 
 /// The recorded tempos that are kept after a render. Wider than the 5..1000 that Conform to Tempo takes, because a valid

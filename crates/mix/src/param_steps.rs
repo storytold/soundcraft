@@ -51,6 +51,7 @@ fn moves<'a>(lanes: impl Iterator<Item = &'a AutomationLane> + Clone, pos: Sampl
 pub(crate) struct Ran {
     pub(crate) latency: usize,
     pub(crate) gain_reduction_db: f32,
+    pub(crate) least_reduction_db: f32,
 }
 
 /// Runs the plugin of slot `i` over a block of `buf`, whose sound `clock` places on the timeline;
@@ -77,12 +78,16 @@ pub(crate) fn run_plugin(
         }
     }
     let (Some(steps), true) = (steps.get_mut(..buf.len()), stepped) else {
-        slot.plugin.process(buf, frames);
-        return Ran { latency: slot.plugin.latency(), gain_reduction_db: slot.plugin.gain_reduction_db() };
+        slot.process(buf, frames);
+        return Ran {
+            latency: slot.plugin.latency(),
+            gain_reduction_db: slot.plugin.gain_reduction_db(),
+            least_reduction_db: slot.plugin.least_gain_reduction_db(),
+        };
     };
     // The block was lined up with the latency at its start (`note_insert_latency`).
     let latency = slot.plugin.latency();
-    let mut gain_reduction_db = 0.0f32;
+    let (mut gain_reduction_db, mut least) = (0.0f32, f32::INFINITY);
     let mut done = 0;
     while done < frames {
         let at = clock.at(done);
@@ -96,8 +101,9 @@ pub(crate) fn run_plugin(
                 d.copy_from_slice(s);
             }
         }
-        slot.plugin.process(steps, n);
+        slot.process(steps, n);
         gain_reduction_db = gain_reduction_db.max(slot.plugin.gain_reduction_db());
+        least = least.min(slot.plugin.least_gain_reduction_db());
         for (step, c) in steps.iter().zip(buf.iter_mut()) {
             if let (Some(d), Some(s)) = (c.get_mut(done..done + n), step.get(..n)) {
                 d.copy_from_slice(s);
@@ -105,7 +111,7 @@ pub(crate) fn run_plugin(
         }
         done += n;
     }
-    Ran { latency, gain_reduction_db }
+    Ran { latency, gain_reduction_db, least_reduction_db: least.min(gain_reduction_db) }
 }
 
 #[cfg(test)]

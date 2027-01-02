@@ -1,5 +1,6 @@
 //! One or more independent New Tracks rows, submitted as a single engine command.
 
+use crate::controls::EditorUi as _;
 use egui::{Event, Key, TextStyle, Ui, vec2};
 use serde_json::{Value, json};
 use soundcraft_model::{ChannelFormat, TrackKind};
@@ -15,17 +16,17 @@ const ROW_BUTTON_WIDTH: f32 = 22.0;
 /// Track kinds in the order the picker lists them, one slice per separated group: folders,
 /// then the tracks that carry audio and MIDI, then the special kinds.
 const KIND_GROUPS: [&[TrackKind]; 3] = [
-    &[TrackKind::Folder],
+    &[TrackKind::Folder, TrackKind::BasicFolder],
     &[TrackKind::Audio, TrackKind::Aux, TrackKind::Master, TrackKind::Midi, TrackKind::Instrument],
     &[TrackKind::Vca, TrackKind::Video],
 ];
 
-/// Every track kind `track.new` can make, in picker order, each with its group; kinds missing
+/// Every track kind, in picker order, each with its group; kinds missing
 /// from `KIND_GROUPS` form a last group so a newly added kind still appears.
 fn picker_kinds() -> impl Iterator<Item = (usize, TrackKind)> {
     let listed = KIND_GROUPS.iter().enumerate().flat_map(|(group, kinds)| kinds.iter().map(move |k| (group, *k)));
     let rest = TrackKind::ALL.into_iter().filter(|k| !KIND_GROUPS.iter().any(|g| g.contains(k))).map(|k| (KIND_GROUPS.len(), k));
-    listed.chain(rest).filter(|(_, k)| soundcraft_engine::cmd::can_create_track(*k))
+    listed.chain(rest)
 }
 
 #[derive(Debug, Clone)]
@@ -85,6 +86,14 @@ impl Default for NewTracks {
     }
 }
 
+/// Whether `a` and `b` are presses of the same key with the same modifiers, whatever their repeat flag.
+fn same_press(a: &Event, b: &Event) -> bool {
+    match (a, b) {
+        (Event::Key { key: ka, pressed: true, modifiers: ma, .. }, Event::Key { key: kb, pressed: true, modifiers: mb, .. }) => ka == kb && ma == mb,
+        _ => a == b,
+    }
+}
+
 impl NewTracks {
     /// Returns the row currently targeted by keyboard shortcuts.
     pub fn active_row(&self) -> Option<&NewTrackRow> {
@@ -121,52 +130,63 @@ impl NewTracks {
     fn keys(&mut self, ctx: &egui::Context) -> bool {
         let mac = ctx.os() == egui::os::OperatingSystem::Mac;
         let mut row_action = false;
-        ctx.input_mut(|i| {
-            i.events.retain(|event| {
-                let Event::Key { key, pressed: true, modifiers: m, .. } = event else { return true };
-                if !m.command {
-                    return true;
-                }
-                if m.shift {
-                    match key {
-                        Key::ArrowDown => self.insert_after(self.active),
-                        Key::ArrowUp => self.remove(self.active),
-                        _ => return true,
-                    }
-                    row_action = true;
-                    return false;
-                }
-                if m.alt && m.ctrl && mac {
-                    return true;
-                }
-                let Some(row) = self.rows.get_mut(self.active) else { return true };
-                let forward = matches!(key, Key::ArrowRight | Key::ArrowDown);
+        // Returns whether the event stays in the input: a row shortcut is taken, every other event kept.
+        let mut keep = |event: &Event| {
+            let Event::Key { key, pressed: true, modifiers: m, .. } = event else { return true };
+            if !m.command {
+                return true;
+            }
+            if m.shift {
                 match key {
-                    Key::ArrowLeft | Key::ArrowRight if !m.alt => {
-                        if has_format(&row.kind) {
-                            let index = ChannelFormat::ALL.iter().position(|f| f.label() == row.format).unwrap_or(0);
-                            if let Some(next) = ChannelFormat::ALL.get(cycle_index(index, ChannelFormat::ALL.len(), forward)) {
-                                row.format = next.label().to_string();
-                            }
-                        }
-                    }
-                    Key::ArrowUp | Key::ArrowDown if m.alt => {
-                        if has_timebase(&row.kind) {
-                            row.timebase = if row.timebase == "ticks" { "samples" } else { "ticks" }.to_string();
-                        }
-                    }
-                    Key::ArrowUp | Key::ArrowDown => {
-                        let kinds: Vec<TrackKind> = picker_kinds().map(|(_, k)| k).collect();
-                        let index = kinds.iter().position(|k| k.id() == row.kind).unwrap_or(0);
-                        if let Some(next) = kinds.get(cycle_index(index, kinds.len(), forward)) {
-                            row.set_kind(*next);
-                        }
-                    }
+                    Key::ArrowDown => self.insert_after(self.active),
+                    Key::ArrowUp => self.remove(self.active),
                     _ => return true,
                 }
-                false
-            });
-        });
+                row_action = true;
+                return false;
+            }
+            if m.alt && m.ctrl && mac {
+                return true;
+            }
+            let Some(row) = self.rows.get_mut(self.active) else { return true };
+            let forward = matches!(key, Key::ArrowRight | Key::ArrowDown);
+            match key {
+                Key::ArrowLeft | Key::ArrowRight if !m.alt => {
+                    if has_format(&row.kind) {
+                        let index = ChannelFormat::ALL.iter().position(|f| f.label() == row.format).unwrap_or(0);
+                        if let Some(next) = ChannelFormat::ALL.get(cycle_index(index, ChannelFormat::ALL.len(), forward)) {
+                            row.format = next.label().to_string();
+                        }
+                    }
+                }
+                Key::ArrowUp | Key::ArrowDown if m.alt => {
+                    if has_timebase(&row.kind) {
+                        row.timebase = if row.timebase == "ticks" { "samples" } else { "ticks" }.to_string();
+                    }
+                }
+                Key::ArrowUp | Key::ArrowDown => {
+                    let kinds: Vec<TrackKind> = picker_kinds().map(|(_, k)| k).collect();
+                    let index = kinds.iter().position(|k| k.id() == row.kind).unwrap_or(0);
+                    if let Some(next) = kinds.get(cycle_index(index, kinds.len(), forward)) {
+                        row.set_kind(*next);
+                    }
+                }
+                _ => return true,
+            }
+            false
+        };
+        // Craft's key stage takes a chord it routes to a focused stop out of the raw input before the host reads it, but
+        // it is still the person's row shortcut: act on the routed events the input does not hold, and on the input's own.
+        // Craft also marks a press repeated when its key was not released since the last one, so the flag is not compared.
+        let routed: Vec<Event> = craft_ui::runtime::keys::pass_events(ctx)
+            .into_iter()
+            .map(|(_, event)| event)
+            .filter(|event| !ctx.input(|i| i.events.iter().any(|held| same_press(held, event))))
+            .collect();
+        ctx.input_mut(|i| i.events.retain(&mut keep));
+        for event in &routed {
+            keep(event);
+        }
         row_action
     }
 
@@ -192,7 +212,7 @@ impl NewTracks {
                 let id = egui::Id::unique(("new_tracks_row", row.key));
                 let rect = egui::Rect::from_min_size(ui.available_rect_before_wrap().min, vec2(ui.available_width(), ui.spacing().interact_size.y));
                 ui.scope_builder(egui::UiBuilder::new().scope_id(id).max_rect(rect).layout(egui::Layout::left_to_right(egui::Align::Center)), |ui| {
-                    let label = ui.label(crate::localization::text("Create"));
+                    let label = ui.caption(crate::localization::text("Create"));
                     let counter = ui
                         .scope_builder(egui::UiBuilder::new().scope_id(id.with("count")), |ui| {
                             ui.spacing_mut().interact_size.x = widths.count;
@@ -200,7 +220,7 @@ impl NewTracks {
                                 ui.memory_mut(|m| m.request_focus(ui.next_auto_id()));
                                 self.focus_count = false;
                             }
-                            ui.add(egui::DragValue::new(&mut row.count).speed(1.0).range(1..=128)).labelled_by(label.id)
+                            ui.add(crate::widgets::value_box(egui::DragValue::new(&mut row.count)).speed(1.0).range(1..=128)).labelled_by(label.id)
                         })
                         .inner;
                     row.count = row.count.clamp(1, 128);
@@ -210,15 +230,15 @@ impl NewTracks {
                     if counter.gained_focus() {
                         counter.scroll_to_me(Some(egui::Align::Center));
                     }
-                    ui.label(crate::localization::text("new"));
+                    ui.caption(crate::localization::text("new"));
                     let format = if has_format(&row.kind) {
                         Some(
-                            egui::ComboBox::from_id_salt("nt_fmt")
+                            crate::controls::Picker::new("nt_fmt")
                                 .width(widths.format)
                                 .selected_text(crate::localization::text(&row.format))
                                 .show_ui(ui, |ui| {
                                     for f in ChannelFormat::ALL {
-                                        ui.selectable_value(&mut row.format, f.label().to_string(), crate::localization::text(f.label()));
+                                        ui.choose(&mut row.format, f.label().to_string(), crate::localization::text(f.label()));
                                     }
                                 })
                                 .response
@@ -228,17 +248,17 @@ impl NewTracks {
                         ui.allocate_space(vec2(widths.format, ui.spacing().interact_size.y));
                         None
                     };
-                    let kind = egui::ComboBox::from_id_salt("nt_kind")
+                    let kind = crate::controls::Picker::new("nt_kind")
                         .width(widths.kind)
                         .selected_text(crate::localization::text(TrackKind::from_id(&row.kind).map_or("Audio Track", |k| k.label())))
                         .show_ui(ui, |ui| {
                             let mut previous = None;
                             for (group, k) in picker_kinds() {
                                 if previous.is_some_and(|p| p != group) {
-                                    ui.separator();
+                                    ui.rule();
                                 }
                                 previous = Some(group);
-                                if ui.selectable_label(row.kind == k.id(), crate::localization::text(k.label())).clicked() {
+                                if ui.choice(row.kind == k.id(), crate::localization::text(k.label())).clicked() {
                                     row.set_kind(k);
                                 }
                             }
@@ -246,14 +266,14 @@ impl NewTracks {
                         .response
                         .accessible_name(crate::localization::text("Track kind"));
                     let timebase = if has_timebase(&row.kind) {
-                        ui.label(crate::localization::text("in"));
+                        ui.caption(crate::localization::text("in"));
                         Some(
-                            egui::ComboBox::from_id_salt("nt_tb")
+                            crate::controls::Picker::new("nt_tb")
                                 .width(widths.timebase)
                                 .selected_text(crate::localization::text(if row.timebase == "ticks" { "Ticks" } else { "Samples" }))
                                 .show_ui(ui, |ui| {
-                                    ui.selectable_value(&mut row.timebase, "samples".to_string(), crate::localization::text("Samples"));
-                                    ui.selectable_value(&mut row.timebase, "ticks".to_string(), crate::localization::text("Ticks"));
+                                    ui.choose(&mut row.timebase, "samples".to_string(), crate::localization::text("Samples"));
+                                    ui.choose(&mut row.timebase, "ticks".to_string(), crate::localization::text("Ticks"));
                                 })
                                 .response
                                 .accessible_name(crate::localization::text("Timebase")),
@@ -263,7 +283,7 @@ impl NewTracks {
                         ui.allocate_space(vec2(widths.timebase, ui.spacing().interact_size.y));
                         None
                     };
-                    let label = ui.label(crate::localization::text("Name:"));
+                    let label = ui.caption(crate::localization::text("Name:"));
                     let name = crate::widgets::named_text_field(
                         ui.add(egui::TextEdit::singleline(&mut row.name).id(id.with("name")).desired_width(widths.name)).labelled_by(label.id),
                         crate::localization::text("Name:"),
@@ -273,14 +293,14 @@ impl NewTracks {
                     }
                     let size = vec2(ROW_BUTTON_WIDTH, ui.spacing().interact_size.y);
                     if ui
-                        .add_enabled(len > 1, egui::Button::new(crate::localization::text("−")).min_size(size))
+                        .add_enabled_control(len > 1, crate::controls::Action::new(crate::localization::text("−")).min_size(size))
                         .on_hover_text(crate::localization::text("Remove this row"))
                         .clicked()
                     {
                         remove = Some(index);
                     }
                     if ui
-                        .add_enabled(len < MAX_TRACKS, egui::Button::new(crate::localization::text("+")).min_size(size))
+                        .add_enabled_control(len < MAX_TRACKS, crate::controls::Action::new(crate::localization::text("+")).min_size(size))
                         .on_hover_text(crate::localization::text("Add a row below"))
                         .clicked()
                     {
@@ -301,7 +321,10 @@ impl NewTracks {
         let total = self.rows.iter().fold(0_u32, |total, row| total.saturating_add(row.count));
         let can_create = !self.rows.is_empty() && total <= MAX_TRACKS as u32;
         if !can_create {
-            ui.colored_label(ui.visuals().error_fg_color, crate::localization::text("Create up to 128 tracks at a time."));
+            use craft_ui::contract::{Politeness, Show as _};
+            craft_ui::notices::Notice::new(craft_theme::variant::Tone::Bad, crate::localization::text("Create up to 128 tracks at a time."))
+                .announce(Politeness::Polite)
+                .show(ui);
         }
         // Enter on a focused row button changes that row only; it must not also submit the dialog.
         if crate::dialogs::buttons_enabled(ui, "Create", enter && !row_action, can_create) && !row_action {
@@ -373,12 +396,12 @@ pub(crate) fn set_new_track_kind(kind: &mut String, name: &mut String, next: Tra
 
 /// Reports whether a track kind exposes a channel-format control.
 fn has_format(kind: &str) -> bool {
-    !matches!(TrackKind::from_id(kind), Some(TrackKind::Midi | TrackKind::Vca | TrackKind::Video))
+    !matches!(TrackKind::from_id(kind), Some(TrackKind::Midi | TrackKind::Vca | TrackKind::BasicFolder | TrackKind::Video))
 }
 
-/// Reports whether a track kind exposes a samples/ticks control.
+/// Reports whether a track kind exposes a samples/ticks control. A basic folder holds neither clips nor automation.
 fn has_timebase(kind: &str) -> bool {
-    !matches!(TrackKind::from_id(kind), Some(TrackKind::Video))
+    !matches!(TrackKind::from_id(kind), Some(TrackKind::BasicFolder | TrackKind::Video))
 }
 
 /// The timebase a new track of this kind has when `track.new` is given none.
@@ -437,31 +460,26 @@ mod tests {
         h.run_steps(4);
     }
 
-    /// The order and groups #2203 asks for, written out apart from `KIND_GROUPS`.
+    /// The order and groups #2203 asks for, with #2202's basic folder beside the routing one, written out apart from `KIND_GROUPS`.
     const EXPECTED_GROUPS: [&[TrackKind]; 3] = [
-        &[TrackKind::Folder],
+        &[TrackKind::Folder, TrackKind::BasicFolder],
         &[TrackKind::Audio, TrackKind::Aux, TrackKind::Master, TrackKind::Midi, TrackKind::Instrument],
         &[TrackKind::Vca, TrackKind::Video],
     ];
 
-    /// Kinds a session can hold but New Tracks cannot make yet.
-    const NOT_OFFERED: [TrackKind; 1] = [TrackKind::BasicFolder];
-
-    /// Every offered kind in the expected order: the named groups, then any kind they leave out.
+    /// Every kind in the expected order: the named groups, then any kind they leave out.
     fn expected_order() -> Vec<TrackKind> {
         let named = EXPECTED_GROUPS.concat();
-        let rest = TrackKind::ALL.into_iter().filter(|k| !named.contains(k) && !NOT_OFFERED.contains(k));
+        let rest = TrackKind::ALL.into_iter().filter(|k| !named.contains(k));
         named.iter().copied().chain(rest).collect()
     }
 
-    /// The kind picker lists every offered kind exactly once, in the issue's order and groups,
-    /// and leaves out the kinds `track.new` refuses.
+    /// The kind picker lists every kind exactly once, in the issue's order and groups.
     #[test]
     fn kind_picker_lists_every_kind_once_in_the_issue_order_and_groups() {
         let listed: Vec<TrackKind> = picker_kinds().map(|(_, k)| k).collect();
         for k in TrackKind::ALL {
-            let want = usize::from(!NOT_OFFERED.contains(&k));
-            assert_eq!(listed.iter().filter(|other| **other == k).count(), want, "{}", k.label());
+            assert_eq!(listed.iter().filter(|other| **other == k).count(), 1, "{}", k.label());
         }
         assert_eq!(listed, expected_order());
 
@@ -487,10 +505,7 @@ mod tests {
         let mut h = harness();
         h.get_by_value("Audio Track").click();
         h.run_steps(2);
-        let tops: Vec<f32> = EXPECTED_GROUPS.concat().iter().map(|k| h.get_by_role_and_label(Role::Button, k.label()).rect().min.y).collect();
-        for k in NOT_OFFERED {
-            assert!(h.query_by_label(k.label()).is_none(), "{} is not offered yet", k.label());
-        }
+        let tops: Vec<f32> = EXPECTED_GROUPS.concat().iter().map(|k| h.get_by_role_and_label(Role::ListBoxOption, k.label()).rect().min.y).collect();
         let gaps: Vec<f32> = tops.windows(2).map(|w| w[1] - w[0]).collect();
         assert!(gaps.iter().all(|g| *g > 0.0), "the list follows the order: {tops:?}");
         let boundaries = [EXPECTED_GROUPS[0].len() - 1, EXPECTED_GROUPS[0].len() + EXPECTED_GROUPS[1].len() - 1];
@@ -534,9 +549,9 @@ mod tests {
                 h.get_by_value("Audio Track").click();
                 h.run_steps(2);
                 // Where the list is shorter than its rows, a click on a row that is cut off misses.
-                h.get_by_role_and_label(Role::Button, kind.label()).scroll_to_me();
+                h.get_by_role_and_label(Role::ListBoxOption, kind.label()).scroll_to_me();
                 h.run_steps(4);
-                h.get_by_role_and_label(Role::Button, kind.label()).click();
+                h.get_by_role_and_label(Role::ListBoxOption, kind.label()).click();
                 h.run_steps(2);
             }
             h.get_by_role_and_label(Role::Button, "Create").click();
@@ -610,11 +625,13 @@ mod tests {
             assert_eq!((current_name.min.x, current_name.width()), (name.min.x, name.width()));
         }
 
-        tracks_mut(&mut h).rows[0].kind = TrackKind::Video.id().to_string();
-        h.run_steps(2);
-        assert_eq!(h.get_all_by_role(Role::ComboBox).count(), all_fields - 2);
-        let current_name = h.get_by_role_and_label(Role::TextInput, "Name:").rect();
-        assert_eq!((current_name.min.x, current_name.width()), (name.min.x, name.width()));
+        for kind in [TrackKind::BasicFolder, TrackKind::Video] {
+            tracks_mut(&mut h).rows[0].kind = kind.id().to_string();
+            h.run_steps(2);
+            assert_eq!(h.get_all_by_role(Role::ComboBox).count(), all_fields - 2, "{}", kind.label());
+            let current_name = h.get_by_role_and_label(Role::TextInput, "Name:").rect();
+            assert_eq!((current_name.min.x, current_name.width()), (name.min.x, name.width()));
+        }
     }
 
     /// Submitted rows omit controls that are hidden for their selected track kind.
@@ -778,6 +795,8 @@ mod tests {
         let mut h = harness();
         tracks_mut(&mut h).rows[0].count = 128;
         chord(&mut h, Modifiers { command: true, mac_cmd: true, shift: true, ctrl: true, ..Default::default() }, Key::ArrowDown);
+        let notice = h.get_by_role_and_label(Role::Alert, "Create up to 128 tracks at a time.");
+        assert_eq!(egui_kittest::kittest::NodeT::accesskit_node(&notice).live(), egui::accesskit::Live::Polite);
         chord(&mut h, Modifiers::NONE, Key::Enter);
         assert!(h.state().dialogs.open.is_some());
         assert!(h.state().engine.session().tracks.is_empty());
