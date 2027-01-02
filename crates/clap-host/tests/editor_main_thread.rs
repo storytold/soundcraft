@@ -220,20 +220,20 @@ fn main() {
     ed.open().expect("open on the main thread");
     assert!(ed.is_open());
     ed.open().expect("opening again just raises it");
-    ed.set_track_name("Snare");
-    let log = LOG.lock().unwrap().clone();
-    let told = log.iter().filter_map(|l| l.strip_prefix("clap plugin: ")).filter(|l| l.starts_with("track name: ") || l.starts_with("title: "));
-    assert_eq!(told.collect::<Vec<_>>(), ["track name: Kick", "title: Kick — Fixture Gain", "track name: Snare", "title: Snare — Fixture Gain"]);
-    // Both are C strings: a NUL in the track's name must not cut the name or keep the title back.
-    ed.set_track_name("To\0m");
-    assert!(logged("track name: Tom"), "the name without the NUL");
-    assert!(logged("title: Tom — Fixture Gain"), "the title without the NUL");
+    a_rename_reaches_the_plugin_and_its_window(ed.as_mut());
+    // What it does in its first moments isn't someone's hand.
+    std::thread::sleep(soundcraft_dsp::GestureTracker::OPENING);
+    // Automation moves it meanwhile: a gesture starts from there.
+    p.set_param("7", 1.5);
     // The fixture "edits" the gain in its GUI; the edit arrives as an output event of the next
     // block and is reported (in SoundCraft units) by idle.
     let io = block(&mut p);
     assert!((io[0][10] - 0.25).abs() < 1e-6, "{}", io[0][10]);
+    // Automation reaches the clicked value before the editor is polled: the click still counts.
+    p.set_param("7", 0.25);
     only_the_main_thread_drives_the_editor(p.as_mut(), ed.as_ref());
     assert_eq!(ed.idle(), vec![("7".to_string(), 0.25)]);
+    assert_eq!(ed.gestures(), vec![soundcraft_dsp::ParamGesture { id: "7".into(), value: 0.25, before: Some(1.5), held: false }]);
     assert!((ed.param("7").unwrap_or(-1.0) - 0.25).abs() < 1e-6, "the live value follows the edit");
     assert!(ed.idle().is_empty(), "drained");
     // The fixture asks to be shown from inside its own `show`, and edits the gain each time it is shown.
@@ -267,7 +267,13 @@ fn main() {
     assert!(!ed.is_open());
     // Dropping the instance with its editor open destroys the GUI first (the fixture asserts
     // that); the handle then refuses politely.
+    p.set_param("7", 1.5);
+    block(&mut p);
     ed.open().expect("reopen");
+    // The edit it makes as its window opens reaches the session, but isn't someone's hand.
+    block(&mut p);
+    assert_eq!(ed.idle(), vec![("7".to_string(), 0.25)]);
+    assert!(ed.gestures().is_empty(), "nobody touched it");
     drop(p);
     assert!(logged("destroyed on its own thread"), "the plugin was not destroyed");
     assert!(!ed.is_open());
@@ -287,6 +293,18 @@ fn main() {
     embedded();
     a_playing_plugin_gets_the_restart_it_asks_for();
     println!("editor_main_thread: ok");
+}
+
+/// The open editor was told "Kick": the plugin and the window title get each later name.
+fn a_rename_reaches_the_plugin_and_its_window(ed: &mut dyn soundcraft_dsp::PluginEditor) {
+    ed.set_track_name("Snare");
+    let log = LOG.lock().unwrap().clone();
+    let told = log.iter().filter_map(|l| l.strip_prefix("clap plugin: ")).filter(|l| l.starts_with("track name: ") || l.starts_with("title: "));
+    assert_eq!(told.collect::<Vec<_>>(), ["track name: Kick", "title: Kick — Fixture Gain", "track name: Snare", "title: Snare — Fixture Gain"]);
+    // Both are C strings: a NUL in the track's name must not cut the name or keep the title back.
+    ed.set_track_name("To\0m");
+    assert!(logged("track name: Tom"), "the name without the NUL");
+    assert!(logged("title: Tom — Fixture Gain"), "the title without the NUL");
 }
 
 /// #901, #902: another thread lets go of a plugin that has its editor open (the audio device's thread, of

@@ -13,6 +13,7 @@ mod control;
 mod files;
 mod input;
 mod midi;
+pub(crate) mod param_touch;
 pub(crate) use midi::RetroBuffer;
 pub(crate) mod playback;
 pub(crate) mod plugin_watch;
@@ -25,6 +26,7 @@ pub(crate) use commands::shown_section_text;
 pub(crate) use input::{HeldPress, mix_raw_input};
 pub(crate) use midi::MidiPreview;
 pub(crate) use midi::MidiTakeChanges;
+pub(crate) use param_touch::ParamTouches;
 #[cfg(test)]
 pub(crate) use playback::automation_step_due;
 #[cfg(test)]
@@ -297,6 +299,7 @@ impl SoundApp {
             touched: HashSet::new(),
             keep_merge: false,
             touched_sends: std::collections::HashSet::new(),
+            touched_params: ParamTouches::default(),
             last_write_at: i64::MIN,
             write_pass: crate::WritePass::default(),
             editor_states: Vec::new(),

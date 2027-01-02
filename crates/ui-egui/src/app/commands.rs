@@ -859,10 +859,14 @@ impl SoundApp {
         let tool_before = (id == "midi.editor_tool").then(|| soundcraft_engine::cmd::MidiEditorTool::current(self.engine.session()));
         #[cfg(any(unix, windows))]
         let sources_before = self.engine.session().sources.len();
+        self.end_rides_of_moved_plugins(id, &params);
+        // Other settings for the same plugin (a preset, or a state given for it): its knobs' rides go on.
+        let rides_in_place = self.rides_given_settings(id);
         let committed = (id == "track.commit").then(|| soundcraft_engine::cmd::tracks_required(&self.engine, id, &params).ok()).flatten();
         match self.engine.execute(id, &params) {
             Ok(mut v) => {
                 self.clear_command_error(id);
+                self.keep_rides_given_settings(rides_in_place);
                 self.hand_off_audition(id, &mut v);
                 midi_editor::patterns::mark_open_clip(self, id, &mut v);
                 self.dialogs.session_changed(self.engine.session());

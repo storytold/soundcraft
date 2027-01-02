@@ -760,7 +760,7 @@ struct HistoryEntry {
     /// `after` with what they found, so once one has run, the two no longer tell.
     midi_moved: undo_options::MidiNames,
     /// The plugin-state generations that went with `doc` (see [`Engine::state_generations`]).
-    gens: Arc<StateGenerations>,
+    gens: Arc<SlotMarks>,
     /// The takes that went with `doc` (see [`Engine::note_recorded`]).
     takes: Arc<Vec<RecordedTake>>,
     /// Tracks whose height edit separates this snapshot from its neighbor.
@@ -773,7 +773,7 @@ struct HistoryEntry {
 impl HistoryEntry {
     /// Whether the plugin slot `at` had state generation `generation` in this step's document.
     fn has_generation(&self, at: (TrackId, usize), generation: u64) -> bool {
-        self.gens.get(&at).copied().unwrap_or(0) == generation
+        self.gens.states.get(&at).copied().unwrap_or(0) == generation
     }
 }
 
@@ -792,6 +792,14 @@ fn plugin_at_mut(s: &mut Session, (track, slot): (TrackId, usize)) -> Option<&mu
 /// the plugin state the document holds for it. Absent means 0. A send slot has an entry too, past any
 /// plugin slot (see [`Engine::send_generation`]).
 pub type StateGenerations = std::collections::BTreeMap<(TrackId, usize), u64>;
+
+/// What goes with a document's plugin slots, brought back by Undo and Redo.
+#[derive(Debug, Clone, Default)]
+struct SlotMarks {
+    states: StateGenerations,
+    /// See [`Engine::lanes_moved`].
+    lanes: StateGenerations,
+}
 
 /// What a merged gesture's undo step displaced when it was pushed, so cancelling the gesture
 /// (see [`Engine::cancel_merge`]) can put the history back as it was.
@@ -943,7 +951,7 @@ pub struct Engine {
     redo: Vec<HistoryEntry>,
     held_inputs: HeldInputs,
     /// See [`Engine::state_generations`].
-    state_gens: Arc<StateGenerations>,
+    state_gens: Arc<SlotMarks>,
     /// The generation the next intentional state change gets; never reused, even after Undo.
     next_state_gen: u64,
     /// The generations Undo gave to steps that had `value` before (see [`Engine::part_undone_states`]).
@@ -1995,19 +2003,32 @@ impl Engine {
     /// player makes a new instance from the stored state when its generation is not the one its
     /// instance was made for, even if those bytes were seen before.
     pub fn state_generations(&self) -> &StateGenerations {
-        &self.state_gens
+        &self.state_gens.states
     }
 
     /// The state generation of one plugin slot (0 when it was never replaced on purpose).
     pub fn state_generation(&self, track: TrackId, slot: usize) -> u64 {
-        self.state_gens.get(&(track, slot)).copied().unwrap_or(0)
+        self.state_gens.states.get(&(track, slot)).copied().unwrap_or(0)
+    }
+
+    /// Which plugin moved or copied into an insert slot last brought its automation along and
+    /// replaced the slot's own: another number each time, 0 for none. Undo and Redo bring back the
+    /// number that went with the lanes they restore.
+    pub fn lanes_moved(&self, track: TrackId, slot: usize) -> u64 {
+        self.state_gens.lanes.get(&(track, slot)).copied().unwrap_or(0)
+    }
+
+    pub(crate) fn note_lanes_moved(&mut self, track: TrackId, slot: usize) {
+        let n = self.next_state_gen;
+        self.next_state_gen = n.wrapping_add(1);
+        Arc::make_mut(&mut self.state_gens).lanes.insert((track, slot), n);
     }
 
     /// Marks the state now stored for a slot as given on purpose: its live instance must take it.
     pub(crate) fn replace_plugin_state(&mut self, track: TrackId, slot: usize) {
         let g = self.next_state_gen;
         self.next_state_gen = g.wrapping_add(1);
-        Arc::make_mut(&mut self.state_gens).insert((track, slot), g);
+        Arc::make_mut(&mut self.state_gens).states.insert((track, slot), g);
     }
 
     /// Marks the state of each hosted plugin that is made for another width than in `from`, the document before the
@@ -2048,7 +2069,7 @@ impl Engine {
             let made_again = |h: &HistoryEntry| !h.has_generation(at, generation) && params(&h.doc).is_some();
             (turned && self.undo.iter().any(made_again) && self.undone_with(at, generation).all(|h| params(&h.doc) == Some(true))).then_some(at)
         };
-        self.state_gens.iter().filter_map(|(at, g)| turned_back(*at, *g)).collect()
+        self.state_gens.states.iter().filter_map(|(at, g)| turned_back(*at, *g)).collect()
     }
 
     /// The plugin slots whose instance Undo makes again, each with whether the steps taken back since it was made had
@@ -2060,7 +2081,7 @@ impl Engine {
             let as_made = self.undone_with(at, generation).all(|h| plugin_at(&h.doc, at).is_some_and(|i| i.params == now.params));
             (!back.has_generation(at, generation) && plugin_at(&back.doc, at)?.plugin == now.plugin).then_some((at, as_made))
         };
-        self.state_gens.iter().filter_map(|(at, g)| made_again(*at, *g)).collect()
+        self.state_gens.states.iter().filter_map(|(at, g)| made_again(*at, *g)).collect()
     }
 
     /// The steps Redo brings back next, nearest first, as long as they go on with the instance `generation` of a slot.
@@ -2073,7 +2094,7 @@ impl Engine {
     /// generation of its own there, and with it an instance that has that state.
     fn part_undone_states(&mut self) {
         for (at, as_made) in self.plugins_made_again() {
-            let Some(&made) = self.state_gens.get(&at) else { continue };
+            let Some(&made) = self.state_gens.states.get(&at) else { continue };
             if as_made {
                 continue;
             }
@@ -2090,7 +2111,7 @@ impl Engine {
                     state = its;
                 }
                 if generation != made {
-                    Arc::make_mut(&mut h.gens).insert(at, generation);
+                    Arc::make_mut(&mut h.gens).states.insert(at, generation);
                 }
             }
         }
@@ -2139,19 +2160,19 @@ impl Engine {
     /// the earlier settings turns the knob back.
     fn join_redone_states(&mut self) {
         let Some(from) = self.undo.last().map(|h| Arc::clone(&h.gens)) else { return };
-        for (at, now) in self.state_gens.iter() {
+        for (at, now) in self.state_gens.states.iter() {
             let Some(ins) = plugin_at(&self.doc, *at) else { continue };
-            if from.get(at) == Some(now) || !self.parted_gens.contains_key(now) {
+            if from.states.get(at) == Some(now) || !self.parted_gens.contains_key(now) {
                 continue;
             }
             let origin = self.parted_from(*now);
             let parted = &self.parted_gens;
             let goes_on = |h: &HistoryEntry| {
-                let same = h.gens.get(at).is_some_and(|g| parted.get(g).unwrap_or(g) == &origin);
+                let same = h.gens.states.get(at).is_some_and(|g| parted.get(g).unwrap_or(g) == &origin);
                 same && plugin_at(&h.doc, *at).is_some_and(|i| i.plugin == ins.plugin && ins.params.keys().all(|k| i.params.contains_key(k)))
             };
             for h in self.undo.iter_mut().rev().take_while(|h| goes_on(h)) {
-                Arc::make_mut(&mut h.gens).insert(*at, *now);
+                Arc::make_mut(&mut h.gens).states.insert(*at, *now);
             }
         }
     }
@@ -2291,7 +2312,7 @@ impl Engine {
         self.clipboard.forget_gone_tracks(&self.doc, true);
         self.keep_edit_mode(&cur);
         self.keep_view(&cur);
-        self.forget_dropped_plugins(&cur, &gens);
+        self.forget_dropped_plugins(&cur, &gens.states);
         let restored = self.with_frozen_tracks();
         let (before, after) = self.keep_options(&cur, &h.before, &h.after, &mut h.midi_moved);
         self.keep_pfl_clear(listen_restored);
@@ -2332,7 +2353,7 @@ impl Engine {
         self.clipboard.forget_gone_tracks(&self.doc, true);
         self.keep_edit_mode(&cur);
         self.keep_view(&cur);
-        self.forget_dropped_plugins(&cur, &gens);
+        self.forget_dropped_plugins(&cur, &gens.states);
         let restored = self.with_frozen_tracks();
         let (after, before) = self.keep_options(&cur, &h.after, &h.before, &mut h.midi_moved);
         self.keep_pfl_clear(listen_restored);
@@ -2824,7 +2845,7 @@ impl Engine {
     /// settings of the one before it.
     fn forget_dropped_plugins(&mut self, cur: &Session, gens: &StateGenerations) {
         for (&(track, slot, generation), known) in &mut self.known_states {
-            let now = self.state_gens.get(&(track, slot)).copied().unwrap_or(0);
+            let now = self.state_gens.states.get(&(track, slot)).copied().unwrap_or(0);
             let Some(plugin) = freeze::plugin(&self.doc, track, slot).filter(|_| now == generation) else { continue };
             let kept = gens.get(&(track, slot)).copied().unwrap_or(0) == generation
                 && freeze::plugin(cur, track, slot).is_some_and(|p| p.plugin == plugin.plugin);
@@ -2851,7 +2872,7 @@ impl Engine {
         self.settle_frozen(&rendered);
     }
 
-    fn push_history(&mut self, label: &str, before: Arc<Session>, gens: Arc<StateGenerations>) {
+    fn push_history(&mut self, label: &str, before: Arc<Session>, gens: Arc<SlotMarks>) {
         if Arc::ptr_eq(&before, &self.doc) {
             return;
         }

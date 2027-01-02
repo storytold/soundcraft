@@ -16,6 +16,7 @@
 mod analog_shape;
 pub mod biquad;
 pub mod follow;
+mod gestures;
 pub mod load_turn;
 pub mod meter;
 mod midi_moved;
@@ -31,6 +32,7 @@ mod sysex;
 mod util;
 pub mod view;
 
+pub use gestures::{GestureTracker, ParamGesture, RawGesture};
 pub use midi_moved::MidiMoved;
 pub use offline::FadeShape;
 pub use osc::Waveform;
@@ -600,6 +602,13 @@ pub trait PluginEditor: Send {
     /// returns parameter edits made in the editor as `(param id, value)` in SoundCraft units (ids
     /// and ranges of [`PluginInfo::params`]).
     fn idle(&mut self) -> Vec<(String, f32)>;
+    /// The parameters someone is moving in the editor now, and those let go since the last call.
+    /// Call after [`Self::idle`]. Automation is recorded from these: a value the plugin changes by
+    /// itself is reported by `idle` only. An editor that can't tell the two apart (an Audio Unit's,
+    /// for now) returns none.
+    fn gestures(&mut self) -> Vec<ParamGesture> {
+        Vec::new()
+    }
     /// Lets the open window run its timers and paint, where the system gives a plugin's window no time
     /// of its own while SoundCraft is busy (Windows). This is the plugin's own drawing and can take
     /// long, so open windows take turns at it: call it often, but not for every window every UI frame.
