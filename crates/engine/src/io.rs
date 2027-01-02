@@ -1856,7 +1856,9 @@ impl Bounce {
                         if self.try_again() {
                             continue;
                         }
-                        return self.finish(live);
+                        let done = self.finish(live)?;
+                        self.first = None;
+                        return Ok(done);
                     }
                     self.gain = match self.loudness {
                         Some(t) => self.loudness_gain(t),
@@ -1897,7 +1899,10 @@ impl Bounce {
     /// only kept if it has all the first has, and more.
     fn try_again(&mut self) -> bool {
         if let Some(first) = self.first.take() {
-            if !self.has_more_than(&first) {
+            if self.has_more_than(&first) {
+                // Until this one's file is finished too (see `step_inner`).
+                self.first = Some(first);
+            } else {
                 *self = *first;
             }
             return false;
@@ -2561,6 +2566,28 @@ mod bounce_publication_tests {
         assert!(!again.has_more_than(&first), "an insert of A could not be made");
     }
 
+    /// The first try is complete, so its file is the result when that of the second can't be finished.
+    #[test]
+    fn a_second_try_that_cannot_finish_its_file_leaves_the_first() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("Mix.wav");
+        let opts = EncodeOptions::new(craft_audio::EncodeFormat::Wav);
+        let job = || {
+            let session = Arc::new(crate::Engine::default().session().clone());
+            Bounce::new(session, &path, Range::new(0, 1024), &opts, None, false, false).unwrap()
+        };
+        let (mut first, mut again) = (job(), job());
+        first.silent = vec![TrackId(1)];
+        first.block = vec![vec![0.5; 1024]; 2];
+        first.write_delivery_block(1024).unwrap();
+        again.first = Some(Box::new(first));
+        again.destination = dir.path().join("gone").join("Mix.wav");
+        let done = again.run().unwrap();
+        assert!(done.peak_db > -10.0, "the first has sound, the second has none: {}", done.peak_db);
+        assert_eq!(done.bytes, std::fs::metadata(&path).unwrap().len());
+        assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 1, "the second try leaves nothing behind");
+    }
+
     #[test]
     fn step_polls_a_blocked_publication_without_waiting_for_the_copy() {
         let dir = tempfile::tempdir().unwrap();
@@ -2809,7 +2836,7 @@ fn may_send_while_muted(s: &Session, t: &soundcraft_model::Track, start: Samples
 /// sound. A part that can't be read plays as silence, so silence with a failed read is an error, which names `stem`.
 /// Silence for want of a missing file or of a plugin that could not be loaded, dropped out or made no sound of its
 /// notes is noted in `out`, as there is no stem to name them with. Such an instrument gets a second try, as in
-/// [`Bounce::again`].
+/// [`Bounce::try_again`].
 fn plays_sound(
     s: &Session,
     r: Range,
