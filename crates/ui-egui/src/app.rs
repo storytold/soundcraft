@@ -456,6 +456,7 @@ impl SoundApp {
     pub fn set_ui_state(&mut self, mut ui: UiState) {
         crate::look::migrate_grid_color(&mut ui);
         ui.waveform_appearance.migrate_timeline_tint(ui.track_tint);
+        ui.waveform_appearance.migrate_clip_grid_opacity();
         self.ui = ui;
         self.sync_src_quality();
     }

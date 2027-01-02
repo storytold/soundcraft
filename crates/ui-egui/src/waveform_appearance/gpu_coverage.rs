@@ -1,8 +1,5 @@
 //! Optional native wgpu renderer for the Pixel Coverage experiment.
-use super::{
-    grid_mask::GridMask,
-    pixel_coverage::{self, Segment},
-};
+use super::pixel_coverage::{self, Segment};
 use egui::{Color32, Context, Id, Painter, Rect, epaint::PaintCallbackInfo};
 use egui_wgpu::{Callback, CallbackResources, CallbackTrait, RenderState, ScreenDescriptor, wgpu};
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -38,8 +35,8 @@ pub fn install(ctx: &Context, renderer: &RenderState) {
     }
 }
 
-pub(crate) fn paint(painter: &Painter, segments: &[Segment], color: Color32, mask: Option<&mut GridMask>) -> bool {
-    let Some(prepared) = prepare(painter, segments, color, mask) else { return false };
+pub(crate) fn paint(painter: &Painter, segments: &[Segment], color: Color32) -> bool {
+    let Some(prepared) = prepare(painter, segments, color) else { return false };
     if let Some(callback) = prepared.callback {
         painter.add(callback);
     }
@@ -50,20 +47,20 @@ pub(crate) struct Prepared {
     pub callback: Option<egui::epaint::PaintCallback>,
 }
 
-pub(crate) fn prepare(painter: &Painter, segments: &[Segment], color: Color32, mask: Option<&mut GridMask>) -> Option<Prepared> {
-    prepare_at_scale(painter, segments, color, painter.pixels_per_point(), mask)
+pub(crate) fn prepare(painter: &Painter, segments: &[Segment], color: Color32) -> Option<Prepared> {
+    prepare_at_scale(painter, segments, color, painter.pixels_per_point())
 }
 
-pub(crate) fn prepare_at_scale(painter: &Painter, segments: &[Segment], color: Color32, ppp: f32, mask: Option<&mut GridMask>) -> Option<Prepared> {
+pub(crate) fn prepare_at_scale(painter: &Painter, segments: &[Segment], color: Color32, ppp: f32) -> Option<Prepared> {
     let target = painter.ctx().data(|data| data.get_temp::<Target>(target_id()))?;
     let clip = painter.clip_rect();
     // A segment is at most one pixel wide and can intersect at most two columns, apart from
-    // floating-point rounding at a third boundary. Check before changing the grid mask.
+    // floating-point rounding at a third boundary.
     let max_floats = segments.len().saturating_mul(3 * (COLUMN + PART)).saturating_add(HEADER);
     if max_floats.saturating_mul(size_of::<f32>()) > target.buffer_limit {
         return None;
     }
-    let packet = Packet::new(segments, clip, ppp, color, painter.opacity(), mask);
+    let packet = Packet::new(segments, clip, ppp, color, painter.opacity());
     Some(Prepared {
         callback: (packet.count > 0).then(|| Callback::new_paint_callback(clip, Coverage { target, packet, slot: AtomicUsize::new(0) })),
     })
@@ -75,7 +72,7 @@ struct Packet {
 }
 
 impl Packet {
-    fn new(segments: &[Segment], clip: Rect, ppp: f32, color: Color32, opacity: f32, mut mask: Option<&mut GridMask>) -> Self {
+    fn new(segments: &[Segment], clip: Rect, ppp: f32, color: Color32, opacity: f32) -> Self {
         let mut values = Vec::with_capacity(HEADER + segments.len() * COLUMN);
         let mut parts = Vec::with_capacity(segments.len() * 2 * PART);
         values.extend([0.0, 0.0, 0.0, opacity]);
@@ -93,20 +90,6 @@ impl Packet {
             ]);
             for part in column.parts {
                 parts.extend([part.first.top, part.last.top, part.first.bottom, part.last.bottom, part.last.x - part.first.x]);
-            }
-            if let Some(mask) = &mut mask {
-                let left = (column.left / ppp).max(clip.min.x);
-                let right = ((column.left + 1.0) / ppp).min(clip.max.x);
-                let lines = mask.lines_over_column(left, right);
-                if left < right && !lines.is_empty() {
-                    column.mask_rows(color, |from, to| {
-                        let top = (from as f32 / ppp).max(clip.min.y);
-                        let bottom = (to as f32 / ppp).min(clip.max.y);
-                        if top < bottom {
-                            mask.add_rows(lines.clone(), top, bottom);
-                        }
-                    });
-                }
             }
         });
         let count = (values.len() - HEADER) / COLUMN;
@@ -269,7 +252,7 @@ mod tests {
     use egui::pos2;
 
     #[test]
-    fn analytical_grid_holes_match_the_cpu_reference() {
+    fn packet_contains_only_columns_in_the_clip() {
         let edge = |x, top, bottom| Edge { x, top, bottom };
         let segments = [
             Segment { first: edge(0.15, 8.3, 8.5), last: edge(1.15, 0.1, 0.34) },
@@ -279,17 +262,12 @@ mod tests {
         ];
         let ppp = 2.0;
         let clip = Rect::from_min_max(pos2(0.25, 0.25), pos2(2.5, 7.75));
-        let lines = [0.25, 0.5, 0.75, 1.0, 1.45, 1.79, 2.0, 2.25];
         let color = Color32::from_rgba_unmultiplied(150, 43, 201, 164);
-        let mut cpu = GridMask::new(&lines, clip, 0.37);
-        cpu.add(&pixel_coverage::mesh(&segments, clip, ppp, color), clip);
-        cpu.finish();
-        let mut gpu = GridMask::new(&lines, clip, 0.37);
-        let _ = Packet::new(&segments, clip, ppp, color, 1.0, Some(&mut gpu));
-        gpu.finish();
-        assert!(lines.iter().any(|&x| !cpu.at(x).is_empty()));
-        for x in lines {
-            assert_eq!(gpu.at(x), cpu.at(x), "grid line at {x}");
+        let packet = Packet::new(&segments, clip, ppp, color, 1.0);
+        assert!(packet.count > 0);
+        for column in packet.values[HEADER..HEADER + packet.count as usize * COLUMN].chunks_exact(COLUMN) {
+            assert!(column[0] < clip.max.x * ppp && column[0] + 1.0 > clip.min.x * ppp);
+            assert!(column[1] >= (clip.min.y * ppp).floor() && column[2] <= (clip.max.y * ppp).ceil());
         }
     }
 }

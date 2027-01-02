@@ -146,7 +146,7 @@ pub(crate) fn mesh(segments: &[Segment], clip: Rect, ppp: f32, color: Color32) -
     mesh
 }
 
-#[cfg(any(test, all(feature = "waveform-gpu", not(target_arch = "wasm32"))))]
+#[cfg(test)]
 impl Column<'_> {
     /// The integral of a clipped ramp has a curved part only within one row of an endpoint.
     /// Isolating that integer row leaves affine runs at the other pixel centers.
@@ -163,32 +163,6 @@ impl Column<'_> {
         cuts.dedup();
         cuts
     }
-    #[cfg(all(feature = "waveform-gpu", not(target_arch = "wasm32")))]
-    pub(super) fn mask_rows(&self, color: Color32, mut add: impl FnMut(i32, i32)) {
-        let visible = |row| color.gamma_multiply(self.coverage(row).clamp(0.0, 1.0)) != Color32::TRANSPARENT;
-        for cut in self.affine_boundaries().windows(2) {
-            let (first, last) = (cut[0], cut[1] - 1);
-            match (visible(first), visible(last)) {
-                (true, true) => add(first, last + 1),
-                (false, true) => add(first_true(first, last, visible), last + 1),
-                (true, false) => add(first, first_true(first, last, |row| !visible(row))),
-                (false, false) => {}
-            }
-        }
-    }
-}
-
-#[cfg(all(feature = "waveform-gpu", not(target_arch = "wasm32")))]
-fn first_true(mut first: i32, mut last: i32, test: impl Fn(i32) -> bool) -> i32 {
-    while first < last {
-        let middle = first + (last - first) / 2;
-        if test(middle) {
-            last = middle;
-        } else {
-            first = middle + 1;
-        }
-    }
-    first
 }
 
 #[cfg(test)]

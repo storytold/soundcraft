@@ -6,7 +6,6 @@ use crate::waveform_appearance::gpu_coverage;
 pub use crate::waveform_appearance::gpu_coverage::install as install_gpu_coverage;
 use crate::waveform_appearance::{
     WaveformStyle,
-    grid_mask::GridMask,
     peak_smoothing::{self, Span},
     pixel_coverage::{self, Edge, Segment},
 };
@@ -31,25 +30,21 @@ pub struct Canvas<'a> {
 
 /// Draw a clip's audio across `body`, one band per channel, `channels` of them at most.
 pub fn draw(canvas: Canvas<'_>, clip: &Clip, audio: &SourceAudio, channels: usize, body: Rect, wave: Color32) {
-    draw_with_paint(canvas, clip, audio, channels, body, WavePaint { color: wave, style: None, mask: None });
+    draw_with_paint(canvas, clip, audio, channels, body, WavePaint { color: wave, style: None });
 }
 
-pub(crate) struct WavePaint<'a> {
+pub(crate) struct WavePaint {
     pub color: Color32,
     pub style: Option<WaveformStyle>,
-    pub mask: Option<&'a mut GridMask>,
 }
 
-impl WavePaint<'_> {
+impl WavePaint {
     fn mesh(&mut self, painter: &Painter, mesh: Mesh) {
-        if let Some(mask) = &mut self.mask {
-            mask.add(&mesh, painter.clip_rect());
-        }
         painter.add(Shape::mesh(mesh));
     }
 }
 
-pub(crate) fn draw_with_paint(canvas: Canvas<'_>, clip: &Clip, audio: &SourceAudio, channels: usize, body: Rect, mut paint: WavePaint<'_>) {
+pub(crate) fn draw_with_paint(canvas: Canvas<'_>, clip: &Clip, audio: &SourceAudio, channels: usize, body: Rect, mut paint: WavePaint) {
     let plain = soundcraft_mix::without_bypassed_gain(canvas.s, clip);
     let clip = plain.as_ref().unwrap_or(clip);
     if let Some(st) = soundcraft_mix::streamed(audio) {
@@ -249,7 +244,7 @@ fn peak_columns(timing: Timing, g: &Grid, style: Option<WaveformStyle>, power: b
 }
 /// Draw audio played from disk: from the detail read for the part on screen where there is some,
 /// else from the overview.
-fn streamed(canvas: Canvas<'_>, clip: &Clip, st: &Arc<soundcraft_mix::StreamedAudio>, channels: usize, body: Rect, paint: &mut WavePaint<'_>) {
+fn streamed(canvas: Canvas<'_>, clip: &Clip, st: &Arc<soundcraft_mix::StreamedAudio>, channels: usize, body: Rect, paint: &mut WavePaint) {
     let Canvas { painter, s, tl } = canvas;
     let Some(g) = Grid::for_wave(painter, s, tl, body, paint.style) else { return };
     let timing = Timing::of(clip);
@@ -271,7 +266,7 @@ fn streamed(canvas: Canvas<'_>, clip: &Clip, st: &Arc<soundcraft_mix::StreamedAu
     }
 }
 
-fn streamed_channel(canvas: Canvas<'_>, clip: &Clip, g: &Grid, ch: usize, overview: Runs<'_>, detail: &detail::Detail, paint: &mut WavePaint<'_>) {
+fn streamed_channel(canvas: Canvas<'_>, clip: &Clip, g: &Grid, ch: usize, overview: Runs<'_>, detail: &detail::Detail, paint: &mut WavePaint) {
     let show_power = canvas.s.edit.flag("waveform.power");
     let timing = Timing::of(clip);
     let (start, all) = peak_columns(timing, g, paint.style, show_power);
@@ -318,7 +313,7 @@ fn gain(s: &Session, clip: &Clip, pos: f64) -> f32 {
 }
 
 /// Draw `points`, (sample, value) pairs in order, as a line.
-fn sample_line(canvas: Canvas<'_>, clip: &Clip, g: &Grid, points: impl IntoIterator<Item = (usize, f32)>, paint: &mut WavePaint<'_>) {
+fn sample_line(canvas: Canvas<'_>, clip: &Clip, g: &Grid, points: impl IntoIterator<Item = (usize, f32)>, paint: &mut WavePaint) {
     let timing = Timing::of(clip);
     let points: Vec<_> = points
         .into_iter()
@@ -335,10 +330,6 @@ fn sample_line(canvas: Canvas<'_>, clip: &Clip, g: &Grid, points: impl IntoItera
             let feather = if style.pixel_coverage { g.px } else { 0.0 };
             stroke_path(&mut mesh, &points, Stroke::new(g.weight, sample_ink), feather);
             paint.mesh(&painter.with_clip_rect(g.vis), mesh);
-        } else if paint.mask.is_some() {
-            let mut mesh = Mesh::default();
-            stroke_path(&mut mesh, &points, Stroke::new(g.weight, sample_ink), g.px);
-            paint.mesh(painter, mesh);
         } else {
             painter.add(Shape::line(points, Stroke::new(g.weight, sample_ink)));
         }
@@ -346,7 +337,7 @@ fn sample_line(canvas: Canvas<'_>, clip: &Clip, g: &Grid, points: impl IntoItera
 }
 
 /// Draw the (low, high) of each of the grid's columns.
-fn paint_spans(canvas: Canvas<'_>, clip: &Clip, g: &Grid, spans: &[Option<(f32, f32)>], paint: &mut WavePaint<'_>) {
+fn paint_spans(canvas: Canvas<'_>, clip: &Clip, g: &Grid, spans: &[Option<(f32, f32)>], paint: &mut WavePaint) {
     let Canvas { painter, s, .. } = canvas;
     let (rectified, outlines) = (s.edit.flag("waveform.rectified"), s.edit.flag("waveform.outlines"));
     let base = g.cy + g.half;
@@ -374,7 +365,7 @@ fn bands(body: Rect, n: usize) -> impl Iterator<Item = Rect> {
     (0..n).map(move |k| Rect::from_min_size(pos2(body.min.x, body.min.y + h * k as f32), vec2(body.width(), h)))
 }
 
-fn channel(canvas: Canvas<'_>, clip: &Clip, audio: &SourceAudio, ch: usize, band: Rect, paint: &mut WavePaint<'_>) {
+fn channel(canvas: Canvas<'_>, clip: &Clip, audio: &SourceAudio, ch: usize, band: Rect, paint: &mut WavePaint) {
     let Canvas { painter, s, tl } = canvas;
     let (Some(samples), Some(peaks)) = (audio.channel(ch), audio.peaks.get(ch)) else { return };
     let Some(g) = Grid::for_wave(painter, s, tl, band, paint.style) else { return };
@@ -517,7 +508,7 @@ impl Grid {
         if let Some(style) = style.filter(|_| !power) { peak_smoothing::peak_window(self.step, ordinary, style.peak_window_pixels) } else { ordinary }
     }
 
-    fn paint_wave(&self, painter: &Painter, ys: &[Span], outlines: bool, rectified: bool, color: Color32, paint: &mut WavePaint<'_>) {
+    fn paint_wave(&self, painter: &Painter, ys: &[Span], outlines: bool, rectified: bool, color: Color32, paint: &mut WavePaint) {
         let Some(style) = paint.style.filter(|_| !outlines) else {
             paint.mesh(painter, self.legacy_mesh(ys, color, outlines, rectified));
             return;
@@ -527,7 +518,7 @@ impl Grid {
             let segments = self.coverage_segments(ys);
             if style.gpu_coverage {
                 #[cfg(all(feature = "waveform-gpu", not(target_arch = "wasm32")))]
-                if gpu_coverage::paint(&painter, &segments, color, paint.mask.as_deref_mut()) {
+                if gpu_coverage::paint(&painter, &segments, color) {
                     return;
                 }
             }

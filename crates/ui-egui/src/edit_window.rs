@@ -327,7 +327,7 @@ fn main_area_content(app: &mut SoundApp, ui: &mut Ui) {
         // Track lanes draw their own grid over this background.
         let empty = Rect::from_min_max(pos2(tl.min.x, y.max(tl.min.y)), tl.max);
         if empty.is_positive() {
-            grid.draw(&painter, empty, &[], Some(values.grid(crate::look::uses_preset_grid(app))), backdrop);
+            grid.draw(&painter, empty, &[], Some(values.grid(crate::look::uses_preset_grid(app))), backdrop, 1.0);
         }
     }
     app.edit_layout.marker_lines = overlay::MarkerLines::new(app.engine.session(), tl);

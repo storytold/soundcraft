@@ -5,7 +5,6 @@ use egui::{Color32, Stroke, Ui};
 
 #[cfg(all(feature = "waveform-gpu", not(target_arch = "wasm32")))]
 pub(crate) mod gpu_coverage;
-pub(crate) mod grid_mask;
 pub(crate) mod peak_smoothing;
 pub(crate) mod pixel_coverage;
 pub(crate) mod zoom_granularity;
@@ -49,8 +48,10 @@ pub(crate) struct Values {
     custom_grid_colors: bool,
     grid_base: [u8; 3],
     bar_base: [u8; 3],
-    grid_layer: Option<GridLayer>,
-    hide_grid_over_waveform: bool,
+    #[serde(default)]
+    grid_opacity_on_clips: Option<u8>,
+    #[serde(default, skip_serializing)]
+    grid_layer: Option<LegacyGridLayer>,
     pixel_coverage: bool,
     gpu_coverage: bool,
     smooth_envelope: bool,
@@ -126,8 +127,8 @@ impl Default for Values {
             custom_grid_colors: false,
             grid_base: [0x90; 3],
             bar_base: [0xC0; 3],
+            grid_opacity_on_clips: Some(100),
             grid_layer: None,
-            hide_grid_over_waveform: true,
             pixel_coverage: true,
             gpu_coverage: true,
             smooth_envelope: false,
@@ -198,17 +199,12 @@ pub(crate) const MAX_PEAK_WINDOW_PIXELS: u32 = 6;
 const PEAK_WINDOW: std::ops::RangeInclusive<f32> = 1.0..=MAX_PEAK_WINDOW_PIXELS as f32;
 const PEAK_WINDOW_STEP: f32 = 0.25;
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Deserialize)]
 #[serde(rename_all = "snake_case")]
-pub(crate) enum GridLayer {
+enum LegacyGridLayer {
     AboveClips,
     BehindWaveforms,
     BehindClips,
-}
-
-impl GridLayer {
-    pub(crate) const OPTIONS: [(&str, &str); 3] =
-        [("above_clips", "Above clips"), ("behind_waveforms", "Behind waveforms"), ("behind_clips", "Behind clips")];
 }
 
 impl WaveformAppearance {
@@ -227,6 +223,15 @@ impl WaveformAppearance {
         let folder_only = self.appearance().is_some_and(Values::folder_tint_only);
         let legacy = if folder_only { f32::from(self.values.timeline_mix.min(100)) / 100.0 } else { track_tint.clamp(0.0, 1.0) };
         self.values.timeline_tint.get_or_insert(legacy);
+    }
+
+    pub(crate) fn migrate_clip_grid_opacity(&mut self) {
+        self.values.grid_opacity_on_clips = Some(self.values.clip_grid_percent());
+        self.values.grid_layer = None;
+    }
+
+    pub(crate) fn clip_grid_opacity(&self) -> f32 {
+        f32::from(self.values.clip_grid_percent()) / 100.0
     }
 
     pub(crate) fn timeline_tint(&self) -> f32 {
@@ -308,23 +313,13 @@ impl WaveformAppearance {
                 }))
             }
             "waveform_thickness" => adjust_percent(&mut v.thickness_percent, defaults.thickness_percent, 50..=250, value),
-            "hide_grid_over_waveform" => {
-                if let Some(on) = toggle_value(value, true)? {
-                    v.grid_layer = Some(if on { GridLayer::BehindWaveforms } else { GridLayer::AboveClips });
+            "grid_opacity_on_clips" => {
+                let mut opacity = v.clip_grid_percent();
+                let result = adjust_percent(&mut opacity, 100, 0..=100, value)?;
+                if value.is_some() {
+                    v.grid_opacity_on_clips = Some(opacity);
                 }
-                let hidden = v.grid_layer() != GridLayer::AboveClips;
-                Ok(serde_json::json!({"value": hidden, "custom": !hidden}))
-            }
-            "grid_layer" => {
-                if let Some(value) = value {
-                    v.grid_layer = Some(if value.is_null() {
-                        GridLayer::BehindWaveforms
-                    } else {
-                        serde_json::from_value(value.clone()).map_err(|_| "value must be above_clips, behind_waveforms, behind_clips, or null")?
-                    });
-                }
-                let layer = v.grid_layer();
-                Ok(serde_json::json!({"value": layer, "custom": layer != GridLayer::BehindWaveforms}))
+                Ok(result)
             }
             "timeline_mix" => adjust_percent(&mut v.timeline_mix, defaults.timeline_mix, 0..=100, value),
             "folder_timeline_tint" => {
@@ -384,12 +379,10 @@ impl WaveformAppearance {
         egui::CollapsingHeader::new(text("Timeline Grid")).default_open(true).show(ui, |ui| {
             egui::Grid::new("shared_grid_color").show(ui, |ui| {
                 crate::panels::look_window::adjustment_row(app, ui, "grid_color", "Grid color");
+                crate::panels::look_window::adjustment_row(app, ui, "grid_opacity_on_clips", "Grid opacity on clips");
             });
             ui.add_enabled_ui(custom, |ui| {
                 app.ui.waveform_appearance.values.grid_controls(ui, preset_grid);
-                egui::Grid::new("grid_layer").show(ui, |ui| {
-                    crate::panels::look_window::adjustment_row(app, ui, "grid_layer", "Grid layering");
-                });
             });
         });
         let appearance = &mut app.ui.waveform_appearance;
@@ -580,7 +573,7 @@ impl Values {
             "grid_line_color": crate::look::hex(grid_color),
             "grid_opacity_percent": self.grid_opacity.effective(GRID_OPACITY, preset_grid).0,
             "bar_line_opacity_percent": self.bar_opacity.effective(BAR_OPACITY, preset_grid).0,
-            "grid_layer": self.grid_layer(),
+            "grid_opacity_on_clips_percent": self.clip_grid_percent(),
             "experimental_pixel_coverage": self.pixel_coverage,
             "bar_line_width_points": self.bar_width,
             "grid_line_width_points": self.grid_width,
@@ -598,18 +591,18 @@ impl Values {
         GridStyle {
             bars: f32::from(self.bar_opacity.effective(BAR_OPACITY, preset_grid).0) / 100.0,
             subdivisions: f32::from(self.grid_opacity.effective(GRID_OPACITY, preset_grid).0) / 100.0,
-            layer: self.grid_layer(),
             bar_width: self.bar_width,
             subdivision_width: self.grid_width,
         }
     }
 
-    pub(crate) fn grid_layer(&self) -> GridLayer {
-        self.grid_layer.unwrap_or(if self.hide_grid_over_waveform { GridLayer::BehindWaveforms } else { GridLayer::AboveClips })
-    }
-
-    pub(crate) fn grid_mask_half_width(&self, pixels_per_point: f32) -> f32 {
-        0.5 * (self.bar_width.max(self.grid_width) + 1.0 / pixels_per_point)
+    fn clip_grid_percent(&self) -> u8 {
+        self.grid_opacity_on_clips
+            .unwrap_or(match self.grid_layer {
+                Some(LegacyGridLayer::BehindClips) => 0,
+                _ => 100,
+            })
+            .min(100)
     }
 
     pub(crate) fn waveform(&self) -> WaveformStyle {
@@ -709,7 +702,6 @@ impl ClipColors {
 pub(crate) struct GridStyle {
     pub bars: f32,
     pub subdivisions: f32,
-    pub layer: GridLayer,
     pub bar_width: f32,
     pub subdivision_width: f32,
 }
@@ -843,6 +835,7 @@ pub(crate) fn clip_with_wave_polarity(body: Color32, wave: Color32, backdrop: Co
 mod tests {
     use super::*;
     use crate::theme::{clip_colors, selected_body_over};
+    use serde_json::json;
 
     #[test]
     fn appearance_overrides_survive_renderer_changes_and_round_trip() {
@@ -925,16 +918,24 @@ mod tests {
     }
 
     #[test]
-    fn grid_layer_migrates_legacy_hide_flag_and_round_trips_new_modes() {
-        use serde_json::json;
-
-        for (hide, expected) in [(true, GridLayer::BehindWaveforms), (false, GridLayer::AboveClips)] {
-            let mut appearance: WaveformAppearance = serde_json::from_value(json!({"values": {"hide_grid_over_waveform": hide}})).unwrap();
-            assert_eq!(appearance.values.grid_layer(), expected);
-            appearance.adjust("grid_layer", Some(&json!("behind_clips")), false, craft_theme::Mode::Dark).unwrap();
+    fn clip_grid_opacity_migrates_old_modes_and_round_trips() {
+        for (values, expected) in [
+            (json!({"hide_grid_over_waveform": true}), 100),
+            (json!({"hide_grid_over_waveform": false}), 100),
+            (json!({"grid_layer": "above_clips"}), 100),
+            (json!({"grid_layer": "behind_waveforms"}), 100),
+            (json!({"grid_layer": "behind_clips"}), 0),
+            (json!({"grid_layer": "behind_clips", "grid_opacity_on_clips": 50}), 50),
+        ] {
+            let mut appearance: WaveformAppearance = serde_json::from_value(json!({"values": values})).unwrap();
+            appearance.migrate_clip_grid_opacity();
             let saved = serde_json::to_value(appearance).unwrap();
-            let reloaded: WaveformAppearance = serde_json::from_value(saved).unwrap();
-            assert_eq!(reloaded.values.grid_layer(), GridLayer::BehindClips);
+            let mut reloaded: WaveformAppearance = serde_json::from_value(saved).unwrap();
+            assert_eq!(reloaded.values.clip_grid_percent(), expected);
+            reloaded.adjust("grid_opacity_on_clips", Some(&json!(0)), false, craft_theme::Mode::Dark).unwrap();
+            assert_eq!(reloaded.clip_grid_opacity(), 0.0);
+            reloaded.adjust("grid_opacity_on_clips", Some(&json!(null)), false, craft_theme::Mode::Dark).unwrap();
+            assert_eq!(reloaded.clip_grid_opacity(), 1.0);
         }
     }
 
