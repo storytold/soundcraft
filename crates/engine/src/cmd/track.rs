@@ -226,7 +226,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Commit...",
             ["Track"],
             Some("Alt+Shift+C"),
-            "{tracks?} → tracks; a warning, failed_plugins, missing_plugins and left_out as file.bounce_mix gives them",
+            "{tracks?} → tracks; a warning, failed_plugins, late_tracks, missing_plugins and left_out as file.bounce_mix gives them",
             has_selection,
             commit
         ),
@@ -2264,12 +2264,13 @@ pub(crate) fn has_hosted_plugins(t: &Track) -> bool {
 fn commit(e: &mut Engine, p: &Value) -> Result<Value> {
     let tracks = tracks_required(e, "track.commit", p)?;
     let all = tracks.len().max(1) as f32;
-    let (mut out, mut held, mut failed, mut missing) = (Vec::new(), std::collections::BTreeSet::new(), Vec::new(), Vec::new());
+    let (mut out, mut held) = (Vec::new(), std::collections::BTreeSet::new());
+    let (mut failed, mut late, mut missing) = (Vec::new(), Vec::new(), Vec::new());
     let mut committed = Vec::new();
     for (i, t) in tracks.into_iter().enumerate() {
         // Asked first: committing leaves the track inactive.
         let without = e.switched_off_on(t);
-        if let Some(id) = part(i as f32 / all, (i + 1) as f32 / all, || crate::io::commit_track(e, t, &mut failed, &mut missing))? {
+        if let Some(id) = part(i as f32 / all, (i + 1) as f32 / all, || crate::io::commit_track(e, t, &mut failed, &mut late, &mut missing))? {
             out.push(id);
             committed.push(t);
             held.extend(without.into_iter().map(|(name, _)| name));
@@ -2277,6 +2278,7 @@ fn commit(e: &mut Engine, p: &Value) -> Result<Value> {
     }
     let mut reply = json!({"tracks": out});
     crate::io::report_failed_plugins(&mut reply, &failed);
+    crate::io::report_late_tracks(&mut reply, &late);
     crate::io::report_missing_plugins(&mut reply, &missing);
     crate::io::name_left_out(&mut reply, &held);
     // The new track has the main output only.

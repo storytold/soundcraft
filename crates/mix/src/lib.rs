@@ -1539,6 +1539,12 @@ impl MixEngine {
         out
     }
 
+    /// The tracks whose plugins delayed them by more than delay compensation handles in the last block, each with how many
+    /// samples late that leaves it.
+    pub(crate) fn over_limit(&self) -> impl Iterator<Item = (TrackId, usize)> + '_ {
+        self.strips.iter().map(|(id, strip)| (*id, strip.over_limit)).filter(|(_, over)| *over > 0)
+    }
+
     /// Where record-armed tracks hear their input in the block of `frames` at `pos`.
     fn armed_input(&self, pos: Samples, frames: usize) -> ArmedInput {
         ArmedInput::of_block(self.recording && !self.midi_only, self.punch, pos, frames)

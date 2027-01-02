@@ -29,13 +29,20 @@ pub(crate) struct Ask {
 pub(crate) struct Played {
     pub failed: Vec<(TrackId, usize)>,
     pub missing: Vec<(TrackId, usize)>,
+    pub over_limit: Vec<(TrackId, usize)>,
     pub late: Vec<(Samples, Samples)>,
     pub rung_out: bool,
 }
 
 impl Played {
     fn of(render: PreFaderRender) -> Self {
-        Played { failed: render.failed_plugins(), missing: render.missing_plugins(), rung_out: render.rung_out(), late: render.into_late() }
+        Played {
+            failed: render.failed_plugins(),
+            missing: render.missing_plugins(),
+            over_limit: render.over_limit(),
+            rung_out: render.rung_out(),
+            late: render.into_late(),
+        }
     }
 }
 

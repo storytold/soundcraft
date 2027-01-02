@@ -256,11 +256,13 @@ pub fn step(app: &mut SoundApp, ctx: &egui::Context) {
             let missing: Vec<(&str, &str)> = done.missing_plugins.iter().map(|m| (m.plugin.as_str(), m.track.as_str())).collect();
             let failed: Vec<(&str, &str)> = done.failed_plugins.iter().map(|f| (f.plugin.as_str(), f.track.as_str())).collect();
             let off: Vec<&str> = done.left_out.iter().map(String::as_str).collect();
+            let late: Vec<&str> = done.late_tracks.iter().map(|l| l.track.as_str()).collect();
             // What is missing comes first, so a narrow window doesn't cut it off.
             let said = [
                 missing_audio(&audio),
                 missing_plugins(&missing),
                 failed_plugins(&failed),
+                late_tracks(&late),
                 switched_off(&off),
                 app.bounce_settings_warning.take(),
                 Some(bounced),
@@ -402,6 +404,19 @@ fn failed_plugins(failed: &[(&str, &str)]) -> Option<String> {
     }
 }
 
+/// The status line about tracks that are late in a bounce or a Commit.
+fn late_tracks(late: &[&str]) -> Option<String> {
+    match late {
+        [] => None,
+        [track] => Some(crate::localized_format!("The plugins on {track} delay it by more than can be corrected, so it is late.", track = track)),
+        many => Some(crate::localized_format!(
+            "The plugins on {count} tracks delay them by more than can be corrected, so they are late: {names}.",
+            count = many.len(),
+            names = many.join(", ")
+        )),
+    }
+}
+
 /// The status line about audio (each with its track) that a bounce was rendered without.
 fn missing_audio(missing: &[(&str, &str)]) -> Option<String> {
     match missing {
@@ -449,7 +464,7 @@ fn left_out(id: &str, reply: &Value) -> Option<String> {
     }
 }
 
-/// Puts what `reply` says command `id` went without, or left alone, on the status line.
+/// Puts what `reply` says command `id` went without, left alone or has late in it, on the status line.
 pub(crate) fn explain_what_is_missing(app: &mut SoundApp, id: &str, reply: &Value) {
     if let Some(status) = render_warning(id, reply) {
         app.ui.say(status);
@@ -465,6 +480,7 @@ pub(crate) fn render_warning(id: &str, reply: &Value) -> Option<String> {
     let audio = missing_audio(&listed("missing_audio", "audio"));
     let missing = missing_plugins(&listed("missing_plugins", "plugin"));
     let failed = failed_plugins(&listed("failed_plugins", "plugin"));
+    let late: Vec<&str> = reply["late_tracks"].as_array().into_iter().flatten().filter_map(|x| x["track"].as_str()).collect();
     let silent: Vec<&str> = reply["silent_inputs"].as_array().into_iter().flatten().filter_map(Value::as_str).collect();
     let silent = (!silent.is_empty()).then(|| {
         crate::localized_format!(
@@ -472,7 +488,7 @@ pub(crate) fn render_warning(id: &str, reply: &Value) -> Option<String> {
             tracks = silent.join(", ")
         )
     });
-    let status: Vec<String> = [audio, missing, failed, left_out(id, reply), silent].into_iter().flatten().collect();
+    let status: Vec<String> = [audio, missing, failed, late_tracks(&late), left_out(id, reply), silent].into_iter().flatten().collect();
     (!status.is_empty()).then(|| status.join(" "))
 }
 

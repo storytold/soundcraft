@@ -934,6 +934,52 @@ fn a_mono_in_clap_plugin_makes_a_mono_aux_stereo_and_hears_both_sides() {
     assert_eq!(e.session().track(aux).unwrap().format, ChannelFormat::Mono);
 }
 
+/// #4352: a plugin that delays its track by more than delay compensation handles leaves it late. Each render that has the
+/// track says so, with by how much, and no other does.
+#[test]
+fn a_render_names_the_tracks_that_stay_late_in_it() {
+    install_fixture();
+    let dir = tempfile::tempdir().unwrap();
+    let mut e = Engine::default();
+    let s = e.session_mut();
+    s.pool.insert(SourceId(79), Arc::new(SourceAudio::new(AudioBuffer { sample_rate: 48_000, channels: vec![vec![0.25; 4800]] })));
+    let [late, fine] = ["Late", "Fine"].map(|name| {
+        let t = s.add_track(TrackKind::Audio, ChannelFormat::Mono, Some(name));
+        let id = s.new_clip_id();
+        s.track_mut(t).unwrap().playlist_mut().unwrap().clips.push(Clip::audio(id, name, SourceId(79), 0, 0, 4800));
+        t
+    });
+    for t in [late, fine] {
+        e.execute("mix.insert", &json!({"track": t.0, "slot": 0, "plugin": "clap:org.soundcraft.test.gain"})).unwrap();
+    }
+    // Its gain, and the mode in which it reports 1,440,000 samples.
+    let state: Vec<u8> = [1.0_f64, 1.5].iter().flat_map(|v| v.to_le_bytes()).collect();
+    e.execute("mix.insert_state", &json!({"track": late.0, "slot": 0, "state": soundcraft_model::b64::encode(&state)})).unwrap();
+
+    let mix = json!({"path": dir.path().join("Mix.wav"), "replace": true});
+    let r = e.execute("file.bounce_mix", &mix).unwrap();
+    let samples = r["late_tracks"][0]["samples"].as_u64().unwrap();
+    assert_eq!(samples, 391_424, "what 1,440,000 is over the limit of 2^20: {r}");
+    assert_eq!(r["late_tracks"], json!([{"track": "Late", "samples": samples}]));
+    assert!(r["warning"].as_str().is_some_and(|w| w.contains(&format!("Late by {samples} samples"))), "{r}");
+
+    let r = e.execute("file.bounce_stems", &json!({"dir": dir.path().join("stems")})).unwrap();
+    assert_eq!(r["files"].as_array().map(Vec::len), Some(2));
+    let file = format!("{} - Late.wav", e.session().name);
+    assert_eq!(r["late_tracks"], json!([{"track": "Late", "samples": samples, "files": [file]}]));
+
+    // Nothing is made up for with Delay Compensation off, and what nobody hears isn't late.
+    e.session_mut().edit.delay_compensation = false;
+    assert!(e.execute("file.bounce_mix", &mix).unwrap().get("late_tracks").is_none());
+    e.session_mut().edit.delay_compensation = true;
+    e.session_mut().track_mut(late).unwrap().mixer.mute = true;
+    assert!(e.execute("file.bounce_mix", &mix).unwrap().get("late_tracks").is_none());
+    e.session_mut().track_mut(late).unwrap().mixer.mute = false;
+
+    let r = e.execute("track.commit", &json!({"tracks": [late.0, fine.0]})).unwrap();
+    assert_eq!(r["late_tracks"], json!([{"track": "Late", "samples": samples}]));
+}
+
 /// An instrument's extra outputs are in its own stem, and that of a track that monitors one in the stem of that track:
 /// not in those of other tracks, and not twice (#1549).
 #[test]

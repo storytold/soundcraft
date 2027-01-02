@@ -142,6 +142,31 @@ pub(crate) fn note_failed_plugins(failed: &mut Vec<FailedPlugin>, s: &Session, s
     }
 }
 
+/// A track that is late in a render: its plugins delay it by more than delay compensation handles.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
+pub struct LateTrack {
+    pub track: String,
+    /// How late it is at most, in samples at the session's rate.
+    pub samples: usize,
+    /// The stems it is late in, by file name (none for a bounce to one file).
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub files: Vec<String>,
+    /// Tells two of the same name apart.
+    #[serde(skip)]
+    pub place: TrackId,
+}
+
+/// Adds the tracks of `s` in `tracks`, each with how many samples late it is, to `late`: each once, with the most it was late.
+pub(crate) fn note_late_tracks(late: &mut Vec<LateTrack>, s: &Session, tracks: &[(TrackId, usize)]) {
+    for (track, samples) in tracks {
+        let Some(t) = s.track(*track) else { continue };
+        match late.iter_mut().find(|known| known.place == *track) {
+            Some(known) => known.samples = known.samples.max(*samples),
+            None => late.push(LateTrack { track: t.name.clone(), samples: *samples, files: Vec::new(), place: *track }),
+        }
+    }
+}
+
 /// Audio that a render had to leave out because its file is missing: a clip's, or a plugin's sample.
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
 pub struct MissingAudio {
@@ -224,6 +249,24 @@ pub(crate) fn report_failed_plugins(reply: &mut serde_json::Value, failed: &[Fai
     };
     add_warning(reply, text);
     reply["failed_plugins"] = serde_json::json!(failed);
+}
+
+/// Puts `late` in a command's answer, by name and as a sentence in `warning` (after one already there).
+pub(crate) fn report_late_tracks(reply: &mut serde_json::Value, late: &[LateTrack]) {
+    let name = |l: &LateTrack| match l.files.as_slice() {
+        [] => format!("{} by {} samples", l.track, l.samples),
+        files => format!("{} by {} samples (in {})", l.track, l.samples, files.join(", ")),
+    };
+    let text = match late {
+        [] => return,
+        [one] => format!("the plugins of a track delay it by more than can be corrected, so it is late: {}", name(one)),
+        many => {
+            let names: Vec<String> = many.iter().map(name).collect();
+            format!("the plugins of {} tracks delay them by more than can be corrected, so they are late: {}", many.len(), names.join(", "))
+        }
+    };
+    add_warning(reply, text);
+    reply["late_tracks"] = serde_json::json!(late);
 }
 
 /// Refuses `cmd` when the audio of `c` is missing. It would render as silence, and that silence would
@@ -467,8 +510,15 @@ fn stereo_pan_lanes(lane: &AutomationLane) -> [AutomationLane; 2] {
 }
 
 /// Commit a track's inserts into a new audio track (Track › Commit). Plugins that drop out of the
-/// render are added to `failed`, and those that could not be loaded to `missing`.
-pub fn commit_track(e: &mut Engine, t: TrackId, failed: &mut Vec<FailedPlugin>, missing: &mut Vec<MissingPlugin>) -> Result<Option<TrackId>> {
+/// render are added to `failed`, a track whose plugins delay it by more than can be corrected to `late_tracks`, and
+/// plugins that could not be loaded to `missing`.
+pub fn commit_track(
+    e: &mut Engine,
+    t: TrackId,
+    failed: &mut Vec<FailedPlugin>,
+    late_tracks: &mut Vec<LateTrack>,
+    missing: &mut Vec<MissingPlugin>,
+) -> Result<Option<TrackId>> {
     let s = e.session();
     let Some(tr) = s.track(t) else { return Ok(None) };
     // A MIDI track with an instrument of its own sounds as an instrument track does.
@@ -519,6 +569,7 @@ pub fn commit_track(e: &mut Engine, t: TrackId, failed: &mut Vec<FailedPlugin>, 
     let audio = render_audio_and_tail(s, RenderFolder::for_session(e).as_ref(), &render)?;
     let played = played.into_inner();
     note_failed_plugins(failed, s, &played.failed);
+    note_late_tracks(late_tracks, s, &played.over_limit);
     note_missing_plugins(missing, s, &played.missing);
     let (mut mixer, mut automation) = (tr.mixer.clone(), tr.automation.clone());
     automation.retain(|lane| !matches!(lane.param, AutoParam::Plugin { slot, .. } if slot != u8::MAX));
