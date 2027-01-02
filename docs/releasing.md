@@ -135,7 +135,7 @@ nor the portable zip needs the Visual C++ redistributable.
   (Win+R `soundcraft`). The MSI version is the numeric `X.Y.Z`; same-version upgrades let release
   candidates replace each other. The upgrade code `EE53D3E5-D0AE-40F9-808D-9417FDEBF61A` is fixed
   forever.
-- **Signing:** `packaging/windows/sign.ps1` signs both `.exe` files and then the `.msi` with
+- **Signing:** the shared craft-common-actions script (`actions/setup-windows-signing/sign.ps1`) signs both `.exe` files and then the `.msi` with
   `signtool` (SHA-256, RFC 3161 timestamp), using a `.pfx` (`WINDOWS_CERTIFICATE*`) if present,
   otherwise Azure Trusted Signing (all six `AZURE_*`), otherwise nothing (a warning).
 

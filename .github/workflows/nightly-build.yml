@@ -140,9 +140,6 @@ jobs:
           "SOUNDCRAFT_BUILD_SHA=$sha" >> $env:GITHUB_ENV
           "SOUNDCRAFT_BUILD_DATE=$date" >> $env:GITHUB_ENV
           "SOUNDCRAFT_VERSION=$version" >> $env:GITHUB_ENV
-      - name: Refuse signing material in the build environment
-        shell: pwsh
-        run: ./packaging/windows/sign.ps1 -CheckBuildEnvironment
       - name: Build the GUI-only Nightly intermediate
         shell: pwsh
         env:
