@@ -350,8 +350,11 @@ pub fn show(app: &mut SoundApp, ctx: &egui::Context, esc_taken: bool) {
 }
 
 /// Why something that can't run while a session is being opened didn't.
+pub(crate) const WAIT_FOR_IT: &str = "Another session is being opened: wait for it or cancel it first";
+
+/// [`WAIT_FOR_IT`] in the interface's language.
 pub(crate) fn wait_for_it() -> &'static str {
-    crate::localization::text("Another session is being opened: wait for it or cancel it first")
+    crate::localization::text(WAIT_FOR_IT)
 }
 
 fn cancelled() -> &'static str {

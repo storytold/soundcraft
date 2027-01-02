@@ -1674,6 +1674,24 @@ fn a_mix_bounce_that_is_refused_answers_in_english_with_and_without_real_time() 
     assert!(a.bounce.is_none() && a.mix_export.is_none());
 }
 
+/// What the window itself refuses is shown in the interface's language, and answered in English too.
+#[test]
+fn a_real_time_bounce_refused_for_a_running_one_answers_in_english() {
+    let dir = tempfile::tempdir().unwrap();
+    let (mut a, _, _) = stems_request(dir.path());
+    a.ui.language = crate::localization::Language::German;
+    let _language = crate::localization::enter(a.ui.language);
+    assert!(crate::bounce::start(&mut a, &json!({"path": dir.path().join("First.wav"), "start": 0, "end": 4_800})));
+    for (command, target) in [("file.bounce_mix", "path"), (soundcraft_engine::io::BOUNCE_STEMS_ID, "dir")] {
+        let params = json!({target: dir.path().join("Second"), "start": 0, "end": 4_800, "realtime": true});
+        let (req, reply) = ControlRequest::new("engine.execute", json!({"command": command, "params": params}));
+        run_request(&mut a, &egui::Context::default(), &req);
+        assert_eq!(reply.try_recv().expect("one reply")["error"], "A bounce is already running", "{command}");
+        assert_eq!(a.ui.status, crate::localization::text("A bounce is already running"), "{command}");
+        assert_ne!(a.ui.status, "A bounce is already running", "{command}: shown in German");
+    }
+}
+
 /// #3701: the stems are rendered over several frames, and the request is answered, as it is for a caller that waits
 /// inside one frame, when the last file is there. A request sent after it waits for it.
 #[test]
