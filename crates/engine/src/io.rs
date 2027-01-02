@@ -2833,6 +2833,10 @@ fn plays_sound(
         return Ok(true);
     }
     let mut silent = render.silent_instruments(s);
+    let (failed, missing) = (render.failed_plugins(s), render.missing_plugins(s));
+    let (heard, rendered) = (render.tracks_heard(s), render.rendered());
+    // Its plugins go before those of the second try are made: their sounds may take up much memory.
+    drop(render);
     if !silent.is_empty() && soundcraft_vst3_host::main_loop_stands_still() {
         let mut again = soundcraft_mix::RangeRender::new(s, None, r, 1024);
         again.run_main_loop();
@@ -2844,13 +2848,12 @@ fn plays_sound(
         let lost = [again.failed_plugins(s), again.missing_plugins(s)].concat();
         silent.retain(|t| still.contains(t) || lost.contains(&(*t, soundcraft_mix::INSTRUMENT_SLOT)));
     }
-    if soundcraft_mix::read_failures_since(s, render.rendered(), &before) > 0 {
+    if soundcraft_mix::read_failures_since(s, rendered, &before) > 0 {
         return Err(EngineError::Io(format!("{stem}: a streamed source could not be read")));
     }
-    note_failed_plugins(&mut out.failed_plugins, s, &render.failed_plugins(s));
-    note_missing_plugins(&mut out.missing_plugins, s, &render.missing_plugins(s));
+    note_failed_plugins(&mut out.failed_plugins, s, &failed);
+    note_missing_plugins(&mut out.missing_plugins, s, &missing);
     out.silent_instruments.extend(silent_instruments(s, &silent));
-    let heard = render.tracks_heard(s);
     out.note_missing_audio(missing_audio(s, &heard, r));
     out.left_out.extend(switched_off.iter().filter(|(track, _)| heard.contains(track)).map(|(_, name)| name.clone()));
     Ok(false)
