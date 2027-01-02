@@ -1128,6 +1128,11 @@ pub struct SoundApp {
     copy_to_send_status: Option<String>,
     /// What the last save said about plugin settings it couldn't read, taken off the status line by one that reads them.
     save_note: Option<String>,
+    /// The last unread-settings notice from a stems export. A later successful
+    /// export may clear it only if nothing else has been announced since.
+    stems_note: Option<(u64, String)>,
+    /// Unread plugin names held for the completion of a background Bounce Mix.
+    bounce_settings_warning: Option<String>,
     pub audio_health_report: Option<Result<Value, String>>,
     pub services: Services,
     /// Set only by a desktop host after installing an OS menu bar.

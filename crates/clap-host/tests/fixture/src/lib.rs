@@ -15,7 +15,8 @@
 //!   `process` writes 1.0 into every output channel it was given when the host's buffers match the
 //!   advertised layout (2.0 once the host set the offline render mode through `clap.render`), -1.0
 //!   when they do not.
-//! - `org.soundcraft.test.invalid_id`: the gain, but its "Gain" parameter reports `CLAP_INVALID_ID`.
+//! - `org.soundcraft.test.invalid_id`: the gain, but its "Gain" parameter reports `CLAP_INVALID_ID`,
+//!   and it refuses to save its state when set to Mode C.
 //! - `org.soundcraft.test.mono_in`: the gain with a mono input port and a stereo output port.
 //! - `org.soundcraft.test.menu_isolation_a` and `.menu_isolation_b`: instruments with a shared
 //!   menu-search-only name token, so UI tests can match two controlled instruments and no effects.
@@ -745,6 +746,11 @@ fn hold_file() -> std::path::PathBuf {
 
 unsafe extern "C" fn state_save(p: *const clap_plugin, stream: *const clap_ostream) -> bool {
     let f = unsafe { fx(p) };
+    // The invalid-ID fixture also models a plugin that accepts Mode C but
+    // cannot serialize that setting. Its original Mode A remains readable.
+    if std::ptr::eq(f.plugin.desc, &INVALID_ID_DESC) && f.mode.get() == 2.0 {
+        return false;
+    }
     while std::fs::read_to_string(hold_file()).is_ok_and(|gain| gain.parse() == Ok(f.gain.get())) {
         std::thread::sleep(std::time::Duration::from_millis(5));
     }

@@ -382,6 +382,36 @@ impl SoundApp {
         }
     }
 
+    /// Capture updates the whole session. For a commit, a preset or a selected-track export, only warn
+    /// about unread plugins on tracks that went into the audio or the file. `committed` is what a commit renders,
+    /// resolved before it ran: without `tracks` that depends on the selection, which the commit changes.
+    fn report_unread_in_file(
+        &mut self,
+        id: &str,
+        params: &Value,
+        reply: &mut Value,
+        unread: Option<Vec<(TrackId, usize)>>,
+        committed: Option<&[TrackId]>,
+    ) {
+        let Some(mut unread) = unread else { return };
+        if id == "track.commit" {
+            if let Some(committed) = committed {
+                unread.retain(|(track, _)| committed.contains(track));
+            }
+        } else if id == "track.save_preset" {
+            // The preset names the first requested track in its reply.
+            unread.retain(|(track, _)| reply["track"] == track.0);
+        } else if id == "file.export_selected_tracks_as_session"
+            && !unread.is_empty()
+            && let Ok(keep) = soundcraft_engine::cmd::tracks_required(&self.engine, id, params)
+        {
+            unread.retain(|(track, _)| {
+                keep.contains(track) || self.engine.session().track(*track).is_some_and(|t| t.kind == soundcraft_model::TrackKind::Master)
+            });
+        }
+        self.report_settings_not_saved(id, &unread, reply);
+    }
+
     /// Says what an import or a save that went through could not do.
     pub(crate) fn say_warning(&mut self, id: &str, result: &Value) {
         let says =
@@ -766,18 +796,21 @@ impl SoundApp {
         self.settle_take_tail_for(id, replacing);
         let status_before = self.ui.status.clone();
         let stored = self.store_moved_plugin_states(id, &params)?;
-        let mut unread = Vec::new();
+        // None means this command didn't capture settings. A successful capture
+        // with no unread plugins must still clear a previous warning.
         // (not when its result from the background waits: a session changed now would cost that)
-        if !stored && !self.engine.has_offer(id) && stores_plugin_settings(id) {
+        let unread = if !stored && !self.engine.has_offer(id) && stores_plugin_settings(id) {
             // Third-party plugins keep state the session can't see: store it first, so it is
             // saved and heard however the command was reached. An edit made in a plugin's editor
             // since the last poll is taken first, or a queued older value would be stored beside
-            // the newer state.
+            // the newer state. A plain read of the live instances, as autosave makes: a save never builds another
+            // instance on the window's thread.
             self.apply_last_editor_edits();
-            unread = self.capture_plugin_states_checked();
+            Some(self.capture_plugin_states_checked())
         } else {
             self.store_taken_plugin_states(id, &params)?;
-        }
+            None
+        };
         let mut params = self.ready_to_freeze(id, params)?;
         if id == "view.zoom_toggle" {
             crate::edit_window::leave_room_for_gutters(&self.engine, &mut params);
@@ -819,6 +852,7 @@ impl SoundApp {
         let tool_before = (id == "midi.editor_tool").then(|| soundcraft_engine::cmd::MidiEditorTool::current(self.engine.session()));
         #[cfg(any(unix, windows))]
         let sources_before = self.engine.session().sources.len();
+        let committed = (id == "track.commit").then(|| soundcraft_engine::cmd::tracks_required(&self.engine, id, &params).ok()).flatten();
         match self.engine.execute(id, &params) {
             Ok(mut v) => {
                 self.clear_command_error(id);
@@ -912,7 +946,7 @@ impl SoundApp {
                 bounce::explain_what_is_missing(self, id, &v);
                 // Any other edit (or a replaced document) makes the next Undo something else.
                 self.expire_song_start_warning();
-                self.report_settings_not_saved(id, &unread, &mut v);
+                self.report_unread_in_file(id, &params, &mut v, unread, committed.as_deref());
                 self.announce_result(id, &params, &mut v)?;
                 if id == "track.clear_clip_indicators" {
                     self.meters.values_mut().chain([&mut self.main_meter]).for_each(|m| m.clip = false);

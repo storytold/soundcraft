@@ -143,6 +143,8 @@ impl SoundApp {
             status_seen: (String::new(), 0),
             copy_to_send_status: None,
             save_note: None,
+            stems_note: None,
+            bounce_settings_warning: None,
             audio_health_report: None,
             services,
             native_menu_bar: false,
