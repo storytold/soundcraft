@@ -2014,6 +2014,10 @@ pub fn show(app: &mut SoundApp, ui: &mut egui::Ui) {
                 } else if previous.take().is_some() {
                     announce(ctx, crate::localization::text("Bounce is available."), Politeness::Polite);
                 }
+                if !replace {
+                    // The warning's place among the ids: with it or without it, Cancel is the same button.
+                    ui.skip_ahead_auto_ids(1);
+                }
                 // Enter never replaces a file by itself, so the focus doesn't start on Replace.
                 let (ok, focus) = if replace { ("Replace", DialogFocus::Cancel) } else { ("Bounce", DialogFocus::Ok) };
                 if buttons_with_focus(ui, ok, enter && !replace, true, focus, ConfirmKeys::Fresh) {

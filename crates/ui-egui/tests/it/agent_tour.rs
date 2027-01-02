@@ -1,10 +1,12 @@
 //! The tour a person's agent gives (`ui.tour.*`): it points at elements by name, and only the card moves it on.
 
 use crate::rebind_shortcuts::{agent_sends, demo, harness, press};
+use egui::accesskit::Role;
 use egui::{Event, Key, Modifiers};
 use egui_kittest::Harness;
 use egui_kittest::kittest::Queryable as _;
 use serde_json::{Value, json};
+use soundcraft_ui_egui::dialogs::Dialog;
 use soundcraft_ui_egui::{ControlRequest, SoundApp};
 use std::sync::mpsc::Sender;
 
@@ -205,6 +207,35 @@ fn a_step_keeps_its_control_while_the_window_changes() {
     assert!(!gone(&h), "another size");
 }
 
+/// Bounce says above its buttons when the file exists already. Cancel is the same button after that, but Replace is not
+/// Bounce: an Enter meant for that one must not replace a file.
+#[test]
+fn a_step_keeps_cancel_when_bounce_warns_of_a_file_that_exists() {
+    let dir = tempfile::tempdir().unwrap();
+    let (fresh, taken) = (dir.path().join("Fresh.wav"), dir.path().join("Taken.wav"));
+    std::fs::write(&taken, b"old mix").unwrap();
+    let (mut h, tx) = window();
+    let goes_to = |h: &mut Harness<'_, SoundApp>, to: &std::path::Path| {
+        let Some(Dialog::Bounce { path, .. }) = &mut h.state_mut().dialogs.open else { panic!("Bounce is not open") };
+        *path = to.to_string_lossy().into_owned();
+        h.run_steps(6);
+    };
+    agent_sends(&mut h, &tx, "ui.menu.invoke", json!({"id": "file.bounce_mix"}));
+    goes_to(&mut h, &fresh);
+    shows(&mut h, &tx, "Cancel", 1);
+    for (to, button) in [(&taken, "Replace"), (&fresh, "Bounce"), (&taken, "Replace")] {
+        goes_to(&mut h, to);
+        assert!(h.query_by_role_and_label(Role::Button, button).is_some());
+        assert!(h.query_by_label("It isn't on screen right now.").is_none(), "{button}");
+    }
+    goes_to(&mut h, &fresh);
+    h.get_by_role_and_label(Role::Button, "Bounce").focus();
+    h.run_steps(2);
+    assert!(h.get_by_role_and_label(Role::Button, "Bounce").is_focused());
+    goes_to(&mut h, &taken);
+    assert!(!h.get_by_role_and_label(Role::Button, "Replace").is_focused());
+}
+
 /// A dialog opened during a step is not dimmed, nor is the card in its way.
 #[test]
 fn the_card_makes_room_for_a_dialog_that_opens() {
@@ -322,6 +353,7 @@ fn the_card_makes_room_for_a_menu_of_the_windows_own_bar() {
     assert!(was.intersects(row) || was.y_range().intersects(row.y_range()), "{was:?} {row:?}");
     let (menus, card): (Vec<_>, Vec<_>) = areas.iter().partition(|(layer, _)| layer.order != egui::Order::Tooltip);
     assert!(menus.iter().any(|(_, rect)| rect.contains_rect(row)), "{areas:?} {row:?}");
+    assert_eq!(card.len(), 1, "{areas:?}");
     assert!(card.iter().all(|(_, rect)| menus.iter().all(|(_, menu)| !menu.intersects(*rect))), "{areas:?}");
     let dimmed = h.output().shapes.iter().any(|s| matches!(&s.shape, egui::Shape::Rect(r) if r.fill == egui::Color32::from_black_alpha(150) && r.rect.width() == 1400.0 && r.rect.height() < 900.0));
     assert!(!dimmed);
