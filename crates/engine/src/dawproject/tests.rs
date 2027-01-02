@@ -192,6 +192,16 @@ fn missing_and_damaged_audio_is_named_and_the_rest_comes_in() {
     assert!(told.contains("gone.wav (not in the project file)") && told.contains("bad.wav"), "{told}");
 }
 
+#[test]
+fn a_clip_past_the_time_limit_is_named_and_the_rest_comes_in() {
+    let clips = clip(0.0, 2.0, "a.wav", r#"name="Here""#) + &clip(5e7, 2.0, "a.wav", r#"name="Far""#);
+    let f = Fixture::new(&xml(r#"<Track contentType="audio" id="v" name="Vox"/>"#, &lane("v", &clips), ""), &[("a.wav", &wav(48_000, 1, 10.0, 0.5))]);
+    let mut e = empty();
+    let report = f.import(&mut e);
+    assert_eq!(e.session().tracks[0].clips().len(), 1);
+    assert_eq!(warnings(&report), ["Left out: Clips that end past the session's time limit: Far"]);
+}
+
 /// Audio that a project keeps beside it is found there, and only inside the folders an agent was given.
 #[test]
 fn audio_beside_the_project_is_read_within_the_allowed_folders() {
@@ -204,7 +214,7 @@ fn audio_beside_the_project_is_read_within_the_allowed_folders() {
     std::fs::create_dir(f.dir.path().join("Audio")).unwrap();
     std::fs::write(f.dir.path().join("Audio/a.wav"), wav(48_000, 1, 10.0, 0.5)).unwrap();
     let mut e = empty();
-    f.import(&mut e);
+    assert!(warnings(&f.import(&mut e)).is_empty());
     assert_eq!(e.session().tracks[0].clips().len(), 1);
 
     let outside = tempfile::tempdir().unwrap();
@@ -215,6 +225,9 @@ fn audio_beside_the_project_is_read_within_the_allowed_folders() {
     let mut e = empty();
     let report = crate::file_access::confine(roots.as_ref(), || f.import(&mut e));
     assert!(e.session().sources.is_empty() && warnings(&report).join("\n").contains("a.wav ("), "{report}");
+    // Without such folders it comes in, and is named: whoever made the project may not know what is on this computer.
+    let told = warnings(&f.import(&mut empty())).join("\n");
+    assert!(told.contains(&format!("{OUTSIDE}: ")) && told.contains("a.wav"), "{told}");
     // Nor does it tell whether the file is there.
     std::fs::remove_file(&secret).unwrap();
     assert_eq!(crate::file_access::confine(roots.as_ref(), || f.import(&mut empty()))["warnings"], report["warnings"]);

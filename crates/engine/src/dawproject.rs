@@ -89,6 +89,12 @@ impl Project {
         crate::io::read_interchange_file(&path, MAX_AUDIO_BYTES).map_err(|e| e.to_string())
     }
 
+    /// Whether an audio file beside the project, which was read, is not in its folder: the file can name any.
+    fn is_outside(&self, file: &SongFile) -> bool {
+        let real = |path: &Path| crate::io::canonical_path(path).ok();
+        real(&self.folder).zip(real(&self.folder.join(&file.path))).is_none_or(|(folder, path)| !path.starts_with(folder))
+    }
+
     /// Looks at each audio file these tracks use, in the order of the song. Those that can't be read are named in `notes`.
     fn look(&mut self, tracks: &[usize], notes: &mut Notes, stopped: &dyn Fn() -> bool) -> Result<HashMap<SongFile, Found>> {
         let mut seen = HashSet::new();
@@ -103,6 +109,9 @@ impl Project {
             let info = self.bytes(&file).and_then(|bytes| craft_audio::probe(&bytes, extension(&file).as_deref()).map_err(|e| e.to_string()));
             match info {
                 Ok(i) if i.frames > 0 && i.channels > 0 && i.sample_rate > 0 => {
+                    if file.external && self.is_outside(&file) {
+                        notes.add(OUTSIDE, &*file.path);
+                    }
                     found.insert(file, Found { rate: i.sample_rate, channels: i.channels, frames: i.frames });
                 }
                 Ok(_) => notes.add(MISSING, format!("{} (no audio)", file.path)),
@@ -115,6 +124,9 @@ impl Project {
 
 /// The warning about audio files that are missing or damaged, which goes on with their names.
 pub const MISSING: &str = "Audio files that can't be read, with their clips";
+
+/// The warning about audio files the project names elsewhere on this computer, so nobody passes one on unawares.
+const OUTSIDE: &str = "Audio files from outside the project's folder, copied in";
 
 /// The files the clips of these tracks play, in order, each as often as it is used.
 fn files(song: &Song, tracks: &[usize]) -> Vec<SongFile> {
@@ -526,8 +538,12 @@ impl Adding<'_> {
         for c in &t.clips {
             let Some(Played { id, frames, .. }) = self.sources.get(&c.file).copied() else { continue };
             let rate = self.session.sample_rate.hz();
+            if c.start + c.length > MAX_POSITION as f64 / f64::from(rate) {
+                self.notes.add("Left out: Clips that end past the session's time limit", &*c.name);
+                continue;
+            }
             let clip_id = ClipId(self.session.alloc());
-            let Some(clip) = place(c, clip_id, id, frames, rate)? else {
+            let Some(clip) = place(c, clip_id, id, frames, rate) else {
                 self.notes.add("Left out: Clips that lie outside their file or are shorter than a sample", &*c.name);
                 continue;
             };
@@ -645,15 +661,12 @@ fn samples(seconds: f64, rate: u32) -> i64 {
 }
 
 /// The clip on a file of `frames`, or nothing when no sample of it is left.
-fn place(c: &SongClip, id: ClipId, source: SourceId, frames: u64, rate: u32) -> Result<Option<Clip>> {
+fn place(c: &SongClip, id: ClipId, source: SourceId, frames: u64, rate: u32) -> Option<Clip> {
     let (start, end) = (samples(c.start, rate), samples(c.start + c.length, rate));
-    if c.start + c.length > MAX_POSITION as f64 / f64::from(rate) {
-        return Err(bad(format!("{} ends past the session's time limit", c.name)));
-    }
     let offset = samples(c.offset, rate);
     let length = (end - start).min(i64::try_from(frames).unwrap_or(i64::MAX) - offset);
     if length <= 0 {
-        return Ok(None);
+        return None;
     }
     let mut name = c.name.clone();
     truncate_chars(&mut name, MAX_NAME_CHARS);
@@ -672,7 +685,7 @@ fn place(c: &SongClip, id: ClipId, source: SourceId, frames: u64, rate: u32) -> 
             cut_line(&mut clip.gain_env, length);
         }
     }
-    Ok(Some(clip))
+    Some(clip)
 }
 
 /// The points in samples, each after the one before it. Points before the clip meet its start.

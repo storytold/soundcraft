@@ -542,7 +542,7 @@ fn spawn(app: &mut SoundApp, job: Queued, ctx: &egui::Context) {
     };
     let large = file_access::confine(roots.as_ref(), || soundcraft_engine::io::LargeImport::for_session(&app.engine, unsaved.as_deref()));
     let cancel = large.as_ref().map_or_else(Default::default, |l| std::sync::Arc::clone(&l.cancel));
-    let converts_into = large.as_ref().filter(|_| !linking(params) && !into_media_folder).map(|l| l.dir.clone());
+    let converts_into = large.as_ref().filter(|_| !linking(params) && !into_media_folder && kind != Kind::Dawproject).map(|l| l.dir.clone());
     let (into, wanted, stop) = (soundcraft_engine::dawproject::Target::of(&app.engine), params.clone(), std::sync::Arc::clone(&cancel));
     let (tx, rx) = std::sync::mpsc::channel();
     let ctx = ctx.clone();
@@ -2044,10 +2044,15 @@ mod tests {
         let mut app = SoundApp::new(soundcraft_engine::Engine::default(), None, Services::default());
         crate::menus::invoke_menu(&mut app, "file.import_dawproject", "File > Import > Session Data (DAWproject)...");
         assert_eq!(app.dialogs.open_name(), Some("path"), "it asks for the file");
+        // Saved, it has an Audio Files folder. The song converts nothing into it, so a bounce may go there.
+        app.engine.path = Some(dir.path().join("Mine.scraft").to_string_lossy().into_owned());
         assert!(crate::dialogs::open_path(&mut app, &path));
         assert!(app.imports.busy() && app.engine.session().tracks.is_empty(), "nothing is placed before the file is read");
         app.engine.transport.playing = true;
         step(&mut app, &ctx);
+        assert!(app.imports.running.is_some(), "the file is being read");
+        assert!(!app.imports.uses(&dir.path().join("Audio Files/Mix.wav")), "a bounce beside the song's audio is free to go");
+        app.engine.path = None;
         std::thread::sleep(std::time::Duration::from_millis(300));
         step(&mut app, &ctx);
         assert!(app.imports.busy() && app.engine.session().tracks.is_empty(), "it waits for playback to stop");

@@ -132,7 +132,16 @@ fn time_signatures_change_on_their_bar() {
     assert_eq!(meters, [(0, 4, 4), (8, 6, 8)]);
     assert!(s.left_out.is_empty());
     let inside = with("", "", &list.replace(r#"time="8""#, r#"time="6""#));
-    assert_eq!(inside.left_out, ["Left out: Time signature changes inside a bar: they are at its start"]);
+    assert_eq!(inside.left_out, ["Time signature changes inside a bar came in at its start"]);
+}
+
+#[test]
+fn time_signatures_listed_out_of_order_are_in_their_bars() {
+    let list = r#"<TimeSignatureAutomation timeUnit="beats"><Target/><TimeSignaturePoint time="9" numerator="6" denominator="8"/><TimeSignaturePoint time="0" numerator="3" denominator="4"/></TimeSignatureAutomation>"#;
+    let s = with("", "", list);
+    let meters: Vec<_> = s.tempo.meters().iter().map(|m| (m.tick / TICKS_PER_QUARTER, m.numerator, m.denominator)).collect();
+    assert_eq!(meters, [(0, 3, 4), (9, 6, 8)]);
+    assert!(s.left_out.is_empty(), "{:?}", s.left_out);
 }
 
 #[test]

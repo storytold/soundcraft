@@ -221,6 +221,10 @@ struct Places {
 /// How many places a line names.
 const NAMED: usize = 10;
 
+/// What came in another way than the song has it, and wasn't left out.
+const METER_MOVED: &str = "Time signature changes inside a bar came in at its start";
+const RAMP_STEPPED: &str = "Tempo ramps written in seconds came in as one step";
+
 impl LeftOut {
     fn note(&mut self, what: &'static str, place: impl Into<String>) {
         let (places, place) = (self.0.entry(what).or_default(), place.into());
@@ -238,6 +242,7 @@ impl LeftOut {
             let more = places.seen.len().saturating_sub(places.first.len());
             let named = places.first.join(", ");
             match (named.is_empty(), more) {
+                _ if [METER_MOVED, RAMP_STEPPED].contains(&what) => what.to_owned(),
                 (true, _) => format!("Left out: {what}"),
                 (false, 0) => format!("Left out: {what}: {named}"),
                 (false, more) => format!("Left out: {what}: {named} and {more} more"),
@@ -280,12 +285,17 @@ impl Clock {
         }
         if let Some(list) = points("TimeSignatureAutomation") {
             let scope = scope_in(list, Scope { unit: Unit::Beats, shift: 0.0 });
+            let mut meters = Vec::new();
             for p in list.children("TimeSignaturePoint").take(MAX_ITEMS) {
                 let (Some((n, d)), Some(at)) = (meter(p), time(p, "time")?) else { continue };
-                let tick = (clock.beats(scope, at) * TICKS_PER_QUARTER as f64).round() as i64;
+                meters.push(((clock.beats(scope, at) * TICKS_PER_QUARTER as f64).round() as i64, n, d));
+            }
+            // In order: a change moves the bars of every later one.
+            meters.sort_by_key(|m| m.0);
+            for (tick, n, d) in meters {
                 clock.tempo.set_meter(tick, n, d).map_err(|e| ImportError(e.to_string()))?;
                 if clock.tempo.meters().binary_search_by_key(&tick.max(0), |m| m.tick).is_err() {
-                    left_out.note("Time signature changes inside a bar: they are at its start", "");
+                    left_out.note(METER_MOVED, "");
                 }
             }
         }
@@ -328,7 +338,7 @@ impl Clock {
             set(self, if i == 0 { 0.0 } else { from }, bpm)?;
             let Some(&(next, to, _)) = points.get(i + 1).filter(|n| ramp && n.1 != bpm && n.0 > at) else { continue };
             if unit == Unit::Seconds {
-                left_out.note("Tempo ramps written in seconds: the tempo changes in one step", "");
+                left_out.note(RAMP_STEPPED, "");
                 continue;
             }
             let mut beat = from;
