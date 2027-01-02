@@ -1048,7 +1048,8 @@ impl SoundApp {
             // tracks keep playing their clips instead of switching to their input.
             if skipped_audio { p.set_recording_midi_only() } else { p.set_recording(true) }
         }
-        self.engine.transport.recording = true;
+        // A new pass: what Record Safe left recording in an earlier one no longer records.
+        self.engine.begin_record_pass();
         self.auditioning = false;
         // A pass started: an audio device problem said before it no longer holds the status line,
         // so a MIDI device lost during this pass is said.

@@ -524,22 +524,28 @@ impl MidiRecordInput {
 /// `Vec<MidiRecordInput>` intact and pass it by slice. The pairs alone cannot recover the filter
 /// in effect at pass start. The `setup.midi_input_filter` command still accepts `filter` and `allow`.
 pub fn midi_record_inputs(e: &Engine) -> Vec<MidiRecordInput> {
-    let s = e.session();
-    let filter = midi_filter(s);
-    let quantize = crate::cmd::event_more::input_quantize_options(s);
-    let input = |t: &soundcraft_model::Track| MidiRecordInput {
-        track: t.id,
-        route: t.mixer.input.clone(),
-        filter,
-        quantize,
-        output: MidiOutput::of(&s.edit, t.id).map(|o| (o.device.to_owned(), o.channel)),
-    };
-    s.tracks.iter().filter(|t| records_midi_on(t)).map(input).collect()
+    midi_inputs_where(e, records_midi_on)
 }
 
 /// [`midi_record_inputs`] for the MIDI and instrument tracks among `tracks`, record-enabled or
 /// not: what Retrospective Record puts the notes of the last playback on.
 pub fn midi_inputs_of(e: &Engine, tracks: &[TrackId]) -> Vec<MidiRecordInput> {
+    midi_inputs_where(e, |t| tracks.contains(&t.id) && matches!(t.kind, TrackKind::Instrument | TrackKind::Midi))
+}
+
+/// [`midi_record_inputs`] for the MIDI and instrument tracks Record Safe took out of record during
+/// the pass under way ([`Engine::safe_takes`]), active ones as with [`midi_record_inputs`]: their
+/// takes go on to its end, from these inputs.
+pub fn midi_safe_take_inputs(e: &Engine) -> Vec<MidiRecordInput> {
+    let kept = e.safe_takes();
+    if kept.is_empty() {
+        return Vec::new();
+    }
+    midi_inputs_where(e, |t| kept.contains(&t.id) && !t.inactive && matches!(t.kind, TrackKind::Instrument | TrackKind::Midi))
+}
+
+/// The MIDI inputs of the tracks `pick` picks, as they are now.
+fn midi_inputs_where(e: &Engine, pick: impl Fn(&soundcraft_model::Track) -> bool) -> Vec<MidiRecordInput> {
     let s = e.session();
     let filter = midi_filter(s);
     let quantize = crate::cmd::event_more::input_quantize_options(s);
@@ -550,7 +556,7 @@ pub fn midi_inputs_of(e: &Engine, tracks: &[TrackId]) -> Vec<MidiRecordInput> {
         quantize,
         output: MidiOutput::of(&s.edit, t.id).map(|o| (o.device.to_owned(), o.channel)),
     };
-    s.tracks.iter().filter(|t| tracks.contains(&t.id) && matches!(t.kind, TrackKind::Instrument | TrackKind::Midi)).map(input).collect()
+    s.tracks.iter().filter(|t| pick(t)).map(input).collect()
 }
 
 /// Input Quantize `seq`, recorded over `range`, to the grid Quantize uses: it counts from the bar the take begins in.
