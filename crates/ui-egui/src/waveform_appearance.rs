@@ -256,6 +256,15 @@ impl WaveformAppearance {
         }
     }
 
+    fn reset_rendering(&mut self) {
+        let defaults = Values::default();
+        self.set_original(Self::default().original);
+        self.values.pixel_coverage = defaults.pixel_coverage;
+        self.values.gpu_coverage = defaults.gpu_coverage;
+        self.values.thickness_percent = defaults.thickness_percent;
+        self.values.peak_window_pixels = defaults.peak_window_pixels;
+    }
+
     pub(crate) fn adjust(
         &mut self,
         setting: &str,
@@ -389,8 +398,8 @@ impl WaveformAppearance {
         let appearance = &mut app.ui.waveform_appearance;
         ui.separator();
         ui.horizontal(|ui| {
-            if ui.button(text("Reset Waveform Settings")).clicked() {
-                *appearance = Self::default();
+            if ui.button(text("Reset Waveform Rendering")).clicked() {
+                appearance.reset_rendering();
             }
             if ui.button(text("Copy Values")).clicked() {
                 ui.ctx().copy_text(appearance.values.export(appearance.original, appearance.appearance().is_some(), preset_grid, mode, grid_color));
@@ -837,6 +846,44 @@ mod tests {
         let mut renderer_only = WaveformAppearance::default();
         renderer_only.adjust("original_rendering", Some(&json!(false)), false, craft_theme::Mode::Dark).unwrap();
         assert!(renderer_only.render_style().is_some() && renderer_only.appearance().is_none());
+    }
+
+    #[test]
+    fn reset_rendering_preserves_independent_appearance_and_navigation() {
+        let defaults = serde_json::to_value(WaveformAppearance::default()).unwrap();
+        for custom in [None, Some(false), Some(true)] {
+            let mut settings: WaveformAppearance = serde_json::from_value(json!({
+                "original": false,
+                "custom_appearance": custom,
+                "values": {
+                    "pixel_coverage": false,
+                    "gpu_coverage": false,
+                    "thickness_percent": 135,
+                    "peak_window_pixels": 4.25,
+                    "selected": {"background_brightness": 23},
+                    "unselected": {"background_brightness": -30},
+                    "timeline_tint": 0.7,
+                    "timeline_base": [32, 64, 128],
+                    "timeline_brightness": 55,
+                    "bar_width": 2.75,
+                    "grid_width": 0.5,
+                    "grid_opacity_on_clips": 32
+                },
+                "zoom": {"mode": "Coarse", "scroll_mode": "Original"}
+            }))
+            .unwrap();
+            let mut expected = serde_json::to_value(&settings).unwrap();
+            expected["original"] = defaults["original"].clone();
+            expected["custom_appearance"] = json!(custom.unwrap_or(true));
+            for key in ["pixel_coverage", "gpu_coverage", "thickness_percent", "peak_window_pixels"] {
+                expected["values"][key] = defaults["values"][key].clone();
+            }
+
+            settings.reset_rendering();
+
+            assert_eq!(settings.appearance().is_some(), custom.unwrap_or(true));
+            assert_eq!(serde_json::to_value(settings).unwrap(), expected);
+        }
     }
 
     #[test]
