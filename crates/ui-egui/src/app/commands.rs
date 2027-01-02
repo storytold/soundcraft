@@ -778,6 +778,7 @@ impl SoundApp {
             if id == "ui.set" && r.is_ok() && params.get("status").is_some() {
                 self.document_command_status = None;
             }
+            self.sync_midi_routes();
             return r;
         }
         if let Some(why) = self.refused_while_opening(id) {
@@ -966,6 +967,9 @@ impl SoundApp {
                 self.follow_record_changes(id, &v);
                 self.mix_find.follow(self.engine.session());
                 self.tell_unasked_settings(id, &status_before, &mut v);
+                self.sync_midi_routes();
+                // Before a later command can put a send back on the bus its touch was on.
+                self.release_retargeted_sends();
                 Ok(v)
             }
             Err(e) => {

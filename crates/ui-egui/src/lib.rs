@@ -261,6 +261,9 @@ pub struct UiState {
     pub undo_levels: usize,
     /// The level a send made in the Mix window starts at (Preferences › Mixing).
     pub sends_default: preferences::SendsDefault,
+    /// F11 turns Wait for Note on and off (Preferences › MIDI). Off by default: on macOS F11 is
+    /// the system's Show Desktop key.
+    pub f11_wait_for_note: bool,
     /// Preferences › Operation › Link Record and Play Faders: one fader level for recording and
     /// playback. Off by default: an armed audio track has its own record level.
     pub link_record_play_faders: bool,
@@ -459,6 +462,7 @@ impl Default for UiState {
             insert_slots: mix_window::InsertLayout::default(),
             undo_levels: 64,
             sends_default: preferences::SendsDefault::default(),
+            f11_wait_for_note: false,
             link_record_play_faders: false,
             loop_record_new_playlists: false,
             #[cfg(any(unix, windows))]
@@ -620,13 +624,13 @@ pub(crate) struct SendPass {
     pub(crate) level: Option<f32>,
     pub(crate) began: Option<soundcraft_time::Samples>,
     pub(crate) returning: Vec<(soundcraft_model::AutomationLane, soundcraft_time::Samples)>,
-    pub(crate) touched: bool,
+    pub(crate) touched: Option<soundcraft_model::Route>,
     pub(crate) carried: bool,
 }
 
 impl SendPass {
     pub(crate) fn is_empty(&self) -> bool {
-        self.writing.is_none() && self.level.is_none() && self.began.is_none() && self.returning.is_empty() && !self.touched
+        self.writing.is_none() && self.level.is_none() && self.began.is_none() && self.returning.is_empty() && self.touched.is_none()
     }
 }
 
@@ -716,6 +720,10 @@ pub enum Gesture {
     SendFader {
         track: TrackId,
         slot: usize,
+    },
+    Pan {
+        track: TrackId,
+        index: usize,
     },
     ClipGain {
         clip: soundcraft_model::ClipId,
@@ -1057,6 +1065,17 @@ pub struct SoundApp {
     signal: app::SignalWatch,
     /// MIDI device input, opened on the first frame of an app that has an audio engine.
     pub midi_inputs: Option<soundcraft_playback::midi::MidiInputs>,
+    midi_route_revision: Option<u64>,
+    midi_moves: Vec<(soundcraft_engine::midi_learn::Target, f64)>,
+    /// When the latest continuous CC movement arrived, on the MIDI feed's clock.
+    midi_moved_at: i64,
+    touched_pans: std::collections::HashSet<(TrackId, usize)>,
+    midi_learn_mode: soundcraft_engine::midi_learn::ControlMode,
+    midi_learn_target: Option<soundcraft_engine::midi_learn::Target>,
+    /// This pass carries the Escape that `ui` cancels MIDI Learn with, so nothing is bound.
+    midi_learn_escape: bool,
+    /// Input time of the last pass `ui` got: a logic-only tick still holds that pass's input.
+    ui_input_time: Option<f64>,
     /// When the MIDI ports were last looked for (app uptime, seconds).
     midi_scan_at: f64,
     /// The MIDI output ports tracks can play to, once listed (an error where there are none to
@@ -1451,6 +1470,22 @@ pub struct SoundApp {
     /// the same device, lost a moment later, adds itself to that message instead of replacing it.
     /// Cleared when the transport starts or the devices reopen.
     record_ready_lost: Option<(f64, String)>,
+    /// Wait for Note: the transport was waiting for a MIDI event last frame (the inputs that
+    /// count are handed to the MIDI feed every frame while it waits).
+    note_wait: bool,
+    /// Wait for Note: while the pass that a MIDI event started is set up, when that event
+    /// arrived (the clock of the MIDI feed). The pass begins from it and the playhead is placed
+    /// by it.
+    note_start: Option<i64>,
+    /// The selection a Record that only armed the transport (Wait for Note) was asked with, when
+    /// that is not the one played (a Return to Zero in its frame moved that), and the one played
+    /// then ([`soundcraft_engine::playback_range`]). The pass records into it while that stays as
+    /// it was.
+    record_ready_asked: Option<(Range, Range)>,
+    /// Wait for Note: a pass that a MIDI event started, whose audio takes wait to be placed
+    /// until the audio engine says how far past the start point it started the playhead.
+    /// Holds the delay measured here, for a pass stopped before that.
+    note_lead: Option<i64>,
     pub quit_requested: bool,
     /// A take was still recording, or in its punch tail, when Quit was asked for: it stays in the
     /// autosave also when its tail ends, and the take is placed, before the window closes.
@@ -1469,8 +1504,8 @@ pub struct SoundApp {
     /// Set by a panel for each frame a gesture with no button held (a run of wheel turns) is
     /// live, so the next frame keeps it one undo step; taken every frame, so it lapses by itself.
     keep_merge: bool,
-    /// Sends whose level was touched during this pass (Touch/Latch writing), as (track, slot).
-    touched_sends: std::collections::HashSet<(TrackId, usize)>,
+    /// Destination touched in each send slot during this pass. Retargeting a send releases the latch.
+    touched_sends: std::collections::HashMap<(TrackId, usize), soundcraft_model::Route>,
     /// Plugin parameters moved by hand, for the same passes.
     touched_params: app::ParamTouches,
     /// The pass's last point; `i64::MIN` after a stop or a jump, so the next point erases nothing it skipped.
