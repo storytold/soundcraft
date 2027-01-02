@@ -1,5 +1,5 @@
 //! With Comments shown, a Mix strip's comments box sits at the foot of the strip, under the name plate,
-//! as tall in every window, and nothing above it moves to make room.
+//! as tall in every window; the fader gives up the room for it.
 
 use egui::accesskit::Role;
 use egui::{Key, Modifiers, Rangef, Rect, Shape, vec2};
@@ -135,13 +135,13 @@ fn assert_strip_stacks(h: &Harness<'_, SoundApp>, track: &str, comments: bool) {
     stacked(&parts);
 }
 
-/// A taller window leaves the comments box as it is.
+/// A taller window leaves the comments box its size.
 #[test]
 fn the_comments_box_is_as_tall_in_every_window() {
     let (low, tall) = (mix_sized(Views::Comments, 880.0), mix_sized(Views::Comments, 1300.0));
     for track in ["Kick", "Keys"] {
         let label = format!("Comments for {track}");
-        assert_eq!(rect_of(&low, &label), rect_of(&tall, &label));
+        assert_eq!(rect_of(&low, &label).size(), rect_of(&tall, &label).size());
     }
 }
 
@@ -154,27 +154,46 @@ fn the_comments_box_sits_under_the_name_and_over_the_colour_band() {
     assert_eq!(rect_of(&h, "Comments for Kick").min.y, rect_of(&h, "Comments for Keys").min.y, "strips line up");
 }
 
-/// Showing the comments moves nothing above them: they take the room under the name plate.
 #[test]
-fn comments_leave_the_fader_and_the_name_where_they_are() {
+fn comments_take_their_room_from_the_fader_only() {
     // Tall enough that neither Mix scrolls.
     let off = mix_sized(Views::Default, 1000.0);
     let on = mix_sized(Views::Comments, 1000.0);
     assert_strip_stacks(&off, "Keys", false);
-    for label in ["Output for Keys", "Automation mode for Keys", "Keys level"] {
+    for label in ["Output for Keys", "Automation mode for Keys"] {
         assert_eq!(rect_of(&on, label), rect_of(&off, label), "{label} keeps its place");
     }
+    let (fader_on, fader_off) = (rect_of(&on, "Keys level"), rect_of(&off, "Keys level"));
+    assert_eq!(fader_on.min.y, fader_off.min.y, "the fader starts where it did");
     let (foot_on, foot_off) = (footer(&on, "Keys"), footer(&off, "Keys"));
-    assert_eq!((foot_on.readout, foot_on.plate), (foot_off.readout, foot_off.plate), "the readout and the name plate keep theirs");
-    assert!(foot_on.band.min.y > foot_off.band.max.y, "the strip grows by the comments, down to its colour band");
+    let footer_gain = foot_off.readout.min.y - foot_on.readout.min.y;
+    assert!(footer_gain > 0.0, "the footer grows upward to make room");
+    assert_eq!(foot_off.plate.min.y - foot_on.plate.min.y, footer_gain, "readout and name plate move together");
+    assert_eq!(fader_off.height() - fader_on.height(), footer_gain, "the fader gives up exactly what the footer gains");
+    assert_eq!(foot_on.band, foot_off.band, "the colour band stays at the very bottom");
 }
 
-/// A taller window leaves the fader and the whole strip as they are: its spare room goes under the strips.
+/// The strips reach the foot of the Mix in any window that has room for them: a taller one makes the fader taller, and
+/// made lower again it takes that back, down to the fader's least height.
 #[test]
-fn a_fader_is_as_tall_in_every_window() {
-    let (low, tall) = (mix_sized(Views::Default, 900.0), mix_sized(Views::Default, 1300.0));
-    assert_eq!(rect_of(&low, "Keys level"), rect_of(&tall, "Keys level"));
-    assert_eq!(footer(&low, "Keys").band, footer(&tall, "Keys").band);
+fn the_fader_takes_the_windows_spare_height_and_gives_it_back() {
+    for views in [Views::Default, Views::Comments] {
+        let mut h = mix_sized(views, 1100.0);
+        let mut resized = |height: f32| {
+            h.set_size(vec2(1400.0, height));
+            h.run_steps(6);
+            assert_strip_stacks(&h, "Keys", matches!(views, Views::Comments));
+            (rect_of(&h, "Keys level"), footer(&h, "Keys").band.max.y, rect_of(&h, "Show or hide strip sections").min.y)
+        };
+        let (fader, foot, bar) = resized(1100.0);
+        assert!((foot - bar).abs() < 1.5, "the strip ends at {foot}, the Mix at {bar}");
+        let (taller, foot, bar) = resized(1300.0);
+        assert!((foot - bar).abs() < 1.5, "the strip ends at {foot}, the Mix at {bar}");
+        assert_eq!(taller.min, fader.min, "what is over the fader stays");
+        assert!((taller.height() - fader.height() - 200.0).abs() < 1.5, "the fader takes all the window grew by");
+        assert_eq!(resized(1100.0).0, fader);
+        assert!(resized(360.0).0.height() < fader.height());
+    }
 }
 
 /// In a window too short for the strips, the fader keeps its least height and the strips grow tall enough for

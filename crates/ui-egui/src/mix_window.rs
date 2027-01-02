@@ -375,11 +375,13 @@ pub(crate) fn content(app: &mut SoundApp, ui: &mut Ui) {
     let area = ui.available_rect_before_wrap();
     let header = Rect::from_min_size(area.min, vec2(area.width(), if color { COLOR_BAND_H + deep_top } else { 0.0 }));
     let view_h = area.height() - header.height() - section_menu::BAR_H;
-    // The scrolling insert list takes the height the strips have to spare, in whole rows: nothing else in a strip
-    // grows. Not counted in what a strip needs, or the strips would never shrink back.
-    let list_rows = least_list_rows(app);
-    let spare = if measured.is_some() { ((view_h - body) / SLOT_PITCH).max(0.0) as usize } else { 0 };
-    let list = ListRows { rows: (list_rows + if list_rows > 0 { spare } else { 0 }).min(INSERT_SLOTS), least: list_rows };
+    // The strips reach the foot of the window. The scrolling insert list takes half of the height they have to spare, in
+    // whole rows; the fader gets the rest. Not counted in what a strip needs, or the strips would never shrink back.
+    let room = if measured.is_some() { (view_h - body).max(0.0) } else { 0.0 };
+    let least = least_list_rows(app);
+    let rows = if least > 0 { (least + (room / 2.0 / SLOT_PITCH) as usize).min(INSERT_SLOTS) } else { 0 };
+    let list = ListRows { rows, least };
+    let fader_h = FADER_H + room - (rows - least) as f32 * SLOT_PITCH;
     let tall = scrolls_down(view_h, body);
     // The button that shows and hides the strips' sections stands at the left of the horizontal scroll bar, which is
     // always there.
@@ -404,8 +406,7 @@ pub(crate) fn content(app: &mut SoundApp, ui: &mut Ui) {
     }
     let out = scroll.show(&mut body_ui, |ui| {
         ui.spacing_mut().scroll = own_bars;
-        // A strip ends under its last control, however tall the window; only a growing insert list makes it taller.
-        let h = body + (list.rows - list.least) as f32 * SLOT_PITCH;
+        let h = body + room;
         let strips = ui.horizontal_top(|ui| {
             ui.spacing_mut().item_spacing.x = 1.0;
             // Looked up once a redraw, not per strip: a session can have hundreds of tracks, and every strip is
@@ -420,7 +421,15 @@ pub(crate) fn content(app: &mut SoundApp, ui: &mut Ui) {
                 .zip(&sides)
                 .map(|((id, chain), frame_sides)| {
                     let bands = color.then(|| tracks.get(id).map(|track| band_colours(&tracks, track, chain))).flatten();
-                    strip(app, ui, *id, StripPlace { chain, frame_sides: *frame_sides, bands, list, pan_h }, scroll_to == Some(*id), deep_top, h)
+                    strip(
+                        app,
+                        ui,
+                        *id,
+                        StripPlace { chain, frame_sides: *frame_sides, bands, list, pan_h, fader_h },
+                        scroll_to == Some(*id),
+                        deep_top,
+                        h,
+                    )
                 })
                 .collect();
             // Over the strips, and over the bands that stand above them.
@@ -825,7 +834,7 @@ fn caption(ui: &Ui, r: Rect, text: &str, short: &str, narrow: bool) {
 const STRIP_FOOT_H: f32 = 64.0;
 /// How far over the end of that room the name starts.
 const NAME_UP: f32 = 26.0;
-/// The height of a strip's fader, the same in every window: one too short for it scrolls down.
+/// The least height of a strip's fader: a window too short for it scrolls down.
 const FADER_H: f32 = 242.0;
 /// How far a strip's meter reaches past the fader's travel, up for its clip light and down.
 const METER_OVER: f32 = 12.0;
@@ -927,6 +936,8 @@ struct StripPlace<'a> {
     list: ListRows,
     /// The room for the pan controls, as tall on every strip, so what is under them stands level.
     pan_h: f32,
+    /// The height of the fader, [`FADER_H`] or more.
+    fader_h: f32,
 }
 
 struct StripLayout {
@@ -943,7 +954,7 @@ struct StripLayout {
 /// the margin; every strip is as wide, however deep it is nested. With Track Color shown, the colour band at its
 /// foot takes its height from the controls' area; the one at its top is drawn over the strips, see [`strip_header`].
 fn strip(app: &mut SoundApp, ui: &mut Ui, id: TrackId, place: StripPlace, scroll_here: bool, deep_top: f32, h: f32) -> StripLayout {
-    let StripPlace { chain, frame_sides, bands, list, pan_h } = place;
+    let StripPlace { chain, frame_sides, bands, list, pan_h, fader_h } = place;
     let t = Tokens::current();
     let session = app.engine.session_arc();
     let Some(track) = session.track(id) else {
@@ -1011,9 +1022,8 @@ fn strip(app: &mut SoundApp, ui: &mut Ui, id: TrackId, place: StripPlace, scroll
     y += pan_h;
     y = toggle_rows(app, ui, &cx, y);
     let needed = y - r.min.y + FADER_H + cx.foot_h() - (list.rows - list.least) as f32 * SLOT_PITCH;
-    fader_and_meter(app, ui, &cx, y);
-    // Right under the fader: a taller window leaves its spare room below the strip's controls.
-    let foot = y + FADER_H + STRIP_FOOT_H;
+    fader_and_meter(app, ui, &cx, y, fader_h);
+    let foot = y + fader_h + STRIP_FOOT_H;
     // From its name down to its colour band, a folder's strip is its colour, and another's has the ground of its sections.
     if let Some(fill) = if track.is_folder() { Some(rgb(track.color)) } else { t.dark_rack.map(|rack| rack.ground) } {
         let to = column.max.y - if color { COLOR_BAND_H } else { 0.0 };
@@ -1711,13 +1721,13 @@ fn toggle_rows(app: &mut SoundApp, ui: &mut Ui, cx: &StripCtx<'_>, mut y: f32) -
 /// The least width of the area that clears a strip's clip light.
 const CLIP_LIGHT_W: f32 = 24.0;
 
-/// The fader and its meter.
-fn fader_and_meter(app: &mut SoundApp, ui: &mut Ui, cx: &StripCtx<'_>, y: f32) {
+/// The fader, `h` tall, and its meter.
+fn fader_and_meter(app: &mut SoundApp, ui: &mut Ui, cx: &StripCtx<'_>, y: f32, h: f32) {
     let StripCtx { track, id, narrow, x0, inner_w, .. } = *cx;
     let colours = Tokens::current().rack().fader;
     // Fader + meter.
     let wide_meter = (if track.kind == TrackKind::Master { app.engine.session().main_format() } else { track.format }).channels() > 2;
-    let fr = Rect::from_min_size(pos2(x0, y), vec2(inner_w * if wide_meter { 0.45 } else { 0.57 }, FADER_H));
+    let fr = Rect::from_min_size(pos2(x0, y), vec2(inner_w * if wide_meter { 0.45 } else { 0.57 }, h));
     let display_db = mixer_display_volume_db(app, track, id);
     // A record-enabled audio track's fader is on its record level, drawn red with an "R".
     let record = app.engine.on_record_level(track);
