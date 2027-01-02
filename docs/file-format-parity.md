@@ -1,6 +1,6 @@
 # File-format parity
 
-> **Last reviewed:** 2026-11-14 · **Last updated:** 2026-12-31 · **Change:** minor (DAWproject import; previously minor: level envelopes of an AAF from Logic Pro become clip gain lines; previously minor: waveform overviews of long takes saved with the session) · **Target:** Avid Pro Tools Ultimate 2026.4.1
+> **Last reviewed:** 2026-11-14 · **Last updated:** 2026-12-31 · **Change:** minor (DAWproject import; previously minor: level envelopes of an AAF from Logic Pro become clip gain lines; previously minor: waveform overviews of long takes saved with the session; previously minor: track presets: a recalled send finds its bus by name, or makes it as Pro Tools does (#639); previously minor: track presets saved to and recalled from the Track Presets folder (#639)) · **Target:** Avid Pro Tools Ultimate 2026.4.1
 
 Every format Pro Tools reads or writes, and ours. The Pro Tools list comes from the document types
 its bundle declares (`CFBundleDocumentTypes` in Info.plist: names only, nothing else read) and its
@@ -29,7 +29,8 @@ Legend: ✅ supported and tested · 🟡 partial · ❌ missing · — not appli
 | Audio played from outside the session | read/write | 🟡 | 🟡 | `file.import_audio` with `link: true` (#1946). The file is never moved or changed. It stays where it is, except that saving a session somewhere that can't open the link's path (another network share) copies its audio into that session's `Audio Files` folder. With `media_folder`, its audio is copied into one of the Media Folders as a 32-bit float Broadcast Wave with an identity of its own, at the session's rate, and linked there. Recordings can be made in a Media Folder the same way (Settings, or `media.configure` with `record_to`). New links verify the file bytes when reopened. A replacement stays offline. Only files linked from Media Folders with a Broadcast Wave or MXF identity can be found again after a move. Older links without an identity or digest still open by path. Off by default: Settings › Operation › Media Catalog (SoundCraft menu on macOS, Setup on Windows and Linux). A session with linked audio is saved as format version 3, which older builds refuse to open |
 | Session info as text | export | — | ✅ | `file.export_session_text` |
 | Clip groups `.rgrp` / ours `.scgrp` | read/write | 🟡 | 🟡 | Our own `.scgrp` format; Pro Tools' clip-group files not read |
-| Track presets, fade presets, I/O settings, workspace, sync settings | read/write | ❌ | ❌ | Their equivalents don't exist yet (G-16) |
+| Track presets | read/write | 🟡 | 🟡 | Our own JSON presets, saved to a Track Presets folder and recalled from Track › Recall Track Preset or a track name's menu (#639). A send is recalled onto the session's bus of the same name; as in Pro Tools, a bus the session doesn't have is made with the preset's name and format (said in the status line), unless an output path or a built-in route has that name, when that send is left out and the track keeps its own; Pro Tools' track preset files not read. Recalling only a preset's inserts or sends from a slot is missing (G-16) |
+| Fade presets, I/O settings, workspace, sync settings | read/write | ❌ | ❌ | Their equivalents don't exist yet (G-16) |
 
 ## Audio
 
@@ -100,6 +101,8 @@ says so when such packets are present. This does not complete MIDI or XG playbac
 | 2026-12-10 | minor | Audio imported and recorded into a Media Folder (#1946); readiness estimate unchanged |
 | 2026-12-10 | minor | AAF edits of MXF recordings, found by file package and kept when offline (#1946); readiness estimate unchanged |
 | 2026-12-10 | minor | Audio linked in place, and identified recordings found again in the Media Folders (#1946); readiness estimate unchanged |
+| 2026-11-23 | minor | Track presets: a recalled send finds its bus by name; a missing bus is made with the preset's name and format, as in Pro Tools, and the status line says so |
+| 2026-11-19 | minor | Track presets get their own row: saved to a Track Presets folder and recalled from the Track menu or a track name's menu (#639). Readiness estimate unchanged |
 | 2026-11-18 | minor | Retain SMF SysEx packets through MIDI import/export and session saves, including SysEx-only tracks; playback forwarding remains unsupported |
 | 2026-11-14 | minor | Strict external-WAV AAF import with editable clips, relink and timecode mapping; export and the wider AAF/OMF feature set remain unsupported; readiness estimate unchanged |
 | 2026-11-11 | minor | Audio formats come from `craft-audio` (craft-libs); `crates/audio-io` is gone. New on import: Opus, AC-3/E-AC-3, `.mov`/`.mka` audio; AAC, ALAC and MP2 no longer go through symphonia; `.aifc` is a writable name |
