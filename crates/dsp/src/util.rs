@@ -38,6 +38,24 @@ pub(crate) fn flush(x: f32) -> f32 {
     if (a > 1.0e-25) & (a < f32::INFINITY) { x } else { 0.0 }
 }
 
+/// 180 dB below full scale, far under what 24 bits can hold: a tail that has faded this far has ended.
+pub(crate) const GONE: f32 = 1.0e-9;
+
+/// Whether the last `n` samples written to a ring, the next one going to `pos`, are all below [`GONE`].
+pub(crate) fn wrote_nothing(ring: &[f32], pos: usize, n: usize) -> bool {
+    let gone = |part: &[f32]| part.iter().fold(true, |all, x| all & (x.abs() < GONE));
+    let (before, after) = ring.split_at(pos.min(ring.len()));
+    let round = n.saturating_sub(before.len()).min(after.len());
+    gone(&before[before.len().saturating_sub(n)..]) && gone(&after[after.len() - round..])
+}
+
+/// Whether the first `channels` buffers hold nothing but zeros in their first `frames` samples. Stops at the
+/// first sound, so it costs next to nothing while a track plays. A call without a channel or a sample tells nothing, so it
+/// is not silence: a plugin that counts how long it has been quiet would count time that never passed.
+pub(crate) fn is_silent(io: &[Vec<f32>], frames: usize, channels: usize) -> bool {
+    channels.min(io.len()) > 0 && frames_in(io, frames, channels) > 0 && io.iter().take(channels).all(|c| c.iter().take(frames).all(|x| *x == 0.0))
+}
+
 /// Number of frames a plugin may safely touch.
 pub(crate) fn frames_in(io: &[Vec<f32>], frames: usize, channels: usize) -> usize {
     io.iter().take(channels).map(Vec::len).fold(frames, usize::min)
@@ -75,6 +93,10 @@ impl Smoother {
         self.cur
     }
 
+    pub(crate) fn target(&self) -> f32 {
+        self.target
+    }
+
     pub(crate) fn settling(&self) -> bool {
         self.cur != self.target
     }
@@ -90,6 +112,19 @@ impl Smoother {
         self.cur
     }
 
+    /// Whether [`Self::next`] no longer moves the value: it has arrived, or it is so close that the next step
+    /// rounds to nothing. The second can last for good, so `settling` alone would never let a plugin rest.
+    pub(crate) fn is_still(mut self) -> bool {
+        let before = self.cur;
+        self.next() == before
+    }
+
+    /// As [`Self::is_still`], for steps of `n` samples with [`Self::advance`].
+    pub(crate) fn is_still_for(mut self, n: usize) -> bool {
+        let before = self.cur;
+        self.advance(n) == before
+    }
+
     /// Advances `n` samples at once (used for block-rate coefficient updates).
     pub(crate) fn advance(&mut self, n: usize) -> f32 {
         if self.cur != self.target {
@@ -100,6 +135,56 @@ impl Smoother {
             }
         }
         self.cur
+    }
+}
+
+/// Topology-preserving-transform state-variable filter, 12 dB per octave: its corner can move while
+/// it plays without a click. `g` is `tan(pi * corner / sample rate)`, `k` is 1 / Q.
+#[derive(Debug, Clone, Copy, Default)]
+pub(crate) struct Svf {
+    ic1: f32,
+    ic2: f32,
+}
+
+impl Svf {
+    /// What [`Self::step`] needs for the corner `g` and the damping `k`.
+    #[inline]
+    pub(crate) fn coefs(g: f32, k: f32) -> [f32; 3] {
+        let a1 = 1.0 / (1.0 + g * (g + k));
+        let a2 = g * a1;
+        [a1, a2, g * a2]
+    }
+
+    /// What is below the corner.
+    #[inline]
+    pub(crate) fn step(&mut self, x: f32, coefs: [f32; 3]) -> f32 {
+        self.split(x, coefs).map_or(0.0, |(_, low)| low)
+    }
+
+    #[inline]
+    pub(crate) fn lowpass(&mut self, x: f32, g: f32, k: f32) -> f32 {
+        self.step(x, Self::coefs(g, k))
+    }
+
+    #[inline]
+    pub(crate) fn highpass(&mut self, x: f32, g: f32, k: f32) -> f32 {
+        self.split(x, Self::coefs(g, k)).map_or(0.0, |(band, low)| x - k * band - low)
+    }
+
+    /// What is around the corner, and what is below it. After a sample that is no number it starts again.
+    #[inline]
+    fn split(&mut self, x: f32, [a1, a2, a3]: [f32; 3]) -> Option<(f32, f32)> {
+        let v3 = x - self.ic2;
+        let v1 = a1 * self.ic1 + a2 * v3;
+        let v2 = self.ic2 + a2 * self.ic1 + a3 * v3;
+        self.ic1 = flush(2.0 * v1 - self.ic1);
+        self.ic2 = flush(2.0 * v2 - self.ic2);
+        if v2.is_finite() {
+            Some((v1, v2))
+        } else {
+            *self = Svf::default();
+            None
+        }
     }
 }
 
@@ -217,6 +302,16 @@ impl DelayLine {
             self.buf.copy_from_slice(&other.buf);
             self.pos = other.pos;
         }
+    }
+
+    /// How many samples the line holds: after this many zeros it holds only zeros.
+    pub(crate) fn room(&self) -> usize {
+        self.buf.len()
+    }
+
+    /// Whether the last `n` samples pushed are too quiet to matter.
+    pub(crate) fn pushed_nothing(&self, n: usize) -> bool {
+        wrote_nothing(&self.buf, self.pos, n)
     }
 
     /// Largest delay (in samples) that `read` supports.
@@ -374,6 +469,11 @@ impl DcBlocker {
     pub(crate) fn reset(&mut self) {
         self.x1 = 0.0;
         self.y1 = 0.0;
+    }
+
+    /// Whether what is left in it is smaller than `level`.
+    pub(crate) fn is_below(&self, level: f32) -> bool {
+        self.x1.abs() < level && self.y1.abs() < level
     }
 
     #[inline]

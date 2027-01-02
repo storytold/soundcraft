@@ -1,21 +1,19 @@
 use super::{Dialog, SoundApp, Value, json};
 
 /// When `id` would close a session with unsaved changes, ask first; true when the question is
-/// open instead. During a pass there is nothing to ask: `id` is refused, and the take goes on.
+/// open instead. What was last changed in a plugin's own window counts as a change: Save reads its state, and closing
+/// without the question would drop it with the autosave. During a pass there is nothing to ask: `id` is refused, and
+/// the take goes on.
 pub fn ask_to_save(app: &mut SoundApp, id: &str, params: &Value) -> bool {
-    ask_before_replacing(app, id, params, false)
-}
-
-/// [`ask_to_save`], also asking about a session without unsaved changes when a plugin holds an
-/// edit the session couldn't take (`unread`).
-pub(crate) fn ask_before_replacing(app: &mut SoundApp, id: &str, params: &Value, unread: bool) -> bool {
     if !matches!(id, "session.new" | "session.open" | "session.close" | "session.revert" | "app.quit" | OPEN_PENDING)
         || soundcraft_engine::find_command(id).is_some_and(|c| (c.enabled)(&app.engine).is_err())
     {
         return false;
     }
-    // Refused while another session is being opened: the command says so, there is nothing to ask.
-    if id != "app.quit" && (app.opening.busy() || (app.remote_request && app.opening.pending())) {
+    if id == "app.quit" {
+        crate::work::cancel(app);
+    } else if app.opening.busy() || (app.remote_request && app.opening.pending()) {
+        // Refused while another session is being opened: the command says so, there is nothing to ask.
         return false;
     }
     // Refused during a pass, by the command or by who asks: the question would end the take.
@@ -23,8 +21,27 @@ pub(crate) fn ask_before_replacing(app: &mut SoundApp, id: &str, params: &Value,
         return false;
     }
     app.settle_take_tail();
-    if !unread && !app.engine.is_dirty() {
-        return false;
+    app.finish_waiting_pass();
+    if !app.engine.is_dirty() {
+        // Without a player there is nothing left to read a waiting change from: it counts as it is.
+        let unreadable = app.player.is_none() && !app.editor_states.is_empty();
+        // An insert edit an export held back, or one not polled yet, reaches the session first.
+        app.apply_last_editor_edits();
+        if !app.engine.is_dirty() && (app.has_unsaved_changes() || !app.unstored_plugins.is_empty()) {
+            // A plugin changed in its own window: the session takes that change now. One that can't be read is asked about.
+            // (Another plugin that can't be read but reported no change isn't a reason to ask.)
+            app.capture_plugin_states();
+        }
+        if !app.engine.is_dirty() && app.unstored_plugins.is_empty() && !unreadable {
+            app.editor_states.clear();
+            return false;
+        }
+    }
+    // A Quit waiting for a running clip export was answered before: asking again takes that answer back, so the
+    // export finishing can't close the window while this question is open. Its answer quits anew.
+    #[cfg(not(target_arch = "wasm32"))]
+    if id == "app.quit" {
+        app.clip_export.cancel_deferred_quit();
     }
     app.dialogs.set(Dialog::SaveChanges { then: (id.into(), params.clone()) });
     true
@@ -73,21 +90,23 @@ pub fn unicode(path: &std::path::Path) -> Result<&str, NotUnicode> {
 /// window (#597, #2252). While a session is being opened, the file waits for it. A name that is not
 /// valid Unicode goes on the status line.
 /// While a notice about a plugin that crashed is up, the file waits until it is closed, and then for a session being opened.
-pub fn open_path(app: &mut SoundApp, path: &std::path::Path) {
+/// False when the file could not be opened or imported (the failure is logged); true when it was,
+/// when the question to save first is open instead, when it waits, or when an audio file was queued to import.
+pub fn open_path(app: &mut SoundApp, path: &std::path::Path) -> bool {
     // First: a session that opens drops the files that wait for the notice.
     if app.opening.hold(path) {
-        return;
+        return true;
     }
-    if !app.plugin_crash_notices.is_empty() {
+    if super::plugin_crash::asking(app) {
         app.open_after_crash_notice.push((path.to_path_buf(), soundcraft_engine::file_access::current()));
-        return;
+        return true;
     }
     let p = match unicode(path) {
         Ok(p) => p,
         Err(e) => {
             log::warn!("{e}");
             app.ui.say(crate::localization::error_text(&e.to_string()));
-            return;
+            return false;
         }
     };
     let lower = p.to_ascii_lowercase();
@@ -106,9 +125,30 @@ pub fn open_path(app: &mut SoundApp, path: &std::path::Path) {
         crate::import::start(app, json!({"path": p, "at": at}));
         Ok(Value::Null)
     };
-    if let Err(e) = r {
+    if let Err(e) = &r {
         log::warn!("{p}: {e}");
     }
+    r.is_ok()
+}
+
+/// Whether `open_path` opens `path` as a session (by its extension), rather than importing it.
+pub fn opens_session(path: &std::path::Path) -> bool {
+    path.to_str().is_some_and(|p| p.to_ascii_lowercase().ends_with(".scraft"))
+}
+
+/// Opens the dropped files the window did not take ([`SoundApp::take_dropped_files`]), each as [`open_path`] does. For
+/// the desktop shell, after [`SoundApp::logic`].
+pub fn open_dropped_files(app: &mut SoundApp) {
+    let files = app.take_dropped_files();
+    if files.is_empty() {
+        return;
+    }
+    for f in files {
+        if !f.path().as_os_str().is_empty() {
+            open_path(app, f.path());
+        }
+    }
+    crate::import::drop_opened(app);
 }
 
 /// What `SaveChanges` carries on with to open the session the browser read.
@@ -137,9 +177,12 @@ pub(super) fn open_pending_session(app: &mut SoundApp) {
     if crate::menus::refuse_while_recording(app, "session.open").is_some() {
         return;
     }
-    let _ = app.run("transport.stop", json!({}));
+    // Stopped here, not by a queued request: that would run after a failed open and replace its
+    // error on the status line.
+    app.stop_play();
     // A punch still in its tail is placed first, so its live plan isn't kept as one still waiting.
     app.settle_take_tail();
+    app.finish_waiting_pass();
     let waiting_take = app.take_plan.clone();
     let Ok((keep_take, take_note)) = app.preserve_unplaced_take() else { return };
     match soundcraft_engine::io::open_session_bytes(&mut app.engine, &name, &bytes) {

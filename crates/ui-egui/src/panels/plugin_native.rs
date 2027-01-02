@@ -7,7 +7,6 @@ use super::SoundApp;
 use super::plugins::{Contents, Popups, contents};
 use crate::plugin_windows::Slot;
 
-const MARGIN: f32 = 8.0;
 /// How far a new window stands from the main window's corner, and from the one opened before it.
 const FIRST: Vec2 = vec2(80.0, 90.0);
 const STEP: f32 = 26.0;
@@ -164,7 +163,9 @@ pub(super) fn begin(app: &mut SoundApp, ctx: &Context) {
         ctx.request_repaint_of(ViewportId::ROOT);
     }
     if on(app, ctx) {
-        app.native_plugins.keep(&app.ui.plugin_windows, app.ui.plugin_window_focus.replaced);
+        // A hosted plugin's own editor has a window with SoundCraft's rows on top, which is none of these.
+        let open: Vec<Slot> = app.ui.plugin_windows.iter().copied().filter(|&at| !super::plugin_dock::shows(app, at)).collect();
+        app.native_plugins.keep(&open, app.ui.plugin_window_focus.replaced);
     } else if !app.native_plugins.open.is_empty() {
         // On Windows a plugin's own editor belongs to the window it was opened from, and is destroyed with it: it is
         // closed first, while the plugin still has it.
@@ -205,15 +206,13 @@ pub(super) fn show(app: &mut SoundApp, ctx: &Context, view: &Contents<'_>, title
     } else {
         egui::WindowLevel::Normal
     };
-    let mut builder = crate::os_window::builder()
-        .with_title(title)
-        .with_inner_size(size + Vec2::splat(2.0 * MARGIN))
-        .with_min_inner_size([240.0, 120.0])
-        .with_window_level(level);
+    crate::os_dialog::note_windows_in_front(ctx);
+    let mut builder =
+        crate::os_window::builder().with_title(title).with_inner_size(size).with_min_inner_size([240.0, 120.0]).with_window_level(level);
     if let Some(start) = start {
         builder = builder.with_position(start);
     }
-    ctx.show_viewport_immediate(id, builder, |ui, _| {
+    let stays = ctx.show_viewport_immediate(id, builder, |ui, _| {
         ui.set_style(ui.ctx().global_style());
         let ctx = ui.ctx().clone();
         // What is to be answered in the main window keeps the keyboard until then.
@@ -252,11 +251,15 @@ pub(super) fn show(app: &mut SoundApp, ctx: &Context, view: &Contents<'_>, title
             app.escape_for_main = true;
         }
         let escape = escape && !covered;
-        egui::Frame::NONE.fill(ui.visuals().window_fill).inner_margin(MARGIN).show(ui, |ui| {
+        let fill = view.backdrop().unwrap_or(ui.visuals().window_fill);
+        let closed = egui::Frame::NONE.fill(fill).show(ui, |ui| {
             ui.set_min_size(ui.available_size());
+            // The OS window has corners of its own.
+            ui.visuals_mut().window_corner_radius = egui::CornerRadius::ZERO;
             // The modal's layer is the main window's: it does not reach the controls here, which would still edit the session.
-            ui.add_enabled_ui(!held, |ui| contents(app, ui, view, popups));
+            ui.add_enabled_ui(!held, |ui| contents(app, ui, view, popups)).inner
         });
+        let closed = closed.inner;
         // A dialog asked for here opens in the main window, and has the keyboard until it is answered.
         let dialog_now = crate::mix_window::dialog_in_main(app);
         if !dialog && dialog_now {
@@ -269,7 +272,7 @@ pub(super) fn show(app: &mut SoundApp, ctx: &Context, view: &Contents<'_>, title
         let text = ctx.text_edit_focused();
         if let Some(w) = app.native_plugins.open.get_mut(index) {
             (w.focused, w.text, w.dialog) = (focused, text, dialog_now);
-            w.busy = text || egui::Popup::is_any_open(&ctx) || ctx.dragged_id().is_some() || ctx.input(|i| i.key_down(egui::Key::Escape));
+            w.busy = text || crate::framework::any_popup_open(&ctx) || ctx.dragged_id().is_some() || ctx.input(|i| i.key_down(egui::Key::Escape));
         }
         let NativeWindows { open, monitors, .. } = &mut app.native_plugins;
         let moved = match open.get_mut(index).filter(|w| !w.on_screen).zip(monitors.as_ref()) {
@@ -288,8 +291,12 @@ pub(super) fn show(app: &mut SoundApp, ctx: &Context, view: &Contents<'_>, title
                 app.native_plugins.reusable_at = Some(place);
             }
         }
-        !(close || escape)
-    })
+        !(close || closed || escape)
+    });
+    if view.focus_into {
+        app.ui.plugin_window_focus.into = None;
+    }
+    stays
 }
 
 #[cfg(test)]

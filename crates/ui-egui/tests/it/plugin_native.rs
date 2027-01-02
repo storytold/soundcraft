@@ -21,6 +21,9 @@ thread_local! {
     /// Where the native window stands, and where it was last moved to.
     static PLACE: Cell<Option<Rect>> = const { Cell::new(None) };
     static MOVED: Cell<Option<Pos2>> = const { Cell::new(None) };
+    /// The size the last native window was asked to open with, and whether it gets that size and no more.
+    static SIZE: Cell<Option<egui::Vec2>> = const { Cell::new(None) };
+    static TIGHT: Cell<bool> = const { Cell::new(false) };
     /// Where the last native window was asked to open.
     static STARTED: Cell<Option<Pos2>> = const { Cell::new(None) };
     /// Whether the native window is minimised, and whether it was asked to come back.
@@ -28,6 +31,10 @@ thread_local! {
     static RESTORED: Cell<bool> = const { Cell::new(false) };
     /// Whether the main window was given the keyboard.
     static MAIN_FOCUSED: Cell<bool> = const { Cell::new(false) };
+    /// The dialogs in windows of their own, as on macOS: whether one was given the keyboard, and the level the last one asked for.
+    static DIALOG_FOCUSED: Cell<bool> = const { Cell::new(false) };
+    static DIALOG: Cell<Option<ViewportId>> = const { Cell::new(None) };
+    static DIALOG_LEVEL: Cell<Option<egui::WindowLevel>> = const { Cell::new(None) };
     /// Whether a native window asked for the keyboard for itself.
     static PLUGIN_FOCUSED: Cell<bool> = const { Cell::new(false) };
     /// Whether the main window shows an egui modal, and the level the last native window asked for.
@@ -57,6 +64,17 @@ fn see_main_focus(output: &egui::FullOutput) {
     }
 }
 
+/// Whether `id` is a dialog's window of its own, not a plugin's.
+fn is_dialog(id: ViewportId) -> bool {
+    ["SoundCraft Preferences", "Appearance"].iter().any(|title| id == ViewportId::from_hash_of(("soundcraft.dialog", *title)))
+}
+
+fn see_dialog_focus(output: &egui::FullOutput) {
+    if output.viewport_output.iter().any(|(id, v)| is_dialog(*id) && v.commands.contains(&egui::ViewportCommand::Focus)) {
+        DIALOG_FOCUSED.set(true);
+    }
+}
+
 struct Windows {
     ctx: egui::Context,
     app: SoundApp,
@@ -74,6 +92,14 @@ impl Windows {
         ctx.enable_accesskit();
         ctx.set_embed_viewports(false);
         egui::Context::set_immediate_viewport_renderer(|ctx, viewport| {
+            if is_dialog(viewport.ids.this) {
+                DIALOG.set(Some(viewport.ids.this));
+                DIALOG_LEVEL.set(viewport.builder.window_level);
+                let mut output = ctx.run_ui(input(viewport.ids.this, false, Vec::new(), false), viewport.viewport_ui_cb);
+                output.textures_delta.clear();
+                see_dialog_focus(&output);
+                return;
+            }
             let mut raw = input(viewport.ids.this, true, EVENTS.take(), CLOSE.take());
             for info in raw.viewports.values_mut() {
                 info.outer_rect = PLACE.get();
@@ -81,12 +107,17 @@ impl Windows {
             }
             // As from a window system, every window's input lists the others.
             raw.viewports.insert(ViewportId::ROOT, ViewportInfo { focused: Some(false), ..Default::default() });
+            SIZE.set(viewport.builder.inner_size);
+            if TIGHT.get() {
+                raw.screen_rect = viewport.builder.inner_size.map(|size| Rect::from_min_size(Pos2::ZERO, size));
+            }
             LEVEL.set(viewport.builder.window_level);
             STARTED.set(viewport.builder.position);
             let mut output = ctx.run_ui(raw, viewport.viewport_ui_cb);
             output.textures_delta.clear();
             TAKEN.set(viewport.builder.window_level);
             see_main_focus(&output);
+            see_dialog_focus(&output);
             if output.viewport_output.get(&viewport.ids.this).is_some_and(|v| v.commands.contains(&egui::ViewportCommand::Focus)) {
                 PLUGIN_FOCUSED.set(true);
             }
@@ -130,6 +161,9 @@ impl Windows {
             for (id, ..) in DRAWN.take() {
                 raw.viewports.insert(id, ViewportInfo { focused: Some(true), ..Default::default() });
             }
+            if let Some(id) = DIALOG.take() {
+                raw.viewports.insert(id, ViewportInfo { focused: Some(false), ..Default::default() });
+            }
             let app = &mut self.app;
             let mut output = self.ctx.run_ui(raw, |ui| {
                 if MODAL.get() {
@@ -140,6 +174,7 @@ impl Windows {
             });
             output.textures_delta.clear();
             see_main_focus(&output);
+            see_dialog_focus(&output);
         }
     }
 
@@ -522,4 +557,106 @@ fn separate_plugin_windows_can_be_turned_off_where_none_are_possible() {
     assert!(!w.app.ui.plugins_separate);
     assert!(w.app.run("window.plugins_separate", json!({"value": true})).is_err());
     assert!(!w.app.ui.plugins_separate);
+}
+
+/// On macOS a dialog asked for in a plugin window has a window of its own, which gets the keyboard and not the main one.
+#[cfg(target_os = "macos")]
+#[test]
+fn a_dialog_in_a_window_of_its_own_gets_the_keyboard_from_a_plugin_window() {
+    let mut w = Windows::new();
+    w.open(4);
+    let modifiers = Modifiers { mac_cmd: true, command: true, ..Modifiers::NONE };
+    let key = |pressed| vec![Event::Key { key: Key::S, physical_key: None, pressed, repeat: false, modifiers }];
+    w.app.run("ui.shortcut", json!({"command": "setup.preferences", "shortcut": "Cmd+S"})).unwrap();
+    EVENTS.set(key(true));
+    w.frames(3);
+    assert!(w.app.ui.show_preferences);
+    (MAIN_FOCUSED.set(false), DIALOG_FOCUSED.set(false));
+    w.frames(2);
+    assert!(!DIALOG_FOCUSED.get(), "not while the key is down");
+    EVENTS.set(key(false));
+    w.frames(2);
+    assert!(DIALOG_FOCUSED.get() && !MAIN_FOCUSED.get());
+}
+
+/// On macOS a tool window opens level with the plugin windows, not underneath one that stands in its place.
+#[cfg(target_os = "macos")]
+#[test]
+fn a_tool_window_stands_level_with_the_native_plugin_windows() {
+    let mut w = Windows::new();
+    w.app.run("window.ui_customization", json!({"value": true})).unwrap();
+    w.open(4);
+    w.frames(2);
+    assert_eq!(DIALOG_LEVEL.get(), LEVEL.get());
+    assert_eq!(DIALOG_LEVEL.get(), Some(egui::WindowLevel::AlwaysOnTop));
+    CLOSE.set(true);
+    w.frames(3);
+    assert!(w.app.ui.plugin_windows.is_empty());
+    assert_eq!(DIALOG_LEVEL.get(), Some(egui::WindowLevel::Normal));
+}
+
+/// The preset file entry of the More menu opens its file chooser, though the menu closes on the click and the chooser waits for
+/// the windows to come down.
+#[test]
+fn a_preset_file_from_the_more_menu_of_a_native_window_is_asked_for() {
+    let pick = |_: &str, _: &[&str]| {
+        OPENED_AT.with_borrow_mut(|opened| opened.push(TAKEN.get()));
+        None
+    };
+    let mut w = Windows::with(Services { pick_open: Some(Box::new(pick)), ..Services::default() });
+    w.app.engine.execute("mix.insert", &json!({"track": w.track.0, "slot": 5, "plugin": "captured_amp"})).unwrap();
+    w.open(5);
+    for name in ["More", "Load Amp File…"] {
+        let found = NODES.with_borrow(|nodes| nodes.iter().rfind(|(_, label, _)| label == name).map(|(.., r)| r.center()));
+        let at = found.unwrap_or_else(|| panic!("{name}"));
+        let button = |pressed| Event::PointerButton { pos: at, button: egui::PointerButton::Primary, pressed, modifiers: Modifiers::NONE };
+        for events in [vec![Event::PointerMoved(at)], vec![button(true)], vec![button(false)]] {
+            EVENTS.set(events);
+            w.frames(2);
+        }
+    }
+    w.frames(3);
+    assert_eq!(OPENED_AT.take(), [Some(egui::WindowLevel::Normal)]);
+}
+
+/// A native window opens with room for its plugin: no control stands outside it.
+#[test]
+fn a_native_window_opens_large_enough_for_its_plugin() {
+    let mut w = Windows::new();
+    TIGHT.set(true);
+    let mut cut = Vec::new();
+    for plugin in [
+        "eq_7band",
+        "eq_1band",
+        "compressor",
+        "expander_gate",
+        "de_esser",
+        "mod_delay",
+        "cleanq",
+        "channel_strip",
+        "ir_reverb",
+        "captured_amp",
+        "gain",
+        "plate_reverb",
+        "lofi",
+    ] {
+        if w.app.engine.execute("mix.insert", &json!({"track": w.track.0, "slot": 5, "plugin": plugin})).is_err() {
+            cut.push(format!("no plugin {plugin}"));
+            continue;
+        }
+        w.open(5);
+        let size = SIZE.get().unwrap();
+        let inside = Rect::from_min_size(Pos2::ZERO, size).expand(0.5);
+        let outside = NODES.with_borrow(|nodes| {
+            nodes
+                .iter()
+                .filter(|(.., r)| r.is_positive() && !inside.contains_rect(*r))
+                .map(|(role, name, r)| format!("{role:?} {name} {r:?}"))
+                .collect::<Vec<_>>()
+        });
+        if !outside.is_empty() {
+            cut.push(format!("{plugin} {size:?}: {outside:?}"));
+        }
+    }
+    assert!(cut.is_empty(), "{cut:#?}");
 }

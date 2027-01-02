@@ -122,20 +122,21 @@ where things are.
 - **Automation:** volume, pan, mute, send and every plugin parameter; Write, Touch, Latch and
   Trim passes recorded live from the faders; thin, glide, coalesce and convert to clip gain.
 - **Plugins:** 7-band and 1-band EQ, compressor/limiter, expander/gate, de-esser, maximizer,
-  channel strip, room and plate reverbs, an IR reverb (convolution with an impulse response from an
+  channel strip, room and plate reverbs, a convolution reverb (plays an impulse response from an
   audio file), mod delay, auto pan, chorus, flanger, phaser, ring modulator, frequency shifter,
-  saturator, lo-fi, rectifier, subharmonic, pitch shifter, time shift, gain, trim, invert, DC
-  removal, signal generator, dither, a subtractive synth, a drum synth and a sampler (plays any
-  WAV, AIFF, FLAC, MP3 or OGG across the keyboard), all original.
-  **CLAP plugins** load too. Any processor but the IR reverb runs offline as AudioSuite, and user
-  presets save per plugin.
+  saturator, lo-fi, rectifier, subharmonic, a captured amp that plays `.nam` files
+  ([how](docs/captured-amp.md)), pitch shifter, time shift, gain, trim, invert, DC
+  removal, signal generator, dither, a subtractive synth, a drum synth, a 16-pad drum kit and a
+  sampler (plays any WAV, AIFF, FLAC, MP3 or OGG across the keyboard), all original.
+  **CLAP plugins** load too. Any processor but the convolution reverb and the captured amp runs
+  offline as AudioSuite, and user presets save per plugin.
 - **MIDI:** instrument and MIDI tracks, a piano-roll MIDI editor with a velocity lane, an event
   list, a score view, step input, quantize, transpose, real-time properties, Standard MIDI Files,
   and Audio-to-MIDI from a sung or played melody. MIDI keyboards play the instruments live and
   are recorded into MIDI clips ([how](docs/midi-input.md)).
 - **Recording:** punch in on a selection or on the fly, pre/post-roll, loop recording with a
-  playlist per take, Cmd+. (Ctrl+.) to cancel a take while it records, input monitoring through
-  the full channel strip, and autosave with recovery.
+  playlist per take, Cmd+. (Ctrl+.) to cancel a take while it records or its post-roll plays,
+  input monitoring through the full channel strip, and autosave with recovery.
 - **Time and tempo:** Bars|Beats, Min:Secs, Timecode (every rate, drop-frame included),
   Feet+Frames and Samples; tempo and meter maps with a tempo editor; linear, parabolic and
   S-curve tempo ramps; key signatures and detected chords; Beat Analysis and Identify Beat;
@@ -170,7 +171,21 @@ Useful shortcuts: <kbd>Space</kbd> play/stop, <kbd>⌘</kbd><kbd>=</kbd> Mix/Edi
 <kbd>F1</kbd>–<kbd>F4</kbd> edit modes, <kbd>F5</kbd>–<kbd>F9</kbd> tools, <kbd>⌘</kbd><kbd>6</kbd> Pencil, <kbd>⌘</kbd><kbd>E</kbd>
 separate, <kbd>⌘</kbd><kbd>D</kbd> duplicate, <kbd>Enter</kbd> new marker, <kbd>⌘</kbd><kbd>⇧</kbd><kbd>N</kbd>
 new tracks. **Setup › Keyboard Shortcuts** lists every command and changes its keys: choose a
-command's keys, then press the new ones.
+command's keys, then press the new ones. It keeps them as named sets too, to pick from or to take along as a file.
+
+With playback stopped, use these shortcuts to audition the time selection. Use Command on
+macOS and Ctrl on Windows or Linux. Alt is labeled Option on Mac keyboards.
+
+| Shortcut | Plays |
+| --- | --- |
+| Alt+Left | Pre-roll before the selection start |
+| Command/Ctrl+Left | From the selection start for the post-roll duration |
+| Command/Ctrl+Alt+Left | Pre-roll and post-roll around the selection start |
+| Alt+Right | Pre-roll before the selection end |
+| Command/Ctrl+Right | Post-roll after the selection end |
+| Command/Ctrl+Alt+Right | Pre-roll and post-roll around the selection end |
+
+With notes selected in the MIDI Editor, Alt+Left and Alt+Right change the notes' length by a grid step instead of auditioning.
 
 In **New Tracks**, each row has its own count, format, type, Samples/Ticks timebase and name.
 Use **+** to add a row below or **−** to remove it; **Create** makes all rows in order, with one
@@ -188,7 +203,8 @@ field you click. A new row starts with its count focused and selected; Enter cre
    SoundCraft creates instrument tracks with built-in synths. Play the session to check the sound.
 2. To capture a synth's release or an effect tail, use the **Selector** tool in the Edit window to
    drag a time selection from the start to a point past the last note, leaving enough time for the
-   sound to decay. Without a time selection, the bounce ends with the session content.
+   sound to decay. Without a time selection, the bounce ends with the last clip or, if it is later,
+   the last note.
 3. Choose **File › Bounce Mix…**, choose the output file with **Browse…**, then check that the format
    is **WAV** and click **Bounce**.
 
@@ -250,7 +266,7 @@ soundcraft-cli app --port 7801 ui.screenshot '{"path":"shot.png"}'
 # MCP: install the CLI, then add it to your agent tool's MCP client config as a stdio
 # server; the client starts it as below (use the absolute path if it isn't on PATH).
 cargo install --path apps/soundcraft-cli --locked
-# In the open window: let agents in ("Let AI agents use this window" on Preferences > AI Agents;
+# In the open window: let agents in ("Let AI agents use this window" on Settings > AI Agents;
 # with the suite's AI-MCP flag, the ArtCraft Launcher's AI agents switch), then register
 #   /absolute/path/to/soundcraft-cli mcp
 # Headless, the agent's files kept to two folders (reads and writes are separate roots):
@@ -296,10 +312,13 @@ SoundCraft is **pre-alpha**: it covers 94 % of the incumbent's menu items (measu
 its features by presence, and is roughly 40 % of the way to replacing it for real work: record,
 edit, mix and bounce work end to end, but choosing an audio interface and buffer size,
 recording MIDI from a controller and broader session interchange remain on the alpha checklist.
-[Desktop-only AAF audio import](docs/file-format-parity.md) supports external PCM WAV or selected
-tracks with embedded packed PCM. When a composition uses embedded audio, its external WAV tracks
-are unavailable for import. AAF export, OMF import/export and native Pro Tools session (.ptx)
-exchange are unavailable.
+[Desktop AAF import](docs/file-format-parity.md) supports linked mono or stereo PCM WAV and AIFF
+files, mono OP-Atom MXF recordings and embedded packed PCM. A track can combine those sources.
+AAF export writes audio tracks, clips, fades, clip gain and markers. Testing those exports in
+another audio program remains open. OMF import supports embedded PCM. OMF export and native
+Pro Tools session (.ptx) exchange are unavailable.
+
+Czech (`cs`) is available under `Setup › Appearance › Language` or through `ui.language` with `{"language":"cs"}`, with the same catalog coverage as pt-BR and its own catalog tests (AI-assisted, skimmed by a native speaker, not reviewed line by line).
 
 **Translations:** the Brazilian Portuguese (`pt-BR`) catalog is **100 % complete** for every fixed
 UI string found in the current source — menus, dialogs and buttons, tooltips (including those
@@ -322,6 +341,13 @@ very welcome, in the issues or on Discord. To help test recording, follow the st
 ## Downloads
 
 **Download SoundCraft** from GitHub: the [latest release](https://github.com/storytold/soundcraft/releases/latest) has every build listed below, and [all releases](https://github.com/storytold/soundcraft/releases) have earlier versions and their notes. `<ver>` in the file names is the version number, and `SHA256SUMS.txt` lists a checksum for every file.
+
+**With [Homebrew](https://brew.sh)** on macOS or Linux, which keeps them current with `brew upgrade`:
+
+```sh
+brew install --cask soundcraft    # the app
+brew install soundcraft-cli       # the command-line tool (built from source on Intel Macs)
+```
 
 ### Windows
 
@@ -378,7 +404,7 @@ Choose `aarch64` for Apple silicon or `x86_64` for Intel wherever the filename u
 | Format | x86_64 | aarch64 (ARM64) | Notes |
 |---|---|---|---|
 | AppImage | `soundcraft-<ver>-linux-x86_64.AppImage` | `soundcraft-<ver>-linux-aarch64.AppImage` | Runs anywhere; updates itself with [AppImageUpdate](https://github.com/AppImageCommunity/AppImageUpdate) (`.zsync` files) |
-| Flatpak | `soundcraft-<ver>-linux-x86_64.flatpak` | `soundcraft-<ver>-linux-aarch64.flatpak` | Sandboxed; `flatpak install --user <file>` |
+| Flatpak | `soundcraft-<ver>-linux-x86_64.flatpak` | `soundcraft-<ver>-linux-aarch64.flatpak` | Sandboxed; `flatpak install --user <file>`. For a signed bundle, [check it against the release key](docs/releasing.md#linux) |
 | Debian/Ubuntu | `soundcraft-<ver>-linux-x86_64.deb` | `soundcraft-<ver>-linux-aarch64.deb` | |
 | Fedora/RHEL/openSUSE | `soundcraft-<ver>-linux-x86_64.rpm` | `soundcraft-<ver>-linux-aarch64.rpm` | |
 | Arch Linux | `soundcraft-<ver>-linux-x86_64.pkg.tar.zst` | `soundcraft-<ver>-linux-aarch64.pkg.tar.zst` | |

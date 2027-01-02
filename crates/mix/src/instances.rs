@@ -1,6 +1,8 @@
+use super::settled::{LiveValues, insert, settled_values};
 use super::strip::strip_channels;
 use super::{Plugin, SampleSource, Session, TrackId, main_channels};
-use soundcraft_model::{Insert, SourceId};
+use soundcraft_dsp::load_turn;
+use soundcraft_model::{AutoParam, INSTRUMENT_AUTO_SLOT, Insert, SourceId};
 use std::sync::Arc;
 
 #[cfg(test)]
@@ -36,6 +38,55 @@ pub fn is_third_party(id: &str) -> bool {
         || id.starts_with(soundcraft_au_host::ID_PREFIX)
 }
 
+/// While it lives, whether this thread waits for a hosted plugin that a helper process tries before its first use.
+#[must_use = "the thread goes back to what it did when this is dropped"]
+pub struct TryWaiting {
+    clap: bool,
+    vst3: bool,
+}
+
+impl TryWaiting {
+    /// `false` for a thread that must not stand still, such as the window's: such a plugin is then missing until its try
+    /// ends (see [`plugin_tries`]). `true` where it must not be missing, such as an offline render.
+    pub fn set(on: bool) -> Self {
+        Self { clap: soundcraft_clap_host::set_waiting(on), vst3: soundcraft_vst3_host::set_waiting(on) }
+    }
+}
+
+impl Drop for TryWaiting {
+    fn drop(&mut self) {
+        soundcraft_clap_host::set_waiting(self.clap);
+        soundcraft_vst3_host::set_waiting(self.vst3);
+    }
+}
+
+/// Whether a helper process is trying hosted plugin `id` now, before its first use here, or that went well and it waits
+/// for its turn to load ([`load_turn`]).
+pub fn plugin_trying(id: &str) -> bool {
+    is_third_party(id) && (soundcraft_clap_host::trying(id) || soundcraft_vst3_host::trying(id) || load_turn::is_put_off(id))
+}
+
+/// How many hosted plugins are being tried now, and how many tries ended since the program started.
+pub fn plugin_tries() -> (usize, u64) {
+    let (clap, vst3) = (soundcraft_clap_host::tries(), soundcraft_vst3_host::tries());
+    let turns = load_turn::counts();
+    (clap.0 + vst3.0 + turns.0, clap.1 + vst3.1 + turns.1)
+}
+
+/// Loads the next hosted plugin that waits for its turn, on the window's thread. Whether any still wait.
+pub fn load_put_off_plugin() -> bool {
+    while !load_turn::used_up()
+        && let Some(id) = load_turn::next()
+    {
+        if soundcraft_clap_host::plugin_info(&id).is_none() {
+            soundcraft_vst3_host::plugin_info(&id);
+        }
+        // Also when it is gone by now, or another thread loaded it.
+        load_turn::done(&id);
+    }
+    load_turn::next().is_some()
+}
+
 /// Whether a hosted plugin can parse parameter text on this thread. CLAP and VST3 parsers are
 /// main-thread only; Audio Units and built-in processors parse anywhere.
 pub fn param_text_on_this_thread(id: &str) -> bool {
@@ -48,11 +99,17 @@ pub fn param_text_on_this_thread(id: &str) -> bool {
     }
 }
 
+/// Whether a new instance of plugin `id` starts from the state its insert stores.
+pub(crate) fn has_state(id: &str) -> bool {
+    is_third_party(id) || soundcraft_dsp::keeps_file(id)
+}
+
 /// Whether an insert's instance is made off the audio thread in realtime use: a hosted third-party
-/// plugin, or the IR Reverb, which plans its transforms when it is made and works a response out
-/// when it is given one (far longer than an audio block), and frees all of that when it goes.
+/// plugin, or the Convolution Reverb, which plans its transforms when it is made and works a response out
+/// when it is given one (far longer than an audio block), and frees all of that when it goes, or the
+/// Captured Amp, which builds a network from its file.
 pub fn made_outside(ins: &Insert) -> bool {
-    is_third_party(&ins.plugin) || ins.plugin == soundcraft_dsp::plugins::convolution::INFO.id
+    has_state(&ins.plugin) || ins.plugin == soundcraft_dsp::plugins::convolution::INFO.id
 }
 
 /// A plugin instance a session needs that is made off the audio thread in realtime use: which
@@ -78,6 +135,8 @@ pub struct PreparedInstance {
     pub id: String,
     pub ch: usize,
     pub plugin: Box<dyn Plugin>,
+    /// From [`NewInstance::values`]. `None` sends it every stored value.
+    pub values: Option<Arc<LiveValues>>,
 }
 
 /// The channel count the instance in `slot` of `t` (an insert index or [`INSTRUMENT_SLOT`]) is made for. An instrument
@@ -93,16 +152,16 @@ pub fn instance_channels(t: &soundcraft_model::Track, main_ch: usize, slot: usiz
 pub fn instance_specs(s: &Session) -> Vec<InstanceSpec> {
     let main_ch = main_channels(s);
     let mut out = Vec::new();
-    for t in &s.tracks {
+    for t in s.tracks.iter().filter(|t| crate::has_strip(t)) {
         let ch = strip_channels(t, main_ch);
         for (i, ins) in t.mixer.inserts.iter().enumerate() {
             if let Some(ins) = ins
                 && made_outside(ins)
             {
-                let third = is_third_party(&ins.plugin);
                 // A response whose audio is missing is not one to play: when the audio comes, the
                 // host sees a spec that changed and makes the instance again.
-                let (state, impulse) = if third { (ins.state_bytes(), None) } else { (None, ins.sample.filter(|id| s.pool.get(*id).is_some())) };
+                let (state, impulse) =
+                    if has_state(&ins.plugin) { (ins.state_bytes(), None) } else { (None, ins.sample.filter(|id| s.pool.get(*id).is_some())) };
                 out.push(InstanceSpec { track: t.id, slot: i, id: ins.plugin.clone(), ch, state, impulse });
             }
         }
@@ -127,6 +186,43 @@ pub struct NewInstance {
     pub plugin: Box<dyn Plugin>,
     /// The plugin refused the stored state and starts from its defaults.
     pub refused_state: bool,
+    /// Which of the values stored for its slot it has (see [`create_spec_instance`]).
+    pub values: Arc<LiveValues>,
+}
+
+impl NewInstance {
+    /// For one made from another state than the one stored: that state holds these stored values.
+    pub fn has(&mut self, values: &[(&'static str, f32)]) {
+        let values = values.iter().map(|(id, v)| ((*id).to_string(), *v)).collect();
+        self.values = Arc::new(LiveValues::new(self.plugin.info().params, values));
+    }
+
+    /// Notes the plugin's own values, which it gets back when the session no longer stores one. For a
+    /// parameter this slot of `s` stores, its own is the one the instance it replaces had (`before`):
+    /// the state this one was made from can hold the stored value. So it is for one a lane drives. Those
+    /// `owed` that nothing stores now are sent to the plugin.
+    pub fn keep_own(&mut self, s: &Session, track: TrackId, slot: usize, before: Option<&LiveValues>, owed: impl Iterator<Item = &'static str>) {
+        let Some((t, ins)) = s.track(track).and_then(|t| Some((t, insert(t, slot)?))) else { return };
+        for id in owed.filter(|id| !ins.params.contains_key(*id)) {
+            if let Some(v) = before.and_then(|b| b.own(id)) {
+                self.plugin.set_param(id, v);
+            }
+        }
+        let lane_slot = if slot == INSTRUMENT_SLOT { Some(INSTRUMENT_AUTO_SLOT) } else { u8::try_from(slot).ok() };
+        let driven =
+            |id: &str| t.automation.iter().any(|l| matches!(&l.param, AutoParam::Plugin { slot, param } if Some(*slot) == lane_slot && param == id));
+        if let Some(values) = Arc::get_mut(&mut self.values) {
+            values.note_own(self.plugin.as_ref(), |id| ins.params.contains_key(id) || driven(id), before);
+        }
+    }
+
+    /// Notes which of the values stored for this slot of `s` the plugin has from the state stored
+    /// there, which it was made from.
+    pub(crate) fn settle(&mut self, s: &Session, track: TrackId, slot: usize) {
+        if !self.refused_state {
+            self.values = Arc::new(LiveValues::new(self.plugin.info().params, settled_values(s, track, slot)));
+        }
+    }
 }
 
 /// Creates a plugin (built-in or hosted), restores `state` (if any) and prepares it. Expensive
@@ -142,6 +238,11 @@ pub fn create_spec_instance(spec: &InstanceSpec, s: &Session, sample_rate: f32, 
     if let Some(audio) = spec.impulse.and_then(|id| s.pool.get(id)) {
         let response = super::midi::PoolSample(Arc::clone(audio));
         made.plugin.load_impulse(Some(&response as &dyn SampleSource));
+    }
+    if spec.state.is_some() && is_third_party(&spec.id) {
+        made.settle(s, spec.track, spec.slot);
+    }
+    if spec.impulse.is_some() || soundcraft_dsp::keeps_file(&spec.id) {
         // It takes over while the track plays: it starts at its settings. On the way there from the
         // defaults, a reverb at Mix 100 % would let the dry track through.
         if let Some(ins) = s.track(spec.track).and_then(|t| t.mixer.inserts.get(spec.slot)?.as_ref()) {
@@ -154,6 +255,16 @@ pub fn create_spec_instance(spec: &InstanceSpec, s: &Session, sample_rate: f32, 
     Some(made)
 }
 
+/// Runs a new, prepared instance for one silent block, so what it does only when it starts is done
+/// before the audio thread has it. Built-in plugins need none of this. Allocates.
+pub fn start_instance(plugin: &mut dyn Plugin, ch: usize, max_block: usize) {
+    if is_third_party(plugin.info().id) {
+        plugin.process(&mut vec![vec![0.0; max_block]; ch.max(1)], max_block);
+        // What it reported there is no edit, and its start still lies ahead.
+        plugin.forget_start();
+    }
+}
+
 /// [`create_instance`] for an engine that renders offline (`offline`) or in realtime: the plugin
 /// is told which before it is prepared ([`Plugin::set_offline`]).
 pub(crate) fn create_instance_for(
@@ -164,6 +275,8 @@ pub(crate) fn create_instance_for(
     ch: usize,
     offline: bool,
 ) -> Option<NewInstance> {
+    // A file must not go out without a plugin that is only being tried.
+    let _wait = offline.then(|| TryWaiting::set(true));
     let mut plugin = create_plugin(id)?;
     if offline {
         plugin.set_offline(true);
@@ -173,7 +286,8 @@ pub(crate) fn create_instance_for(
         log::warn!("{id}: the plugin did not accept its stored state");
     }
     plugin.prepare(sample_rate, max_block, ch);
-    Some(NewInstance { plugin, refused_state })
+    let values = Arc::new(LiveValues::new(plugin.info().params, Vec::new()));
+    Some(NewInstance { plugin, refused_state, values })
 }
 
 /// Whether two saved states of the hosted plugin `id` hold the same settings. A VST3 plugin's state also has a part for

@@ -119,6 +119,7 @@ fn a_band_dragged_during_an_automation_pass_joins_its_undo_step() {
 fn escape_cancels_a_held_band_drag_without_adding_an_undo_step() {
     for return_to_start in [false, true] {
         let (mut h, track) = harness();
+        h.state_mut().engine.execute("options.link_timeline_edit", &json!({"value": false})).unwrap();
         let before = params(&h, track);
         let steps = h.state().engine.undo_history().len();
         let from = node(&h, "LMF").center();
@@ -134,8 +135,9 @@ fn escape_cancels_a_held_band_drag_without_adding_an_undo_step() {
             assert_eq!(changed(&before, &params(&h, track)), vec!["low_mid_freq", "low_mid_gain"]);
         }
         assert_eq!(h.state().engine.undo_history().len(), steps + 1);
-        let insertion = soundcraft_time::Range::point(12_345);
-        h.state_mut().engine.session_mut().edit.selection = insertion;
+        let selections = (soundcraft_time::Range::point(12_345), soundcraft_time::Range::new(20_000, 30_000));
+        let edit = &mut h.state_mut().engine.session_mut().edit;
+        (edit.selection, edit.timeline_selection) = selections;
         h.state_mut().engine.execute("view.waveform_zoom", &json!({"value": 3.0})).unwrap();
         h.state_mut().engine.execute("view.zoom_set", &json!({"samples_per_px": 512.0})).unwrap();
         h.state_mut().engine.execute("view.zoom_preset", &json!({"preset": 2, "store": true})).unwrap();
@@ -143,7 +145,8 @@ fn escape_cancels_a_held_band_drag_without_adding_an_undo_step() {
         h.key_press(egui::Key::Escape);
         h.run_steps(1);
         assert!(changed(&before, &params(&h, track)).is_empty());
-        assert_eq!(h.state().engine.session().edit.selection, insertion, "cancelling the EQ drag must retain an independent insertion point");
+        let edit = &h.state().engine.session().edit;
+        assert_eq!((edit.selection, edit.timeline_selection), selections, "cancelling the EQ drag must retain independent selections");
         assert_eq!(h.state().engine.session().edit.zoom, zoom, "cancelling must retain independent view state");
         assert_eq!(h.state().engine.undo_history().len(), steps, "cancelling the drag must restore history");
     }
@@ -823,19 +826,23 @@ fn a_disc_at_the_edge_of_the_graph_takes_no_click_from_a_button_above_it() {
     let (mut h, track) = harness();
     let plot = h.get_by_role_and_label(Role::Group, "Frequency response").rect();
     let above = |r: &Rect| plot.x_range().contains(r.center().x) && r.bottom() <= plot.top();
-    let button = h.query_all_by_label("Bypass").map(|button| button.rect()).rfind(above).unwrap();
+    let button = h.query_all_by_label("B, Compare settings").map(|button| button.rect()).rfind(above).unwrap();
     // The band whose disc is among the widest, at the top of the graph and right under the button.
-    let inner = node(&h, "LMF").width() / 2.0;
+    let inner = node(&h, "HMF").width() / 2.0;
     let share = (button.center().x - plot.left() - inner) / (plot.width() - 2.0 * inner);
-    let set = json!({"low_mid_freq": 20.0 * 1000f32.powf(share), "low_mid_gain": 24.0});
+    let set = json!({"high_mid_freq": 20.0 * 1000f32.powf(share), "high_mid_gain": 24.0});
     h.state_mut().engine.execute("mix.insert_params", &json!({"track": track.0, "slot": SLOT, "params": set})).unwrap();
     h.run_steps(3);
-    assert!((node(&h, "LMF").center().x - button.center().x).abs() < 2.0);
-    let bypassed = |h: &Harness<'_, SoundApp>| h.state().engine.session().track(track).unwrap().mixer.inserts[SLOT].as_ref().unwrap().bypass;
+    assert!((node(&h, "HMF").center().x - button.center().x).abs() < 2.0);
+    let on_b = |h: &Harness<'_, SoundApp>| {
+        let toggled = h.get_by_label("B, Compare settings").accesskit_node().toggled();
+        toggled == Some(egui::accesskit::Toggled::True)
+    };
+    assert!(!on_b(&h));
     let edge = egui::pos2(button.center().x, button.bottom() - 0.5);
     move_to(&mut h, edge);
     pointer(&mut h, edge, true);
     pointer(&mut h, edge, false);
     h.run_steps(2);
-    assert!(bypassed(&h), "the click reaches the button");
+    assert!(on_b(&h), "the click reaches the button");
 }
