@@ -1123,9 +1123,10 @@ pub struct SoundApp {
     /// The status Stop (or the failure that ended the recording) left about that take: a later fault
     /// is said after it, replacing what an earlier one said there. Cleared with `take_unread`.
     take_notice: Option<String>,
-    /// The recording that ended with `take_unread` ended since the input was last checked: a fault of
-    /// its disk that the recorder reports now is that recording's, and its status already says what
-    /// becomes of the take. Cleared by the first check of the input after that.
+    /// The recording that ended with `take_unread`, or whose takes are still being finished, ended
+    /// since the input was last checked: a fault of its disk that the recorder reports now is that
+    /// recording's, and the status already says what becomes of a take it couldn't read back.
+    /// Cleared by the first check of the input after that.
     take_just_ended: bool,
     /// The plan in `take_plan` isn't known to be in an autosave: the last write of it failed.
     take_unsaved: bool,
