@@ -422,4 +422,75 @@ mod tests {
             }
         }
     }
+
+    /// A pass that a note started, then a crash: a recovery makes the clip Stop makes, with that note at the start of the
+    /// pass. In a line, over a range to punch into, and round a Loop Record loop; a pre-roll is skipped.
+    #[test]
+    fn a_pass_a_note_started_is_recovered_as_stop_leaves_it() {
+        for (end, looped) in [(48_000, false), (144_000, false), (144_000, true)] {
+            let case = format!("selected up to {end}, loop recording: {looped}");
+            let dir = tempfile::tempdir().unwrap();
+            let engine = soundcraft_engine::Engine::default();
+            let player = soundcraft_playback::Player::new(engine.session_arc());
+            let mut app = SoundApp::new(engine, Some(player), crate::Services::default());
+            app.autosave_dir = Some(dir.path().to_owned());
+            let keys = app.run("track.new", json!({"kind": "instrument", "name": "Keys"})).unwrap()["tracks"][0].as_u64().unwrap();
+            app.run("mix.record_arm", json!({"tracks": [keys], "value": true})).unwrap();
+            app.run("track.output", json!({"tracks": [keys], "output": "none"})).unwrap();
+            app.midi_inputs = Some(soundcraft_playback::midi::MidiInputs::with_port_names(Vec::new(), vec!["Keys".into()]));
+            app.attach_midi(app.player.as_ref().unwrap());
+            app.run("edit.select", json!({"start": 48_000, "end": end})).unwrap();
+            app.run("options.loop_record", json!({"value": looped})).unwrap();
+            let edit = &mut app.engine.session_mut().edit;
+            (edit.pre_post_roll, edit.pre_roll) = (true, 24_000);
+            let ctx = egui::Context::default();
+            let frames = |app: &mut SoundApp, ms: u64| {
+                let until = std::time::Instant::now() + std::time::Duration::from_millis(ms);
+                while std::time::Instant::now() < until {
+                    std::thread::sleep(std::time::Duration::from_millis(5));
+                    app.handle_transport(0.005);
+                    app.service_midi(0.005);
+                    app.service_wait_for_note(&ctx);
+                }
+            };
+            let feed = std::sync::Arc::clone(app.midi_inputs.as_ref().unwrap().feed());
+            let port = feed.ports().assign("Keys");
+            app.run("options.wait_for_note", json!({"value": true})).unwrap();
+            app.run("transport.record_ready", json!({})).unwrap();
+            frames(&mut app, 50);
+            assert!(app.waiting_for_note(), "{case}: {}", app.ui.status);
+            // The second key comes before the window has noticed the first.
+            feed.receive(port, &[0x90, 50, 100]);
+            std::thread::sleep(std::time::Duration::from_millis(20));
+            feed.receive(port, &[0x90, 53, 90]);
+            frames(&mut app, 100);
+            feed.receive(port, &[0x80, 50, 0]);
+            feed.receive(port, &[0x80, 53, 0]);
+            frames(&mut app, 100);
+            assert!(app.engine.transport.recording, "{case}: {}", app.ui.status);
+
+            app.autosave_changes();
+            app.autosaver.as_ref().unwrap().flush().unwrap();
+            let folder = std::fs::read_dir(dir.path()).unwrap().flatten().map(|d| d.path()).find(|d| d.is_dir()).unwrap();
+            let (_copy, left) = crate::app::playback::tests::left_by_a_crash_now(&folder);
+            let mut next = soundcraft_engine::Engine::default();
+            soundcraft_engine::autosave::recover(&mut next, &left).unwrap();
+            app.run("transport.stop", json!({})).unwrap();
+            frames(&mut app, 50);
+
+            // (where each clip starts, and its notes; a pass in a line ends later at Stop than at the crash)
+            let clips = |e: &soundcraft_engine::Engine| -> Vec<_> {
+                let notes = |c: &soundcraft_model::Clip| match &c.content {
+                    soundcraft_model::ClipContent::Midi { sequence } => sequence.notes.clone(),
+                    _ => Vec::new(),
+                };
+                e.session().tracks.iter().flat_map(|t| t.clips()).map(|c| (c.start, notes(c))).collect()
+            };
+            let stopped = clips(&app.engine);
+            assert_eq!(stopped.len(), 1, "{case}: {stopped:?}");
+            let notes: Vec<_> = stopped[0].1.iter().map(|n| (n.pitch, n.start == 0)).collect();
+            assert_eq!((stopped[0].0, notes), (48_000, vec![(50, true), (53, false)]), "{case}");
+            assert_eq!(clips(&next), stopped, "{case}");
+        }
+    }
 }

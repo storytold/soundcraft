@@ -481,6 +481,7 @@ pub(crate) fn relink_path(path: &Path) -> Result<&str> {
 #[cfg(any(unix, windows))]
 pub mod managed;
 mod midi;
+mod midi_spans;
 mod midi_take;
 mod open;
 #[cfg(not(target_arch = "wasm32"))]
@@ -522,10 +523,11 @@ pub use locked_take::{
 };
 pub(crate) use locked_take::{TakesOverLocked, place_take_clips};
 pub use midi::{export_midi, import_midi_bytes};
+pub use midi_spans::{DroppedMidi, MidiTakePoint, MidiTakeSpan, MidiTakeTracks, PASS_START, add_midi_tracks, dropped_midi, pass_with_known_stop};
 pub use midi_take::{
-    MAX_MIDI_TAKE_EVENTS, MAX_RETRO_EVENTS, MidiPass, MidiRecordInput, MidiTake, MidiTakeBuilder, MidiTakeData, MidiTakeEvent, MidiTakePart,
-    add_midi_recording, add_midi_recording_from, add_midi_recording_parts, add_midi_take, add_retro_recording, midi_inputs_of, midi_record_inputs,
-    midi_safe_take_inputs, records_midi,
+    MAX_MIDI_TAKE_EVENTS, MAX_RETRO_EVENTS, MidiPass, MidiRecordInput, MidiRecording, MidiTake, MidiTakeBuilder, MidiTakeData, MidiTakeEvent,
+    MidiTakePart, add_midi_recording, add_midi_recording_from, add_midi_recording_parts, add_midi_take, add_retro_recording, midi_inputs_of,
+    midi_record_inputs, midi_safe_take_inputs, place_midi_recording, records_midi,
 };
 pub use open::{LoadedSession, OpenProgress, OpenRequest};
 #[cfg(test)]
