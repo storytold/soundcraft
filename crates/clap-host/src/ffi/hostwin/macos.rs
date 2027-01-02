@@ -13,6 +13,13 @@ use std::sync::atomic::{AtomicBool, Ordering};
 
 pub const SUPPORTED: bool = true;
 
+/// Whether a mouse button is down. No global mouse state is read on macOS, so this says no, as on
+/// Linux: a control grabbed in a plugin's editor is taken as grabbed without the mouse, which
+/// counts once it moves (see `soundcraft_dsp::GestureTracker::begin`).
+pub fn mouse_down() -> bool {
+    false
+}
+
 /// The delegate's state: the sizer, and whether the user closed the window.
 struct Ivars {
     sizer: Arc<GuiSizer>,
