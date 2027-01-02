@@ -49,10 +49,13 @@ pub fn start(app: &mut SoundApp, params: &Value) -> bool {
     app.settle_take_tail();
     app.finish_waiting_pass();
     app.take_editor_edits_for_export();
-    let e = app.export_engine();
+    let (engine, unread) = app.export_engine_checked();
     app.bounce_unasked = app.unasked_settings_status();
-    match soundcraft_engine::cmd::bounce_job(&e, params) {
-        Ok(job) => app.bounce = Some(job.with_background_publication()),
+    match soundcraft_engine::cmd::bounce_job(&engine, params) {
+        Ok(job) => {
+            app.bounce_settings_warning = app.bounce_settings_warning(&unread);
+            app.bounce = Some(job.with_background_publication());
+        }
         Err(e) => app.ui.say(crate::localization::error_text(&e.to_string())),
     }
     true
@@ -67,6 +70,13 @@ pub(crate) fn under_way(app: &SoundApp) -> bool {
 /// Each stem has plugins of its own to make and let go of, so the frames in between keep them from piling up.
 pub(crate) struct StemsExport {
     stems: StemBounce,
+    /// Share the render's snapshot so Undo cannot change the names in the reply.
+    session: std::sync::Arc<soundcraft_model::Session>,
+    unread: Vec<(soundcraft_model::TrackId, usize)>,
+    /// What to say about the plugins that weren't asked for their settings, taken when the stems began.
+    unasked: Option<String>,
+    /// The status line when they began: what it says then is not the stems'.
+    status_before: String,
     /// Answered once every stem is written, or the bounce stopped.
     reply: std::sync::mpsc::Sender<Value>,
     /// The folders the request may use, in force again for every stem.
@@ -94,16 +104,22 @@ pub(crate) fn start_stems(app: &mut SoundApp, params: &Value, reply: std::sync::
     app.settle_take_tail();
     app.finish_waiting_pass();
     app.take_editor_edits_for_export();
-    let first = soundcraft_engine::cmd::stems_job(&app.export_engine(), params).and_then(|mut stems| Ok((stems.next_stem()?, stems)));
+    let status_before = app.ui.status.clone();
+    let (engine, unread) = app.export_engine_checked();
+    let unasked = app.unasked_settings_status();
+    let first = soundcraft_engine::cmd::stems_job(&engine, params).and_then(|mut stems| Ok((stems.next_stem()?, stems)));
     match first {
         Ok((Some(job), stems)) => {
             app.bounce = Some(job.with_background_publication());
-            app.stems = Some(StemsExport { stems, reply, roots: file_access::current() });
+            let session = engine.session_arc();
+            app.stems = Some(StemsExport { stems, session, unread, unasked, status_before, reply, roots: file_access::current() });
         }
         // Every track is inactive, or muted and sends nothing the mix still plays.
         Ok((None, stems)) => {
-            let done = stems.reply();
+            let mut done = stems.reply();
             explain_what_is_missing(app, BOUNCE_STEMS_ID, &done);
+            app.report_settings_not_saved(BOUNCE_STEMS_ID, &unread, &mut done);
+            tell_stems_unasked(app, unasked, &status_before, &mut done);
             let _ = reply.send(crate::control::ok(done));
         }
         Err(error) => {
@@ -115,8 +131,22 @@ pub(crate) fn start_stems(app: &mut SoundApp, params: &Value, reply: std::sync::
     Ok(())
 }
 
+/// Adds to the status line and to the `reply` of stems the plugins that weren't asked for their settings: they were
+/// rendered with the last ones known. Said last, after what the stems themselves said: the status line was `before` it.
+fn tell_stems_unasked(app: &mut SoundApp, old: Option<String>, before: &str, reply: &mut Value) {
+    let Some(old) = old else { return };
+    let said = if app.ui.status == before || app.ui.status.is_empty() { old.clone() } else { format!("{} {old}", app.ui.status) };
+    app.ui.say(said);
+    // The next stems clear it again while it is still on the line.
+    app.stems_note = Some((app.ui.announcements, app.ui.status.clone()));
+    if let Some(reply) = reply.as_object_mut() {
+        reply.insert("unread_plugin_settings".into(), Value::from(old));
+    }
+}
+
 /// Stops the running bounce and says why. Stems already written stay.
 fn stop(app: &mut SoundApp, why: &str) {
+    app.bounce_settings_warning = None;
     app.bounce = None;
     app.cancel_waiting_bounce();
     // A close held back while a stem was published asks again only after a finished bounce, not after a later one.
@@ -140,8 +170,10 @@ fn stem_done(app: &mut SoundApp, mut export: StemsExport, path: std::path::PathB
             Ok(false)
         }
         Ok(None) => {
-            let reply = export.stems.reply();
+            let mut reply = export.stems.reply();
             explain_what_is_missing(app, BOUNCE_STEMS_ID, &reply);
+            app.report_settings_from(BOUNCE_STEMS_ID, &export.session, &export.unread, &mut reply);
+            tell_stems_unasked(app, export.unasked.take(), &export.status_before, &mut reply);
             let _ = export.reply.send(crate::control::ok(reply));
             Ok(true)
         }
@@ -179,7 +211,7 @@ pub fn step(app: &mut SoundApp, ctx: &egui::Context) {
             .engine
             .transport_requests
             .iter()
-            .any(|r| matches!(r, soundcraft_engine::TransportRequest::Record | soundcraft_engine::TransportRequest::RecordInto(_)))
+            .any(|r| matches!(r, soundcraft_engine::TransportRequest::Record(_) | soundcraft_engine::TransportRequest::RecordInto(..)))
     {
         stop(app, "Finish or cancel the bounce before recording");
         return;
@@ -225,7 +257,14 @@ pub fn step(app: &mut SoundApp, ctx: &egui::Context) {
             let failed: Vec<(&str, &str)> = done.failed_plugins.iter().map(|f| (f.plugin.as_str(), f.track.as_str())).collect();
             let off: Vec<&str> = done.left_out.iter().map(String::as_str).collect();
             // What is missing comes first, so a narrow window doesn't cut it off.
-            let said = [missing_audio(&audio), missing_plugins(&missing), failed_plugins(&failed), switched_off(&off), Some(bounced)];
+            let said = [
+                missing_audio(&audio),
+                missing_plugins(&missing),
+                failed_plugins(&failed),
+                switched_off(&off),
+                app.bounce_settings_warning.take(),
+                Some(bounced),
+            ];
             Some(said.into_iter().flatten().collect::<Vec<_>>().join(" "))
         }
         Err(e) => {
@@ -247,6 +286,7 @@ pub fn step(app: &mut SoundApp, ctx: &egui::Context) {
         app.ui.say(status);
     }
     app.bounce = None;
+    app.bounce_settings_warning = None;
     // A held native close was canceled by the window host. Request it again only on success,
     // through the normal unsaved-changes path, unless Save Changes was answered already: that
     // answer quits. On failure keep the window open to show the error.
@@ -306,10 +346,15 @@ pub(crate) fn publication_command(app: &mut SoundApp, id: &str) -> Option<Result
     // Refuse a new recording request while rendering, before it can enter the transport queue.
     // A request already in the queue is still protected by the check in `step`.
     if id == "transport.record" && under_way(app) {
-        app.ui.say(crate::localization::text("Finish or cancel the bounce before recording").to_owned());
+        app.ui.say(before_recording().to_owned());
         return Some(Err(app.ui.status.clone()));
     }
     None
+}
+
+/// Why nothing records while a bounce is under way.
+pub(crate) fn before_recording() -> &'static str {
+    crate::localization::text("Finish or cancel the bounce before recording")
 }
 
 /// The name of the plugin a bounce that hasn't begun to render waits for.
@@ -406,6 +451,13 @@ fn left_out(id: &str, reply: &Value) -> Option<String> {
 
 /// Puts what `reply` says command `id` went without, or left alone, on the status line.
 pub(crate) fn explain_what_is_missing(app: &mut SoundApp, id: &str, reply: &Value) {
+    if let Some(status) = render_warning(id, reply) {
+        app.ui.say(status);
+    }
+}
+
+/// What `reply` says command `id` went without, or left alone, as one status line.
+pub(crate) fn render_warning(id: &str, reply: &Value) -> Option<String> {
     let listed = |list: &str, name: &str| -> Vec<(&str, &str)> {
         let all = reply[list].as_array().into_iter().flatten();
         all.filter_map(|x| Some((x[name].as_str()?, x["track"].as_str()?))).collect()
@@ -414,9 +466,7 @@ pub(crate) fn explain_what_is_missing(app: &mut SoundApp, id: &str, reply: &Valu
     let missing = missing_plugins(&listed("missing_plugins", "plugin"));
     let failed = failed_plugins(&listed("failed_plugins", "plugin"));
     let status: Vec<String> = [audio, missing, failed, left_out(id, reply)].into_iter().flatten().collect();
-    if !status.is_empty() {
-        app.ui.say(status.join(" "));
-    }
+    (!status.is_empty()).then(|| status.join(" "))
 }
 
 /// Refuses to replace the session while a bounce, a freeze, or a command running in the background holds its own copy,

@@ -50,6 +50,8 @@ pub(crate) struct InsertReadings {
     /// The gain reduction of the first insert that reports any, dB.
     pub(crate) first_reduction: f32,
     pub(crate) reductions: [f32; INSERT_SLOTS],
+    /// The least each took off within the block, dB.
+    pub(crate) least_reductions: [f32; INSERT_SLOTS],
     pub(crate) levels: [InsertLevels; INSERT_SLOTS],
 }
 
@@ -61,24 +63,29 @@ impl InsertReadings {
         }
     }
 
-    /// Insert `slot` just played and reports `db` of gain reduction. Slots come in the order they play.
-    pub(crate) fn note_reduction(&mut self, slot: usize, db: f32) {
+    /// Insert `slot` just played and reports `db` of gain reduction, `least` at the least. Slots come in the order they play.
+    pub(crate) fn note_reduction(&mut self, slot: usize, db: f32, least: f32) {
         if self.first_reduction == 0.0 {
             self.first_reduction = db;
         }
         if let Some(own) = self.reductions.get_mut(slot) {
             *own = db;
         }
+        if let Some(own) = self.least_reductions.get_mut(slot) {
+            *own = least;
+        }
     }
 }
 
-/// How far behind the playhead, in samples, the sound is that a strip's fader and sends act on: the plugins and buses
+/// How far behind the playhead, in samples, the sound is that a strip's inserts, fader and sends act on: the plugins and buses
 /// before them made it late. A move during playback belongs there on the timeline, where their automation is read.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct Late {
     pub fader: Samples,
     pub pre_fader_sends: Samples,
     pub post_fader_sends: Samples,
+    /// By insert slot: what the plugins before it made late, not its own delay.
+    pub inserts: [Samples; INSERT_SLOTS],
 }
 
 impl StripMeter {
@@ -153,7 +160,7 @@ impl StripMeter {
         self.show_first_two();
         self.gain_reduction_db = inserts.first_reduction;
         self.insert_gain_reduction_db = inserts.reductions;
-        self.insert_least_reduction_db = Some(inserts.reductions);
+        self.insert_least_reduction_db = Some(inserts.least_reductions);
         self.insert_levels = inserts.levels;
     }
 

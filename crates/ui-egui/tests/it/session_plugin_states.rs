@@ -679,6 +679,73 @@ fn every_save_says_which_plugin_did_not_hand_over_its_settings() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+/// The same gain in two strips and the Master. The selected strip need not be the
+/// first one requested by a preset, and its Master goes into a session but not a preset.
+fn saving_tracks(unread: &[&str]) -> SoundApp {
+    crate::track_preset_state::install_clap_fixture();
+    let mut e = Engine::default();
+    for (name, kind) in [("Vox", "audio"), ("Keys", "audio"), ("Main", "master")] {
+        e.execute("track.new", &json!({"name": name, "kind": kind, "format": "stereo"})).unwrap();
+        e.execute("mix.insert", &json!({"track": name, "slot": "a", "plugin": "clap:org.soundcraft.test.gain"})).unwrap();
+    }
+    e.execute("edit.select", &json!({"tracks": ["Vox"]})).unwrap();
+    let player = Player::with_generations(e.session_arc(), e.state_generations(), &Default::default());
+    for name in unread {
+        let id = e.session().track_by_name(name).unwrap().id;
+        player.set_state_reader(id, 0, Box::new(|| None));
+    }
+    SoundApp::new(e, Some(player), Services::default())
+}
+
+#[test]
+fn an_unread_plugin_outside_the_file_causes_no_save_warning() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut app = saving_tracks(&["Keys"]);
+    for (id, params) in [
+        ("track.save_preset", json!({"path": dir.path().join("Vox.json"), "tracks": ["Vox", "Keys"]})),
+        ("file.export_selected_tracks_as_session", json!({"path": dir.path().join("Vox.scraft")})),
+        ("track.commit", json!({"tracks": ["Vox"]})),
+    ] {
+        let reply = app.run(id, params).unwrap();
+        assert!(reply.get("unread_plugins").is_none() && reply.get("warning").is_none(), "{id}: {reply}");
+        assert!(!app.ui.status.contains("on Keys") && !app.ui.announcement.contains("on Keys"), "{id}");
+    }
+}
+
+#[test]
+fn unread_plugins_match_the_tracks_written_by_each_save() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut app = saving_tracks(&["Vox", "Keys", "Main"]);
+    let preset = dir.path().join("Keys.json");
+    let export = dir.path().join("Keys.scraft");
+    let keys = app.engine.session().track_by_name("Keys").unwrap().id;
+    for (id, params, names) in [
+        ("track.save_preset", json!({"path": preset, "tracks": ["Keys", "Vox"]}), &["Keys"][..]),
+        ("file.export_selected_tracks_as_session", json!({"path": export, "tracks": [keys.0]}), &["Keys", "Main"]),
+        ("session.save_as", json!({"path": dir.path().join("All.scraft")}), &["Keys", "Main", "Vox"]),
+    ] {
+        app.ui.status.clear();
+        app.ui.announcement.clear();
+        let reply = app.run(id, params).unwrap();
+        let mut warned: Vec<_> = reply["unread_plugins"].as_array().unwrap().iter().map(|p| p["track"].as_str().unwrap()).collect();
+        warned.sort_unstable();
+        assert_eq!(warned, names, "{id}");
+        for name in ["Vox", "Keys", "Main"] {
+            let label = format!("on {name}");
+            assert_eq!(reply["warning"].as_str().unwrap().contains(&label), names.contains(&name), "{id}: {reply}");
+            assert_eq!(app.ui.status.contains(&label), names.contains(&name), "{id}: {}", app.ui.status);
+        }
+        assert_eq!(app.ui.status, app.ui.announcement, "{id}");
+    }
+    let saved: serde_json::Value = serde_json::from_slice(&std::fs::read(preset).unwrap()).unwrap();
+    assert_eq!(saved["name"], "Keys");
+    let mut reopened = Engine::default();
+    reopened.execute("session.open", &json!({"path": export})).unwrap();
+    let mut tracks: Vec<_> = reopened.session().tracks.iter().map(|t| t.name.as_str()).collect();
+    tracks.sort_unstable();
+    assert_eq!(tracks, ["Keys", "Main"]);
+}
+
 #[test]
 fn a_save_that_reads_the_settings_takes_the_note_away() {
     let dir = std::env::temp_dir().join(format!("soundcraft-session-plugin-states-reread-{}", std::process::id()));

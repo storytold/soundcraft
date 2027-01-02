@@ -10,7 +10,7 @@ use crate::edit as ops;
 use crate::{Clipboard, Engine, Result, ZoomMode, cmd};
 use serde_json::{Value, json};
 use soundcraft_dsp::follow::part;
-use soundcraft_model::{Clip, ClipContent, ClipId, EditMode, Fade, FadeShape, Session, Tool, TrackId, TrackKind};
+use soundcraft_model::{Clip, ClipContent, ClipId, EditMode, EditState, Fade, FadeShape, Session, Tool, TrackId, TrackKind};
 
 pub fn specs() -> Vec<CommandSpec> {
     vec![
@@ -81,6 +81,8 @@ pub fn specs() -> Vec<CommandSpec> {
         ),
         cmd!(noundo "edit.select_all", "Select All", ["Edit"], Some("Cmd+A"), "{}", always, select_all),
         cmd!(noundo "edit.select", "Set Edit Selection", [], None, "{tracks?: [id|name], start?, end?, clips?: [id], sources?: [id] (Clip List files), exact?: bool (ignore edit groups, and with start, clips don't change the tracks and the range to their own), add?: bool (keep the selected clips as they are; only `clips` follow their edit groups), timeline?: bool (start and end set the timeline selection, and the edit selection only while they are linked), keep_clips?: bool (keep clips, files and tracks when setting the range)}", always, select),
+        cmd!(noundo "edit.left_locator_at_playhead", "Set Left Locator at Playhead", [], None, "{} — moves the left locator (L) to the playhead", always, |e, _| locator_at_playhead(e, false)),
+        cmd!(noundo "edit.right_locator_at_playhead", "Set Right Locator at Playhead", [], None, "{} — moves the right locator (R) to the playhead", always, |e, _| locator_at_playhead(e, true)),
         cmd!(noundo "edit.select_none", "Deselect All", [], None, "{}", always, |e, _| {
             let s = e.session_mut();
             s.edit.selected_tracks.clear();
@@ -963,6 +965,9 @@ pub(super) fn select(e: &mut Engine, p: &Value) -> Result<Value> {
         ids_param(p, "edit.select", "clips", "clip ids (numbers)")?.map(|ids| ids.into_iter().map(soundcraft_model::ClipId).collect::<Vec<_>>());
     let sources = ids_param(p, "edit.select", "sources", "audio file ids (numbers)")?
         .map(|ids| ids.into_iter().map(soundcraft_model::SourceId).collect::<Vec<_>>());
+    // A click or drag that sets the selection ends a pause (Play then starts from the selection),
+    // also when it lands on the selection that is already there.
+    let sets_selection = st.is_some() || clips.is_some();
     let exact = bool_or(p, "exact", false);
     let add = bool_or(p, "add", false);
     let s = e.session();
@@ -1060,7 +1065,47 @@ pub(super) fn select(e: &mut Engine, p: &Value) -> Result<Value> {
     if ed != s.edit {
         e.session_mut().edit = ed;
     }
+    if sets_selection {
+        e.transport.paused = false;
+        e.transport.paused_selection = None;
+    }
     Ok(out)
+}
+
+/// `EditState::values` keys of the left and right locators, in samples.
+const LEFT_LOCATOR: &str = "locator.left";
+const RIGHT_LOCATOR: &str = "locator.right";
+
+/// The left and right locators (L, R): two session-wide positions of their own, saved with the
+/// session, which neither the edit selection, the timeline selection nor their link moves. L may
+/// lie after R. Both are at 0 until set.
+pub fn locators(edit: &EditState) -> (Samples, Samples) {
+    let at = |id| soundcraft_time::to_samples(edit.value(id, 0.0)).max(0);
+    (at(LEFT_LOCATOR), at(RIGHT_LOCATOR))
+}
+
+/// The stored values of L and R as they are, absent until set (which [`locators`] reads as 0).
+pub fn locator_values(edit: &EditState) -> [Option<f64>; 2] {
+    [LEFT_LOCATOR, RIGHT_LOCATOR].map(|id| edit.values.get(id).copied())
+}
+
+pub(crate) fn set_locator_values(edit: &mut EditState, values: [Option<f64>; 2]) {
+    for (id, v) in [LEFT_LOCATOR, RIGHT_LOCATOR].into_iter().zip(values) {
+        match v {
+            Some(v) => edit.values.insert(id.into(), v),
+            None => edit.values.remove(id),
+        };
+    }
+}
+
+/// Moves the left locator (or the `right` one) to the playhead: the play position while playing, where
+/// Play starts while stopped ([`crate::playback_range`]). Only that locator moves.
+fn locator_at_playhead(e: &mut Engine, right: bool) -> Result<Value> {
+    let at = if e.transport.playing { e.transport.position } else { crate::playback_range(e.session()).start }.max(0);
+    let edit = &mut e.session_mut().edit;
+    edit.values.insert((if right { RIGHT_LOCATOR } else { LEFT_LOCATOR }).into(), at as f64);
+    let (left, right) = locators(edit);
+    Ok(json!({"left": left, "right": right}))
 }
 
 fn shift_selection(e: &mut Engine, dir: i64) -> Result<Value> {
@@ -1129,18 +1174,14 @@ fn insert_silence(e: &mut Engine, p: &Value) -> Result<Value> {
     let tracks = tracks_required(e, "edit.insert_silence", p)?;
     let range = range_param(e, "edit.insert_silence", p)?;
     let sh = shuffle(e.session());
-    let follow = e.session().edit.automation_follows_edit;
     let s = e.session_mut();
     for t in &tracks {
         if sh {
             ops::make_room(s, *t, range.start, range.len()).map_err(|why| bad("edit.insert_silence", why))?;
         } else {
+            // As in `clear`: the curve around the range and under a locked clip plays as it did.
+            ops::flatten_unlocked(s, *t, range.start, range.end);
             ops::clear_range(s, *t, range, false);
-            if follow && let Some(tr) = s.track_mut(*t) {
-                for l in &mut tr.automation {
-                    l.clear_range(range.start, range.end);
-                }
-            }
         }
     }
     Ok(json!({"inserted": range.len()}))
@@ -1220,16 +1261,18 @@ fn heal(e: &mut Engine, p: &Value) -> Result<Value> {
 fn trim_to_selection(e: &mut Engine, p: &Value) -> Result<Value> {
     let tracks = tracks_required(e, "edit.trim_to_selection", p)?;
     let r = range_param(e, "edit.trim_to_selection", p)?;
+    let sh = shuffle(e.session());
     let s = e.session_mut();
-    let n: usize = tracks.iter().map(|t| ops::trim_to(s, *t, r)).sum();
+    let n: usize = tracks.iter().map(|t| ops::trim_to(s, *t, r, sh)).sum();
     Ok(json!({"trimmed": n}))
 }
 
 fn trim_edge(e: &mut Engine, p: &Value, start: bool) -> Result<Value> {
     let tracks = tracks_required(e, "edit.trim", p)?;
     let at = position_param(e, "edit.trim", p, "at")?.unwrap_or(e.session().edit.selection.start);
+    let sh = shuffle(e.session());
     let s = e.session_mut();
-    let n: usize = tracks.iter().map(|t| if start { ops::trim_start_to(s, *t, at) } else { ops::trim_end_to(s, *t, at) }).sum();
+    let n: usize = tracks.iter().map(|t| if start { ops::trim_start_to(s, *t, at, sh) } else { ops::trim_end_to(s, *t, at, sh) }).sum();
     Ok(json!({"trimmed": n}))
 }
 

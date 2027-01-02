@@ -21,6 +21,12 @@ fn on_main_thread() -> bool {
     std::thread::current().name() == Some("main")
 }
 
+/// Whether a mouse button is down. Not known here, so a control held without moving it counts as
+/// nobody's (see `soundcraft_dsp::GestureTracker::begin`).
+pub fn mouse_down() -> bool {
+    false
+}
+
 struct X {
     conn: RustConnection,
     root: Window,
@@ -154,6 +160,14 @@ impl HostWindow {
         let _ = x.conn.configure_window(self.id, &ConfigureWindowAux::new().stack_mode(StackMode::ABOVE));
         let _ = x.conn.flush();
         self.shown.store(true, Ordering::Relaxed);
+    }
+
+    /// Takes the window off screen because the plugin hid its editor: the window stays open (not
+    /// closed by the user), and `raise` shows it again.
+    pub fn hide(&self) {
+        let Some(x) = x().filter(|_| on_main_thread()) else { return };
+        let _ = x.conn.unmap_window(self.id);
+        let _ = x.conn.flush();
     }
 
     pub fn set_title(&self, title: &str) {

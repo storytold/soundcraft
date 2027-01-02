@@ -35,5 +35,6 @@ mod plugin_start;
 mod prefader_sends;
 #[allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 mod send_level_automation;
+mod send_routing_coefficients;
 #[allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 mod strip_mute_automation;

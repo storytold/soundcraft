@@ -821,7 +821,7 @@ fn apply_preset(app: &mut SoundApp, plugin: &str, track: soundcraft_model::Track
             .iter()
             .find(|p| p.id == plugin)
             .ok_or_else(|| crate::localization::text("no factory default for this plugin").to_string())?;
-        info.params.iter().map(|p| (p.id.to_string(), json!(p.default))).collect()
+        info.params.iter().map(|p| (p.id.to_string(), json!(info.start(p)))).collect()
     } else {
         let dir = crate::panels::preset_dir(app, plugin).ok_or_else(|| crate::localization::text("user presets need the desktop app").to_string())?;
         let file = crate::panels::preset_file(&dir, name, false).map_err(|e| e.to_string())?;

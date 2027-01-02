@@ -81,7 +81,7 @@ pub(super) fn universe(app: &mut SoundApp, ui: &mut Ui) {
     let vis1 = vis0 + (f64::from(tlw.max(100.0)) * s.edit.zoom.samples_per_px) as f32 / total;
     let vr = Rect::from_min_max(pos2(r.min.x + vis0 * r.width(), r.min.y - 2.0), pos2(r.min.x + vis1.min(1.0) * r.width(), r.max.y + 2.0));
     ui.painter().rect_stroke(vr, 2.0, Stroke::new(1.5, Tokens::current().universe_view), StrokeKind::Outside);
-    if app.is_playing() {
+    if app.is_playing() || app.engine.is_paused() {
         let x = r.min.x + app.position() as f32 / total * r.width();
         let line = [pos2(x, r.min.y), pos2(x, r.max.y)];
         // The Universe paints clips in their raw track colours, some as light as the neutral playback line: a dark

@@ -3,12 +3,13 @@ use super::routing::{free_bus_name, output_name, output_path_choices, route_name
 use super::slot_copy::{SlotKind, keyboard};
 use super::slots::{COMPACT_SLOT, Mark, dimmed, empty_slot, level_icon, used_slot};
 use super::{
-    Align2, Rect, Route, Sense, SoundApp, Stroke, StrokeKind, Tokens, Track, TrackId, Ui, db_text, fader, json, pan_knob, pan_text, pos2, regular,
-    text_toggle, vec2,
+    Align2, Rect, Route, Sense, SoundApp, Stroke, StrokeKind, Tokens, Track, TrackId, Ui, db_text, fader_response, json, pan_knob, pan_text, pos2,
+    regular, text_toggle, vec2,
 };
 use crate::controls::EditorUi as _;
 use crate::widgets::show_focus;
 use craft_ui::contract::{Politeness, announce};
+use soundcraft_engine::midi_learn::{Parameter, Target};
 
 fn pre_fader_focus_key(ctx: &egui::Context) -> egui::Id {
     egui::Id::unique(("send-pre-fader-focus", ctx.viewport_id()))
@@ -159,7 +160,17 @@ pub(crate) fn send_slot(app: &mut SoundApp, ui: &mut Ui, track: &Track, slot: us
             };
             let _ = level_resp.clone().on_hover_text(tip);
             if !level_mute {
-                level_resp.context_menu(|ui| send_options_menu(app, ui, id, slot, s, shown_db));
+                crate::app::context_menu(&level_resp, |ui| {
+                    send_options_menu(app, ui, id, slot, s, shown_db);
+                    if !cfg!(target_arch = "wasm32")
+                        && let Route::Bus(bus) = s.target
+                    {
+                        for (label, parameter) in [("Send level", Parameter::SendLevel { slot, bus }), ("Send pan", Parameter::SendPan { slot, bus })]
+                        {
+                            ui.menu_button(crate::localization::text(label), |ui| app.midi_learn_options(ui, Target { track: id, parameter }));
+                        }
+                    }
+                });
             }
         }
         None => empty_slot(ui, r, enabled && ui.rect_contains_pointer(r), mark),
@@ -340,6 +351,9 @@ fn send_window_contents(app: &mut SoundApp, ctx: &egui::Context) {
                     let mut pan = send.pan;
                     let pass = ui.add_enabled_ui(is_panned(app, id), |ui| {
                         let (knob, pass) = pan_knob(ui, 32.0, &mut pan, "Send pan (drag; double-click centres)");
+                        if let Route::Bus(bus) = send.target {
+                            app.midi_learn_menu(&knob, Target { track: id, parameter: Parameter::SendPan { slot, bus } });
+                        }
                         say_why_off(knob);
                         pass
                     });
@@ -355,7 +369,10 @@ fn send_window_contents(app: &mut SoundApp, ctx: &egui::Context) {
                 // Distinct from the strip's "Send A level for <track>" icon, so a label query while the window is open
                 // still picks one node.
                 let shown_db = app.engine.session().track(id).map_or(send.level_db, |t| displayed_send_db(app, t, slot, send.level_db));
-                let (db, pass) = fader(ui, fr, shown_db, ui.scope_id().with("send_fader"), "Send level fader");
+                let (response, db, pass) = fader_response(ui, fr, shown_db, ui.scope_id().with("send_fader"), "Send level fader");
+                if let Route::Bus(bus) = send.target {
+                    app.midi_learn_menu(&response, Target { track: id, parameter: Parameter::SendLevel { slot, bus } });
+                }
                 super::fader_edit(app, ui, &pass, &format!("send:{}:{slot}", id.0), |app| {
                     if let Some(db) = db {
                         move_send_fader(app, id, slot, db);
@@ -394,7 +411,7 @@ fn displayed_send_db(app: &SoundApp, track: &Track, slot: usize, stored: f32) ->
     let id = track.id;
     let grabbed = matches!(app.gesture, Some(crate::Gesture::SendFader { track: lead, slot: held })
         if held == slot && (lead == id || super::carried_members(app, lead, Some(slot)).any(|t| t.id == id)));
-    let overrides = super::fader_overrides_automation(grabbed, track.mixer.automation_mode, app.touched_sends.contains(&(id, slot)))
+    let overrides = super::fader_overrides_automation(grabbed, track.mixer.automation_mode, app.touched_sends.contains_key(&(id, slot)))
         || !app.is_playing() && app.stopped_send_overrides.contains(&(id, slot, super::control_instance(app, id, Some(slot))));
     super::displayed_db(track, &param, stored, app.position(), overrides).clamp(-144.0, 12.0)
 }
@@ -453,7 +470,7 @@ fn linked_levels(app: &SoundApp, id: TrackId, slot: usize, held: bool, back: f32
     let stopped = !app.is_playing();
     super::ridden_members(app, id, Some(slot))
         .filter(|t| !held || !super::carried_members(app, id, Some(slot)).any(|m| m.id == t.id))
-        .filter(|t| t.mixer.automation_mode == soundcraft_model::AutomationMode::Touch || !app.touched_sends.contains(&(t.id, slot)))
+        .filter(|t| t.mixer.automation_mode == soundcraft_model::AutomationMode::Touch || !app.touched_sends.contains_key(&(t.id, slot)))
         .filter(|t| !stopped || !app.stopped_send_overrides.contains(&(t.id, slot, super::control_instance(app, t.id, Some(slot)))))
         .filter_map(|t| {
             let stored = t.mixer.sends.get(slot)?.as_ref()?.level_db;

@@ -1845,13 +1845,34 @@ pub fn mono(size: f32) -> FontId {
     FontId::new(size, FontFamily::Monospace)
 }
 
+/// Gives the native windows the appearance of `mode` on macOS, so a Dark SoundCraft has dark title bars on a light Mac.
+/// egui passes its preference on to every window, also to one that opens later. Elsewhere the windows follow the OS:
+/// winit's Windows backend puts the OS's title bar back at the next OS change.
+pub(crate) fn dress_windows(ctx: &egui::Context, mode: ThemeMode) {
+    let want = match mode {
+        ThemeMode::Dark if cfg!(target_os = "macos") => egui::ThemePreference::Dark,
+        ThemeMode::Light if cfg!(target_os = "macos") => egui::ThemePreference::Light,
+        _ => egui::ThemePreference::System,
+    };
+    if ctx.options(|options| options.theme_preference) == want {
+        return;
+    }
+    // A window with an appearance of its own hears of no OS change. As it gives that up, winit reports the OS's theme
+    // only if it differs from the window's: so the window first takes the theme last heard of, and egui lets go of it
+    // at the end of the pass. A change missed in between is then reported.
+    if want == egui::ThemePreference::System
+        && let Some(heard) = ctx.system_theme()
+    {
+        let heard = if heard == egui::Theme::Light { egui::SystemTheme::Light } else { egui::SystemTheme::Dark };
+        ctx.send_viewport_cmd_to(egui::ViewportId::ROOT, egui::ViewportCommand::SetTheme(heard));
+    }
+    ctx.set_theme(want);
+}
+
 /// Make `light` (or dark) the active palette and apply its visuals. Call only when it changes.
 pub fn apply(ctx: &egui::Context, light: bool) {
     LIGHT_THEME.store(light, Ordering::Relaxed);
     let v = visuals(&Tokens::current(), light);
-    // Keep receiving native OS appearance changes even when our palette is manual. On macOS,
-    // pinning egui's theme also pins the window appearance and hides later OS changes.
-    ctx.set_theme(egui::ThemePreference::System);
     // Both egui style branches must use our resolved palette: egui can select either branch
     // as the OS changes, including while SoundCraft's manual Light/Dark choice stays fixed.
     ctx.all_styles_mut(|s| {
@@ -2800,6 +2821,33 @@ mod tests {
         assert_eq!(app.ui.language, crate::localization::Language::PortugueseBrazil);
     }
 
+    /// The native window's title bar follows a picked mode, and Follow System lets the OS decide again, after the window
+    /// took the theme last heard of: without that a change of the OS missed in Dark or Light would never be reported.
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn the_native_window_takes_the_picked_mode() {
+        use egui::SystemTheme;
+        let _palette = lock_test_palette();
+        let ctx = egui::Context::default();
+        crate::framework::install_headless(&ctx);
+        let mut app = SoundApp::new(soundcraft_engine::Engine::default(), None, Services::default());
+        let mut sent = |mode: ThemeMode| {
+            app.ui.theme = mode;
+            let raw = egui::RawInput { system_theme: Some(egui::Theme::Light), ..Default::default() };
+            let mut output = ctx.run_ui(raw, |ui| app.logic(ui.ctx()));
+            output.textures_delta.clear();
+            let commands = &output.viewport_output[&egui::ViewportId::ROOT].commands;
+            commands
+                .iter()
+                .filter_map(|command| if let egui::ViewportCommand::SetTheme(theme) = command { Some(*theme) } else { None })
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(sent(ThemeMode::Dark), [SystemTheme::Dark]);
+        assert_eq!(sent(ThemeMode::Dark), []);
+        assert_eq!(sent(ThemeMode::System), [SystemTheme::Light, SystemTheme::SystemDefault]);
+        assert_eq!(sent(ThemeMode::Light), [SystemTheme::Light]);
+    }
+
     #[test]
     fn application_frames_follow_system_appearance_and_preserve_manual_palettes() {
         // Mixer rendering tests also change the process-wide custom-painted palette.
@@ -2823,7 +2871,6 @@ mod tests {
                 let tokens = if light { Tokens::LIGHT } else { Tokens::DARK };
                 assert_eq!(is_light(), light, "custom palette for {mode:?} with {system_theme:?}");
                 assert_eq!(Tokens::current().panel_bg, tokens.panel_bg);
-                assert_eq!(ctx.options(|options| options.theme_preference), egui::ThemePreference::System);
                 for theme in [egui::Theme::Light, egui::Theme::Dark] {
                     let style = ctx.style_of(theme);
                     assert_eq!(style.visuals.dark_mode, !light);

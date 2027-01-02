@@ -85,6 +85,7 @@ fn a_plugin_that_is_left_alone_is_named_after_a_reconnect_and_a_bounce() {
     }
     let said = &h.state().ui.status;
     assert!(out.exists() && said.contains("Mix.wav") && said.contains("on Kick"), "{said}");
+    assert_eq!(said.matches("on Kick").count(), 1, "named once: {said}");
     let _ = std::fs::remove_dir_all(&dir);
 }
 
