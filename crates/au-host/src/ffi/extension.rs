@@ -37,6 +37,12 @@ struct Unit(AudioUnit);
 // owner at a time.
 unsafe impl Send for Unit {}
 
+/// The component to load, on its way to the thread that asks macOS for it.
+struct Wanted(AudioComponent);
+
+// SAFETY: a registered component lives as long as the process, and any thread may create instances of it.
+unsafe impl Send for Wanted {}
+
 enum Arrival {
     Awaited,
     Here(Unit, OSStatus),
@@ -70,14 +76,13 @@ impl Delivery {
         let end = Instant::now() + patience;
         let main = window::on_main_thread();
         loop {
-            if main {
-                turn_main_loop();
-            }
+            let waited = main && turn_main_loop();
             let mut state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
             let left = end.saturating_duration_since(Instant::now());
             if matches!(*state, Arrival::Awaited) && !left.is_zero() {
-                if !main {
-                    drop(self.arrived.wait_timeout(state, left));
+                if !waited {
+                    let pause = if main { left.min(Duration::from_secs_f64(TURN)) } else { left };
+                    drop(self.arrived.wait_timeout(state, pause));
                 }
                 continue;
             }
@@ -89,8 +94,11 @@ impl Delivery {
     }
 }
 
-/// Runs the main thread's loop for one [`TURN`] in our own mode. Only for the main thread.
-fn turn_main_loop() {
+/// Runs the main thread's loop for one [`TURN`] in our own mode. Only for the main thread. `false` when the loop came back
+/// at once as it has nothing to wait for, as in the command line, which has no window.
+fn turn_main_loop() -> bool {
+    /// `kCFRunLoopRunFinished`: the mode has no sources or timers.
+    const FINISHED: i32 = 1;
     static MODE: OnceLock<usize> = OnceLock::new();
     let mode = *MODE.get_or_init(|| {
         // SAFETY: the text is NUL-terminated ASCII; the string is kept for the process, and the main loop always exists.
@@ -103,22 +111,20 @@ fn turn_main_loop() {
             mode as usize
         }
     }) as CFTypeRef;
-    if mode.is_null() {
-        return;
-    }
-    // SAFETY: `mode` is a live string; this runs the calling thread's own loop.
-    unsafe {
-        CFRunLoopRunInMode(mode, TURN, 1);
-    }
+    // SAFETY: `mode` is a live string where it is used; this runs the calling thread's own loop.
+    !mode.is_null() && unsafe { CFRunLoopRunInMode(mode, TURN, 1) } != FINISHED
 }
 
 /// Creates an instance of `comp`, a live component, and waits for it at most `patience`. Never on the audio thread.
 pub fn load(comp: AudioComponent, patience: Duration) -> Result<AudioUnit, String> {
     let delivery = Arc::new(Delivery::new());
-    let handler = {
-        let delivery = Arc::clone(&delivery);
-        block2::RcBlock::new(move |unit: AudioUnit, status: OSStatus| {
-            if let Some(Unit(late)) = delivery.deliver(Unit(unit), status)
+    let there = Arc::clone(&delivery);
+    let wanted = Wanted(comp);
+    // On a thread of its own: macOS may wait for the unit's process inside the call, without a limit.
+    let ask = move || {
+        let Wanted(comp) = { wanted };
+        let handler = block2::RcBlock::new(move |unit: AudioUnit, status: OSStatus| {
+            if let Some(Unit(late)) = there.deliver(Unit(unit), status)
                 && !late.is_null()
             {
                 // SAFETY: macOS just handed over this instance, and nobody else has it.
@@ -126,10 +132,11 @@ pub fn load(comp: AudioComponent, patience: Duration) -> Result<AudioUnit, Strin
                     AudioComponentInstanceDispose(late);
                 }
             }
-        })
+        });
+        // SAFETY: `comp` is a live component. macOS copies the block, which owns all it uses, and may call it on any thread.
+        unsafe { AudioComponentInstantiate(comp, LOAD_OUT_OF_PROCESS, &handler) };
     };
-    // SAFETY: `comp` is a live component. macOS copies the block, which owns all it uses, and may call it on any thread.
-    unsafe { AudioComponentInstantiate(comp, LOAD_OUT_OF_PROCESS, &handler) };
+    std::thread::Builder::new().name("audio-unit-load".into()).spawn(ask).map_err(|e| e.to_string())?;
     match delivery.wait(patience) {
         Some((Unit(unit), 0)) if !unit.is_null() => Ok(unit),
         Some((_, status)) => Err(format!("AudioComponentInstantiate failed ({status})")),
@@ -139,7 +146,22 @@ pub fn load(comp: AudioComponent, patience: Duration) -> Result<AudioUnit, Strin
 
 #[cfg(test)]
 mod tests {
+    use super::super::{AudioComponentDescription, AudioComponentFindNext};
     use super::*;
+
+    /// macOS has no AUv3 of its own, but it also puts its older units into a process of their own when asked to.
+    #[test]
+    fn a_unit_comes_from_a_process_of_its_own() {
+        let [component_type, component_sub_type, component_manufacturer] = [b"aufx", b"lpas", b"appl"].map(|code| u32::from_be_bytes(*code));
+        let desc = AudioComponentDescription { component_type, component_sub_type, component_manufacturer, ..Default::default() };
+        // SAFETY: `desc` is a valid description.
+        let comp = unsafe { AudioComponentFindNext(ptr::null_mut(), &desc) };
+        assert!(!comp.is_null(), "macOS ships this unit");
+        let unit = load(comp, PATIENCE).unwrap();
+        // SAFETY: `load` gave this instance to us alone.
+        let status = unsafe { AudioComponentInstanceDispose(unit) };
+        assert_eq!(status, 0);
+    }
 
     #[test]
     fn a_unit_that_comes_too_late_is_given_back() {
