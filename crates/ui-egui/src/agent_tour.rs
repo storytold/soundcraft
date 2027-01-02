@@ -52,6 +52,8 @@ struct Element {
 #[derive(Default)]
 struct ReadTree {
     on: bool,
+    /// The window of the pass that is ending. By the time its output is there, egui names the window around it.
+    of: Option<egui::ViewportId>,
     passes: u32,
     elements: Vec<Element>,
 }
@@ -60,8 +62,11 @@ impl egui::Plugin for ReadTree {
     fn debug_name(&self) -> &'static str {
         "agent_tour"
     }
+    fn on_end_pass(&mut self, ui: &mut egui::Ui) {
+        self.of = Some(ui.ctx().viewport_id());
+    }
     fn output_hook(&mut self, ctx: &egui::Context, output: &mut egui::FullOutput) {
-        if !self.on || ctx.viewport_id() != egui::ViewportId::ROOT {
+        if !self.on || self.of != Some(egui::ViewportId::ROOT) {
             return;
         }
         let Some(update) = &output.platform_output.accesskit_update else { return };
@@ -203,6 +208,7 @@ impl Tour {
     fn give(&mut self, answer: Answer) {
         if matches!(answer, Answer::Stop | Answer::Done) {
             (self.step, self.focus) = (None, false);
+            self.draft.clear();
             self.stopped = answer == Answer::Stop;
             self.drop_queued();
         }
@@ -256,8 +262,9 @@ pub(crate) fn handle(app: &mut SoundApp, ctx: &egui::Context, method: &str, p: &
         ctx.request_repaint_after(Duration::from_secs_f64(wait));
         return None;
     }
-    if p.get("clear").and_then(Value::as_bool) == Some(true) {
+    if method == "ui.tour.show" && p.get("clear").and_then(Value::as_bool) == Some(true) {
         (app.tour.step, app.tour.focus) = (None, false);
+        app.tour.draft.clear();
         // (a Stop the agent doesn't know of is still to be told)
         if !app.tour.stopped {
             app.tour.answer = None;
@@ -514,8 +521,11 @@ fn card(app: &mut SoundApp, ctx: &egui::Context, screen: Rect, hole: Option<Rect
     let waits = app.tour.answer.is_some();
     let now = app.clock_now();
     let there = app.tour.there_until().is_none_or(|until| {
-        ctx.request_repaint_after(until.saturating_duration_since(now));
-        now < until
+        let left = until.saturating_duration_since(now);
+        if !left.is_zero() {
+            ctx.request_repaint_after(left);
+        }
+        !left.is_zero()
     });
     // (a question that is being typed is not taken away)
     let asks = there || !app.tour.draft.is_empty() || ctx.memory(|m| m.focused()) == Some(question_id());
@@ -586,7 +596,8 @@ fn card(app: &mut SoundApp, ctx: &egui::Context, screen: Rect, hole: Option<Rect
                 r
             };
             let button = |ui: &mut egui::Ui, on: bool, button: egui::Button<'_>| add(ui, on, button).clicked();
-            if window(app) != step.window {
+            let moved_out = app.ui.mix_separate && step.window == MainWindow::Mix;
+            if window(app) != step.window && !moved_out {
                 let name = match step.window {
                     MainWindow::Edit => tr("Back to the Edit window"),
                     MainWindow::Mix => tr("Back to the Mix window"),
@@ -594,7 +605,9 @@ fn card(app: &mut SoundApp, ctx: &egui::Context, screen: Rect, hole: Option<Rect
                 back = button(ui, true, egui::Button::new(name));
                 ui.add_space(8.0);
             } else if hole.is_none() {
-                say(ui, egui::RichText::new(tr("It isn't on screen right now.")).color(t.text_dim).size(12.0));
+                let why =
+                    if moved_out { tr("It is in the Mix window, which is a window of its own now.") } else { tr("It isn't on screen right now.") };
+                say(ui, egui::RichText::new(why).color(t.text_dim).size(12.0));
                 ui.add_space(8.0);
             } else {
                 // The controls below keep their ids, and with them the keyboard, when the line above comes or goes.
@@ -643,7 +656,7 @@ fn card(app: &mut SoundApp, ctx: &egui::Context, screen: Rect, hole: Option<Rect
                 }
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                     let next = if step.is_last() { tr("Done") } else { tr("Next") };
-                    let next = add(ui, !waits, egui::Button::new(egui::RichText::new(next).color(Color32::WHITE)).fill(t.accent_dark));
+                    let next = add(ui, !waits, egui::Button::new(egui::RichText::new(next).color(t.text_on(t.accent_dark))).fill(t.accent_dark));
                     // (not from a field the person went to meanwhile)
                     if !waits && std::mem::take(&mut app.tour.focus) && ctx.memory(|m| m.focused()).is_none_or(|id| id == next.id) {
                         next.request_focus();
