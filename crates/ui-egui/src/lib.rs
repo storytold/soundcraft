@@ -106,6 +106,7 @@ mod track_reorder;
 #[cfg(test)]
 mod exit_hook_tests;
 
+use app::{OutputOpen, OutputOpener};
 #[cfg(test)]
 use app::{automation_step_due, editor_changes, editor_states_due, failed_plugin_status};
 pub use channel_titles::{os_title, os_title_with_section};
@@ -1037,6 +1038,17 @@ pub struct SoundApp {
     /// Punch range to trim the take to (pre/post-roll recordings), or the loop range the passes
     /// start at when loop recording.
     punch: Option<Range>,
+    /// Why the audio input did not open, or was lost: it is not opened again until the devices
+    /// are reopened, and Record gives this reason.
+    input_error: Option<String>,
+    /// When a device loss last stopped a recording (uptime), and what was lost: the other side of
+    /// the same interface, lost a moment later, is named beside it ([`SoundApp::device_lost`]).
+    record_loss: Option<(f64, String)>,
+    /// A WASAPI Exclusive output opening on a thread of its own after Apply or Reconnect (#1963):
+    /// the open can take seconds when the driver does not keep up, so it must not hold the UI.
+    output_open: Option<OutputOpen>,
+    /// How the output opens, and whether off the UI thread (tests swap in a fake device).
+    output_opener: OutputOpener,
     /// The selection that is played was moved during the record pass (a marker recall, Tab): Stop leaves
     /// the insertion there instead of where the transport stopped.
     selection_cued: bool,

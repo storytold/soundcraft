@@ -931,6 +931,13 @@ impl SoundApp {
             .into();
             return;
         }
+        if self.output_opening() {
+            // The input opens with the output's rate and period, so it waits for the output. A
+            // MIDI pass waits too: MIDI is written into a take only by the audio callback, which
+            // does not exist while the output opens, and the new player ends the pass.
+            self.ui.status = crate::localization::text("Cannot record: the audio device is still opening.").into();
+            return;
+        }
         let from_input =
             audio_tracks && soundcraft_engine::io::take_inputs(self.engine.session(), 0).any(|(t, _)| super::audio::takes_audio_input(t));
         if from_input && self.player.as_ref().is_some_and(soundcraft_playback::Player::output_pending) {
@@ -1236,7 +1243,10 @@ impl SoundApp {
         let channels = self.recorder.as_ref().map_or(0, |r| r.channels);
         for (_, from) in soundcraft_engine::io::take_inputs(self.engine.session(), channels) {
             match from {
-                TakePlan::Input(_) if self.recorder.is_none() => return Err(crate::localization::text("no audio input device").into()),
+                // Why the input did not open, or was lost, when it is known.
+                TakePlan::Input(_) if self.recorder.is_none() => {
+                    return Err(self.input_error.clone().unwrap_or_else(|| crate::localization::text("no audio input device").into()));
+                }
                 // The player makes the busses and the instruments' outputs.
                 TakePlan::Bus(..) if self.player.is_none() => return Err(crate::localization::text("no audio output device").into()),
                 // The browser has no folder for its file.
@@ -1268,8 +1278,11 @@ impl SoundApp {
             r.set_speed(speed);
         }
         let device = self.recorder.as_ref().map_or("", |r| &r.device_name);
+        let input = self.recorder.as_ref().map(|r| &r.input);
         let mut plan = soundcraft_engine::io::plan_takes(&self.engine, &unsaved_dir, channels).map_err(|e| match e {
-            soundcraft_engine::EngineError::MissingInput(m) => super::audio::missing_input_text(&m, device),
+            soundcraft_engine::EngineError::MissingInput(m) => {
+                super::audio::missing_input_text(&m, device, input.unwrap_or(&soundcraft_playback::record::InputInfo::default()))
+            }
             e => e.to_string(),
         })?;
         if plan.is_empty() {
@@ -2139,6 +2152,34 @@ impl SoundApp {
         // Some tracks placed clips, others only lost theirs to the offset.
         if let Some(kept) = offset_kept.filter(|_| held || !(ids.is_empty() && midi_clips == 0)) {
             self.ui.status = format!("{} {kept}", self.ui.status);
+        }
+        // A WASAPI pass that delivered nothing, or digital silence while the device and mix
+        // formats differ, is not plain success (#1942); takes of digital silence are kept. Only a
+        // pass that armed audio takes has such a result: the recorder keeps the last audio
+        // pass's, which a MIDI-only pass after it must not report as its own.
+        let audio_pass = !plan.takes.is_empty();
+        if let Some(r) = &self.recorder
+            && let Some(w) = audio_pass_warning(audio_pass, r.last_pass(), &r.input)
+        {
+            log::warn!("recording: {w:?} on “{}” (input {:?})", r.device_name, r.input);
+            self.ui.status = super::audio::pass_warning_text(&self.ui.status, midi_clips, &w, &r.device_name, &r.input);
+        }
+        // In exclusive mode exact zeros are inputs with nothing connected, or a source switched
+        // off: no warning, only a note in the log of which inputs they were.
+        if audio_pass
+            && let Some(r) = &self.recorder
+            && r.input.wasapi_mode == Some(soundcraft_playback::devices::WasapiMode::Exclusive)
+            && let Some(pass) = r.last_pass()
+        {
+            let silent = soundcraft_playback::record::silent_inputs(pass);
+            if !silent.is_empty() {
+                let names: Vec<String> = silent.iter().map(|i| format!("In {}", i + 1)).collect();
+                log::info!(
+                    "recording: {} on “{}” recorded only digital silence (WASAPI exclusive: nothing connected, or the source is off)",
+                    names.join(", "),
+                    r.device_name
+                );
+            }
         }
         if held && (!ids.is_empty() || midi_clips > 0) {
             self.ui.status = format!("{}; {}", self.ui.status, held_takes_status(locked));
@@ -3891,6 +3932,8 @@ impl SoundApp {
                     self.play_end = None;
                     // The old capture belongs to the replaced document, never to the new one.
                     self.close_input_for_new_document();
+                    // The new document tries the input again, whatever failed for the old one.
+                    self.input_error = None;
                     self.collect_retro();
                     self.retro.clear();
                     self.bus_recorders.clear();
@@ -4094,6 +4137,17 @@ impl SoundApp {
             }
         }
     }
+}
+
+/// The warning for the recorder's last pass, when that pass is the one that just ended: only a
+/// pass that armed audio takes (`audio_pass`) has a result of its own. A MIDI-only pass never arms
+/// the recorder, which still holds the result of an earlier audio pass.
+fn audio_pass_warning(
+    audio_pass: bool,
+    last: Option<&soundcraft_playback::record::InputPass>,
+    input: &soundcraft_playback::record::InputInfo,
+) -> Option<soundcraft_playback::record::PassWarning> {
+    last.filter(|_| audio_pass).and_then(|pass| soundcraft_playback::record::pass_warning(input, pass))
 }
 
 /// A take's input offset: that of the first input channel it records. A take is moved as one, so
@@ -4486,6 +4540,18 @@ mod tests {
         });
         app.run("session.new", json!({"replace": true})).unwrap();
         assert!(app.take_plan.is_none());
+    }
+
+    /// An input that failed for one document is tried again by the next (#1963).
+    #[test]
+    fn a_new_session_tries_the_input_again() {
+        let mut app = SoundApp::new(soundcraft_engine::Engine::default(), None, crate::Services::default());
+        app.recorder_failed = true;
+        app.input_error = Some("the device is in use by another app".into());
+        app.run("session.new", json!({"replace": true})).unwrap();
+        app.handle_transport(0.0);
+        assert!(!app.recorder_failed, "the failed-input flag is cleared with the document");
+        assert!(app.input_error.is_none());
     }
 
     /// Stop leaves the files of a long take in a Media Folder to a thread, which reads them whole:
@@ -8290,6 +8356,18 @@ mod tests {
         let _ = std::fs::remove_file(&take);
     }
 
+    /// #1963: a MIDI-only pass after an audio pass that delivered no frames is not reported with
+    /// that pass's warning: the recorder keeps the earlier result, the new pass never touched it.
+    #[test]
+    fn a_midi_only_pass_does_not_take_the_warning_of_an_earlier_audio_pass() {
+        use soundcraft_playback::devices::WasapiMode;
+        use soundcraft_playback::record::{InputInfo, InputPass, PassWarning};
+        let input = InputInfo { host: "WASAPI".into(), wasapi_mode: Some(WasapiMode::Exclusive), ..InputInfo::default() };
+        let no_frames = InputPass { takes: 1, ..InputPass::default() };
+        assert_eq!(audio_pass_warning(true, Some(&no_frames), &input), Some(PassWarning::NoFrames), "the audio pass itself is flagged");
+        assert_eq!(audio_pass_warning(false, Some(&no_frames), &input), None, "the MIDI-only pass after it is not");
+    }
+
     /// Loop Record goes by Create New Playlists when Loop Recording as it is when recording
     /// starts: off, the takes stay off the playlists but the last one, on the track's playlist,
     /// and one Undo takes the recording back; on, each take but the last is also copied to a new
@@ -8469,6 +8547,8 @@ mod tests {
             let s = app.engine.session_mut();
             let source = s.sources[0].id;
             s.pool.insert(source, audio);
+            // `file.import_audio` took In 1, so the new track defaults to In 2; route it to the 1-channel recorder.
+            s.track_mut(armed).unwrap().mixer.input = soundcraft_model::Route::Hardware("In 1".into());
             app.player = Some(soundcraft_playback::Player::new(app.engine.session_arc()));
             app.recorder = Some(recorder);
             app.run("mix.record_arm", json!({"tracks": [armed], "value": true})).unwrap();

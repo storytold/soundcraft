@@ -48,8 +48,10 @@ midir.workspace = true
 thread-priority = "3.1.1"
 
 # The audio threads ask Windows for real-time priority, so a busy computer doesn't hold them up.
+# WASAPI exclusive mode (cpal opens shared mode only).
 [target.'cfg(windows)'.dependencies]
 cpal = { workspace = true, features = ["realtime"] }
+soundcraft-wasapi-host.workspace = true
 
 [target.'cfg(target_os = "windows")'.dependencies]
 soundcraft-winmm-midi.workspace = true

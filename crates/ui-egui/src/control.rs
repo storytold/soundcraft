@@ -660,50 +660,9 @@ fn handle(app: &mut SoundApp, ctx: &egui::Context, req: &ControlRequest) -> Opti
         "session.inspect" | "document.inspect" => {
             ok(soundcraft_engine::inspect::session(&app.engine, p.get("detail").and_then(Value::as_str) == Some("full")))
         }
-        "audio.health" => match &app.player {
-            Some(player) => {
-                let h = if p.get("reset").and_then(Value::as_bool) == Some(true) { player.take_health() } else { player.health() };
-                // Whether the input delivered a signal since it opened ("waiting", "heard", "silent"), its
-                // callbacks and frames since then (never reset), and, while a take records, each recorded
-                // input with how long it has delivered only exact zeros.
-                let input = app.recorder.as_ref().map(|r| {
-                    // One reading of the recorder gives both lists, so `silent_inputs` is always the
-                    // subset of `recorded` at `SILENT_AFTER` or more, even as the callback runs on.
-                    let silence = r.input_silence();
-                    let recorded: Vec<_> = silence
-                        .iter()
-                        .map(|(channel, silent)| json!({"input": format!("In {}", channel + 1), "silent_ms": silent.as_millis() as u64}))
-                        .collect();
-                    let silent_inputs: Vec<_> = silence
-                        .iter()
-                        .filter(|(_, silent)| *silent >= soundcraft_playback::record::SILENT_AFTER)
-                        .map(|(channel, _)| format!("In {}", channel + 1))
-                        .collect();
-                    json!({
-                        "signal": r.signal().name(),
-                        "callbacks": r.input_callbacks(),
-                        "frames": r.input_frames(),
-                        "channels": r.channels,
-                        "recorded": recorded,
-                        "silent_inputs": silent_inputs,
-                    })
-                });
-                ok(json!({
-                    "device": player.device_name,
-                    "silent": player.silent,
-                    // The output cannot play until the device is reopened.
-                    "lost": player.lost(),
-                    // The device has not answered yet; the silent clock runs until it does.
-                    "pending": player.output_pending(),
-                    "input": input,
-                    "sample_rate": player.device_rate,
-                    // On the device default, the size the open stream runs at.
-                    "buffer_frames": player.device_buffer.or(player.device_buffer_running),
-                    "buffer_default": !player.silent && player.device_buffer.is_none(),
-                    "health": h,
-                }))
-            }
-            None => err("no audio output"),
+        "audio.health" => match audio_health(app, p) {
+            Ok(v) => ok(v),
+            Err(e) => err(e),
         },
         "ui.system_usage" => ok(json!(crate::system_usage::usage(app.engine.session(), app.engine.disk_trouble_at_open()))),
         "ui.inspect" => {
@@ -1151,6 +1110,88 @@ fn encode(img: &egui::ColorImage, path: Option<&str>, token: u64) -> Value {
 
 /// Standard padded Base64 without line wrapping, shared across Craft apps.
 pub use craft_mime::transfer::base64;
+
+/// `audio.health`: the output's health since it opened (or the last `reset`), the device, and
+/// the buffer it runs at (`buffer_frames`: what the stream reports, which in WASAPI Exclusive mode
+/// can be the device's minimum period above the chosen size; the chosen size, or null for the
+/// device default, when the stream reports none), the chosen size (`buffer_chosen`),
+/// `exclusive_pace` when a WASAPI Exclusive output did not keep up at the buffer it first opened
+/// at and runs at a larger one ([`pace_json`], #1963), the open input, and why the input did not
+/// open or was lost (`input_error`, null otherwise), so a failed input is not read as one never
+/// opened.
+pub(crate) fn audio_health(app: &SoundApp, p: &Value) -> Result<Value, String> {
+    let player = app.player.as_ref().ok_or("no audio output")?;
+    let h = if p.get("reset").and_then(Value::as_bool) == Some(true) { player.take_health() } else { player.health() };
+    Ok(json!({
+        "device": player.device_name,
+        "silent": player.silent,
+        // The output cannot play until the device is reopened.
+        "lost": player.lost(),
+        "pending": player.output_pending(),
+        "sample_rate": player.device_rate,
+        "buffer_frames": player.device_buffer_running.or(player.device_buffer),
+        "buffer_chosen": player.device_buffer,
+        "buffer_default": !player.silent && player.device_buffer.is_none(),
+        "wasapi_mode": player.wasapi_mode,
+        "exclusive_pace": pace_json(player.exclusive_pace.as_ref()),
+        "health": h,
+        "input": app.recorder.as_ref().map(input_json),
+        "input_error": app.input_error,
+    }))
+}
+
+/// A WASAPI Exclusive output's [`soundcraft_playback::PaceNote`] as `audio.health` and
+/// `ui.audio_device` report it: the buffer that did not keep up (`slow_frames`), the time between
+/// the driver's events there (`event_interval_ms`), how fast the frames went out
+/// (`ratio`, a share of the rate), the buffer it runs at now (`running`) and whether that keeps up
+/// (`keeps_up`). Null when the output kept up at the buffer it first opened at.
+pub(crate) fn pace_json(note: Option<&soundcraft_playback::PaceNote>) -> Value {
+    note.map_or(Value::Null, |n| {
+        json!({
+            "slow_frames": n.slow_frames,
+            "event_interval_ms": n.event_interval_ms(),
+            "ratio": (n.ratio * 1000.0).round() / 1000.0,
+            "running": n.running,
+            "keeps_up": n.keeps_up,
+        })
+    })
+}
+
+/// The open input as `audio.health` and `ui.audio_device` report it: the device, its rate and
+/// channels, how it opened (audio system, WASAPI mode, sample format, buffer, and on WASAPI the
+/// endpoint's device format and Windows' shared mix format), the callbacks, frames,
+/// silent-marked packets, packets that followed lost input and (WASAPI Exclusive) capture passes
+/// skipped for want of a packet since it opened, and the last pass with its warning, if any.
+pub(crate) fn input_json(r: &soundcraft_playback::record::Recorder) -> Value {
+    let (callbacks, frames, silent_packets) = r.counts();
+    let silence = r.input_silence();
+    let recorded: Vec<_> =
+        silence.iter().map(|(channel, silent)| json!({"input": format!("In {}", channel + 1), "silent_ms": silent.as_millis() as u64})).collect();
+    let silent_inputs: Vec<_> = silence
+        .iter()
+        .filter(|(_, silent)| *silent >= soundcraft_playback::record::SILENT_AFTER)
+        .map(|(channel, _)| format!("In {}", channel + 1))
+        .collect();
+    let last_pass = r.last_pass().map(|pass| {
+        let warning = soundcraft_playback::record::pass_warning(&r.input, pass).map(|w| format!("{w:?}"));
+        json!({"pass": pass, "warning": warning})
+    });
+    json!({
+        "device": r.device_name,
+        "sample_rate": r.sample_rate,
+        "channels": r.channels,
+        "format": r.input,
+        "signal": r.signal().name(),
+        "callbacks": callbacks,
+        "frames": frames,
+        "silent_packets": silent_packets,
+        "discontinuities": r.discontinuities(),
+        "skipped_passes": r.skipped_passes(),
+        "recorded": recorded,
+        "silent_inputs": silent_inputs,
+        "last_pass": last_pass,
+    })
+}
 
 fn control_command_waits_for_try(id: &str, params: &Value) -> bool {
     let lane = params.get("param").and_then(Value::as_str).is_some_and(|param| param.starts_with("plugin:"));

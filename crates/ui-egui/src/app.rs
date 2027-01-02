@@ -24,6 +24,7 @@ mod wait_note;
 #[cfg(test)]
 pub(crate) use audio::InputDriver;
 pub(crate) use audio::{InputWidth, LowLatency, PendingReopen, SignalWatch, Stall, save_left_audio_out};
+pub(crate) use audio::{OutputOpen, OutputOpener};
 pub(crate) use commands::shown_section_text;
 pub(crate) use input::{HeldPress, mix_raw_input};
 pub(crate) use midi::MidiPreview;
@@ -81,6 +82,10 @@ impl SoundApp {
             take_plan_stopped: false,
             last_take_kept: false,
             punch: None,
+            input_error: None,
+            record_loss: None,
+            output_open: None,
+            output_opener: OutputOpener::default(),
             selection_cued: false,
             record_selection: None,
             midi_punch: None,
@@ -380,9 +385,28 @@ impl SoundApp {
         // text only through the running instance.
         app.engine.set_temporary_plugins(false);
         app.set_player(player);
+        app.note_output();
         // The solo mode it starts in is no news: what changes it is.
         app.take_solo_mode();
         app
+    }
+
+    /// Take the saved preferences at launch (they replace the UI state, the status line included),
+    /// then say again what the output opened at launch needs said ([`SoundApp::note_output`]).
+    pub fn set_preferences(&mut self, prefs: UiState) {
+        self.set_ui_state(prefs);
+        // The saved language, as `logic` and `ui` enter it: outside them text is English.
+        let _language = crate::localization::enter(self.ui.language);
+        self.note_output();
+    }
+
+    /// The output opened at launch: say why it did not open, or that it runs at a larger buffer
+    /// (#1963), as a later reopen does.
+    fn note_output(&mut self) {
+        if let Some(player) = self.player.take() {
+            self.note_open_error(&player);
+            self.player = Some(player);
+        }
     }
 
     /// The open audio player.
@@ -646,6 +670,7 @@ impl SoundApp {
                 self.end_idle_merge();
             }
         }
+        self.poll_output_open();
         // A punch's tail ends on a frame of its own: the input took in all the punch needs.
         if let Some(left) = self.poll_take_tail() {
             ctx.request_repaint_after(left);
@@ -719,8 +744,9 @@ impl SoundApp {
         // The end of a pass being finished on another thread is also only seen on a frame.
         let soon = self.finishing.is_some() || self.player.as_ref().is_some_and(Player::any_editor_open);
         // A covered window gets no other frames, and a playing plugin may change its latency.
+        // An output opening off the UI thread is taken on the first frame after it is there.
         let plugins_play = self.is_playing() && self.player.as_ref().is_some_and(Player::has_hosted_plugins);
-        ctx.request_repaint_after_secs(if soon {
+        ctx.request_repaint_after_secs(if soon || self.output_opening() {
             0.03
         } else if plugins_play {
             0.1

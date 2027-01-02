@@ -47,6 +47,7 @@ const LAYERS: &[(&str, u8)] = &[
     ("clap-host", 1),
     ("vst3-host", 1),
     ("au-host", 1),
+    ("wasapi-host", 1),
     ("winmm-midi", 1),
     ("model", 2),
     ("mix", 3),

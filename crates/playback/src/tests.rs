@@ -1879,6 +1879,34 @@ fn mono_device_averages_stereo_before_clipping() {
     }
 }
 
+/// #1942: an exclusive output asked for 128 frames runs at the device's 144-frame minimum period.
+/// Its render callback must fill each 144-frame packet with the mix (the stereo main on the first
+/// two of the 8 channels opened, the others silent, the clip's samples in order across packets),
+/// and count each packet at its own length, whatever buffer was chosen.
+#[test]
+fn an_exclusive_output_fills_every_packet_of_the_period_it_runs_at() {
+    use soundcraft_model::ChannelFormat;
+    let (chosen, period, channels) = (128usize, 144usize, 8usize);
+    let ramp: Vec<f32> = (0..4 * period).map(|i| (i as f32 + 1.0) / 1024.0).collect();
+    let st = audio_output_state(ChannelFormat::Stereo, vec![ramp.clone(), ramp.iter().map(|x| -x).collect()]);
+    let fault = Arc::new(Fault::default());
+    let mut render = callback::render_callback(st, Arc::clone(&fault), 48_000.0);
+    let mut packet = vec![9.0f32; period * channels];
+    for n in 0..3 {
+        render(&mut packet, channels);
+        for (i, frame) in packet.chunks(channels).enumerate() {
+            let want = ramp[n * period + i];
+            assert!((frame[0] - want).abs() < 1e-6 && (frame[1] + want).abs() < 1e-6, "packet {n}, frame {i}: {frame:?}, want ±{want}");
+            assert!(frame[2..].iter().all(|&x| x == 0.0), "packet {n}, frame {i}: only the main's channels carry the mix: {frame:?}");
+        }
+    }
+    assert_ne!(chosen, period);
+    assert_eq!(fault.health().callbacks, 3);
+    // 3 packets of 144 frames rendered in far less than 3 ms each: the load is a share of 144
+    // frames, the period it runs at.
+    assert!(fault.health().worst_load < 1.0);
+}
+
 #[test]
 fn resampling_at_a_short_block_edge_does_not_mix_in_stale_frames() {
     use soundcraft_model::ChannelFormat;
@@ -3951,6 +3979,30 @@ fn side_makes_a_reverb_again_for_each_response_it_is_given() {
     s.track_mut(t).unwrap().mixer.inserts[0] = None;
     side.prepare(&s, &Default::default());
     assert!(side.shadow.is_empty());
+}
+
+/// #1963: a player opened off the UI thread (a WASAPI Exclusive Apply) must not create the
+/// session's plugins on that thread: it only opens the device, and the plugins are made by the
+/// thread that then calls `update_session`.
+#[test]
+fn plugins_are_prepared_by_the_thread_that_updates_the_session_not_the_one_that_opens_the_device() {
+    use soundcraft_model::{ChannelFormat, Insert, TrackKind};
+    let mut s = soundcraft_model::Session::default();
+    let t = s.add_track(TrackKind::Audio, ChannelFormat::Mono, None);
+    s.track_mut(t).unwrap().mixer.inserts[0] = Some(Insert::new("clap:does.not.exist"));
+    let s = Arc::new(s);
+    let opener = std::thread::spawn({
+        let s = Arc::clone(&s);
+        move || {
+            let p = Player::open_device(s, &AudioConfig::default());
+            assert!(!p.has_prepared(t, 0), "the open thread prepared a plugin");
+            p
+        }
+    });
+    let p = opener.join().unwrap();
+    assert!(!p.has_prepared(t, 0));
+    p.update_session(s, &StateGenerations::new());
+    assert!(p.has_prepared(t, 0), "the UI thread prepares the plugin when it hands the session over");
 }
 
 /// Saving what a live plugin already holds keeps it running. Copying another state onto it
@@ -9179,6 +9231,9 @@ fn opened_output(closed: &Arc<AtomicBool>) -> (Tried, Receiver<Cmd>, Sender<Vec<
         config: cpal::StreamConfig { channels: 2, sample_rate: 48_000, buffer_size: cpal::BufferSize::Default },
         buffer_range: None,
         running: Some(512),
+        wasapi_mode: None,
+        exclusive_pace: None,
+        skipped_passes: None,
         input: None,
         #[cfg(all(windows, feature = "asio"))]
         asio_device: None,

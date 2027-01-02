@@ -106,6 +106,7 @@ mod tests {
                 plays: AtomicU64::new(0),
                 side: Arc::new(Mutex::new(Side::new(48_000.0, channel().1))),
                 _stream: None,
+                skipped_passes: None,
                 #[cfg(any(target_os = "linux", target_os = "macos", target_os = "windows"))]
                 sync_output: Mutex::default(),
                 late: Mutex::new(None),
@@ -130,6 +131,9 @@ mod tests {
                 device_buffer_range: None,
                 device_buffer_running: None,
                 silent: false,
+                wasapi_mode: None,
+                open_error: None,
+                exclusive_pace: None,
                 opened_input: Mutex::new(None),
             };
             Late { player, sent, to_callback, callback }

@@ -36,6 +36,60 @@ pub struct AudioConfig {
     /// Further output devices, each with the hardware outputs it plays ([`crate::extra`]).
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub extra_outputs: Vec<crate::extra::ExtraOutput>,
+    /// How WASAPI opens the input and output devices (Windows). Other audio systems ignore it.
+    pub wasapi_mode: WasapiMode,
+}
+
+/// How WASAPI opens the devices. The mode is chosen in Setup › Playback Engine and applies to
+/// the whole device: input and output both.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum WasapiMode {
+    /// Through Windows' audio engine, at its mix format: other applications keep using the
+    /// device.
+    #[default]
+    Shared,
+    /// The device alone, at its own format (every channel, the session's rate where the device
+    /// takes it); other applications can't use it meanwhile. Latency depends on the driver: it
+    /// can be higher than in shared mode (#1942).
+    Exclusive,
+}
+
+impl WasapiMode {
+    /// The mode's name in settings, commands and logs.
+    pub fn name(self) -> &'static str {
+        match self {
+            WasapiMode::Shared => "shared",
+            WasapiMode::Exclusive => "exclusive",
+        }
+    }
+
+    /// The mode a name means (`shared`, `exclusive`; any case).
+    pub fn parse(s: &str) -> Option<WasapiMode> {
+        [WasapiMode::Shared, WasapiMode::Exclusive].into_iter().find(|m| m.name().eq_ignore_ascii_case(s))
+    }
+}
+
+/// Whether the devices of audio system `host` open in WASAPI exclusive mode: only on WASAPI, and
+/// only when the user chose Exclusive.
+pub fn exclusive_applies(mode: WasapiMode, host: &str) -> bool {
+    mode == WasapiMode::Exclusive && host.eq_ignore_ascii_case("WASAPI")
+}
+
+/// Whether `cfg`'s devices open in WASAPI exclusive mode on this machine: its audio system (else
+/// the default one) is WASAPI and Exclusive mode is chosen. Always false off Windows.
+pub fn opens_exclusively(cfg: &AudioConfig) -> bool {
+    if cfg.wasapi_mode != WasapiMode::Exclusive {
+        return false;
+    }
+    #[cfg(windows)]
+    {
+        exclusive_applies(cfg.wasapi_mode, host(cfg).id().name())
+    }
+    #[cfg(not(windows))]
+    {
+        false
+    }
 }
 
 /// One device as the settings window lists it.
@@ -655,6 +709,35 @@ pub(crate) fn host(cfg: &AudioConfig) -> cpal::Host {
             }
             cpal::default_host()
         })
+}
+
+/// The device to open when `want` names one (`found` is it, when it is there): it, or with no
+/// name the default. A missing named device falls back to the default in shared mode, as it
+/// always has; in exclusive mode it does not. Exclusive mode takes a device away from every
+/// other application, so it opens only a device the user chose. Rather than
+/// taking another device, the error names the chosen one and how to get it back, so the user
+/// decides whether to reconnect it or choose another.
+#[cfg(any(windows, test))]
+pub(crate) fn choose<D>(want: Option<&str>, found: Option<D>, exclusive: bool, default: impl FnOnce() -> Option<D>) -> Result<Option<D>, String> {
+    match (want, found) {
+        (_, Some(d)) => Ok(Some(d)),
+        (Some(want), None) if exclusive => Err(format!(
+            "“{want}” is not available. In Exclusive mode only the chosen device opens: connect it, then use Reconnect audio device in Setup › Playback Engine, or choose another device."
+        )),
+        (Some(want), None) => {
+            log::warn!("audio device `{want}` is not available; using the default");
+            Ok(default())
+        }
+        (None, None) => Ok(default()),
+    }
+}
+
+/// The named output (or input) device of `host` for exclusive mode, else the default when no name
+/// is given; a missing named device returns an error instead of falling back to the default.
+#[cfg(windows)]
+pub(crate) fn exclusive_device(host: &cpal::Host, name: Option<&str>, output: bool) -> Result<Option<cpal::Device>, String> {
+    let found = chosen_device(host, name, output);
+    choose(name, found, true, || own_default(host, output))
 }
 
 /// The output (or input) device of `host` that the saved `name` means ([`find_saved`]), when it is there.
@@ -1390,10 +1473,17 @@ mod tests {
             sample_rate: Some(48_000),
             buffer_size: Some(256),
             extra_outputs: vec![crate::extra::ExtraOutput { device: "Line 3-4".into(), first: 2, channels: 2 }],
+            wasapi_mode: WasapiMode::Exclusive,
         };
         let s = serde_json::to_string(&c).unwrap();
         assert_eq!(serde_json::from_str::<AudioConfig>(&s).unwrap(), c);
         assert_eq!(serde_json::from_str::<AudioConfig>("{}").unwrap(), AudioConfig::default());
+        let saved_before = r#"{"system":"WASAPI","output":"Speakers","input":null,"sample_rate":48000,"buffer_size":256}"#;
+        assert_eq!(
+            serde_json::from_str::<AudioConfig>(saved_before).unwrap().wasapi_mode,
+            WasapiMode::Shared,
+            "settings saved before the mode existed stay Shared"
+        );
         assert_eq!(serde_json::from_str::<AudioConfig>(r#"{"output":"X","unknown":1}"#).unwrap().output.as_deref(), Some("X"));
     }
 
@@ -1595,6 +1685,32 @@ mod tests {
     fn a_device_that_runs_at_the_chosen_size_gets_no_note() {
         assert_eq!(buffer_note(Some(480), None, None, Some(480)), None);
         assert!(buffer_note(Some(256), None, None, Some(480)).is_some(), "another size still gets one");
+    }
+
+    /// Exclusive mode is a WASAPI choice: other systems open as before whatever is saved, and
+    /// WASAPI opens exclusively only when chosen.
+    #[test]
+    fn only_wasapi_opens_exclusively_and_only_when_chosen() {
+        assert!(exclusive_applies(WasapiMode::Exclusive, "WASAPI"));
+        assert!(!exclusive_applies(WasapiMode::Shared, "WASAPI"));
+        for host in ["ASIO", "CoreAudio", "ALSA", "JACK", ""] {
+            assert!(!exclusive_applies(WasapiMode::Exclusive, host), "{host}");
+        }
+        assert_eq!(WasapiMode::parse("Exclusive"), Some(WasapiMode::Exclusive));
+        assert_eq!(WasapiMode::parse("raw"), None);
+    }
+
+    /// A missing chosen device falls back to the default in shared mode only: exclusive mode
+    /// never takes a device the user did not choose away from other applications, and says the
+    /// chosen one is missing. With no device chosen, the default is the choice in both modes.
+    #[test]
+    fn exclusive_mode_opens_only_the_chosen_device() {
+        let default = || Some("NVIDIA HDA");
+        assert_eq!(choose(Some("Model 12"), None, false, default), Ok(Some("NVIDIA HDA")));
+        let missing = choose(Some("Model 12"), None::<&str>, true, default).unwrap_err();
+        assert!(missing.starts_with("“Model 12” is not available."), "{missing}");
+        assert_eq!(choose(Some("Model 12"), Some("Model 12"), true, default), Ok(Some("Model 12")));
+        assert_eq!(choose(None, None, true, default), Ok(Some("NVIDIA HDA")), "the default chosen");
     }
 
     #[test]
