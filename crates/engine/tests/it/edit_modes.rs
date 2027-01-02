@@ -2981,7 +2981,9 @@ fn a_slip_copy_with_automation_following_brings_its_points_like_a_paste() {
         set_points(&mut e, t, &[500, 6200, 6800]);
         let [copy] = copied(&mut e, json!({"clips": [ids[0].0], "to": 6000, "copy": true}))[..] else { panic!("{mode}: one copy") };
         let at = start(&e, copy);
-        let mut want: Vec<i64> = [500, 6200, 6800].into_iter().filter(|p| !(at..at + 1000).contains(p)).chain([at + 500]).collect();
+        // The points at both edges hold the level in and around the copy.
+        let own = [at - 1, at, at + 500, at + 999, at + 1000];
+        let mut want: Vec<i64> = [500, 6200, 6800].into_iter().filter(|p| !(at..at + 1000).contains(p)).chain(own).collect();
         want.sort_unstable();
         assert!([6200, 6800].iter().any(|p| (at..at + 1000).contains(p)), "{mode}: the copy lands over points ({at})");
         assert_eq!(points(&e, t), want, "{mode}: the clip's point is copied under the copy, replacing what was there");
