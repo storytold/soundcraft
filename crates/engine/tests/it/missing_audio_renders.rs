@@ -104,7 +104,7 @@ fn a_generator_fills_a_clip_whose_file_is_missing() {
     e.execute("audiosuite.process", &json!({"process": "signal_generator", "clips": [clip.0]})).unwrap();
 }
 
-/// Commit needs the impulse response of an IR Reverb that is on. One that is bypassed isn't heard.
+/// Commit needs the impulse response of a Convolution Reverb that is on. One that is bypassed isn't heard.
 #[test]
 fn commit_refuses_a_missing_sample_only_where_it_is_heard() {
     let dir = tempfile::tempdir().unwrap();

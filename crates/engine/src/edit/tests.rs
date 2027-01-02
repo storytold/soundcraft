@@ -499,7 +499,7 @@ fn insert_silence_and_trim() {
     insert_silence(&mut s, t, Range::new(2000, 2500));
     assert_eq!(clips(&s, t), vec![(1000, 1000, 1000), (2500, 3000, 2000)]);
     let (mut s, t) = session_with_clip();
-    trim_to(&mut s, t, Range::new(1500, 2000));
+    trim_to(&mut s, t, Range::new(1500, 2000), false);
     assert_eq!(clips(&s, t), vec![(1500, 500, 1500)]);
 }
 
@@ -763,6 +763,23 @@ fn trimmed_clip_scales_a_stretched_clips_offset() {
     // 1000 file samples before the clip span 2000 timeline samples at half speed.
     let c = trimmed_clip(&s, id, Some(0), None, false).unwrap();
     assert_eq!((c.start, c.source_offset()), (8000, 0));
+}
+#[test]
+fn only_a_note_that_can_be_heard_ends_a_ringing_one() {
+    let length_before = |at: i64, other: u64, muted: bool| {
+        let note = |start, length| soundcraft_midi::Note { pitch: 60, velocity: 100, release_velocity: 64, channel: 0, start, length };
+        let mut notes = [
+            ClipNote { note: note(0, 3840), clip: ClipId(1), clip_end: 960, muted: false },
+            ClipNote { note: note(at, 240), clip: ClipId(other), clip_end: 2880, muted },
+        ];
+        end_overlong_notes(&mut notes);
+        notes[0].note.length
+    };
+    assert_eq!(length_before(1920, 2, false), 1920);
+    assert_eq!(length_before(1920, 2, true), 3840);
+    assert_eq!(length_before(1920, 1, false), 3840, "in one clip they overlap");
+    assert_eq!(length_before(480, 1, false), 720, "one its own clip plays takes it over: both end together");
+    assert_eq!(length_before(0, 2, false), 240, "of two that start together, the later clip's goes on to its own end");
 }
 
 /// Shuffle's other moves that open room before a locked clip (a move in from past the lock, a

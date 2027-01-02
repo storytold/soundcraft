@@ -2,6 +2,7 @@
 //! again and again.
 use super::row_name;
 use crate::SoundApp;
+use crate::controls::EditorUi as _;
 use crate::localization;
 use crate::panels::midi_editor::announce;
 use egui::{Id, Popup, PopupCloseBehavior, Response, Ui};
@@ -25,25 +26,26 @@ pub(super) fn show(app: &mut SoundApp, ui: &mut Ui, clip: u64, pitch: u8, rows: 
     let mut run: Option<(String, &str, Value)> = None;
     let give_back = !crate::framework::dialog_open(app, ui.ctx());
 
+    // Keep the popup anchors in the host focus order for Shift+Tab and Escape.
     let fill =
         ui.button(localization::text("Fill")).on_hover_text(crate::localized_format!("Fill {row} with a pattern", row = row_name(names, pitch)));
     menu(ui, &fill, give_back, Held { clip, pitch, rows: rows.to_vec() }, |ui, pitch, _| {
-        ui.label(row_name(names, pitch));
+        ui.caption(row_name(names, pitch));
         for (label, every) in [
             (localization::text("Every step"), 1),
             (localization::text("Every 2nd step"), 2),
             (localization::text("Every 3rd step"), 3),
             (localization::text("Every 4th step"), 4),
         ] {
-            if ui.button(label).clicked() {
+            if ui.action(label).clicked() {
                 run = Some((label.to_string(), "midi.step_fill", json!({"clip": clip, "pitch": pitch, "every": every})));
             }
         }
-        ui.separator();
+        ui.rule();
         number(ui, localization::text("Hits in 16 steps"), &mut set.pulses, 0..=16, "");
         number(ui, localization::text("Move right by"), &mut set.rotation, 0..=15, "");
         let label = localization::text("Spread evenly");
-        if ui.button(label).clicked() {
+        if ui.action(label).clicked() {
             run = Some((label.to_string(), "midi.step_fill", json!({"clip": clip, "pitch": pitch, "pulses": set.pulses, "rotation": set.rotation})));
         }
     });
@@ -53,13 +55,14 @@ pub(super) fn show(app: &mut SoundApp, ui: &mut Ui, clip: u64, pitch: u8, rows: 
         ui.checkbox(&mut set.steps, localization::text("Steps"));
         ui.add_enabled_ui(set.steps, |ui| number(ui, localization::text("Density"), &mut set.density, 0..=100, "%"));
         ui.checkbox(&mut set.velocity, localization::text("Velocity"));
-        ui.separator();
+        ui.rule();
+        // The popup draws these command rows with the host menu colors.
         ui.add_enabled_ui(set.steps || set.velocity, |ui| {
             for (label, pitches) in [
                 (crate::localized_format!("Randomize {row}", row = row_name(names, pitch)), vec![pitch]),
                 (localization::text("Randomize every row").to_string(), rows.to_vec()),
             ] {
-                if ui.button(&label).clicked() {
+                if ui.action(label.as_str()).clicked() {
                     // A seed per click: a try that happens to change nothing must not be drawn again by the next one.
                     let seed = ui.ctx().cumulative_frame_nr();
                     let p =
@@ -71,32 +74,12 @@ pub(super) fn show(app: &mut SoundApp, ui: &mut Ui, clip: u64, pitch: u8, rows: 
     });
     ui.ctx().data_mut(|d| d.insert_temp(key, set));
 
-    // Applied when a drag ends, so it takes no note along that was placed where the drag passes.
-    let scope = (app.doc_epoch, clip);
-    let dragged = Id::unique(("step_swing", scope));
-    let held = ui.input(|i| i.pointer.any_down() || i.pointer.any_released());
-    let drag = ui.data(|d| d.get_temp::<i64>(dragged)).filter(|_| held);
-    let mut percent = drag.unwrap_or(swing);
     let label = ui.label(localization::text("Swing"));
-    // Its own field for each clip of each session, so a value typed for one is not set in the clip shown next.
-    let field = egui::DragValue::new(&mut percent).range(0..=100).suffix("%").update_while_editing(false);
-    let field = ui.push_id(scope, |ui| ui.add(field)).inner.labelled_by(label.id);
-    let field = field.on_hover_text(localization::text("Delays every second sixteenth"));
-    // While the field has the keyboard, a drag selects text in it.
-    let dragging = field.dragged() && !field.has_focus();
-    let escape = if dragging { crate::framework::take_escape(ui.ctx()) } else { crate::framework::escape_pressed(ui.ctx()) };
-    if dragging && !escape {
-        ui.data_mut(|d| d.insert_temp(dragged, percent));
-    } else {
-        ui.data_mut(|d| d.remove::<i64>(dragged));
-        if dragging {
-            ui.ctx().stop_dragging();
-        }
-        // Escape gives a drag up. When egui ended the drag for it, the button is still down.
-        let given_up = escape || (drag.is_some() && ui.input(|i| i.pointer.primary_down()));
-        if (field.changed() || field.drag_stopped()) && !given_up && percent != swing {
-            run = Some((localization::text("Swing").to_string(), "midi.step_swing", json!({"clip": clip, "amount": percent})));
-        }
+    // Applied when a drag ends, so it takes no note along that was placed where the drag passes.
+    let (field, percent) = settled_field(ui, ("step_swing", app.doc_epoch, clip), swing, |field| field.range(0..=100).suffix("%"));
+    field.labelled_by(label.id).on_hover_text(localization::text("Delays every second sixteenth"));
+    if let Some(percent) = percent {
+        run = Some((localization::text("Swing").to_string(), "midi.step_swing", json!({"clip": clip, "amount": percent})));
     }
 
     if let Some((label, id, params)) = run {
@@ -109,6 +92,47 @@ pub(super) fn show(app: &mut SoundApp, ui: &mut Ui, clip: u64, pitch: u8, rows: 
             }
         }
     }
+}
+
+/// A number field that gives a value other than `current` once: when a drag ends or a typed value is entered, not on the
+/// way there. `scope` says what the value is for: each has its own field, so a value typed for one is not set in the one
+/// shown next.
+pub(super) fn settled_field(
+    ui: &mut Ui,
+    scope: impl std::hash::Hash + Copy + std::fmt::Debug,
+    current: i64,
+    style: impl for<'a> FnOnce(egui::DragValue<'a>) -> egui::DragValue<'a>,
+) -> (Response, Option<i64>) {
+    let dragged = Id::unique(("step_grid_field", scope));
+    let held = ui.input(|i| i.pointer.any_down() || i.pointer.any_released());
+    let drag = ui.data(|d| d.get_temp::<i64>(dragged)).filter(|_| held);
+    let mut value = drag.unwrap_or(current);
+    let field = style(egui::DragValue::new(&mut value)).update_while_editing(false);
+    let field = ui.push_id(scope, |ui| ui.add(field)).inner;
+    // While the field has the keyboard, a drag selects text in it.
+    let dragging = field.dragged() && !field.has_focus();
+    let escape = if dragging { crate::framework::take_escape(ui.ctx()) } else { crate::framework::escape_pressed(ui.ctx()) };
+    if dragging && !escape {
+        ui.data_mut(|d| d.insert_temp(dragged, value));
+        return (field, None);
+    }
+    ui.data_mut(|d| d.remove::<i64>(dragged));
+    if dragging {
+        ui.ctx().stop_dragging();
+    }
+    // Escape gives a drag up. When egui ended the drag for it, the button is still down.
+    let given_up = escape || (drag.is_some() && ui.input(|i| i.pointer.primary_down()));
+    let entered = (field.changed() || field.drag_stopped()) && !given_up && value != current;
+    (field, entered.then_some(value))
+}
+
+/// Says that `button` opens a menu, and whether it is open.
+pub(super) fn describe_menu(button: &Response) {
+    let open = Popup::is_id_open(&button.ctx, Popup::default_response_id(button));
+    button.ctx.accesskit_node_builder(button.id, |node| {
+        node.set_has_popup(egui::accesskit::HasPopup::Menu);
+        node.set_expanded(open);
+    });
 }
 
 /// What an open menu works on.
@@ -135,16 +159,12 @@ fn menu(ui: &Ui, button: &Response, give_back: bool, now: Held, content: impl Fn
     held.rows.sort_unstable();
     held.rows.dedup();
     crate::widgets::button_menu(button, give_back, PopupCloseBehavior::CloseOnClickOutside, |ui| content(ui, held.pitch, &held.rows));
-    let open = Popup::is_id_open(ctx, id);
-    if open {
+    if Popup::is_id_open(ctx, id) {
         ctx.data_mut(|d| d.insert_temp(key, (pass, held)));
     } else {
         ctx.data_mut(|d| d.remove::<(u64, Held)>(key));
     }
-    ctx.accesskit_node_builder(button.id, |node| {
-        node.set_has_popup(egui::accesskit::HasPopup::Menu);
-        node.set_expanded(open);
-    });
+    describe_menu(button);
 }
 
 /// A labelled number field.
