@@ -2507,7 +2507,7 @@ fn route(e: &mut Engine, p: &Value, input: bool) -> Result<Value> {
     let id = if input { "track.input" } else { "track.output" };
     let tracks = tracks_required(e, "track.route", p)?;
     // An audio track being recorded keeps its input to the end of the pass (as Undo and Redo do).
-    let records_audio = |t: &TrackId| e.session().track(*t).is_some_and(crate::keeps_input_in_pass);
+    let records_audio = |t: &TrackId| e.session().track(*t).is_some_and(|tr| crate::keeps_input_in_pass(tr, e.safe_takes()));
     if input && e.transport.recording && tracks.iter().any(records_audio) {
         return Err(crate::EngineError::Disabled("track.input".into(), "can't change an input while recording".into()));
     }
