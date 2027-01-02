@@ -30,6 +30,32 @@ pub fn show(app: &mut SoundApp, ctx: &egui::Context) {
     clip_effects(app, ctx);
 }
 
+/// Streaming counters are independent of clip validity and do not affect the health result.
+fn streaming_health(ui: &mut egui::Ui, report: &Value) {
+    ui.strong(crate::localization::text("Disk streaming"));
+    let Some(streaming) = report.get("streaming").and_then(Value::as_object).filter(|_| !cfg!(target_arch = "wasm32")) else {
+        ui.add(crate::controls::report_text(crate::localization::text("Disk streaming diagnostics unavailable.")));
+        return;
+    };
+    let metrics = [
+        ("streamed_sources", crate::localization::text("Streamed sources")),
+        ("underrun_samples", crate::localization::text("Current stream underrun samples")),
+        ("app_underrun_samples", crate::localization::text("Samples missed when stream registry was unavailable (app lifetime)")),
+        ("read_failures", crate::localization::text("Read failures")),
+        ("playback_errors", crate::localization::text("Streams with playback errors")),
+        ("cache_bytes", crate::localization::text("Stream cache bytes")),
+        ("cache_limit_bytes", crate::localization::text("Sum of stream cache limits (bytes)")),
+        ("overview_bytes", crate::localization::text("Overview bytes")),
+    ];
+    ui.horizontal_wrapped(|ui| {
+        for (key, label) in metrics {
+            let value =
+                streaming.get(key).and_then(Value::as_u64).map_or_else(|| crate::localization::text("Unavailable").to_owned(), |n| n.to_string());
+            ui.add(crate::controls::report_text(crate::localized_format!("{label}: {value}", label = label, value = value)));
+        }
+    });
+}
+
 fn audio_health(app: &mut SoundApp, ctx: &egui::Context) {
     let mut open = app.ui.show_audio_health;
     win(ctx, &mut open, "Session Audio Health", vec2(620.0, 360.0), |ui| {
@@ -58,42 +84,47 @@ fn audio_health(app: &mut SoundApp, ctx: &egui::Context) {
         let Some(result) = &app.audio_health_report else { return };
         match result {
             Ok(report) => {
-                ui.add(crate::controls::report_text(crate::localized_format!(
-                    "{} audio clips checked · {} issues",
-                    report["audio_clips"],
-                    report["issue_count"]
-                )));
-                ui.add(crate::controls::report_text(match report["active_audio_end_seconds"].as_f64() {
-                    Some(seconds) => crate::localized_format!("Active audio ends at {seconds:.2} seconds", seconds = seconds),
-                    None => crate::localization::text("Active audio end time is unknown (invalid session sample rate)").to_owned(),
-                }));
-                ui.caption(crate::localization::text("Includes alternate takes and muted clips. Refresh after editing."));
-                ui.rule();
-                if report["healthy"] == true {
-                    ui.add(crate::controls::report_text(crate::localization::text("All audio clips have loaded media within source bounds.")));
-                }
-                egui::ScrollArea::vertical().max_height(260.0).show(ui, |ui| {
-                    if let Some(issues) = report["issues"].as_array() {
-                        for issue in issues {
-                            ui.group(|ui| {
-                                let text = |key: &str| issue[key].as_str().unwrap_or("");
-                                ui.add(crate::controls::report_text(crate::localized_format!(
-                                    "{} / {} / {}{}",
-                                    text("track"),
-                                    text("playlist"),
-                                    text("clip"),
-                                    if issue["active"] == true { "" } else { crate::localization::text(" (alternate playlist)") }
-                                )));
-                                ui.add(crate::controls::report_text(crate::localization::text(text("message"))));
-                                if let Some(path) = issue["path"].as_str() {
-                                    ui.add(crate::controls::report_text(path));
-                                }
-                            });
-                        }
+                let height = ui.available_height().max(120.0);
+                egui::ScrollArea::vertical().id_salt("audio_health_report").max_height(height).show(ui, |ui| {
+                    ui.add(crate::controls::report_text(crate::localized_format!(
+                        "{} audio clips checked · {} issues",
+                        report["audio_clips"],
+                        report["issue_count"]
+                    )));
+                    ui.add(crate::controls::report_text(match report["active_audio_end_seconds"].as_f64() {
+                        Some(seconds) => crate::localized_format!("Active audio ends at {seconds:.2} seconds", seconds = seconds),
+                        None => crate::localization::text("Active audio end time is unknown (invalid session sample rate)").to_owned(),
+                    }));
+                    ui.caption(crate::localization::text("Includes alternate takes and muted clips. Refresh after editing."));
+                    ui.rule();
+                    streaming_health(ui, report);
+                    ui.rule();
+                    if report["healthy"] == true {
+                        ui.add(crate::controls::report_text(crate::localization::text("All audio clips have loaded media within source bounds.")));
                     }
+                    egui::ScrollArea::vertical().max_height(260.0).show(ui, |ui| {
+                        if let Some(issues) = report["issues"].as_array() {
+                            for issue in issues {
+                                ui.group(|ui| {
+                                    let text = |key: &str| issue[key].as_str().unwrap_or("");
+                                    ui.add(crate::controls::report_text(crate::localized_format!(
+                                        "{} / {} / {}{}",
+                                        text("track"),
+                                        text("playlist"),
+                                        text("clip"),
+                                        if issue["active"] == true { "" } else { crate::localization::text(" (alternate playlist)") }
+                                    )));
+                                    ui.add(crate::controls::report_text(crate::localization::text(text("message"))));
+                                    if let Some(path) = issue["path"].as_str() {
+                                        ui.add(crate::controls::report_text(path));
+                                    }
+                                });
+                            }
+                        }
+                    });
+                    ui.rule();
+                    ui.caption(crate::localization::text("Checks loaded media only, not files on disk, signal levels, plugins or routing."));
                 });
-                ui.rule();
-                ui.caption(crate::localization::text("Checks loaded media only, not files on disk, signal levels, plugins or routing."));
             }
             Err(error) => {
                 ui.add(crate::controls::report_text(crate::localization::error_text(&error.to_string())));
