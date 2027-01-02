@@ -1536,10 +1536,15 @@ impl Player {
         self.side().states.contains_key(&(track, slot))
     }
 
-    /// Whether this slot's live instance gave no state when last asked because it keeps none
-    /// ([`soundcraft_dsp::PluginStateReader::has_no_state`]).
+    /// Whether this slot's live instance keeps no state: it said so when last asked
+    /// ([`soundcraft_dsp::PluginStateReader::has_no_state`]), or there is nothing to ask, as for a CLAP plugin without the
+    /// state extension. An empty slot, and a plugin of SoundCraft's own, has no window to turn anything in: false.
     pub fn keeps_no_state(&self, track: TrackId, slot: usize) -> bool {
-        self.side().states.get(&(track, slot)).is_some_and(|r| r.has_no_state())
+        let side = self.side();
+        match side.states.get(&(track, slot)) {
+            Some(reader) => reader.has_no_state(),
+            None => side.editors.contains_key(&(track, slot)),
+        }
     }
 
     /// Whether this slot's live instance refused its stored state, which saves keep until the plugin has other settings.

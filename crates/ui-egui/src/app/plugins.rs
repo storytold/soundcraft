@@ -2555,6 +2555,13 @@ mod tests {
     /// An app with one plugin window open, on an effect (slot 0) or an instrument. The session has the knob's minimum
     /// when `held`, else no value. Call [`windows_settle`] before the knob is turned.
     fn app_with_a_window(slot: usize, held: bool, state: Option<Vec<u8>>) -> AppWithAWindow {
+        let app = app_with_a_window_only(slot, held);
+        app.0.player.as_ref().unwrap().set_state_reader(app.1, slot, Box::new(Gives(state)));
+        app
+    }
+
+    /// The same for a plugin nothing asks for a state, as a CLAP plugin without the state extension.
+    fn app_with_a_window_only(slot: usize, held: bool) -> AppWithAWindow {
         let mut app = Box::new(crate::SoundApp::new(soundcraft_engine::Engine::default(), None, crate::Services::default()));
         let t = app.run("track.new", json!({"name": "Keys", "kind": "instrument"})).unwrap()["tracks"][0].as_u64().unwrap();
         let track = soundcraft_model::TrackId(t);
@@ -2569,7 +2576,6 @@ mod tests {
         let player = soundcraft_playback::Player::with_generations(app.engine.session_arc(), app.engine.state_generations(), &Default::default());
         let turned = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
         player.set_editor(track, slot, SlowWindow::new(&turned, (knob.id, knob.max)));
-        player.set_state_reader(track, slot, Box::new(Gives(state)));
         app.player = Some(player);
         (app, track, knob, turned)
     }
@@ -2594,9 +2600,13 @@ mod tests {
     fn what_was_turned_in_a_plugin_that_keeps_no_state_is_saved_by_value() {
         let dir = tempfile::tempdir().unwrap();
         let instrument = soundcraft_mix::INSTRUMENT_SLOT;
-        // The slot, whether its knob is turned, and whether the session has a value for it.
+        // The slot, whether its knob is turned, and whether the session has a value for it. The first five plugins say that
+        // they keep no state, the others aren't asked.
         let cases = [(0, true, false), (0, true, true), (instrument, false, false), (instrument, true, true), (instrument, true, false)];
-        let apps: Vec<_> = cases.iter().chain(&cases).map(|&(slot, _, held)| app_with_a_window(slot, held, None)).collect();
+        let apps = |&(slot, _, held)| app_with_a_window(slot, held, None);
+        let only = |&(slot, _, held)| app_with_a_window_only(slot, held);
+        let apps: Vec<_> = (0..2).flat_map(|_| cases.iter().map(apps).chain(cases.iter().map(only))).collect();
+        let cases = [cases, cases].concat();
         windows_settle(&apps);
         let mut apps = apps.into_iter();
         let (to_save, to_copy): (Vec<_>, Vec<_>) = (apps.by_ref().take(cases.len()).collect(), apps.collect());
