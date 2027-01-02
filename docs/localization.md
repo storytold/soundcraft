@@ -18,7 +18,7 @@ This page describes the mechanism. For the Chinese catalog itself see
 | 简体中文 — Simplified Chinese | `zh-Hans` | [`crates/ui-egui/locales/zh-Hans/mod.rs`](../crates/ui-egui/locales/zh-Hans/mod.rs) | generated from [`zh-hans.tsv`](../crates/ui-egui/src/i18n/zh-hans.tsv) |
 | Português (Brasil) — Portuguese (Brazil) | `pt-BR` | [`crates/ui-egui/locales/pt-BR/mod.rs`](../crates/ui-egui/locales/pt-BR/mod.rs) | hand-written |
 | Čeština — Czech | `cs` | [`crates/ui-egui/locales/cs/mod.rs`](../crates/ui-egui/locales/cs/mod.rs) | hand-written; same source keys and error templates as pt-BR |
-| Polski — Polish | `pl` | [`crates/ui-egui/locales/pl/mod.rs`](../crates/ui-egui/locales/pl/mod.rs) | first-pass menu and core UI catalog; missing UI strings and engine errors fall back to English, except for the translated recording refusal ("Stop recording first"); original 1,662 Polish entries reviewed by the contributor, a native Polish speaker; later Russian language-selector label AI-assisted and not separately native-speaker reviewed |
+| Polski — Polish | `pl` | [`crates/ui-egui/locales/pl/mod.rs`](../crates/ui-egui/locales/pl/mod.rs) | first-pass menu and core UI catalog; missing UI strings and engine errors fall back to English, except for the translated recording refusal ("Stop recording first"); original 1,662 Polish entries and later Polish label for Russian reviewed by the contributor, a native Polish speaker; nine added labels and six corrected values personally reviewed by the native Polish-speaking contributor on 2027-01-02; reciprocal Russian label not separately native Russian-speaker reviewed |
 
 The registry is the `Language` enum in
 [`crates/ui-egui/src/localization.rs`](../crates/ui-egui/src/localization.rs): `ALL` is the order

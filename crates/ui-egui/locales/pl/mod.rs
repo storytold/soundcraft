@@ -1,5 +1,6 @@
 //! Polish (`pl`) first-pass interface catalog. Original AI-assisted wording from SoundCraft's
-//! English source, reviewed by the contributor, a native Polish speaker. Missing entries deliberately fall back to English.
+//! English source. The original catalog was reviewed by the contributor, a native Polish speaker.
+//! Later changes are identified in ATTRIBUTION.md. Missing entries deliberately fall back to English.
 
 /// Returns the Polish translation for a source-language UI string.
 pub(super) fn translate(source: &str) -> Option<&'static str> {
@@ -12,7 +13,7 @@ pub(super) fn translate(source: &str) -> Option<&'static str> {
         " These plugins lose the audio they play: {plugins}." => " Te wtyczki utracą odtwarzany materiał dźwiękowy: {plugins}.",
         " They are used by {users}" => " Są używane przez {users}",
         " This plugin loses the audio it plays: {plugin}." => " Ta wtyczka utraci odtwarzany materiał dźwiękowy: {plugin}.",
-        " samples" => " próbek",
+        " samples" => " próbk.",
         " {n} of the files are used by {users}" => " {n} z tych plików jest używanych przez {users}",
         "+" => "+",
         "1" => "1",
@@ -434,7 +435,7 @@ pub(super) fn translate(source: &str) -> Option<&'static str> {
         "Min:Secs" => "Min:s",
         "Minimal" => "Minimalny",
         "Mirrored MIDI Editing" => "Lustrzana edycja MIDI",
-        "Mix" => "Mikser",
+        "Mix" => "Miks",
         "Mix Window Views" => "Widoki okna miksera",
         "Mix group" => "Grupa mikserska",
         "Mix in Separate Window" => "Mikser w osobnym oknie",
@@ -687,8 +688,8 @@ pub(super) fn translate(source: &str) -> Option<&'static str> {
         "System Usage" => "Użycie zasobów systemowych",
         "TCE Edit to Timeline Selection" => "Dopasuj długość klipu do zaznaczenia osi czasu (TCE)",
         "Tab to Transient" => "Tab do następnego transjentu",
-        "Tap" => "Wybij rytm",
-        "Tap Tempo" => "Wystukaj tempo",
+        "Tap" => "Tap",
+        "Tap Tempo" => "Tap – wystukaj tempo",
         "Target Playlist" => "Docelowa lista ujęć",
         "Task Manager" => "Menedżer zadań",
         "Template" => "Szablon",
@@ -821,7 +822,7 @@ pub(super) fn translate(source: &str) -> Option<&'static str> {
         "the clip \"{name}\"" => "klip „{name}”",
         "the file \"{name}\"" => "plik „{name}”",
         "{bars} bars" => "Takty: {bars}",
-        "{b}-bit" => "{b} bitów",
+        "{b}-bit" => "{b} bit",
         "{clips} and {files}" => "{clips} i {files}",
         "{names} and {n} more" => "{names} oraz pozostałe (liczba: {n})",
         "{name}: {bpm} BPM, {meter}, {hz} Hz" => "{name}: {bpm} BPM, {meter}, {hz} Hz",
@@ -841,10 +842,10 @@ pub(super) fn translate(source: &str) -> Option<&'static str> {
         "{}, hex color" => "{}, kolor w zapisie szesnastkowym",
         "“{}” already exists. Do you want to replace it?" => "„{}” już istnieje. Czy go zastąpić?",
         "−" => "−",
-        // AI-assisted PL additions from SoundCraft source; reviewed by the contributor, a native Polish speaker.
+        // Original AI-assisted PL additions were reviewed by the contributor; later corrections are documented in ATTRIBUTION.md.
         " (alternate playlist)" => " (alternatywna lista ujęć)",
         " (resampled to the device rate)" => " (przepróbkowano do częstotliwości urządzenia)",
-        " ticks" => " impulsów",
+        " ticks" => " imp.",
         " · {place} of {of}" => " · {place} z {of}",
         "(redo) {r}" => "(ponów) {r}",
         "+ Marker" => "+ Znacznik",
@@ -1992,6 +1993,16 @@ pub(super) fn translate(source: &str) -> Option<&'static str> {
         "⌃⌘-click: make inactive or active" => "⌃⌘+kliknięcie: dezaktywuj lub aktywuj",
         "★ Favorites" => "★ Ulubione",
         "🔍 Find clips" => "🔍 Znajdź klipy",
+        // Follow-up for renamed display labels; AI-assisted wording, reviewed by the native Polish-speaking contributor on 2027-01-02.
+        "Activate Analog Saturation" => "Włącz saturację analogową",
+        "Analog Saturation" => "Saturacja analogowa",
+        "MusicXML" => "MusicXML",
+        "MusicXML..." => "MusicXML...",
+        "No ARA plug-ins" => "Brak wtyczek ARA",
+        "Punch Recording" => "Dogrywanie",
+        "Rendered (High Quality)" => "Renderowane (wysoka jakość)",
+        "Shared Projects" => "Udostępnione projekty",
+        "Tempo Sync" => "Synchronizacja tempa",
         _ => return None,
     })
 }
