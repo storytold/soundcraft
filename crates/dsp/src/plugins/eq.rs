@@ -1,5 +1,6 @@
 //! Parametric equalizers: EQ 1-Band and EQ 7-Band (low cut, low shelf, three peaks, high shelf, high cut).
 
+use crate::analog_shape;
 use crate::biquad::{Biquad, Coeffs, FilterType, butterworth_qs};
 use crate::params::{Params, choice, lin, log, toggle};
 use crate::util::{Smoother, frames_in, is_silent, sane_channels, sane_sr};
@@ -117,13 +118,33 @@ pub static EQ7_VIEW: EqView = EqView { bands: &EQ7_BANDS, response: eq7_response
 
 const EQ1_TYPES: &[&str] = &["Peak", "Low Shelf", "High Shelf", "High Pass", "Low Pass", "Notch", "Band Pass"];
 
-static EQ1_PARAMS: [ParamInfo; 5] = [
+/// How the filters of EQ 1-Band are made: as in its first version, which a song saved with that one keeps, or with the
+/// shape of an analog filter up to 20 kHz (a notch has its plain one) and a slope for the cuts.
+const EQ1_SHAPES: &[&str] = &["Original", "Analog"];
+/// A notch with a Q is this much narrower than the filter of that Q. Two in a row, as EQ 7-Band has them, are then 3 dB
+/// down across frequency / Q.
+const NOTCH_Q: f32 = 1.553_774;
+
+/// The parameters from `input_gain` on came later: a session saved without them gets their defaults, which leave its sound
+/// as it was. What a new EQ starts with instead is in [`EQ1_START`].
+static EQ1_PARAMS: [ParamInfo; 9] = [
     choice("type", "Type", EQ1_TYPES, 0),
     log("freq", "Freq", 20.0, 20000.0, 1000.0, Unit::Hz),
     lin("gain", "Gain", -24.0, 24.0, 0.0, Unit::Db),
     log("q", "Q", 0.1, 10.0, 1.0, Unit::None),
     lin("output_gain", "Output", -24.0, 24.0, 0.0, Unit::Db),
+    lin("input_gain", "Input", -24.0, 24.0, 0.0, Unit::Db),
+    toggle("invert", "Phase Invert", false),
+    choice("slope", "Slope", SLOPES, 1),
+    // Automation would only switch between two sounds of one setting.
+    ParamInfo { automatable: false, ..choice("shape", "Filter Shape", EQ1_SHAPES, 0) },
 ];
+
+/// The filters EQ 1-Band runs one after the other at most.
+const EQ1_SECTIONS: usize = 2 * 2;
+
+/// What a new EQ 1-Band starts with where that isn't the default.
+pub(crate) const EQ1_START: &[(&str, f32)] = &[("shape", 1.0)];
 
 pub static EQ1_INFO: PluginInfo = PluginInfo {
     id: "eq_1band",
@@ -142,6 +163,8 @@ static EQ1_BANDS: [EqBand; 1] = [EqBand {
     gain: Some("gain"),
     q: Some("q"),
     gain_when: Some(ChoiceIs { param: "type", any_of: &[0, 1, 2] }),
+    slope: Some("slope"),
+    slope_for_q: &[ChoiceIs { param: "type", any_of: &[3, 4] }, ChoiceIs { param: "shape", any_of: &[1] }],
     ..EqBand::NONE
 }];
 
@@ -169,38 +192,90 @@ fn pass_filter(slope: usize, high: bool, freq: f32, sr: f32) -> [Coeffs; 2] {
     }
 }
 
-/// The sections of a cut at the end of EQ 7-Band: none while it is off (`on`), one as a notch (`kind`), else its slope's.
-fn cut_or_notch(v: &[f32], [on, freq, slope, kind, q]: [usize; 5], high: bool, sr: f32) -> [Coeffs; 2] {
-    if val(v, on) < 0.5 {
-        [Coeffs::IDENTITY; 2]
-    } else if val(v, kind) >= 0.5 {
-        [Coeffs::design(FilterType::Notch, val(v, freq), val(v, q), 0.0, sr), Coeffs::IDENTITY]
-    } else {
-        pass_filter(val(v, slope).round() as usize, high, val(v, freq), sr)
-    }
+const PLAIN_EQ7_SECTIONS: usize = 9;
+/// The sections EQ 7-Band runs one after the other at most: four for each cut, two for each band between them.
+const EQ7_SECTIONS: usize = 4 + 5 * 2 + 4;
+
+/// What a band of EQ 7-Band does with its settings.
+enum Eq7Filter {
+    Notch { freq: f32, q: f32 },
+    Cut { slope: usize, high: bool, freq: f32 },
+    Band { kind: FilterType, freq: f32, q: f32, gain: f32 },
 }
 
-fn design_eq7(v: &[f32], sr: f32) -> [Coeffs; 9] {
-    let mut c = [Coeffs::IDENTITY; 9];
-    [c[0], c[1]] = cut_or_notch(v, [1, 2, 3, 24, 25], true, sr);
+/// The filters the settings ask for, low to high: `None` for a band that is off or flat.
+fn eq7_filters(v: &[f32]) -> [Option<Eq7Filter>; 7] {
+    let cut = |[on, freq, slope, kind, q]: [usize; 5], high| {
+        let freq = val(v, freq);
+        (val(v, on) >= 0.5).then(|| {
+            if val(v, kind) >= 0.5 {
+                Eq7Filter::Notch { freq, q: val(v, q) }
+            } else {
+                Eq7Filter::Cut { slope: val(v, slope).round() as usize, high, freq }
+            }
+        })
+    };
     // Each band's frequency (its gain and Q follow), its switch and, for the outer two, its shelf and its choice.
-    let bands =
-        [(4, 28, Some((FilterType::LowShelf, 29))), (7, 30, None), (10, 31, None), (13, 32, None), (16, 33, Some((FilterType::HighShelf, 34)))];
-    for (slot, (i, on, shelf)) in c.iter_mut().skip(2).zip(bands) {
-        let g = val(v, i + 1);
-        if g.abs() > 1e-4 && val(v, on) >= 0.5 {
-            let q = val(v, i + 2);
-            *slot = match shelf {
-                Some((kind, bell)) if val(v, bell) < 0.5 => Coeffs::design(kind, val(v, i), q.min(SHELF_MAX_Q), g, sr),
-                _ => Coeffs::design(FilterType::Peak, val(v, i), q, g, sr),
-            };
+    let band = |i: usize, on: usize, shelf: Option<(FilterType, usize)>| {
+        let (freq, gain, q) = (val(v, i), val(v, i + 1), val(v, i + 2));
+        (gain.abs() > 1e-4 && val(v, on) >= 0.5).then(|| match shelf {
+            Some((kind, bell)) if val(v, bell) < 0.5 => Eq7Filter::Band { kind, freq, q: q.min(SHELF_MAX_Q), gain },
+            _ => Eq7Filter::Band { kind: FilterType::Peak, freq, q, gain },
+        })
+    };
+    [
+        cut([1, 2, 3, 24, 25], true),
+        band(4, 28, Some((FilterType::LowShelf, 29))),
+        band(7, 30, None),
+        band(10, 31, None),
+        band(13, 32, None),
+        band(16, 33, Some((FilterType::HighShelf, 34))),
+        cut([19, 20, 21, 26, 27], false),
+    ]
+}
+
+fn design_eq7(v: &[f32], sr: f32) -> [Coeffs; EQ7_SECTIONS] {
+    let mut c = [Coeffs::IDENTITY; EQ7_SECTIONS];
+    let mut at = 0;
+    for (n, filter) in eq7_filters(v).into_iter().enumerate() {
+        let size = if n == 0 || n == 6 { 4 } else { 2 };
+        let slots = c.iter_mut().skip(at).take(size);
+        at += size;
+        match filter {
+            None => {}
+            Some(Eq7Filter::Notch { freq, q }) => {
+                slots.take(2).for_each(|slot| *slot = Coeffs::design(FilterType::Notch, freq, q * NOTCH_Q, 0.0, sr));
+            }
+            Some(Eq7Filter::Cut { slope, high, freq }) => slots.zip(analog_cut(slope, high, freq, sr)).for_each(|(slot, c)| *slot = c),
+            Some(Eq7Filter::Band { kind, freq, q, gain }) => {
+                let q = if kind == FilterType::Peak { peak_q(q, gain) } else { q };
+                slots.zip(analog_shape::design(kind, freq, q, gain, sr)).for_each(|(slot, c)| *slot = c);
+            }
         }
     }
-    [c[7], c[8]] = cut_or_notch(v, [19, 20, 21, 26, 27], false, sr);
     c
 }
 
-fn design_eq1(v: &[f32], sr: f32) -> [Coeffs; 1] {
+/// EQ 7-Band as it was first made, with one plain filter for each band.
+fn design_plain_eq7(v: &[f32], sr: f32) -> [Coeffs; PLAIN_EQ7_SECTIONS] {
+    let mut c = [Coeffs::IDENTITY; PLAIN_EQ7_SECTIONS];
+    let ends = |filter| match filter {
+        Some(Eq7Filter::Notch { freq, q }) => [Coeffs::design(FilterType::Notch, freq, q, 0.0, sr), Coeffs::IDENTITY],
+        Some(Eq7Filter::Cut { slope, high, freq }) => pass_filter(slope, high, freq, sr),
+        _ => [Coeffs::IDENTITY; 2],
+    };
+    let [low, bands @ .., high] = eq7_filters(v);
+    [c[0], c[1]] = ends(low);
+    for (slot, band) in c.iter_mut().skip(2).zip(bands) {
+        if let Some(Eq7Filter::Band { kind, freq, q, gain }) = band {
+            *slot = Coeffs::design(kind, freq, q, gain, sr);
+        }
+    }
+    [c[7], c[8]] = ends(high);
+    c
+}
+
+fn design_eq1(v: &[f32], sr: f32) -> [Coeffs; EQ1_SECTIONS] {
     let kind = match val(v, 0).round() as usize {
         1 => FilterType::LowShelf,
         2 => FilterType::HighShelf,
@@ -211,14 +286,94 @@ fn design_eq1(v: &[f32], sr: f32) -> [Coeffs; 1] {
         _ => FilterType::Peak,
     };
     let g = val(v, 2);
+    let mut c = [Coeffs::IDENTITY; EQ1_SECTIONS];
     if kind == FilterType::Peak && g.abs() < 1e-4 {
-        return [Coeffs::IDENTITY];
+        return c;
     }
-    [Coeffs::design(kind, val(v, 1), val(v, 3), g, sr)]
+    if val(v, 8) >= 0.5 {
+        return analog_eq1(kind, v, sr);
+    }
+    c[0] = Coeffs::design(kind, val(v, 1), val(v, 3), g, sr);
+    c
+}
+
+/// How much of its Q a broad peak keeps at a gain in dB, boost or cut. A stronger one stays broad.
+const PEAK_Q_KEPT: [(f32, f32); 9] =
+    [(6.0, 1.0), (6.5, 0.896), (7.0, 0.813), (8.0, 0.659), (9.0, 0.628), (10.0, 0.588), (12.0, 0.499), (15.0, 0.406), (18.0, 0.342)];
+/// How much of what [`PEAK_Q_KEPT`] takes away a narrow peak gets back at a Q: the highest Q acts as it is set.
+const PEAK_Q_BACK: [(f32, f32); 9] =
+    [(5.0, 0.0), (6.0, 0.196), (6.5, 0.297), (7.0, 0.383), (8.0, 0.577), (8.5, 0.683), (9.0, 0.770), (9.5, 0.872), (10.0, 1.0)];
+
+/// The two points around `x`, or the last two past the end, and how far along from one to the other it lies.
+fn between(points: &[(f32, f32)], x: f32) -> (f32, f32, f32) {
+    let mut around = points.windows(2).filter_map(|w| if let [a, b] = w { Some((*a, *b)) } else { None });
+    let last = around.clone().next_back();
+    let Some(((x0, y0), (x1, y1))) = around.find(|(_, b)| x <= b.0).or(last) else { return (1.0, 1.0, 0.0) };
+    (y0, y1, ((x - x0) / (x1 - x0)).max(0.0))
+}
+
+/// The Q a peak of this gain gets for the Q it is set to: past 6 dB it widens with the gain, unless it is set narrow.
+fn peak_q(q: f32, gain_db: f32) -> f32 {
+    let (from, to, t) = between(&PEAK_Q_KEPT, gain_db.abs());
+    // Past the last gain it goes on widening at the same rate.
+    let kept = from * (to / from).powf(t);
+    let (from, to, t) = between(&PEAK_Q_BACK, q);
+    let back = (from + (to - from) * t).min(1.0);
+    (q * (kept + (1.0 - kept) * back)).max(0.1)
+}
+
+/// A high-pass (`high`) or low-pass of the given slope index (6/12/18/24 dB/oct) with the shape of an analog one.
+fn analog_cut(slope: usize, high: bool, freq: f32, sr: f32) -> [Coeffs; 4] {
+    let (first, second) = if high { (FilterType::HighPass1, FilterType::HighPass) } else { (FilterType::LowPass1, FilterType::LowPass) };
+    let one = |kind, q| analog_shape::design(kind, freq, q, 0.0, sr);
+    let none = [Coeffs::IDENTITY; 2];
+    let [[a, b], [c, d]] = match slope {
+        0 => [one(first, 1.0), none],
+        2 => [one(first, 1.0), one(second, 1.0)],
+        3 => [0.541_196_1, 1.306_563].map(|q| one(second, q)),
+        _ => [one(second, std::f32::consts::FRAC_1_SQRT_2), none],
+    };
+    [a, b, c, d]
+}
+
+/// EQ 1-Band's filter of this kind with the shape of an analog one.
+fn analog_eq1(kind: FilterType, v: &[f32], sr: f32) -> [Coeffs; EQ1_SECTIONS] {
+    let (freq, gain, q) = (val(v, 1), val(v, 2), val(v, 3));
+    let none = [Coeffs::IDENTITY; 2];
+    let one = |kind, q| analog_shape::design(kind, freq, q, gain, sr);
+    let [[a, b], [c, d]] = match kind {
+        FilterType::HighPass | FilterType::LowPass => return analog_cut(val(v, 7).round() as usize, kind == FilterType::HighPass, freq, sr),
+        FilterType::Notch => [[Coeffs::design(kind, freq, q * NOTCH_Q, 0.0, sr), Coeffs::IDENTITY], none],
+        FilterType::LowShelf | FilterType::HighShelf if gain.abs() < 1e-4 => [none; 2],
+        FilterType::Peak => [one(kind, peak_q(q, gain)), none],
+        _ => [one(kind, q), none],
+    };
+    [a, b, c, d]
 }
 
 /// Frames between two looks at the settings that are on their way.
 const CHUNK: usize = 32;
+
+/// Runs the sections one after the other, past those that leave the sound as it is: most bands of an EQ are flat.
+fn run_sections<const S: usize>(filt: &mut [Biquad; S], seg: &mut [f32]) {
+    if filt.first().is_some_and(Biquad::is_through) {
+        // The section would have stopped these.
+        seg.iter_mut().filter(|x| !x.is_finite()).for_each(|x| *x = 0.0);
+    }
+    let mut busy = [Biquad::default(); S];
+    let mut count = 0;
+    for (b, f) in busy.iter_mut().zip(filt.iter().filter(|f| !f.is_through())) {
+        *b = *f;
+        count += 1;
+    }
+    let (busy, _) = busy.split_at_mut(count);
+    for x in seg {
+        *x = busy.iter_mut().fold(*x, |y, b| b.process_sample(y));
+    }
+    for (f, b) in filt.iter_mut().filter(|f| !f.is_through()).zip(busy) {
+        *f = *b;
+    }
+}
 
 /// Generic smoothed EQ: `S` cascaded sections designed from the parameter values.
 pub struct Eq<const S: usize> {
@@ -242,13 +397,27 @@ pub struct Eq<const S: usize> {
 }
 
 /// EQ 7-Band.
-pub type Eq7 = Eq<9>;
+pub type Eq7 = Eq<EQ7_SECTIONS>;
+/// EQ 7-Band with its first filters, as the Channel Strip and Clip Effects have it: same settings, their own sound.
+pub type PlainEq7 = Eq<PLAIN_EQ7_SECTIONS>;
 /// EQ 1-Band.
-pub type Eq1 = Eq<1>;
+pub type Eq1 = Eq<EQ1_SECTIONS>;
 
 impl Eq7 {
     pub fn new() -> Self {
         Eq::build(&EQ7_INFO, design_eq7, &[0, 22], Some(23))
+    }
+}
+
+impl PlainEq7 {
+    pub fn new() -> Self {
+        Eq::build(&EQ7_INFO, design_plain_eq7, &[0, 22], Some(23))
+    }
+}
+
+impl Default for PlainEq7 {
+    fn default() -> Self {
+        Self::new()
     }
 }
 
@@ -260,7 +429,7 @@ impl Default for Eq7 {
 
 impl Eq1 {
     pub fn new() -> Self {
-        Eq::build(&EQ1_INFO, design_eq1, &[4], None)
+        Eq::build(&EQ1_INFO, design_eq1, &[4, 5], Some(6))
     }
 }
 
@@ -365,10 +534,15 @@ impl<const S: usize> Eq<S> {
         while pos < frames {
             let n = CHUNK.min(frames - pos);
             if self.sm.iter().any(Smoother::settling) {
-                self.sm.iter_mut().for_each(|s| {
-                    s.advance(n);
-                });
-                self.redesign();
+                // One that rounding keeps just short of its setting stops moving: the filters are right already.
+                let mut moved = false;
+                for s in &mut self.sm {
+                    let before = s.value();
+                    moved |= s.advance(n) != before;
+                }
+                if moved {
+                    self.redesign();
+                }
             }
             let mut gains = [0.0f32; CHUNK];
             for g in gains.iter_mut().take(n) {
@@ -377,6 +551,11 @@ impl<const S: usize> Eq<S> {
             let (fade, len) = (self.fade, self.fade_len().max(1) as f32);
             for ((buf, f), before) in io.iter_mut().zip(self.filt.iter_mut()).zip(self.before.iter_mut()) {
                 let Some(seg) = buf.get_mut(pos..pos + n) else { continue };
+                if fade == 0 {
+                    run_sections(f, seg);
+                    seg.iter_mut().zip(&gains).for_each(|(x, g)| *x *= g);
+                    continue;
+                }
                 for (i, (x, g)) in seg.iter_mut().zip(&gains).enumerate() {
                     let mut y = *x;
                     for b in f.iter_mut() {
@@ -488,13 +667,195 @@ pub fn eq7_response(params: &[(&str, f32)], freqs: &[f32], sr: f32) -> Vec<f32> 
 
 /// EQ 1-Band magnitude response in dB at `freqs`.
 pub fn eq1_response(params: &[(&str, f32)], freqs: &[f32], sr: f32) -> Vec<f32> {
-    response_from(&EQ1_INFO, &|v, sr| design_eq1(v, sr).to_vec(), &[4], params, freqs, sr)
+    response_from(&EQ1_INFO, &|v, sr| design_eq1(v, sr).to_vec(), &[4, 5], params, freqs, sr)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::plugins::rest_tests::rests_like_the_full_render;
+    use crate::util::Rng;
+
+    /// A session saved before `slope` and `shape` has neither: its EQ is the one filter it was, to the last bit.
+    #[test]
+    fn an_eq_1_band_saved_without_a_shape_keeps_its_sound() {
+        let kinds = [
+            FilterType::Peak,
+            FilterType::LowShelf,
+            FilterType::HighShelf,
+            FilterType::HighPass,
+            FilterType::LowPass,
+            FilterType::Notch,
+            FilterType::BandPass,
+        ];
+        let mut rng = Rng::new(7);
+        let x: Vec<f32> = (0..4800).map(|_| rng.bipolar() * 0.5).collect();
+        for (choice, kind) in kinds.into_iter().enumerate() {
+            let mut eq = Eq1::new();
+            for (id, v) in [("type", choice as f32), ("freq", 7000.0), ("gain", 9.0), ("q", 3.0)] {
+                assert!(eq.set_param(id, v));
+            }
+            eq.prepare(48_000.0, 512, 1);
+            let mut io = [x.clone()];
+            eq.process(&mut io, x.len());
+            let mut want = x.clone();
+            Biquad::design(kind, 7000.0, 3.0, 9.0, 48_000.0).process_block(&mut want);
+            assert!(io[0] == want, "{kind:?}");
+        }
+    }
+
+    #[test]
+    fn a_strong_peak_is_wider_than_its_q_and_its_cut_mirrors_it() {
+        // An octave below the peak, where a wider one reaches further.
+        let side = |shape: f32, gain: f32, q: f32| eq1_response(&[("shape", shape), ("gain", gain), ("q", q)], &[500.0], 48_000.0)[0];
+        assert!((side(1.0, 6.0, 1.0) - side(0.0, 6.0, 1.0)).abs() < 0.1, "up to 6 dB the Q is as set");
+        assert!(side(1.0, 12.0, 1.0) > side(0.0, 12.0, 1.0) + 1.0);
+        assert!((side(1.0, 12.0, 1.0) + side(1.0, -12.0, 1.0)).abs() < 0.01);
+        assert!((side(1.0, 12.0, 10.0) - side(0.0, 12.0, 10.0)).abs() < 0.1, "the highest Q stays as narrow");
+        assert!(peak_q(2.0, 24.0) < peak_q(2.0, 18.0), "the strongest boost is the widest");
+        // Turning either knob never makes the filter jump or turn back.
+        for g in 0..240 {
+            let g = g as f32 * 0.1;
+            assert!((peak_q(1.0, g + 0.1) - peak_q(1.0, g)).abs() < 0.05, "{g} dB");
+            assert!((1..100).all(|q| peak_q(q as f32 * 0.1 + 0.1, g) >= peak_q(q as f32 * 0.1, g)), "{g} dB");
+        }
+    }
+
+    #[test]
+    fn eq_7_band_keeps_an_analog_shape_and_its_plain_twin_the_old_one() {
+        let at = |params: &[(&str, f32)], f: f32| eq7_response(params, &[f], 48_000.0)[0];
+        // Two octaves above a 12 dB per octave cut, next to the end of the scale.
+        let cut = [("lpf_on", 1.0), ("lpf_freq", 5000.0)];
+        assert!((at(&cut, 20_000.0) + 24.0).abs() < 1.0);
+        let strong = [("mid_gain", 12.0)];
+        assert!((at(&strong, 500.0) - eq1_response(&[("shape", 1.0), ("gain", 12.0)], &[500.0], 48_000.0)[0]).abs() < 0.01);
+        // The lowest cut is where it is set.
+        let low = [("hpf_on", 1.0), ("hpf_freq", 10.0)];
+        assert!((at(&low, 10.0) + 3.0).abs() < 0.2);
+
+        let mut rng = Rng::new(7);
+        let x: Vec<f32> = (0..4800).map(|_| rng.bipolar() * 0.5).collect();
+        for (set, kind, [freq, q, gain]) in [
+            (&[("mid_freq", 7000.0), ("mid_gain", 12.0), ("mid_q", 3.0)][..], FilterType::Peak, [7000.0, 3.0, 12.0]),
+            (&[("high_shelf_gain", 9.0), ("high_shelf_q", 1.0)], FilterType::HighShelf, [8000.0, 1.0, 9.0]),
+            (&[("lpf_on", 1.0), ("lpf_freq", 5000.0)], FilterType::LowPass, [5000.0, std::f32::consts::FRAC_1_SQRT_2, 0.0]),
+            (&[("hpf_on", 1.0), ("hpf_type", 1.0), ("hpf_freq", 900.0), ("hpf_q", 2.0)], FilterType::Notch, [900.0, 2.0, 0.0]),
+        ] {
+            let mut eq = PlainEq7::new();
+            set.iter().for_each(|&(id, v)| assert!(eq.set_param(id, v)));
+            eq.prepare(48_000.0, 512, 1);
+            let mut io = [x.clone()];
+            eq.process(&mut io, x.len());
+            let mut want = x.clone();
+            Biquad::design(kind, freq, q, gain, 48_000.0).process_block(&mut want);
+            assert!(io[0] == want, "{kind:?}");
+        }
+    }
+
+    /// Songs hold Channel Strips: their sound stays when EQ 7-Band's changes.
+    #[test]
+    fn the_channel_strip_keeps_the_first_filters_of_the_eq() {
+        let x: Vec<f32> = (0..4096).map(|i| if i % 512 == 0 { 0.5 } else { 0.0 }).collect();
+        let play = |p: &mut dyn Plugin| {
+            p.set_param("mid_gain", 12.0);
+            p.set_param("mid_freq", 9000.0);
+            p.prepare(48_000.0, 4096, 1);
+            let mut io = [x.clone()];
+            p.process(&mut io, x.len());
+            io
+        };
+        assert!(play(&mut crate::plugins::strip::ChannelStrip::new()) == play(&mut PlainEq7::new()));
+    }
+
+    #[test]
+    fn the_notch_of_eq_7_band_is_as_wide_as_its_q_says() {
+        for (on, kind, freq, q) in [("hpf_on", "hpf_type", "hpf_freq", "hpf_q"), ("lpf_on", "lpf_type", "lpf_freq", "lpf_q")] {
+            for width in [0.5f32, 2.0, 8.0] {
+                let set = [(on, 1.0), (kind, 1.0), (freq, 500.0), (q, width)];
+                // The edges lie this far from the middle, in octaves as many below as above.
+                let side = (0.5 / width).hypot(1.0);
+                for edge in [500.0 * (side - 0.5 / width), 500.0 * (side + 0.5 / width)] {
+                    let db = eq7_response(&set, &[edge], 48_000.0)[0];
+                    assert!((db + 3.0).abs() < 0.1, "{on} Q {width} at {edge} Hz: {db}");
+                }
+            }
+        }
+    }
+
+    /// The render as first written: every section for every sample.
+    fn every_section<const S: usize>(eq: &mut Eq<S>, io: &mut [Vec<f32>], frames: usize) {
+        let frames = frames_in(io, frames, eq.filt.len());
+        let mut pos = 0;
+        while pos < frames {
+            let n = CHUNK.min(frames - pos);
+            if eq.sm.iter().any(Smoother::settling) {
+                eq.sm.iter_mut().for_each(|s| {
+                    s.advance(n);
+                });
+                eq.redesign();
+            }
+            let mut gains = [0.0f32; CHUNK];
+            for g in gains.iter_mut().take(n) {
+                *g = eq.gain.next();
+            }
+            let (fade, len) = (eq.fade, eq.fade_len().max(1) as f32);
+            for ((buf, f), before) in io.iter_mut().zip(eq.filt.iter_mut()).zip(eq.before.iter_mut()) {
+                let Some(seg) = buf.get_mut(pos..pos + n) else { continue };
+                for (i, (x, g)) in seg.iter_mut().zip(&gains).enumerate() {
+                    let mut y = *x;
+                    for b in f.iter_mut() {
+                        y = b.process_sample(y);
+                    }
+                    let left = fade.saturating_sub(i);
+                    if left > 0 {
+                        let old = before.iter_mut().fold(*x, |y, b| b.process_sample(y));
+                        y += (old - y) * (left as f32 / len);
+                    }
+                    *x = y * g;
+                }
+            }
+            eq.fade = eq.fade.saturating_sub(n);
+            if eq.waiting && eq.fade == 0 {
+                eq.update();
+            }
+            pos += n;
+        }
+    }
+
+    fn passing_flat_sections_by_does_not_change_a_sample<const S: usize>(new: fn() -> Eq<S>) {
+        let mut rng = Rng::new(7);
+        let (mut a, mut b) = (new(), new());
+        for eq in [&mut a, &mut b] {
+            eq.prepare(48_000.0, 300, 2);
+        }
+        let params = a.info().params;
+        for block in 0..3000usize {
+            // Now and then a setting moves, half of the time back to its default: bands go flat and come back.
+            if block % 7 == 0 {
+                let pick = ((rng.bipolar() + 1.0) * 0.5 * params.len() as f32) as usize;
+                if let Some(p) = params.get(pick) {
+                    let to = if rng.bipolar() > 0.0 { p.default } else { p.min + (p.max - p.min) * (rng.bipolar() + 1.0) * 0.5 };
+                    a.set_param(p.id, to);
+                    b.set_param(p.id, to);
+                }
+            }
+            let mut x: Vec<Vec<f32>> = (0..2).map(|_| (0..300).map(|_| rng.bipolar() * 0.5).collect()).collect();
+            if block % 50 == 0 {
+                x[0][block % 300] = [f32::NAN, f32::INFINITY][block / 50 % 2];
+            }
+            let mut y = x.clone();
+            a.process(&mut x, 300);
+            every_section(&mut b, &mut y, 300);
+            assert_eq!(x, y, "block {block}");
+        }
+    }
+
+    #[test]
+    fn flat_sections_are_passed_by_without_changing_a_sample() {
+        passing_flat_sections_by_does_not_change_a_sample(Eq7::new);
+        passing_flat_sections_by_does_not_change_a_sample(PlainEq7::new);
+        passing_flat_sections_by_does_not_change_a_sample(Eq1::new);
+    }
 
     #[test]
     fn resting_on_silence_does_not_change_the_sound() {

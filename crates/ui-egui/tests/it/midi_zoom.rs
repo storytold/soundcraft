@@ -581,3 +581,250 @@ fn the_wheel_zooms_around_the_pointer_and_moves_along_the_clip() {
     let (a, b) = turn(&mut app, vec2(-60.0, 0.0), Modifiers::NONE);
     assert!(b.left_tick > a.left_tick && b.x_zoom == a.x_zoom && b.scroll == a.scroll, "{a:?} -> {b:?}");
 }
+
+#[test]
+fn playback_follows_the_zoomed_roll() {
+    let (ctx, mut app, _) = editor();
+    app.run("ui.midi_zoom", json!({"x": 4.0})).unwrap();
+    app.engine.session_mut().edit.scrolling = "page".into();
+    app.engine.transport.playing = true;
+    app.engine.transport.position = 300_000;
+    let before = app.midi.view.left_tick;
+    let raw = RawInput { screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(1600.0, 1000.0))), ..Default::default() };
+    ctx.run_ui(raw, |ui| app.ui(ui)).textures_delta.clear();
+    assert!(app.midi.view.left_tick > before, "the roll follows playback beyond its right edge");
+}
+
+// Adapted from MaxFairwinds's regression in PR #4557.
+#[test]
+fn a_click_during_playback_draws_where_it_was_pressed() {
+    let (ctx, mut app, clip) = editor();
+    app.run("edit.tool", json!({"tool": "pencil"})).unwrap();
+    app.run("ui.midi_zoom", json!({"x": 8.0})).unwrap();
+    app.engine.session_mut().edit.scrolling = "continuous".into();
+    app.engine.transport.playing = true;
+    app.engine.transport.position = 150_000;
+    let at = in_roll(&ctx);
+    let step = |app: &mut SoundApp, events| {
+        app.engine.transport.position += 4_000;
+        frame(&ctx, app, events);
+        app.midi.view.left_tick
+    };
+    step(&mut app, vec![Event::PointerMoved(at)]);
+    let pressed = step(&mut app, vec![button(at, true)]);
+    let (r, view) = (roll(&ctx), app.midi.view);
+    let expected_tick = pressed + f64::from((at.x - r.left()) / r.width()) * view.len_ticks as f64 / f64::from(view.x_zoom);
+    let expected_pitch = 127 - ((at.y - r.top() + view.scroll) / view.row_h).floor() as u8;
+    assert_eq!(step(&mut app, vec![]), pressed, "the view stays still while held");
+    let released = step(&mut app, vec![button(at, false)]);
+    assert_eq!(released, pressed, "the roll moved under the click");
+    let ClipContent::Midi { sequence } = &app.engine.session().find_clip(clip).unwrap().1.content else { panic!("a MIDI clip") };
+    let [note] = sequence.notes.as_slice() else { panic!("the click drew one note") };
+    assert_eq!(note.pitch, expected_pitch, "the note is on the pressed row");
+    assert!(
+        (note.start as f64 - expected_tick).abs() <= soundcraft_time::TICKS_PER_QUARTER as f64,
+        "the note is at the pressed tick, allowing grid snapping"
+    );
+    assert!(step(&mut app, vec![]) > pressed, "the roll follows again");
+}
+
+#[test]
+fn follow_resumes_after_stop_and_restart_in_each_midi_view() {
+    for mode in ["page", "continuous"] {
+        for (view, return_before_play) in
+            [("piano_roll", false), ("fretboard", false), ("fretboard", true), ("step_grid", false), ("step_grid", true)]
+        {
+            let (ctx, mut app, _) = editor();
+            app.run("ui.midi_zoom", json!({"x": 8.0})).unwrap();
+            app.run("options.scrolling", json!({"mode": mode})).unwrap();
+            app.engine.transport.playing = true;
+            app.engine.transport.position = 150_000;
+            frame(&ctx, &mut app, vec![]);
+            let followed = app.midi.view.left_tick;
+            assert!(followed > 0.0, "{mode}, {view}: initial follow");
+            let end = app.midi.view.len_ticks;
+            app.run("ui.midi_view", json!({"left_tick": end})).unwrap();
+            frame(&ctx, &mut app, vec![]);
+            frame(&ctx, &mut app, vec![]);
+            let panned = app.midi.view.left_tick;
+            assert!(panned > followed, "{mode}, {view}: pan to the end holds follow");
+
+            app.run("midi.editor_view", json!({"view": view})).unwrap();
+            frame(&ctx, &mut app, vec![]);
+            app.run("transport.stop", json!({})).unwrap();
+            frame(&ctx, &mut app, vec![]);
+            assert!(!app.is_playing(), "{mode}, {view}: stopped");
+            if return_before_play {
+                app.run("midi.editor_view", json!({"view": "piano_roll"})).unwrap();
+            }
+            app.run("transport.play", json!({})).unwrap();
+            app.run("transport.locate", json!({"at": 150_000})).unwrap();
+            frame(&ctx, &mut app, vec![]);
+            assert!(app.is_playing() && app.position() >= 150_000, "{mode}, {view}: restarted at the requested position");
+            if !return_before_play {
+                app.run("midi.editor_view", json!({"view": "piano_roll"})).unwrap();
+            }
+            frame(&ctx, &mut app, vec![]);
+            assert!(app.midi.view.left_tick < panned, "{mode}, {view}, return before play {return_before_play}: follow resumes");
+        }
+    }
+}
+
+#[test]
+fn reselecting_scrolling_resumes_follow_after_a_pan() {
+    for mode in ["page", "continuous"] {
+        let (ctx, mut app, _) = editor();
+        app.run("ui.midi_zoom", json!({"x": 8.0})).unwrap();
+        app.run("options.scrolling", json!({"mode": mode})).unwrap();
+        app.engine.transport.playing = true;
+        app.engine.transport.position = 150_000;
+        frame(&ctx, &mut app, vec![]);
+        let followed = app.midi.view.left_tick;
+        assert!(followed > 0.0);
+        let end = app.midi.view.len_ticks;
+        app.run("ui.midi_view", json!({"left_tick": end})).unwrap();
+        frame(&ctx, &mut app, vec![]);
+        frame(&ctx, &mut app, vec![]);
+        let panned = app.midi.view.left_tick;
+        assert!(panned > followed, "{mode}: pan holds follow");
+        app.run("options.scrolling", json!({"mode": mode})).unwrap();
+        frame(&ctx, &mut app, vec![]);
+        assert!(app.midi.view.left_tick < panned, "{mode}: reselecting the mode resumes follow");
+    }
+}
+
+#[test]
+fn pointer_events_keep_the_view_fixed_until_release() {
+    let (ctx, mut app, _) = editor();
+    app.run("ui.midi_zoom", json!({"x": 8.0})).unwrap();
+    app.engine.session_mut().edit.scrolling = "continuous".into();
+    app.engine.transport.playing = true;
+    app.engine.transport.position = 150_000;
+    let at = in_roll(&ctx);
+    let step = |app: &mut SoundApp, events| {
+        app.engine.transport.position += 4_000;
+        frame(&ctx, app, events);
+        app.midi.view.left_tick
+    };
+    step(&mut app, vec![Event::PointerMoved(at)]);
+    let before = app.midi.view.left_tick;
+    let same_frame = step(&mut app, vec![button(at, true), button(at, false)]);
+    assert_eq!(same_frame, before, "a complete click in one frame holds the view");
+    step(&mut app, vec![]);
+    assert!(step(&mut app, vec![]) > before, "follow resumes");
+
+    let pressed = step(&mut app, vec![button(at, true)]);
+    let outside = pos2(1.0, 1.0);
+    assert_eq!(step(&mut app, vec![Event::PointerMoved(outside)]), pressed, "a press begun in the editor still owns the view");
+    assert_eq!(step(&mut app, vec![]), pressed, "holding outside keeps the view fixed");
+    assert_eq!(step(&mut app, vec![button(outside, false)]), pressed, "release outside keeps the view fixed");
+    let resumed = step(&mut app, vec![]);
+    assert!(resumed > pressed, "follow resumes after release");
+
+    step(&mut app, vec![button(outside, true)]);
+    let outside_held = step(&mut app, vec![]);
+    assert!(step(&mut app, vec![]) > outside_held, "holding outside does not block follow");
+    step(&mut app, vec![button(outside, false)]);
+}
+
+#[test]
+fn selecting_during_playback_hits_the_pressed_note() {
+    let (ctx, mut app, clip) = editor();
+    app.run("midi.editor_tool", json!({"tool": "select"})).unwrap();
+    app.run("ui.midi_zoom", json!({"x": 8.0})).unwrap();
+    app.engine.session_mut().edit.scrolling = "continuous".into();
+    app.engine.transport.playing = true;
+    app.engine.transport.position = 150_000;
+    frame(&ctx, &mut app, vec![]);
+    let quarter = soundcraft_time::TICKS_PER_QUARTER;
+    let start = (app.midi.view.left_tick as i64 / quarter + 2) * quarter;
+    add(&mut app, clip, 60, start, quarter / 2);
+    add(&mut app, clip, 60, start + quarter, quarter / 2);
+    app.midi.selected.clear();
+    frame(&ctx, &mut app, vec![]);
+    let point = at(&ctx, &app, (start + quarter / 4) as f64, 60);
+    assert!(roll(&ctx).contains(point));
+    frame(&ctx, &mut app, vec![Event::PointerMoved(point)]);
+    let pressed = app.midi.view.left_tick;
+    app.engine.transport.position += 4_000;
+    frame(&ctx, &mut app, vec![button(point, true)]);
+    app.engine.transport.position += 4_000;
+    frame(&ctx, &mut app, vec![button(point, false)]);
+    assert_eq!(app.midi.view.left_tick, pressed, "the view stays still through release");
+    let selected: Vec<_> = app.midi.selected.iter().map(|&i| (notes(&app, clip)[i].pitch, notes(&app, clip)[i].start)).collect();
+    assert_eq!(selected, [(60, start)], "the click selects the pressed note");
+}
+
+#[test]
+fn touch_release_outside_the_editor_keeps_the_view_fixed() {
+    let (ctx, mut app, _) = editor();
+    app.run("ui.midi_zoom", json!({"x": 8.0})).unwrap();
+    app.engine.session_mut().edit.scrolling = "continuous".into();
+    app.engine.transport.playing = true;
+    app.engine.transport.position = 150_000;
+    let at = in_roll(&ctx);
+    let touch = |pos, phase| Event::Touch { device_id: egui::TouchDeviceId(0), id: egui::TouchId(0), phase, pos, force: None };
+    let step = |app: &mut SoundApp, events| {
+        app.engine.transport.position += 4_000;
+        frame(&ctx, app, events);
+        app.midi.view.left_tick
+    };
+    step(&mut app, vec![Event::PointerMoved(at)]);
+    let pressed = step(&mut app, vec![Event::PointerMoved(at), button(at, true), touch(at, egui::TouchPhase::Start)]);
+    let outside = pos2(1.0, 1.0);
+    assert_eq!(step(&mut app, vec![Event::PointerMoved(outside), touch(outside, egui::TouchPhase::Move)]), pressed);
+    assert_eq!(step(&mut app, vec![]), pressed, "the touch remains held outside");
+    assert_eq!(step(&mut app, vec![button(outside, false), Event::PointerGone, touch(outside, egui::TouchPhase::End)]), pressed);
+    step(&mut app, vec![]);
+    assert!(step(&mut app, vec![]) > pressed, "follow resumes after the touch ends");
+}
+
+#[test]
+fn follow_tracks_playback_across_tempo_changes_and_off_grid_clips() {
+    for start in [0, 12_345] {
+        for mode in ["page", "continuous", "none"] {
+            let mut app = SoundApp::new(soundcraft_engine::demo::demo_engine(), None, Services::default());
+            app.ui.show_midi_editor = true;
+            for (at, bpm) in [(0, 104), (128_000, 60), (256_000, 174)] {
+                app.run("event.tempo", json!({"at": at, "bpm": bpm})).unwrap();
+            }
+            let created = app.run("midi.new_clip", json!({"track": "Keys", "start": start, "length": 384_000})).unwrap();
+            let clip = ClipId(created["clip"].as_u64().unwrap());
+            app.run("edit.select", json!({"clips": [clip.0]})).unwrap();
+            app.run("ui.midi_zoom", json!({"x": 8.0})).unwrap();
+            app.run("options.scrolling", json!({"mode": mode})).unwrap();
+            let ctx = egui::Context::default();
+            soundcraft_ui_egui::framework::install_headless(&ctx);
+            for _ in 0..6 {
+                frame(&ctx, &mut app, vec![]);
+            }
+            let (clip_start, clip_end) = {
+                let (_, clip) = app.engine.session().find_clip(clip).unwrap();
+                (clip.start, clip.end())
+            };
+            let initial = app.midi.view.left_tick;
+            app.engine.transport.playing = true;
+            for n in 0..=16 {
+                let pos = clip_start + (clip_end - clip_start - 1) * n / 16;
+                app.engine.transport.position = pos;
+                frame(&ctx, &mut app, vec![]);
+                let s = app.engine.session();
+                let tick = s.tempo.samples_to_ticks_f(pos, s.sample_rate) - s.tempo.samples_to_ticks_f(clip_start, s.sample_rate);
+                let view = app.midi.view;
+                let width = view.len_ticks as f64 / f64::from(view.x_zoom);
+                if mode == "none" {
+                    assert_eq!(view.left_tick, initial, "{mode}, start {start}, position {pos}");
+                } else {
+                    assert!(
+                        tick >= view.left_tick - 2.0 && tick <= view.left_tick + width + 2.0,
+                        "{mode}, start {start}, position {pos}: playhead outside view"
+                    );
+                    if mode == "continuous" {
+                        let centered = (tick - width / 2.0).clamp(0.0, (view.len_ticks as f64 - width).max(0.0));
+                        assert!((view.left_tick - centered).abs() <= 2.0, "continuous follow stays centered within the clip");
+                    }
+                }
+            }
+        }
+    }
+}

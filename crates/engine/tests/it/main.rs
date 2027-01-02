@@ -1,5 +1,6 @@
 //! Integration tests, built as one test binary: each file is a module.
 
+mod aaf_export;
 mod armed_input_monitoring;
 mod automation_follows_slip;
 mod autosave_kill;
@@ -16,6 +17,7 @@ mod clip_width;
 mod coalesce_vca;
 mod commit_mix;
 mod commit_multichannel;
+mod conformed_copies;
 mod consolidate_selection;
 mod crossfade_handles;
 mod current_feet_frames_position;
@@ -62,6 +64,7 @@ mod recording;
 mod recovery;
 mod selection_repeat;
 mod session_copy;
+mod session_import_tempo;
 mod session_inspect;
 mod session_transport;
 mod split_into_mono;

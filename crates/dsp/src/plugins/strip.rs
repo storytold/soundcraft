@@ -1,7 +1,7 @@
 //! Channel Strip: input trim → gate → compressor → 3-band EQ with HPF → output.
 
 use super::dynamics::{Compressor, ExpanderGate};
-use super::eq::Eq7;
+use super::eq::PlainEq7;
 use crate::params::{Params, lin, log, toggle};
 use crate::util::{Smoother, frames_in, ms_to_samples, sane_channels, sane_sr};
 use crate::{Category, ParamInfo, Plugin, PluginInfo, Unit, db_to_gain};
@@ -136,7 +136,7 @@ pub struct ChannelStrip {
     p: Params,
     gate: ExpanderGate,
     comp: Compressor,
-    eq: Eq7,
+    eq: PlainEq7,
     input: Smoother,
     output: Smoother,
     ch: usize,
@@ -160,7 +160,7 @@ impl ChannelStrip {
             p: Params::new(&STRIP_PARAMS),
             gate: ExpanderGate::new(),
             comp: Compressor::new(),
-            eq: Eq7::new(),
+            eq: PlainEq7::new(),
             input: Smoother::new(1.0),
             output: Smoother::new(1.0),
             ch: 0,

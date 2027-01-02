@@ -60,8 +60,8 @@ pub const AGENT_FOLDERS_METHOD: &str = "agent.folders";
 
 /// UI commands an agent's request may not run. `ui.set` patches fields that later drive file
 /// reads outside the command's folder checks; `ui.agent_settings` controls the agent folders; what
-/// `ui.shortcut` changes, the person's next key press runs with their own rights.
-const NOT_FOR_AGENTS: &[&str] = &["ui.agent_settings", "ui.set", "ui.shortcut"];
+/// `ui.shortcut` and `ui.shortcut_set` change, the person's next key press runs with their own rights.
+const NOT_FOR_AGENTS: &[&str] = &["ui.agent_settings", "ui.set", "ui.shortcut", "ui.shortcut_set"];
 
 impl ControlRequest {
     pub fn new(method: impl Into<String>, params: Value) -> (Self, Receiver<Value>) {
@@ -101,7 +101,7 @@ fn agent_refuses(method: &str, p: &Value, scope: &AgentScope) -> Result<(), Stri
     if let Some(id) = command.filter(|id| NOT_FOR_AGENTS.contains(&id.as_str())) {
         let reason = match id.as_str() {
             "ui.set" => "can change UI paths outside the agent's folder confinement; only the person may set UI state",
-            "ui.shortcut" => "changes what the person's keys do; only the person can change them, in Setup › Keyboard Shortcuts",
+            "ui.shortcut" | "ui.shortcut_set" => "changes what the person's keys do; only the person can change them, in Setup › Keyboard Shortcuts",
             _ => "changes what agents may do; only the person can change it, in Settings › AI Agents",
         };
         return Err(format!("`{id}` {reason}"));

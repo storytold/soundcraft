@@ -1,7 +1,7 @@
 use std::collections::HashSet;
 use std::f32::consts::TAU;
 
-use soundcraft_dsp::{Plugin, Unit, create, db_to_gain, gain_to_db, is_generator, plugin_info, plugins};
+use soundcraft_dsp::{Plugin, Unit, create, db_to_gain, eq1_response, eq7_response, gain_to_db, is_generator, plugin_info, plugins};
 
 const SR: f32 = 48_000.0;
 const BLOCK: usize = 512;
@@ -327,16 +327,36 @@ fn a_7_band_eq_switch_during_anothers_fade_does_not_click() {
 
 #[test]
 fn phase_invert_flips_the_signal_and_glides_there() {
-    let x = [vec![0.5; 9600]];
-    let mut p = prepared("eq_7band");
-    let upright = run(p.as_mut(), &x);
-    p.set_param("invert", 1.0);
-    let turning = run(p.as_mut(), &x);
-    // From the last upright sample on, so a step right at the switch counts.
-    let heard = [&upright[0][9599..], &turning[0]].concat();
-    assert!(heard.windows(2).all(|w| (w[1] - w[0]).abs() < 0.05), "a click");
-    let (a, b) = (upright[0][9599], turning[0][9599]);
-    assert!((a + b).abs() < 1e-3 && a > 0.4, "{a} became {b}");
+    for id in ["eq_1band", "eq_7band"] {
+        let x = [vec![0.5; 9600]];
+        let mut p = prepared(id);
+        let upright = run(p.as_mut(), &x);
+        p.set_param("invert", 1.0);
+        let turning = run(p.as_mut(), &x);
+        // From the last upright sample on, so a step right at the switch counts.
+        let heard = [&upright[0][9599..], &turning[0]].concat();
+        assert!(heard.windows(2).all(|w| (w[1] - w[0]).abs() < 0.05), "{id}: a click");
+        let (a, b) = (upright[0][9599], turning[0][9599]);
+        assert!((a + b).abs() < 1e-3 && a > 0.4, "{id}: {a} became {b}");
+    }
+}
+
+#[test]
+fn the_levels_in_and_out_of_an_eq_add_up_in_its_sound_and_its_curve() {
+    for id in ["eq_1band", "eq_7band"] {
+        let x = [sine(1000.0, 0.25, 9600)];
+        let level = |settings: &[(&str, f32)]| {
+            let mut p = prepared(id);
+            settings.iter().for_each(|&(k, v)| assert!(p.set_param(k, v), "{id} {k}"));
+            p.reset();
+            gain_to_db(rms(&run(p.as_mut(), &x)[0][4800..]))
+        };
+        let set = [("input_gain", 6.0), ("output_gain", -2.0)];
+        let louder = level(&set) - level(&[]);
+        assert!((louder - 4.0).abs() < 0.05, "{id}: {louder} dB");
+        let curve = if id == "eq_1band" { eq1_response } else { eq7_response };
+        assert!((curve(&set, &[1000.0], SR)[0] - louder).abs() < 0.05, "{id}");
+    }
 }
 
 #[test]
@@ -1736,7 +1756,7 @@ fn switches_do_not_click() {
         }
         out
     };
-    let cases: [(&str, &[(&str, f32)], &str, [f32; 2]); 8] = [
+    let cases: [(&str, &[(&str, f32)], &str, [f32; 2]); 13] = [
         ("phaser", &[("mix", 100.0)], "stages", [0.0, 4.0]),
         ("ring_mod", &[("frequency", 30.0)], "effect", [0.0, 1.0]),
         ("ring_mod", &[("frequency", 200.0)], "effect", [0.0, 2.0]),
@@ -1745,6 +1765,11 @@ fn switches_do_not_click() {
         ("saturator", &[], "tone", [1000.0, 20_000.0]),
         ("chorus", &[("mix", 100.0), ("rate", 5.0), ("depth", 100.0)], "spread", [0.0, 100.0]),
         ("de_esser", &[("freq", 2000.0)], "listen", [0.0, 1.0]),
+        ("de_esser", &[("freq", 2000.0), ("threshold", -60.0)], "hf_only", [0.0, 1.0]),
+        ("expander_gate", &[], "lookahead", [0.0, 1.0]),
+        ("expander_gate", &[("sc_lf_on", 1.0), ("sc_lf_freq", 200.0)], "sc_listen", [0.0, 1.0]),
+        ("expander_gate", &[("sc_listen", 1.0), ("sc_lf_freq", 200.0)], "sc_lf_on", [0.0, 1.0]),
+        ("expander_gate", &[("sc_listen", 1.0), ("sc_hf_on", 1.0), ("sc_hf_freq", 50.0)], "sc_hf_type", [0.0, 1.0]),
     ];
     for (id, set, param, ends) in cases {
         for [before, after] in [ends, [ends[1], ends[0]]] {

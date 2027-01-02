@@ -1575,7 +1575,6 @@ pub(super) fn translate(source: &str) -> Option<&'static str> {
             "Vuelve a conectarlo y usa Reconectar el dispositivo de audio en Configuración › Motor de reproducción."
         }
         "Record" => "Grabar",
-        "Record (F12 or Cmd+Space)" => "Grabar (F12 o Cmd+Espacio)",
         "Record Enable" => "Habilitar grabación",
         "Record enable" => "Habilitar grabación",
         "Recorded {} clip(s)" => "{} clip(s) grabado(s)",

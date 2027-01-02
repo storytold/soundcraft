@@ -201,7 +201,6 @@ pub(super) fn translate(source: &str) -> Option<&'static str> {
         "Quit" => "Выйти",
         "Recall" => "Вызвать",
         "Reconnect audio device" => "Подключить аудиоустройство заново",
-        "Record (F12 or Cmd+Space)" => "Запись (F12 или Cmd+Пробел)",
         "Recover" => "Восстановить",
         "Recover Unsaved Work" => "Восстановить несохранённую работу",
         "Reduce motion" => "Уменьшить анимацию",

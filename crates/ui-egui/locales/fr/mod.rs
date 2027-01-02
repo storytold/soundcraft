@@ -955,7 +955,6 @@ pub(super) fn translate(source: &str) -> Option<&'static str> {
             "Reconnectez-le, puis utilisez Reconnecter le périphérique audio dans Configuration › Moteur de lecture."
         }
         "Record" => "Enregistrement",
-        "Record (F12 or Cmd+Space)" => "Enregistrement (F12 ou Cmd+Espace)",
         "Record Enable" => "Armement",
         "Record enable" => "Armement",
         "Recorded {} clip(s)" => "{} clip(s) enregistré(s)",

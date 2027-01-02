@@ -640,6 +640,143 @@ fn the_io_columns_route_menus_stay_open_while_searching() {
     assert!(h.query_by_label("no output").is_some(), "a click in the menu's search closed the Output menu");
 }
 
+/// Check the momentary volume and ordinary pan popup at the current row height.
+fn assert_io_readout_interactions(h: &mut Harness<'_, SoundApp>, height: &str, volume: Rect, pan: Rect) {
+    // The volume fader is visible while the primary button is held.
+    let pos = volume.center();
+    let modifiers = Modifiers::NONE;
+    h.state_mut()
+        .synthetic
+        .extend([Event::PointerMoved(pos), Event::PointerButton { pos, button: PointerButton::Primary, pressed: true, modifiers }]);
+    for _ in 0..6 {
+        step(h);
+    }
+    assert!(h.query_by_role_and_label(egui::accesskit::Role::Slider, "Kick level").is_some(), "the {height} volume readout did not open");
+    assert_eq!(kick(h).mixer.volume_db, -3.0);
+    h.state_mut().synthetic.push(Event::PointerButton { pos, button: PointerButton::Primary, pressed: false, modifiers });
+    for _ in 0..6 {
+        step(h);
+    }
+    assert!(h.query_by_role_and_label(egui::accesskit::Role::Slider, "Kick level").is_none());
+
+    click(h, pan.center());
+    assert!(egui::Popup::is_any_open(&h.ctx), "the {height} pan readout did not open");
+    click(h, pos2(800.0, 990.0));
+    assert!(!egui::Popup::is_any_open(&h.ctx));
+}
+
+/// A shorter header folds its controls together instead of dropping them: the keys move beside the name on the
+/// shortest tracks, and the view and automation mode stay for as long as there is a second row.
+#[test]
+fn a_shorter_track_header_folds_its_controls_together() {
+    const KEYS: [&str; 4] = ["Record enable for Kick", "Input monitoring for Kick", "Solo for Kick", "Mute for Kick"];
+    const SELECTORS: [&str; 2] = ["Track view for Kick", "Automation mode for Kick"];
+    for (height, selectors) in [(json!("micro"), false), (json!("mini"), false), (json!("small"), true), (json!(75), true), (json!("medium"), true)] {
+        let (mut h, id, _) = harness("Kick", "medium", "view.edit_io");
+        h.state_mut().run("track.height", json!({"tracks": [id.0], "height": height})).unwrap();
+        for _ in 0..4 {
+            step(&mut h);
+        }
+        let row = h.state().edit_layout.rows.iter().find(|(t, _)| *t == id.0).unwrap().1;
+        let header = Rect::from_min_max(pos2(row[0], row[1]), pos2(row[0] + HEADER_W, row[3]));
+        let name = h.get_by_label("Kick track name").rect();
+        let mut shown: Vec<Rect> = KEYS.iter().map(|key| h.get_by_label(key).rect()).collect();
+        assert_eq!(shown[0].min.y < name.max.y, !selectors, "{height}: the keys sit beside the name only without a second row");
+        for label in SELECTORS {
+            let selector = h.query_by_label(label);
+            assert_eq!(selector.is_some(), selectors, "{height}: {label}");
+            shown.extend(selector.map(|s| s.rect()));
+        }
+        shown.push(name);
+        for (i, a) in shown.iter().enumerate() {
+            assert!(header.expand(0.1).contains_rect(*a), "{height}: {a:?} leaves {header:?}");
+            assert!(shown[..i].iter().all(|b| !a.shrink(0.1).intersects(*b)), "{height}: {a:?} covers another control");
+        }
+
+        click(&mut h, shown[3].center());
+        assert!(kick(&h).mixer.mute, "{height}: the mute key works");
+        if selectors {
+            click(&mut h, shown[5].center());
+            let write = h.get_by_label("write").rect().center();
+            click(&mut h, write);
+            assert_eq!(kick(&h).mixer.automation_mode.label(), "write", "{height}");
+        }
+    }
+}
+
+/// The playlists stay in reach where a short track's keys take the place of the Playlists button.
+#[test]
+fn a_tracks_playlists_can_be_picked_at_every_height() {
+    for height in ["micro", "mini", "small", "medium"] {
+        let (mut h, id, _) = harness("Kick", height, "view.edit_io");
+        for (command, params) in [("playlist_new", json!({"track": id.0})), ("playlist_select", json!({"track": id.0, "index": 0}))] {
+            h.state_mut().run(&format!("track.{command}"), params).unwrap();
+        }
+        for _ in 0..4 {
+            step(&mut h);
+        }
+        let options = h.get_by_label("Track options for Kick").rect().center();
+        click(&mut h, options);
+        let playlists = h.get_by_role_and_label(Role::Button, "Playlists").rect().center();
+        click(&mut h, playlists);
+        assert_eq!(kick(&h).active_playlist, 0, "{height}");
+        let second = kick(&h).playlists[1].name.clone();
+        let choice = h.get_by_label(&second).rect().center();
+        click(&mut h, choice);
+        assert_eq!(kick(&h).active_playlist, 1, "{height}");
+    }
+}
+
+/// The view and the timebase stay in reach where a short track has no room for their controls.
+#[test]
+fn a_short_tracks_view_and_timebase_are_in_its_options() {
+    for height in ["micro", "mini"] {
+        let (mut h, _, _) = harness("Kick", height, "view.edit_io");
+        let ticks = kick(&h).ticks_timebase;
+        for (menu, item) in [("Track View", "volume"), ("Timebase", if ticks { "Samples" } else { "Ticks" })] {
+            for label in ["Track options for Kick", menu, item] {
+                let at = h.get_by_label(label).rect().center();
+                click(&mut h, at);
+            }
+        }
+        assert_eq!(kick(&h).view, "volume", "{height}");
+        assert_ne!(kick(&h).ticks_timebase, ticks, "{height}");
+    }
+}
+
+/// Tab goes through a header's controls as they sit on the screen: row by row, left to right.
+#[test]
+fn tab_follows_a_headers_controls_as_they_sit() {
+    for height in [json!("mini"), json!("small"), json!(75), json!("medium"), json!("large")] {
+        let (mut h, id, _) = harness("Kick", "medium", "view.edit_io");
+        h.state_mut().run("track.height", json!({"tracks": [id.0], "height": height})).unwrap();
+        for _ in 0..4 {
+            step(&mut h);
+        }
+        let row = h.state().edit_layout.rows.iter().find(|(t, _)| *t == id.0).unwrap().1;
+        let header = Rect::from_min_max(pos2(row[0], row[1]), pos2(row[0] + HEADER_W, row[3]));
+        h.get_by_label("Kick track name").focus();
+        let mut stops: Vec<Rect> = Vec::new();
+        loop {
+            step(&mut h);
+            step(&mut h);
+            let focused = h.ctx.memory(|m| m.focused()).expect("a focused control");
+            let rect = h.ctx.read_response(focused).expect("the focused control").rect;
+            if !header.contains(rect.center()) || stops.contains(&rect) {
+                break;
+            }
+            stops.push(rect);
+            h.key_press(egui::Key::Tab);
+        }
+        assert!(stops.len() > 4, "{height}: {stops:?}");
+        for pair in stops.windows(2) {
+            let (a, b) = (pair[0], pair[1]);
+            let same_row = a.y_range().contains(b.center().y);
+            assert!(if same_row { b.min.x > a.min.x } else { b.min.y > a.min.y }, "{height}: Tab goes back from {a:?} to {b:?}");
+        }
+    }
+}
+
 #[test]
 fn small_edit_io_keeps_routes_and_readouts_usable() {
     for height in ["small", "medium"] {
@@ -667,12 +804,7 @@ fn small_edit_io_keeps_routes_and_readouts_usable() {
         assert_eq!(output.y_range(), window.y_range());
         assert!(output.max.x <= window.min.x && output.max.y < volume.min.y && volume.max.y < pan.min.y);
 
-        for readout in [volume, pan] {
-            click(&mut h, readout.center());
-            assert!(egui::Popup::is_any_open(&h.ctx), "the {height} readout did not open");
-            click(&mut h, pos2(800.0, 990.0));
-            assert!(!egui::Popup::is_any_open(&h.ctx));
-        }
+        assert_io_readout_interactions(&mut h, height, volume, pan);
 
         assert_ne!(kick(&h).mixer.input, Route::None);
         assert_ne!(kick(&h).mixer.output, Route::None);
@@ -938,62 +1070,320 @@ fn alt_click_on_a_stereo_tracks_pan_resets_both_panners_in_one_step() {
     assert!(!egui::Popup::is_any_open(&h.ctx));
 }
 
+/// A volume press follows the original pointer without changing the value on press.
 #[test]
-fn clicking_the_volume_readout_opens_a_fader_whose_drag_is_one_undo_step() {
-    let (mut h, id, _) = harness("Kick", "medium", "view.edit_io");
+fn holding_the_volume_readout_moves_a_temporary_fader_in_one_undo_step() {
+    let (mut h, id, row) = harness("Kick", "medium", "view.edit_io");
     let db = kick(&h).mixer.volume_db;
     let before = undo_steps(&h);
-    assert!(!egui::Popup::is_any_open(&h.ctx));
-
-    // The readout is a button named after its track and its value.
-    let readout = h.get_by_label("Kick volume -3.0").rect().center();
-    click(&mut h, readout);
-    assert!(egui::Popup::is_any_open(&h.ctx), "the click didn't open the fader");
-    assert_eq!(kick(&h).mixer.volume_db, db, "opening the fader changed the volume");
-
-    // The popup floats over the timeline: a drag in it must not also select or move anything there.
     let edit = h.state().engine.session().edit.clone();
-    // The fader fills the bottom of the popup and moves by drag distance, so any point on it will do.
-    let popup = popup_rect(&h);
-    let from = pos2(popup.center().x, popup.max.y - 50.0);
-    let mut gestures = 0;
-    drag(&mut h, from, from - vec2(0.0, 60.0), |h| {
-        assert!(matches!(h.state().gesture, Some(Gesture::Fader { track, .. }) if track == id), "the drag isn't a Fader gesture");
-        gestures += 1;
-    });
-    assert_eq!(gestures, 4);
-    assert!(kick(&h).mixer.volume_db > db, "dragging up didn't raise the volume");
-    assert_eq!(undo_steps(&h), before + 1, "a whole drag is one undo step");
+    let from = vol_at(row);
+    let modifiers = Modifiers::NONE;
+    h.state_mut()
+        .synthetic
+        .extend([Event::PointerMoved(from), Event::PointerButton { pos: from, button: PointerButton::Primary, pressed: true, modifiers }]);
+    for _ in 0..6 {
+        step(&mut h);
+    }
+    assert!(h.query_by_role_and_label(egui::accesskit::Role::Slider, "Kick level").is_some(), "press did not show the fader");
+    assert_eq!(kick(&h).mixer.volume_db, db);
+    assert_eq!(undo_steps(&h), before);
+    let to = from - vec2(0.0, 60.0);
+    for i in 1..=4 {
+        h.state_mut().synthetic.push(Event::PointerMoved(from + (to - from) * (i as f32 / 4.0)));
+        for _ in 0..6 {
+            step(&mut h);
+        }
+    }
+    assert!(matches!(h.state().gesture, Some(Gesture::Fader { track, .. }) if track == id));
+    assert!(kick(&h).mixer.volume_db > db);
+    assert_eq!(undo_steps(&h), before + 1);
+    h.state_mut().synthetic.push(Event::PointerButton { pos: to, button: PointerButton::Primary, pressed: false, modifiers });
+    for _ in 0..6 {
+        step(&mut h);
+    }
+    assert!(h.query_by_role_and_label(egui::accesskit::Role::Slider, "Kick level").is_none(), "release left the fader open");
+    assert!(h.state().gesture.is_none());
     let after = h.state().engine.session().edit.clone();
-    assert!(after.selection == edit.selection && after.selected_tracks == edit.selected_tracks, "the drag leaked through to the timeline");
-    assert!(h.state().gesture.is_none(), "the gesture outlived the drag");
-    assert!(egui::Popup::is_any_open(&h.ctx), "releasing the fader closed it");
-
+    assert!(after.selection == edit.selection && after.selected_tracks == edit.selected_tracks);
     h.state_mut().engine.undo();
-    assert_eq!(kick(&h).mixer.volume_db, db, "one undo should restore the volume from before the drag");
+    assert_eq!(kick(&h).mixer.volume_db, db);
+}
 
-    click(&mut h, pos2(800.0, 990.0));
-    assert!(!egui::Popup::is_any_open(&h.ctx), "a click outside left the fader open");
+#[test]
+fn motion_within_click_tolerance_does_not_move_the_volume() {
+    let (mut h, _, row) = harness("Kick", "medium", "view.edit_io");
+    let db = kick(&h).mixer.volume_db;
+    let before = undo_steps(&h);
+    let from = vol_at(row);
+    let tolerance = h.ctx.options(|o| o.input_options.max_click_dist);
+    let held = from - vec2(0.0, tolerance / 2.0);
+    let release = from - vec2(0.0, tolerance);
+    let modifiers = Modifiers::NONE;
+    h.input_mut().events.extend([
+        Event::PointerMoved(from),
+        Event::PointerButton { pos: from, button: PointerButton::Primary, pressed: true, modifiers },
+        Event::PointerMoved(held),
+    ]);
+    step(&mut h);
+    h.input_mut().events.push(Event::PointerMoved(from));
+    step(&mut h);
+    h.input_mut().events.push(Event::PointerMoved(held));
+    step(&mut h);
+    assert_eq!(kick(&h).mixer.volume_db, db);
+    assert!(h.state().gesture.is_none());
+    h.input_mut().events.extend([
+        Event::PointerButton { pos: release, button: PointerButton::Primary, pressed: false, modifiers },
+        Event::PointerMoved(from - vec2(0.0, tolerance * 10.0)),
+    ]);
+    step(&mut h);
+    assert_eq!(kick(&h).mixer.volume_db, db);
+    assert_eq!(undo_steps(&h), before);
+    assert!(h.query_by_role_and_label(Role::Slider, "Kick level").is_none());
+}
+
+#[test]
+fn queued_release_uses_its_final_position_and_ignores_later_motion() {
+    let (mut h, _, row) = harness("Kick", "medium", "view.edit_io");
+    let db = kick(&h).mixer.volume_db;
+    let before = undo_steps(&h);
+    let from = vol_at(row);
+    let release = from - vec2(0.0, 60.0);
+    let modifiers = Modifiers::NONE;
+    h.input_mut()
+        .events
+        .extend([Event::PointerMoved(from), Event::PointerButton { pos: from, button: PointerButton::Primary, pressed: true, modifiers }]);
+    step(&mut h);
+    assert!(h.query_by_role_and_label(egui::accesskit::Role::Slider, "Kick level").is_some());
+    h.input_mut().events.extend([
+        Event::PointerMoved(release),
+        Event::PointerButton { pos: release, button: PointerButton::Primary, pressed: false, modifiers },
+        Event::PointerMoved(from - vec2(0.0, 120.0)),
+    ]);
+    step(&mut h);
+    let height = soundcraft_ui_egui::widgets::fader_slot(Rect::from_min_size(pos2(0.0, 0.0), vec2(56.0, 170.0))).height();
+    let expected = soundcraft_model::fader_pos_to_db((soundcraft_model::fader_db_to_pos(db) + 60.0 / height).clamp(0.0, 1.0)).clamp(-144.0, 12.0);
+    assert!((kick(&h).mixer.volume_db - expected).abs() < 0.0001);
+    assert_eq!(undo_steps(&h), before + 1);
+    assert!(h.query_by_role_and_label(egui::accesskit::Role::Slider, "Kick level").is_none());
+    for _ in 0..3 {
+        step(&mut h);
+    }
+    assert!((kick(&h).mixer.volume_db - expected).abs() < 0.0001);
+    h.state_mut().engine.undo();
+    assert_eq!(kick(&h).mixer.volume_db, db);
+}
+
+/// The level a drag of `rise` points upward from `db` reaches.
+fn raised(db: f32, rise: f32) -> f32 {
+    let height = soundcraft_ui_egui::widgets::fader_slot(Rect::from_min_size(pos2(0.0, 0.0), vec2(56.0, 170.0))).height();
+    soundcraft_model::fader_pos_to_db((soundcraft_model::fader_db_to_pos(db) + rise / height).clamp(0.0, 1.0)).clamp(-144.0, 12.0)
+}
+
+#[test]
+fn a_lifted_finger_keeps_its_final_position_when_the_pointer_leaves_with_the_release() {
+    let (mut h, _, row) = harness("Kick", "medium", "view.edit_io");
+    let db = kick(&h).mixer.volume_db;
+    let from = vol_at(row);
+    let (held, lifted) = (from - vec2(0.0, 30.0), from - vec2(0.0, 70.0));
+    let modifiers = Modifiers::NONE;
+    h.input_mut()
+        .events
+        .extend([Event::PointerMoved(from), Event::PointerButton { pos: from, button: PointerButton::Primary, pressed: true, modifiers }]);
+    step(&mut h);
+    h.input_mut().events.push(Event::PointerMoved(held));
+    step(&mut h);
+    // A touch end: the release at a position the finger never reported before, then the pointer is gone.
+    h.input_mut()
+        .events
+        .extend([Event::PointerButton { pos: lifted, button: PointerButton::Primary, pressed: false, modifiers }, Event::PointerGone]);
+    step(&mut h);
+    assert!((kick(&h).mixer.volume_db - raised(db, 70.0)).abs() < 0.0001, "the level follows the lift position");
+    assert!(h.query_by_role_and_label(Role::Slider, "Kick level").is_none());
+    assert!(h.state().gesture.is_none());
+}
+
+#[test]
+fn a_drag_first_recognised_at_its_release_is_written_as_touch_automation() {
+    let (mut h, id, row) = harness("Kick", "medium", "view.edit_io");
+    h.state_mut().run("mix.automation_mode", json!({"track": id.0, "mode": "touch"})).unwrap();
+    h.state_mut().engine.transport.playing = true;
+    let from = vol_at(row);
+    let release = from - vec2(0.0, 60.0);
+    let modifiers = Modifiers::NONE;
+    let play = |h: &mut Harness<'_, SoundApp>| {
+        h.state_mut().engine.transport.position += 4800;
+        step(h);
+    };
+    h.input_mut()
+        .events
+        .extend([Event::PointerMoved(from), Event::PointerButton { pos: from, button: PointerButton::Primary, pressed: true, modifiers }]);
+    play(&mut h);
+    h.input_mut()
+        .events
+        .extend([Event::PointerMoved(release), Event::PointerButton { pos: release, button: PointerButton::Primary, pressed: false, modifiers }]);
+    play(&mut h);
+    let level = kick(&h).mixer.volume_db;
+    for _ in 0..4 {
+        play(&mut h);
+    }
+    h.state_mut().engine.transport.playing = false;
+    step(&mut h);
+    let lane = kick(&h).lane(&AutoParam::Volume).cloned().expect("the ride made a lane");
+    assert!(lane.points.iter().any(|p| (p.value - level).abs() < 0.0001), "the lane holds the level the drag ended on");
+}
+
+#[test]
+fn a_press_in_the_frame_that_releases_a_drag_starts_a_second_drag_and_undo_step() {
+    let (mut h, _, row) = harness("Kick", "medium", "view.edit_io");
+    let db = kick(&h).mixer.volume_db;
+    let before = undo_steps(&h);
+    let from = vol_at(row);
+    let (first, second) = (from - vec2(0.0, 40.0), from - vec2(0.0, 30.0));
+    let modifiers = Modifiers::NONE;
+    let button = |pos, pressed| Event::PointerButton { pos, button: PointerButton::Primary, pressed, modifiers };
+    h.input_mut().events.extend([Event::PointerMoved(from), button(from, true)]);
+    step(&mut h);
+    h.input_mut().events.push(Event::PointerMoved(from - vec2(0.0, 20.0)));
+    step(&mut h);
+    // The release carries the rest of the first drag; the next press, back on the readout, comes in the same pass.
+    h.input_mut().events.extend([Event::PointerMoved(first), button(first, false), Event::PointerMoved(from), button(from, true)]);
+    step(&mut h);
+    let after_first = kick(&h).mixer.volume_db;
+    assert!((after_first - raised(db, 40.0)).abs() < 0.0001, "the release position sets the first drag's level");
+    assert_eq!(undo_steps(&h), before + 1);
+    assert!(h.query_by_role_and_label(Role::Slider, "Kick level").is_some(), "the second press shows the fader");
+    h.input_mut().events.push(Event::PointerMoved(second));
+    step(&mut h);
+    assert!((kick(&h).mixer.volume_db - raised(after_first, 30.0)).abs() < 0.0001, "the second press adjusts the level");
+    assert_eq!(undo_steps(&h), before + 2, "each drag is an undo step of its own");
+    h.input_mut().events.push(button(second, false));
+    step(&mut h);
+    assert_eq!(undo_steps(&h), before + 2);
+    assert!(h.state_mut().engine.undo());
+    assert!((kick(&h).mixer.volume_db - after_first).abs() < 0.0001);
+    assert!(h.state_mut().engine.undo());
+    assert_eq!(kick(&h).mixer.volume_db, db);
+}
+
+#[test]
+fn other_buttons_and_lost_pointer_do_not_move_the_volume() {
+    let (mut h, _, row) = harness("Kick", "medium", "view.edit_io");
+    let db = kick(&h).mixer.volume_db;
+    let before = undo_steps(&h);
+    let from = vol_at(row);
+    press(&mut h, from, PointerButton::Secondary, Modifiers::NONE);
+    assert_eq!(kick(&h).mixer.volume_db, db);
+    assert!(h.query_by_role_and_label(egui::accesskit::Role::Slider, "Kick level").is_none());
+    h.state_mut().synthetic.extend([
+        Event::PointerMoved(from),
+        Event::PointerButton { pos: from, button: PointerButton::Primary, pressed: true, modifiers: Modifiers::NONE },
+    ]);
+    for _ in 0..6 {
+        step(&mut h);
+    }
+    h.state_mut().synthetic.push(Event::PointerGone);
+    for _ in 0..6 {
+        step(&mut h);
+    }
+    h.state_mut().synthetic.push(Event::PointerMoved(from - vec2(0.0, 60.0)));
+    for _ in 0..6 {
+        step(&mut h);
+    }
+    assert_eq!(kick(&h).mixer.volume_db, db);
+    assert_eq!(undo_steps(&h), before);
+    assert!(h.query_by_role_and_label(egui::accesskit::Role::Slider, "Kick level").is_none());
+    h.state_mut().synthetic.push(Event::PointerButton {
+        pos: from - vec2(0.0, 60.0),
+        button: PointerButton::Primary,
+        pressed: false,
+        modifiers: Modifiers::NONE,
+    });
+    for _ in 0..6 {
+        step(&mut h);
+    }
+}
+
+#[test]
+fn queued_pointer_or_focus_loss_cancels_even_if_the_pointer_returns_in_the_same_frame() {
+    for loss in [Event::PointerGone, Event::WindowFocused(false)] {
+        let (mut h, _, row) = harness("Kick", "medium", "view.edit_io");
+        let db = kick(&h).mixer.volume_db;
+        let before = undo_steps(&h);
+        let from = vol_at(row);
+        h.state_mut().synthetic.extend([
+            Event::PointerMoved(from),
+            Event::PointerButton { pos: from, button: PointerButton::Primary, pressed: true, modifiers: Modifiers::NONE },
+        ]);
+        // Let synthetic-input exclusivity expire before queuing a single raw frame.
+        for _ in 0..15 {
+            step(&mut h);
+        }
+        assert!(h.query_by_role_and_label(egui::accesskit::Role::Slider, "Kick level").is_some());
+        let to = from - vec2(0.0, 60.0);
+        h.input_mut().events.extend([loss, Event::WindowFocused(true), Event::PointerMoved(to)]);
+        step(&mut h);
+        assert_eq!(kick(&h).mixer.volume_db, db);
+        assert_eq!(undo_steps(&h), before);
+        assert!(h.query_by_role_and_label(egui::accesskit::Role::Slider, "Kick level").is_none());
+        h.input_mut().events.push(Event::PointerButton { pos: to, button: PointerButton::Primary, pressed: false, modifiers: Modifiers::NONE });
+        step(&mut h);
+    }
+}
+
+#[test]
+fn double_clicking_volume_opens_the_editable_popup() {
+    let (mut h, _, row) = harness("Kick", "medium", "view.edit_io");
+    let db = kick(&h).mixer.volume_db;
+    let pos = vol_at(row);
+    let modifiers = Modifiers::NONE;
+    h.input_mut().events.push(Event::PointerMoved(pos));
+    // Model four consecutive input frames at 60 Hz so the releases are within the double-click interval.
+    for pressed in [true, false, true, false] {
+        h.input_mut().time = Some(h.ctx.input(|i| i.time) + 1.0 / 60.0);
+        h.input_mut().events.push(Event::PointerButton { pos, button: PointerButton::Primary, pressed, modifiers });
+        step(&mut h);
+        if pressed {
+            assert!(h.query_by_role_and_label(Role::Slider, "Kick level").is_some());
+        }
+    }
+    h.input_mut().time = None;
+    for _ in 0..3 {
+        step(&mut h);
+    }
+    assert!(egui::Popup::is_any_open(&h.ctx));
+    assert_eq!(kick(&h).mixer.volume_db, db);
+}
+
+/// Keyboard activation keeps the value editor available independently of a pointer hold.
+fn open_volume_with_keyboard(h: &mut Harness<'_, SoundApp>) {
+    h.get_by_label("Kick volume -3.0").focus();
+    for _ in 0..3 {
+        step(h);
+    }
+    h.state_mut().synthetic.extend([
+        Event::Key { key: egui::Key::Enter, physical_key: None, pressed: true, repeat: false, modifiers: Modifiers::NONE },
+        Event::Key { key: egui::Key::Enter, physical_key: None, pressed: false, repeat: false, modifiers: Modifiers::NONE },
+    ]);
+    for _ in 0..6 {
+        step(h);
+    }
+    assert!(egui::Popup::is_any_open(&h.ctx));
 }
 
 #[test]
 fn the_popup_fader_writes_touch_automation() {
     let (mut h, id, row) = harness("Kick", "medium", "view.edit_io");
     h.state_mut().run("mix.automation_mode", json!({"track": id.0, "mode": "touch"})).unwrap();
-    click(&mut h, vol_at(row));
-    let popup = popup_rect(&h);
-    let from = pos2(popup.center().x, popup.max.y - 50.0);
-
     h.state_mut().engine.transport.playing = true;
+    let from = vol_at(row);
     drag(&mut h, from, from - vec2(0.0, 60.0), |h| {
-        // Touch writes at the playhead, which has to keep moving for a new point to be due.
         h.state_mut().engine.transport.position += 4800;
     });
     h.state_mut().engine.transport.playing = false;
     step(&mut h);
-
     let points = kick(&h).lane(&AutoParam::Volume).map_or(0, |lane| lane.points.len());
-    assert!(points > 0, "dragging the popup fader in Touch mode wrote no automation");
+    assert!(points > 0, "dragging the readout in Touch mode wrote no automation");
 }
 
 #[test]
@@ -1023,8 +1413,8 @@ fn clicking_the_pan_readout_opens_one_slider_on_mono_and_two_on_stereo() {
 
 #[test]
 fn a_value_typed_in_the_fader_popup_sets_the_volume() {
-    let (mut h, _, row) = harness("Kick", "medium", "view.edit_io");
-    click(&mut h, vol_at(row));
+    let (mut h, _, _) = harness("Kick", "medium", "view.edit_io");
+    open_volume_with_keyboard(&mut h);
     let popup = popup_rect(&h);
     click(&mut h, pos2(popup.center().x, popup.min.y + 14.0));
     let key = |key, modifiers| {
@@ -1040,6 +1430,42 @@ fn a_value_typed_in_the_fader_popup_sets_the_volume() {
         step(&mut h);
     }
     assert_eq!(kick(&h).mixer.volume_db, -12.0);
+}
+
+/// A value typed against the play level does not land on the record level: arming the track
+/// while the popup's readout is being edited ends the draft, and Enter then changes neither level.
+#[test]
+fn arming_the_track_ends_a_value_typed_in_the_fader_popup() {
+    let (mut h, id, _) = harness("Kick", "medium", "view.edit_io");
+    let record_db = |h: &Harness<'_, SoundApp>| {
+        let s = h.state().engine.session();
+        soundcraft_engine::record_level::record_volume_db(s, s.track(id).unwrap())
+    };
+    let (play, record) = (kick(&h).mixer.volume_db, record_db(&h));
+    open_volume_with_keyboard(&mut h);
+    let popup = popup_rect(&h);
+    click(&mut h, pos2(popup.center().x, popup.min.y + 14.0));
+    let key = |key, modifiers| {
+        [
+            Event::Key { key, physical_key: None, pressed: true, repeat: false, modifiers },
+            Event::Key { key, physical_key: None, pressed: false, repeat: false, modifiers },
+        ]
+    };
+    h.state_mut().synthetic.extend(key(egui::Key::A, CMD));
+    h.state_mut().synthetic.push(Event::Text("-20".into()));
+    for _ in 0..4 {
+        step(&mut h);
+    }
+    h.state_mut().run("mix.record_arm", json!({"track": id.0, "value": true})).unwrap();
+    for _ in 0..4 {
+        step(&mut h);
+    }
+    h.state_mut().synthetic.extend(key(egui::Key::Enter, Modifiers::NONE));
+    for _ in 0..10 {
+        step(&mut h);
+    }
+    assert_eq!(record_db(&h), record, "the record level did not take the draft");
+    assert_eq!(kick(&h).mixer.volume_db, play, "nor did the play level");
 }
 
 #[test]

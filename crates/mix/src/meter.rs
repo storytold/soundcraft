@@ -1,4 +1,5 @@
 use super::instances::PluginFailures;
+use soundcraft_model::INSERT_SLOTS;
 use soundcraft_time::Samples;
 
 /// Peak meter values for one strip (linear, per channel). [`MixEngine`] measures one block; a
@@ -12,8 +13,68 @@ pub struct StripMeter {
     pub peaks: Vec<f32>,
     /// Gain reduction of the first dynamics insert, dB.
     pub gain_reduction_db: f32,
+    /// Gain reduction of each insert, dB, by slot: 0 for one that doesn't play or reports none.
+    pub insert_gain_reduction_db: [f32; INSERT_SLOTS],
+    /// The least each insert took off since the reader last looked, dB, by slot; `None` before the first block. A gate
+    /// takes off the most at rest, so its highest value would hide that it opened for a short sound.
+    pub insert_least_reduction_db: Option<[f32; INSERT_SLOTS]>,
+    /// What went into and came out of each insert, by slot. Measured only for the inserts named with
+    /// [`MixEngine::watch_inserts`](crate::MixEngine::watch_inserts); silent for the others, and for one that
+    /// doesn't play. A bypassed one shows the sound that goes past it, the same before and after.
+    pub insert_levels: [InsertLevels; INSERT_SLOTS],
     pub plugin_failures: PluginFailures,
     pub late: Late,
+}
+
+/// The peaks around one insert (linear): the first channel's and the loudest of the others' (mono repeats channel 0),
+/// because the dynamics plugins go by the loudest of all. So the second is not channel 2 on a track wider than stereo.
+#[derive(Debug, Clone, Copy, Default, PartialEq)]
+pub struct InsertLevels {
+    pub before: [f32; 2],
+    pub after: [f32; 2],
+}
+
+impl InsertLevels {
+    fn accumulate(&mut self, later: &InsertLevels) {
+        for (own, later) in [(&mut self.before, later.before), (&mut self.after, later.after)] {
+            for (p, q) in own.iter_mut().zip(later) {
+                *p = max_level(*p, q);
+            }
+        }
+    }
+}
+
+/// What a strip's inserts read in one block. Fixed in size: the audio thread fills it.
+#[derive(Debug, Clone, Copy, Default, PartialEq)]
+pub(crate) struct InsertReadings {
+    /// The gain reduction of the first insert that reports any, dB.
+    pub(crate) first_reduction: f32,
+    pub(crate) reductions: [f32; INSERT_SLOTS],
+    /// The least each took off within the block, dB.
+    pub(crate) least_reductions: [f32; INSERT_SLOTS],
+    pub(crate) levels: [InsertLevels; INSERT_SLOTS],
+}
+
+impl InsertReadings {
+    /// The sound went past the bypassed insert `slot`, with these peaks.
+    pub(crate) fn note_passed(&mut self, slot: usize, peaks: [f32; 2]) {
+        if let Some(own) = self.levels.get_mut(slot) {
+            *own = InsertLevels { before: peaks, after: peaks };
+        }
+    }
+
+    /// Insert `slot` just played and reports `db` of gain reduction, `least` at the least. Slots come in the order they play.
+    pub(crate) fn note_reduction(&mut self, slot: usize, db: f32, least: f32) {
+        if self.first_reduction == 0.0 {
+            self.first_reduction = db;
+        }
+        if let Some(own) = self.reductions.get_mut(slot) {
+            *own = db;
+        }
+        if let Some(own) = self.least_reductions.get_mut(slot) {
+            *own = least;
+        }
+    }
 }
 
 /// How far behind the playhead, in samples, the sound is that a strip's fader and sends act on: the plugins and buses
@@ -38,12 +99,15 @@ impl StripMeter {
         self.peak = o.peak;
         self.peaks.clone_from(&o.peaks);
         self.gain_reduction_db = o.gain_reduction_db;
+        self.insert_gain_reduction_db = o.insert_gain_reduction_db;
+        self.insert_least_reduction_db = o.insert_least_reduction_db;
+        self.insert_levels = o.insert_levels;
         self.plugin_failures = o.plugin_failures;
         self.late = o.late;
     }
 
     /// Fold another (later) measurement in: per-channel peaks and the gain reduction keep their
-    /// maximum, plugin failures (the count only grows) and `late` take the later value. Allocation-free
+    /// maximum (each insert's least reduction its minimum), plugin failures (the count only grows) and `late` take the later value. Allocation-free
     /// once the channel count is stable, so it can run on the audio thread every block.
     pub fn accumulate(&mut self, o: &StripMeter) {
         if self.peaks.len() != o.peaks.len() {
@@ -59,6 +123,16 @@ impl StripMeter {
             }
         }
         self.gain_reduction_db = max_level(self.gain_reduction_db, o.gain_reduction_db);
+        for (own, later) in self.insert_gain_reduction_db.iter_mut().zip(o.insert_gain_reduction_db) {
+            *own = max_level(*own, later);
+        }
+        match (&mut self.insert_least_reduction_db, o.insert_least_reduction_db) {
+            (Some(least), Some(later)) => least.iter_mut().zip(later).for_each(|(own, later)| *own = own.min(later)),
+            (least, later) => *least = least.or(later),
+        }
+        for (own, later) in self.insert_levels.iter_mut().zip(&o.insert_levels) {
+            own.accumulate(later);
+        }
         self.plugin_failures = o.plugin_failures;
         self.late = o.late;
     }
@@ -69,9 +143,12 @@ impl StripMeter {
         self.peak = [0.0; 2];
         self.peaks.iter_mut().for_each(|p| *p = 0.0);
         self.gain_reduction_db = 0.0;
+        self.insert_gain_reduction_db = [0.0; INSERT_SLOTS];
+        self.insert_least_reduction_db = None;
+        self.insert_levels = [InsertLevels::default(); INSERT_SLOTS];
     }
 
-    pub(crate) fn measure(&mut self, bufs: &[Vec<f32>], frames: usize, gr: f32) {
+    pub(crate) fn measure(&mut self, bufs: &[Vec<f32>], frames: usize, inserts: &InsertReadings) {
         if self.peaks.len() != bufs.len() {
             self.peaks.resize(bufs.len(), 0.0);
         }
@@ -79,7 +156,10 @@ impl StripMeter {
             *p = peak(b.get(..frames).unwrap_or(&[]));
         }
         self.show_first_two();
-        self.gain_reduction_db = gr;
+        self.gain_reduction_db = inserts.first_reduction;
+        self.insert_gain_reduction_db = inserts.reductions;
+        self.insert_least_reduction_db = Some(inserts.least_reductions);
+        self.insert_levels = inserts.levels;
     }
 
     /// Show at least these levels, one a channel.
@@ -158,6 +238,13 @@ fn max_level(a: f32, b: f32) -> f32 {
         (false, true) => b,
         (false, false) => 0.0,
     }
+}
+
+/// The peak of the first channel of `bufs` and the loudest of the others'; mono repeats channel 0.
+pub(crate) fn insert_peaks(bufs: &[Vec<f32>], frames: usize) -> [f32; 2] {
+    let mut peaks = bufs.iter().map(|b| peak(b.get(..frames).unwrap_or(&[])));
+    let first = peaks.next().unwrap_or(0.0);
+    [first, peaks.reduce(max_level).unwrap_or(first)]
 }
 
 pub(crate) fn peak(x: &[f32]) -> f32 {

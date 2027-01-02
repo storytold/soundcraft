@@ -826,7 +826,7 @@ fn a_disc_at_the_edge_of_the_graph_takes_no_click_from_a_button_above_it() {
     let (mut h, track) = harness();
     let plot = h.get_by_role_and_label(Role::Group, "Frequency response").rect();
     let above = |r: &Rect| plot.x_range().contains(r.center().x) && r.bottom() <= plot.top();
-    let button = h.query_all_by_label("Bypass").map(|button| button.rect()).rfind(above).unwrap();
+    let button = h.query_all_by_label("B, Compare settings").map(|button| button.rect()).rfind(above).unwrap();
     // The band whose disc is among the widest, at the top of the graph and right under the button.
     let inner = node(&h, "HMF").width() / 2.0;
     let share = (button.center().x - plot.left() - inner) / (plot.width() - 2.0 * inner);
@@ -834,11 +834,15 @@ fn a_disc_at_the_edge_of_the_graph_takes_no_click_from_a_button_above_it() {
     h.state_mut().engine.execute("mix.insert_params", &json!({"track": track.0, "slot": SLOT, "params": set})).unwrap();
     h.run_steps(3);
     assert!((node(&h, "HMF").center().x - button.center().x).abs() < 2.0);
-    let bypassed = |h: &Harness<'_, SoundApp>| h.state().engine.session().track(track).unwrap().mixer.inserts[SLOT].as_ref().unwrap().bypass;
+    let on_b = |h: &Harness<'_, SoundApp>| {
+        let toggled = h.get_by_label("B, Compare settings").accesskit_node().toggled();
+        toggled == Some(egui::accesskit::Toggled::True)
+    };
+    assert!(!on_b(&h));
     let edge = egui::pos2(button.center().x, button.bottom() - 0.5);
     move_to(&mut h, edge);
     pointer(&mut h, edge, true);
     pointer(&mut h, edge, false);
     h.run_steps(2);
-    assert!(bypassed(&h), "the click reaches the button");
+    assert!(on_b(&h), "the click reaches the button");
 }

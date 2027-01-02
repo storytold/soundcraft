@@ -40,6 +40,9 @@
 //! Not hosted yet: AUv3 view controllers (AUv3 extensions are not loaded), sidechain/extra
 //! buses, and parameters outside the global scope.
 //!
+//! It also reads the names a Core Audio device gives its channels ([`device_channel_names`]),
+//! which cpal does not expose, so that FFI stays in this crate too.
+//!
 //! Off macOS (and on `wasm32`) the crate compiles to stubs: scans are empty and nothing can be
 //! created.
 
@@ -65,8 +68,7 @@ use soundcraft_dsp::{Category, Plugin, PluginInfo};
 pub const ID_PREFIX: &str = "au:";
 
 /// The format's name in plugin activity notes.
-#[cfg(target_os = "macos")]
-pub(crate) const FORMAT: &str = "Audio Unit";
+pub const FORMAT: &str = "Audio Unit";
 
 /// `aufx`: an audio effect.
 pub const TYPE_EFFECT: u32 = u32::from_be_bytes(*b"aufx");
@@ -231,6 +233,9 @@ mod api {
     pub fn preset_codes(data: &[u8]) -> Option<[u32; 3]> {
         crate::ffi::preset_codes(data)
     }
+    pub fn held_name(id: &str) -> Option<String> {
+        registry::held_name(id)
+    }
 }
 
 #[cfg(not(target_os = "macos"))]
@@ -253,6 +258,9 @@ mod api {
         None
     }
     pub fn preset_codes(_data: &[u8]) -> Option<[u32; 3]> {
+        None
+    }
+    pub fn held_name(_id: &str) -> Option<String> {
         None
     }
 }
@@ -303,6 +311,12 @@ pub fn create(id: &str) -> Option<Box<dyn Plugin>> {
     }
 }
 
+/// The name of this plugin while it is kept switched off because an earlier run ended inside it
+/// (`soundcraft_dsp::plugin_activity::hold`).
+pub fn held_name(id: &str) -> Option<String> {
+    api::held_name(id)
+}
+
 /// The value of a metadata lookup's instantiation. A missing Audio Unit (`NotFound`, e.g. a
 /// session that references an uninstalled plug-in) is an expected state that the UI looks up
 /// every frame, so it gives `None` quietly; any other failure is logged with its cause.
@@ -322,6 +336,21 @@ fn metadata_or_warn<T>(id: &str, made: Result<T, AuError>) -> Option<T> {
 /// its parameters; the result is cached (and leaked, see the crate docs).
 pub fn plugin_info(id: &str) -> Option<&'static PluginInfo> {
     api::plugin_info(id)
+}
+
+/// The names a Core Audio device (by its UID, `kAudioDevicePropertyDeviceUID`) gives its first
+/// `channels` input or output channels, such as "Analog 1" or "ADAT 3": an empty string for a
+/// channel without a name, and no names when the device is not found. This crate is the app's
+/// isolated macOS FFI, so the one Core Audio property cpal does not expose is read here. Off
+/// macOS there are none.
+pub fn device_channel_names(uid: &str, input: bool, channels: usize) -> Vec<String> {
+    #[cfg(target_os = "macos")]
+    return ffi::device_channel_names(uid, input, channels);
+    #[cfg(not(target_os = "macos"))]
+    {
+        let _ = (uid, input, channels);
+        Vec::new()
+    }
 }
 
 #[cfg(test)]

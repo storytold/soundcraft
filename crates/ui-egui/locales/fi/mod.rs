@@ -196,7 +196,6 @@ pub(super) fn translate(source: &str) -> Option<&'static str> {
         "Quit" => "Lopeta",
         "Recall" => "Hae",
         "Reconnect audio device" => "Yhdistä äänilaite uudelleen",
-        "Record (F12 or Cmd+Space)" => "Nauhoita (F12 tai Cmd+Space)",
         "Recover" => "Palauta",
         "Recover Unsaved Work" => "Palauta tallentamaton työ",
         "Reduce motion" => "Vähennä liikettä",

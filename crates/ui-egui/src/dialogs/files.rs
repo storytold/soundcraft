@@ -21,6 +21,7 @@ pub fn ask_to_save(app: &mut SoundApp, id: &str, params: &Value) -> bool {
         return false;
     }
     app.settle_take_tail();
+    app.finish_waiting_pass();
     if !app.engine.is_dirty() {
         // Without a player there is nothing left to read a waiting change from: it counts as it is.
         let unreadable = app.player.is_none() && !app.editor_states.is_empty();
@@ -35,6 +36,12 @@ pub fn ask_to_save(app: &mut SoundApp, id: &str, params: &Value) -> bool {
             app.editor_states.clear();
             return false;
         }
+    }
+    // A Quit waiting for a running clip export was answered before: asking again takes that answer back, so the
+    // export finishing can't close the window while this question is open. Its answer quits anew.
+    #[cfg(not(target_arch = "wasm32"))]
+    if id == "app.quit" {
+        app.clip_export.cancel_deferred_quit();
     }
     app.dialogs.set(Dialog::SaveChanges { then: (id.into(), params.clone()) });
     true
@@ -90,7 +97,7 @@ pub fn open_path(app: &mut SoundApp, path: &std::path::Path) -> bool {
     if app.opening.hold(path) {
         return true;
     }
-    if !app.plugin_crash_notices.is_empty() {
+    if super::plugin_crash::asking(app) {
         app.open_after_crash_notice.push((path.to_path_buf(), soundcraft_engine::file_access::current()));
         return true;
     }
@@ -129,6 +136,21 @@ pub fn opens_session(path: &std::path::Path) -> bool {
     path.to_str().is_some_and(|p| p.to_ascii_lowercase().ends_with(".scraft"))
 }
 
+/// Opens the dropped files the window did not take ([`SoundApp::take_dropped_files`]), each as [`open_path`] does. For
+/// the desktop shell, after [`SoundApp::logic`].
+pub fn open_dropped_files(app: &mut SoundApp) {
+    let files = app.take_dropped_files();
+    if files.is_empty() {
+        return;
+    }
+    for f in files {
+        if !f.path().as_os_str().is_empty() {
+            open_path(app, f.path());
+        }
+    }
+    crate::import::drop_opened(app);
+}
+
 /// What `SaveChanges` carries on with to open the session the browser read.
 pub(super) const OPEN_PENDING: &str = "ui.open_pending_session";
 
@@ -155,9 +177,12 @@ pub(super) fn open_pending_session(app: &mut SoundApp) {
     if crate::menus::refuse_while_recording(app, "session.open").is_some() {
         return;
     }
-    let _ = app.run("transport.stop", json!({}));
+    // Stopped here, not by a queued request: that would run after a failed open and replace its
+    // error on the status line.
+    app.stop_play();
     // A punch still in its tail is placed first, so its live plan isn't kept as one still waiting.
     app.settle_take_tail();
+    app.finish_waiting_pass();
     let waiting_take = app.take_plan.clone();
     let Ok((keep_take, take_note)) = app.preserve_unplaced_take() else { return };
     match soundcraft_engine::io::open_session_bytes(&mut app.engine, &name, &bytes) {

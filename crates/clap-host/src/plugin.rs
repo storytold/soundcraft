@@ -3,7 +3,7 @@
 use crate::ffi::{EVENT_CAP, Event, GuiLink, Hosted, Instance, NotePort, PortBuffers, ProcessInput};
 use clap_sys::ext::note_ports::{CLAP_NOTE_DIALECT_CLAP, CLAP_NOTE_DIALECT_MIDI};
 use soundcraft_dsp::plugin_activity::{Action, note};
-use soundcraft_dsp::{ParamAdmission, Plugin, PluginEditor, PluginInfo, Transport};
+use soundcraft_dsp::{MidiMoved, ParamAdmission, Plugin, PluginEditor, PluginInfo, SysExQueue, Transport};
 use std::sync::Arc;
 use std::sync::atomic::Ordering;
 
@@ -37,6 +37,9 @@ enum NoteMode {
 /// their human names are in `info().params`.
 pub struct ClapPlugin {
     inst: Hosted,
+    bases: soundcraft_dsp::AutomationBases,
+    // At most one deferred release per parameter. Reserved before playback.
+    releasing: Vec<usize>,
     info: &'static PluginInfo,
     /// CLAP id of each `info.params` entry (same order).
     ids: Vec<u32>,
@@ -48,7 +51,11 @@ pub struct ClapPlugin {
     /// Pending events, sorted once before processing. Fixed capacity during processing; offline
     /// instances reserve all listed parameters before preparation.
     queue: Vec<Event>,
+    /// A parameter value did not reach the plugin: the queue was full, or it failed to process.
+    param_lost: bool,
     event_order: Vec<(u32, usize)>,
+    /// The bytes of the SysEx messages in `queue`.
+    sysex: SysExQueue,
     inputs: PortBuffers,
     outputs: PortBuffers,
     in_main: Option<usize>,
@@ -56,6 +63,8 @@ pub struct ClapPlugin {
     notes: NoteMode,
     /// The note port takes raw MIDI (controllers, pitch bend, program changes).
     midi_in: bool,
+    /// Whether MIDI can have moved each param (same order as `ids`) since the host last set it.
+    midi_moved: MidiMoved,
     held: [[bool; 128]; 16],
     channels: usize,
     max_block: usize,
@@ -87,12 +96,17 @@ impl ClapPlugin {
         let values = read.iter().zip(info.params).map(|(r, p)| r.unwrap_or(p.default)).collect();
         ClapPlugin {
             inst: Hosted::new(inst),
+            bases: Default::default(),
+            releasing: Vec::with_capacity(ids.len()),
             info,
+            midi_moved: MidiMoved::new(ids.len()),
             ids,
             values,
             known,
             queue: Vec::with_capacity(EVENT_CAP),
+            param_lost: false,
             event_order: vec![(0, 0); EVENT_CAP],
+            sysex: SysExQueue::default(),
             inputs: PortBuffers::new(&[], 0),
             outputs: PortBuffers::new(&[], 0),
             in_main: None,
@@ -122,6 +136,15 @@ impl ClapPlugin {
         }
         // Pending changes from before the load would undo it.
         self.queue.retain(|e| !matches!(e, Event::Param { .. }));
+        Self::finish_releases(&mut self.releasing, &self.bases);
+        self.param_lost = false;
+        self.midi_moved.state_loaded();
+    }
+
+    fn finish_releases(releasing: &mut Vec<usize>, bases: &soundcraft_dsp::AutomationBases) {
+        for index in releasing.drain(..) {
+            bases.set(index, None);
+        }
     }
 
     /// Hands a parameter's value to `queue`, and remembers it once it is in.
@@ -140,6 +163,7 @@ impl ClapPlugin {
             if let Some(k) = self.known.get_mut(i) {
                 *k = true;
             }
+            self.midi_moved.host_set(i);
         }
         admission
     }
@@ -150,7 +174,17 @@ impl ClapPlugin {
         if starts_note(&e) && self.inst.is_off() {
             return;
         }
-        push_event(&mut self.queue, e, false);
+        let param = matches!(e, Event::Param { .. });
+        if !push_event(&mut self.queue, e, false) {
+            self.param_lost |= param;
+        }
+    }
+
+    /// Makes room for new SysEx messages once none waits.
+    fn clear_sysex(&mut self) {
+        if !self.queue.iter().any(|e| matches!(e, Event::SysEx { .. })) {
+            self.sysex.clear();
+        }
     }
 }
 
@@ -359,6 +393,25 @@ fn read_output(outputs: &PortBuffers, port: usize, io: &mut [Vec<f32>], ch: usiz
 }
 
 impl Plugin for ClapPlugin {
+    fn automation_bases(&mut self) -> Option<&mut soundcraft_dsp::AutomationBases> {
+        Some(&mut self.bases)
+    }
+
+    fn publish_automation_base(&mut self, index: usize, value: Option<f32>) {
+        // A new hold supersedes a release that hasn't reached the plugin yet.
+        if let Some(i) = self.releasing.iter().position(|&p| p == index) {
+            self.releasing.swap_remove(i);
+        }
+        if value.is_none()
+            && let Some(&id) = self.ids.get(index)
+            && self.queue.iter().any(|e| matches!(e, Event::Param { id: queued, .. } if *queued == id))
+        {
+            self.releasing.push(index);
+        } else {
+            self.bases.set(index, value);
+        }
+    }
+
     fn info(&self) -> &'static PluginInfo {
         self.info
     }
@@ -417,6 +470,10 @@ impl Plugin for ClapPlugin {
         self.inst.is_active() && self.max_block > 0
     }
 
+    fn restored_params_applied(&self) -> bool {
+        self.is_ready() && !self.queue.iter().any(|event| matches!(event, Event::Param { .. }))
+    }
+
     fn set_offline(&mut self, offline: bool) {
         // A short offline render cannot defer part of its initial parameter map to another
         // block: there may be no next block. Before prepare, reserve enough for every listed
@@ -439,7 +496,7 @@ impl Plugin for ClapPlugin {
         // voices, but some plugins' doesn't (Surge XT's), and they would sound on with nothing
         // left to release them (#1464).
         soundcraft_dsp::sort_timed_events(&mut self.queue, &mut self.event_order, Event::time);
-        release_on_reset(&mut self.queue, &self.held, self.notes);
+        self.all_notes_off();
     }
 
     fn set_param(&mut self, id: &str, value: f32) -> bool {
@@ -457,6 +514,14 @@ impl Plugin for ClapPlugin {
     fn admit_param_at(&mut self, offset: usize, id: &str, value: f32) -> ParamAdmission {
         let time = u32::try_from(offset).unwrap_or(u32::MAX);
         self.queue_value(id, value, |queue, cid, value| queue_point(queue, time, cid, value))
+    }
+
+    fn has_params_set(&self) -> bool {
+        !self.param_lost && !self.queue.iter().any(|e| matches!(e, Event::Param { .. }))
+    }
+
+    fn moved_by_midi(&self, index: usize) -> bool {
+        self.midi_moved.get(index)
     }
 
     fn param(&self, id: &str) -> Option<f32> {
@@ -531,12 +596,17 @@ impl Plugin for ClapPlugin {
                     inputs: &mut self.inputs,
                     outputs: &mut self.outputs,
                     events,
+                    sysex: &self.sysex,
                     offset,
                     transport: self.transport.as_ref(),
                 },
             );
             track_delivered_notes(&mut self.held, events, r.is_ok());
             finish_block(&mut self.queue, k, r.is_ok());
+            // Parameter events all have time zero. A refused block retains them.
+            if r.is_ok() && !self.releasing.is_empty() {
+                Self::finish_releases(&mut self.releasing, &self.bases);
+            }
             self.steady = self.steady.saturating_add(i64::try_from(n).unwrap_or(0));
             match (r, self.out_main) {
                 (Ok(_), Some(p)) => {
@@ -546,6 +616,24 @@ impl Plugin for ClapPlugin {
                 _ => {}
             }
             start += n;
+        }
+        self.clear_sysex();
+    }
+
+    /// Answers a pending `request_flush` with `params.flush`, at most once per request. Does not
+    /// call the plugin while it is inactive (the request is kept until activation) or when none is
+    /// pending. Either way, edits an earlier call could not hand to the UI are handed over.
+    fn flush(&mut self) {
+        self.inst.publish_out_params();
+        // The main thread is restarting the plugin: the request is kept for the next call.
+        let Some(turn) = self.inst.turn() else { return };
+        // Inactive: keep the request until the plugin is activated.
+        if !self.inst.is_active() {
+            return;
+        }
+        // Consume before calling, so a request made by the plugin during the flush is kept.
+        if self.inst.take_flush_request() {
+            self.inst.flush(&turn);
         }
     }
 
@@ -561,6 +649,7 @@ impl Plugin for ClapPlugin {
             if !self.inst.state().callback.load(Ordering::Relaxed) {
                 break;
             }
+            let _activity = note(crate::FORMAT, self.info.name, Action::Callback);
             self.inst.service_callback();
         }
         if self.inst.state().restart.swap(false, Ordering::Relaxed) {
@@ -620,6 +709,7 @@ impl Plugin for ClapPlugin {
 
     fn midi(&mut self, offset: usize, msg: [u8; 3]) {
         if self.midi_in {
+            self.midi_moved.message(msg);
             let event = Event::Midi { time: u32::try_from(offset).unwrap_or(u32::MAX), data: msg };
             if note_state(event).is_some_and(|(_, _, sounding)| !sounding) {
                 push_event(&mut self.queue, event, true);
@@ -630,8 +720,20 @@ impl Plugin for ClapPlugin {
         }
     }
 
+    fn sysex(&mut self, offset: usize, message: &mut dyn Iterator<Item = &[u8]>) {
+        // As a note-on, it is dropped while the plugin is off.
+        if self.midi_in
+            && !self.inst.is_off()
+            && let Some(message) = self.sysex.push(message)
+        {
+            self.push(Event::SysEx { time: u32::try_from(offset).unwrap_or(u32::MAX), message });
+            self.midi_moved.sysex();
+        }
+    }
+
     fn all_notes_off(&mut self) {
         release_on_reset(&mut self.queue, &self.held, self.notes);
+        self.clear_sysex();
     }
 
     fn load_state(&mut self, data: &[u8]) -> bool {
@@ -707,7 +809,7 @@ impl PluginEditor for ClapEditor {
 
     fn open(&mut self) -> Result<(), String> {
         // Edits reported before the editor opened are stale.
-        let _ = self.link.idle();
+        let _ = self.link.idle(self.info.name);
         let _activity = note(crate::FORMAT, self.info.name, Action::OpenWindow);
         self.link.open(self.info.name, &soundcraft_dsp::editor_title(self.info.name, self.track.as_deref()))
     }
@@ -730,12 +832,24 @@ impl PluginEditor for ClapEditor {
         self.link.set_aside(aside);
     }
 
+    fn dock(&mut self, dock: Option<&soundcraft_dsp::Dock>) {
+        self.link.dock(dock);
+    }
+
+    fn docked(&self) -> Option<soundcraft_dsp::Docked> {
+        self.link.docked()
+    }
+
+    fn resize_docked(&mut self, width: u32, height: u32) {
+        self.link.resize_docked(width, height);
+    }
+
     fn service_window(&mut self) {
         self.link.service_window();
     }
 
     fn idle(&mut self) -> Vec<(String, f32)> {
-        let raw = self.link.idle();
+        let raw = self.link.idle(self.info.name);
         // What a plugin without an editor reports (a meter, say) is no edit of the user's.
         if !self.window {
             return Vec::new();
