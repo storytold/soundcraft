@@ -55,6 +55,13 @@ Noto Sans SC variable font, pinned at weight 400 and reduced with fontTools to t
 punctuation, arrows and triangles; about 1.1 MiB). It is SIL Open Font License 1.1 — see
 `assets/fonts/OFL.txt`. Native builds embed it only with the `bundled-han` feature.
 
+## Shared translations
+
+A build with `CRAFT_I18N_DIR` embeds `locales/*/soundcraft.tsv` and `common.tsv` from
+[`storytold/craft-i18n`](https://github.com/storytold/craft-i18n) at the commit in `craft-i18n.rev`, by
+the [craft-i18n translators](https://github.com/storytold/craft-i18n/blob/main/ATTRIBUTION.md), licensed
+MIT OR Apache-2.0. No catalog file is copied into this repository.
+
 ## Bundled egui font icons
 
 These dependency fonts are embedded by the pinned egui font definitions; no font file is added

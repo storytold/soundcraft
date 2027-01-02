@@ -14,10 +14,13 @@ mod fr;
 mod pt_br;
 #[path = "../locales/ru/mod.rs"]
 mod ru;
+mod shared;
 #[path = "../locales/zh-Hans/mod.rs"]
 mod zh_hans;
 
 use std::cell::Cell;
+
+use craft_i18n::I18n;
 
 thread_local! {
     static CURRENT_LANGUAGE: Cell<Language> = const { Cell::new(Language::English) };
@@ -142,18 +145,31 @@ impl Language {
         }
     }
 
-    /// Translates a UI string, falling back to its English source when no translation exists.
+    /// Translates a UI string: SoundCraft's own catalog, then the shared craft-i18n one, then the
+    /// English source.
     pub fn text(self, source: &str) -> &str {
+        self.text_in(&shared::CATALOGS, source)
+    }
+
+    fn text_in<'a>(self, shared: &'a I18n, source: &'a str) -> &'a str {
+        if self == Self::English {
+            return source;
+        }
+        self.local(source).or_else(|| shared.get(shared.from_code(self.id())?, "", source)).unwrap_or(source)
+    }
+
+    /// The entry for `source` in SoundCraft's own catalog, if this language has one.
+    fn local(self, source: &str) -> Option<&'static str> {
         match self {
-            Self::English => source,
-            Self::PortugueseBrazil => pt_br::translate(source).unwrap_or(source),
-            Self::French => fr::translate(source).unwrap_or(source),
-            Self::Spanish => es::translate(source).unwrap_or(source),
-            Self::SimplifiedChinese => zh_hans::translate(source).unwrap_or(source),
-            Self::German => de::translate(source).unwrap_or(source),
-            Self::Finnish => fi::translate(source).unwrap_or(source),
-            Self::Czech => cs::translate(source).unwrap_or(source),
-            Self::Russian => ru::translate(source).unwrap_or(source),
+            Self::English => None,
+            Self::PortugueseBrazil => pt_br::translate(source),
+            Self::French => fr::translate(source),
+            Self::Spanish => es::translate(source),
+            Self::SimplifiedChinese => zh_hans::translate(source),
+            Self::German => de::translate(source),
+            Self::Finnish => fi::translate(source),
+            Self::Czech => cs::translate(source),
+            Self::Russian => ru::translate(source),
         }
     }
 }
@@ -235,10 +251,11 @@ pub fn text(source: &str) -> &str {
 /// Translates an engine error message for display. Messages are matched against the catalog's
 /// error templates and their embedded values are carried over: a wrapped message (`{why}`) is
 /// translated too, a fraction takes the language's decimal separator, and names and paths stay as
-/// written. Text that matches no template is returned unchanged, so low-level library errors stay
+/// written. A message no template of SoundCraft's own matches is looked up in the shared craft-i18n
+/// catalog; without a row there it is returned unchanged, so low-level library errors stay
 /// in English. A command refused during a pass reads "Stop recording first" in every language.
 pub fn error_text(message: &str) -> String {
-    error_text_in(current_language(), message, 0)
+    error_text_in(&shared::CATALOGS, current_language(), message, 0)
 }
 
 const MAX_ERROR_DEPTH: usize = 4;
@@ -252,7 +269,7 @@ fn waits_for_the_take(message: &str) -> bool {
     message.starts_with('`') && message.ends_with("` is not available: stop recording first")
 }
 
-fn error_text_in(language: Language, message: &str, depth: usize) -> String {
+fn error_text_in(shared: &I18n, language: Language, message: &str, depth: usize) -> String {
     // The person needs to know what to do, not which command id was refused.
     if waits_for_the_take(message) {
         return language.text("Stop recording first").to_owned();
@@ -276,12 +293,21 @@ fn error_text_in(language: Language, message: &str, depth: usize) -> String {
             best = Some((weight, translation, captures));
         }
     }
-    let Some((_, translation, captures)) = best else { return message.to_owned() };
+    // Only `why` wraps another message. A name that reads like one stays as written.
+    let nested = |name: &str, value: &str| (name == "why" && depth < MAX_ERROR_DEPTH).then(|| error_text_in(shared, language, value, depth + 1));
+    let Some((_, translation, captures)) = best else {
+        let Some(lang) = shared.from_code(language.id()) else { return message.to_owned() };
+        return shared.message_with(lang, message, &|_, name, value| {
+            Some(nested(name, value).unwrap_or_else(|| {
+                let fraction = FRACTION_FIELDS.contains(&name) && value.parse::<f64>().is_ok();
+                if fraction { language.localize_decimal(value) } else { value.to_owned() }
+            }))
+        });
+    };
     let captures: Vec<(String, String)> = captures
         .into_iter()
         .map(|(name, value)| {
-            // Only `why` wraps another message. A name that reads like one stays as written.
-            let value = if name == "why" && depth < MAX_ERROR_DEPTH { error_text_in(language, &value, depth + 1) } else { value };
+            let value = nested(&name, &value).unwrap_or(value);
             (name, value)
         })
         .collect();
@@ -393,20 +419,10 @@ fn fill_captures(language: Language, translation: &str, captures: &[(String, Str
     out
 }
 
-/// Whether the selected catalog has an entry for `source`, even an identical one.
+/// Whether SoundCraft's own catalog for the language has an entry for `source`, even an identical one.
 #[cfg(test)]
 pub(crate) fn has_entry(language: Language, source: &str) -> bool {
-    match language {
-        Language::English => true,
-        Language::PortugueseBrazil => pt_br::translate(source).is_some(),
-        Language::French => fr::translate(source).is_some(),
-        Language::Spanish => es::translate(source).is_some(),
-        Language::SimplifiedChinese => zh_hans::translate(source).is_some(),
-        Language::Czech => cs::translate(source).is_some(),
-        Language::German => de::translate(source).is_some(),
-        Language::Finnish => fi::translate(source).is_some(),
-        Language::Russian => ru::translate(source).is_some(),
-    }
+    language == Language::English || language.local(source).is_some()
 }
 
 /// Guard that restores the previously active language when dropped.
