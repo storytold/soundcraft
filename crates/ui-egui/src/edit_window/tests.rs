@@ -3776,6 +3776,39 @@ fn waveforms_follow_fade_drags_before_release_and_match_the_committed_waveform()
 }
 
 #[test]
+fn resetting_a_fade_to_the_edge_hides_only_the_collapsed_minimum_curve() {
+    for fade_in in [true, false] {
+        let (mut h, id, _) = trim_harness("slip", 64_000);
+        h.state_mut().engine.execute("edit.tool", &json!({"tool": "smart"})).unwrap();
+        h.step();
+        let s = h.state().engine.session();
+        let tl = timeline(&h);
+        let (track, clip) = s.find_clip(id).unwrap();
+        let lane = lane_rect(s, track, row(&h, 0), tl);
+        let rect = super::clips::clip_rect(s, tl, lane, clip);
+        let edge = if fade_in { rect.min.x } else { rect.max.x };
+        let corner = pos2(edge + if fade_in { 6.0 } else { -6.0 }, rect.min.y + 3.0);
+        assert!(fade_curves(&h, rect).is_empty());
+
+        drag(&mut h, corner, pos2(rect.center().x, corner.y));
+        let curves = fade_curves(&h, rect);
+        let (curve, _) = curves.first().expect("the pulled fade is drawn");
+        let head = *if fade_in { curve.points.last() } else { curve.points.first() }.unwrap();
+        let beyond = edge + if fade_in { -2.0 } else { 2.0 };
+        drag(&mut h, head + vec2(0.0, 2.0), pos2(beyond, head.y + 2.0));
+        h.hover_at(pos2(rect.center().x, rect.max.y + 12.0));
+        h.step();
+        let clip = h.state().engine.session().find_clip(id).unwrap().1;
+        assert_eq!(if fade_in { clip.fade_in.len } else { clip.fade_out.len }, 1);
+        assert!(fade_curves(&h, rect).is_empty(), "the committed minimum fade does not mask the outline");
+
+        h.state_mut().engine.execute("edit.fades_create", &json!({"clip": id.0, "side": if fade_in { "in" } else { "out" }, "length": 2})).unwrap();
+        h.step();
+        assert_eq!(fade_curves(&h, rect).len(), 1, "other short fades remain visible");
+    }
+}
+
+#[test]
 fn fade_drag_previews_and_commits_stay_inside_the_clip() {
     for fade_in in [true, false] {
         for release_outside in [false, true] {

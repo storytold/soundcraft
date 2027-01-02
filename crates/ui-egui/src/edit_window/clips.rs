@@ -1082,7 +1082,17 @@ fn draw_fades(cl: &ClipLane<'_>, clip: &Clip, g: &ClipGeom<'_>) {
         }
         let (a, b) =
             if side { (x0, x_of(s, tl, clip.start.saturating_add(fade.len))) } else { (x_of(s, tl, clip.end().saturating_sub(fade.len)), x1) };
-        curve(fade_curve_points(fade, side, a, b, body_r, painter.ctx().pixels_per_point()));
+        let pixels_per_point = painter.pixels_per_point();
+        let dragging = matches!(app.gesture, Some(Gesture::Fade { clip: id, fade_in, .. }) if id == clip.id && fade_in == side);
+        // An edge drag commits at least one sample. A settled minimum fade with no raster width would paint a vertical line over the outline.
+        if fade.len == 1 && !dragging {
+            // The drawn body has a minimum width. Measure the fade against the actual clip edge.
+            let end = if side { b } else { x_of(s, tl, clip.end()) };
+            if ((end - a) * pixels_per_point).round() == 0.0 {
+                continue;
+            }
+        }
+        curve(fade_curve_points(fade, side, a, b, body_r, pixels_per_point));
         let midpoint = fade_control_position(fade, a, b, body_r);
         let active = matches!(app.gesture, Some(Gesture::FadeCurve { clip: id, fade_in, .. }) if id == clip.id && fade_in == side);
         let hovered = painter.ctx().input(|i| i.pointer.hover_pos()).is_some_and(|p| near_fade_midpoint(p, midpoint));
