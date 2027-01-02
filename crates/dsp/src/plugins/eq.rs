@@ -275,6 +275,53 @@ fn design_plain_eq7(v: &[f32], sr: f32) -> [Coeffs; PLAIN_EQ7_SECTIONS] {
     c
 }
 
+/// The filters of the Channel Strip's EQ: a low cut, a low shelf, a bell and a high shelf.
+const STRIP_SECTIONS: usize = 4;
+
+/// The Channel Strip's EQ, set by the parameters of EQ 7-Band that the strip has knobs for.
+pub(crate) type StripEq = Eq<STRIP_SECTIONS>;
+
+pub(crate) fn strip_eq() -> StripEq {
+    Eq::build(&EQ7_INFO, design_strip, &[0, 22], Some(23))
+}
+
+fn design_strip(v: &[f32], sr: f32) -> [Coeffs; STRIP_SECTIONS] {
+    let [low_cut, low, _, mid, _, high, _] = eq7_filters(v);
+    [low_cut, low, mid, high].map(|filter| match filter {
+        Some(Eq7Filter::Cut { high, freq, .. }) => {
+            let kind = if high { FilterType::HighPass } else { FilterType::LowPass };
+            Coeffs::design(kind, freq, std::f32::consts::FRAC_1_SQRT_2, 0.0, sr)
+        }
+        Some(Eq7Filter::Band { kind: FilterType::Peak, freq, q, gain }) => strip_bell(freq, q, gain, sr),
+        Some(Eq7Filter::Band { kind, freq, gain, .. }) => strip_shelf(kind == FilterType::HighShelf, freq, gain, sr),
+        _ => Coeffs::IDENTITY,
+    })
+}
+
+/// Half the angle of a frequency as the filters see it, and its tangent is where they put it.
+fn half_angle(freq: f32, sr: f32) -> f64 {
+    std::f64::consts::PI * f64::from((freq / sr).clamp(1.0e-6, 0.49))
+}
+
+/// A bell that is wide at a small gain and narrows as the gain grows, boost or cut.
+fn strip_bell(freq: f32, q: f32, gain_db: f32, sr: f32) -> Coeffs {
+    let gain = gain_db.abs();
+    let width = (1.0 + half_angle(freq, sr).tan() as f32 / 2.0) * 18.0 / (gain + 3.0);
+    // The cookbook's Q is the one halfway up the bell in dB; this one is that of the filter's poles at a boost.
+    Coeffs::design(FilterType::Peak, freq, q / width / db_to_gain(gain / 2.0), gain_db, sr)
+}
+
+/// A gentle shelf of 6 dB per octave.
+fn strip_shelf(high: bool, freq: f32, gain_db: f32, sr: f32) -> Coeffs {
+    let k = half_angle(freq, sr).tan();
+    let a = 10f64.powf(f64::from(gain_db.abs()) / 20.0);
+    let boost = if high { [k + a, k - a] } else { [1.0 + a * k, a * k - 1.0] };
+    let flat = [k + 1.0, k - 1.0];
+    // A cut undoes the boost.
+    let ([b0, b1], [a0, a1]) = if gain_db > 0.0 { (boost, flat) } else { (flat, boost) };
+    Coeffs { b0: (b0 / a0) as f32, b1: (b1 / a0) as f32, b2: 0.0, a1: (a1 / a0) as f32, a2: 0.0 }
+}
+
 fn design_eq1(v: &[f32], sr: f32) -> [Coeffs; EQ1_SECTIONS] {
     let kind = match val(v, 0).round() as usize {
         1 => FilterType::LowShelf,
@@ -398,7 +445,7 @@ pub struct Eq<const S: usize> {
 
 /// EQ 7-Band.
 pub type Eq7 = Eq<EQ7_SECTIONS>;
-/// EQ 7-Band with its first filters, as the Channel Strip and Clip Effects have it: same settings, their own sound.
+/// EQ 7-Band with its first filters, as Clip Effects have it: same settings, their own sound.
 pub type PlainEq7 = Eq<PLAIN_EQ7_SECTIONS>;
 /// EQ 1-Band.
 pub type Eq1 = Eq<EQ1_SECTIONS>;
@@ -752,19 +799,24 @@ mod tests {
         }
     }
 
-    /// Songs hold Channel Strips: their sound stays when EQ 7-Band's changes.
     #[test]
-    fn the_channel_strip_keeps_the_first_filters_of_the_eq() {
-        let x: Vec<f32> = (0..4096).map(|i| if i % 512 == 0 { 0.5 } else { 0.0 }).collect();
-        let play = |p: &mut dyn Plugin| {
-            p.set_param("mid_gain", 12.0);
-            p.set_param("mid_freq", 9000.0);
-            p.prepare(48_000.0, 4096, 1);
-            let mut io = [x.clone()];
-            p.process(&mut io, x.len());
-            io
+    fn the_channel_strips_eq_has_gentle_shelves_and_bells_that_narrow_with_their_gain() {
+        let at = |set: &[(&str, f32)], f: f32| {
+            let mut eq = strip_eq();
+            set.iter().for_each(|&(id, v)| assert!(eq.set_param(id, v)));
+            eq.response_db(&[f], 48_000.0)[0]
         };
-        assert!(play(&mut crate::plugins::strip::ChannelStrip::new()) == play(&mut PlainEq7::new()));
+        for (gain, freq, far, side) in [("low_shelf_gain", "low_shelf_freq", 20.0, 4000.0), ("high_shelf_gain", "high_shelf_freq", 20_000.0, 250.0)] {
+            let boost = |f| at(&[(gain, 12.0), (freq, 1000.0)], f);
+            assert!((boost(far) - 12.0).abs() < 0.1 && boost(1000.0) > 9.0, "{gain} is past halfway at its frequency");
+            assert!((1.0..3.0).contains(&boost(side)), "{gain} still reaches two octaves out");
+            assert!((boost(side) + at(&[(gain, -12.0), (freq, 1000.0)], side)).abs() < 0.01, "{gain}: a cut mirrors the boost");
+        }
+        // How much of its gain a bell has an octave away.
+        let reach = |gain: f32| at(&[("mid_gain", gain)], 500.0) / at(&[("mid_gain", gain)], 1000.0);
+        let [small, middle, large] = [2.0, 6.0, 18.0].map(reach);
+        assert!(small > middle + 0.05 && middle > large + 0.02, "{small} {middle} {large}");
+        assert!((reach(12.0) - reach(-12.0)).abs() < 0.001 && (at(&[("mid_gain", -12.0)], 1000.0) + 12.0).abs() < 0.01);
     }
 
     #[test]

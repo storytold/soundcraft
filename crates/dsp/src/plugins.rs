@@ -16,6 +16,7 @@ pub mod pitch;
 pub mod reverb;
 pub mod sampler;
 pub mod strip;
+mod strip_dynamics;
 pub mod synth;
 pub mod utility;
 
