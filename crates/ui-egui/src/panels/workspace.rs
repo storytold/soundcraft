@@ -12,6 +12,8 @@ mod thumbs;
 
 use super::windows::WorkspaceListing;
 use crate::SoundApp;
+#[cfg(not(target_arch = "wasm32"))]
+use crate::controls::EditorUi as _;
 use crate::localization::text;
 use crate::theme::Tokens;
 use details::Details;
@@ -96,8 +98,10 @@ pub(super) fn window_id() -> egui::Id {
     egui::Id::unique("Workspace")
 }
 
-/// Notes what whoever acts now may read. What was read for another is dropped, which puts the list
-/// out of its order for a moment, unless the newcomer may read all that the other could.
+/// Notes what whoever acts now may read. What was read for another is dropped, also when the
+/// newcomer may read all that the other could: the files, and the chosen file's waveform, are read
+/// again for them, those on screen first. None of it shows until then, but the rows keep their
+/// places, so a press lands on the file aimed at; they are sorted again once the files are read.
 fn adopt(w: &mut WorkspacePanel) {
     let roots = file_access::current();
     let local = |r: &Roots| r.as_ref().is_some_and(|r| r.is_local());
@@ -112,13 +116,13 @@ fn adopt(w: &mut WorkspacePanel) {
     if wider && could_read(Path::new(&dir)) {
         w.details.hand_over(&w.roots);
         w.thumbs.hand_over(&w.roots);
-        // The rows stay as they are; what was dropped is asked for again.
-        w.order = list::Order::default();
-        // (a link may lead out of the folder)
-        if w.selected.as_deref().is_none_or(could_read) {
-            return;
-        }
+        // What was read is dropped, and read again under the new scope. The rows stay where they
+        // are meanwhile, which is the order the person aimed at.
+        w.order.hold();
     }
+    // The chosen file's waveform too: the newcomer's scope may refuse its path (a link may lead out
+    // of the folder), and a link may have been pointed at another file with the same size and date.
+    // It is read again with the next frame.
     w.overview.leave();
 }
 
@@ -323,7 +327,7 @@ pub(super) fn content(app: &mut SoundApp, ui: &mut Ui, dir: &str, listing: Optio
                 ui.set_max_width(places::WIDTH);
                 to = places::show(app, ui, dir);
             });
-            ui.separator();
+            ui.rule();
             ui.vertical(|ui| files(app, ui, listing.as_ref(), 0.0));
         });
         // Only now: the list drawn here is still that of the folder before.
@@ -381,7 +385,7 @@ fn position(app: &SoundApp, path: &Path) -> Option<f64> {
 fn waveform(app: &mut SoundApp, ui: &mut Ui, audio: Option<&Path>) {
     let t = Tokens::current();
     let (rect, r) = ui.allocate_exact_size(vec2(ui.available_width(), WAVEFORM), Sense::click());
-    ui.painter().rect(rect, 3.0, t.playlist_bg, egui::Stroke::new(1.0, t.border_light), egui::StrokeKind::Inside);
+    ui.painter().rect(rect, 3.0, t.waveform_ground, egui::Stroke::new(1.0, t.border_light), egui::StrokeKind::Inside);
     let Some(path) = audio else {
         // The last file, which may be long and on a slow drive, isn't read on.
         app.workspace.overview.leave();

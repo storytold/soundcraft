@@ -1,5 +1,6 @@
 //! Immutable, bounded arrangement duplication. General clipboard editing is independent.
 
+use crate::clip_effects::STEP_ROW;
 use crate::edit::keep_cut_crossfades;
 use crate::{Engine, EngineError, Result, cmd};
 use serde_json::{Value, json};
@@ -72,27 +73,66 @@ impl Budget {
     }
 }
 
-fn metadata_suffix(key: &str, id: ClipId) -> Option<String> {
-    for family in ["clip_fx", "elastic"] {
-        let prefix = format!("{family}.{}.", id.0);
-        if let Some(suffix) = key.strip_prefix(&prefix) {
-            return Some(format!("{family}.{{id}}.{suffix}"));
+struct ClipMetadataKey<'a> {
+    owner: u64,
+    before_owner: &'static str,
+    after_owner: &'a str,
+}
+
+impl ClipMetadataKey<'_> {
+    fn parse<'k>(key: &'k str) -> Option<ClipMetadataKey<'k>> {
+        Self::from_parts(metadata_parts(key)?)
+    }
+
+    /// Also the keys that only a copy of a whole track carries: the clip's length as session import saved it
+    /// ([`crate::edit::IMPORT_SPAN`]).
+    fn parse_for_track_copy<'k>(key: &'k str) -> Option<ClipMetadataKey<'k>> {
+        Self::parse(key).or_else(|| {
+            let rest = key.strip_prefix(crate::edit::IMPORT_SPAN)?;
+            let (id, _) = rest.split_once('.')?;
+            Self::from_parts((crate::edit::IMPORT_SPAN, id, &rest[id.len()..]))
+        })
+    }
+
+    fn from_parts<'k>((before_owner, owner, after_owner): (&'static str, &'k str, &'k str)) -> Option<ClipMetadataKey<'k>> {
+        let first = *owner.as_bytes().first()?;
+        // Keys we can copy must spell the ID exactly as its decimal Display does.
+        if !first.is_ascii_digit() || (first == b'0' && owner.len() > 1) {
+            return None;
+        }
+        Some(ClipMetadataKey { owner: owner.parse().ok()?, before_owner, after_owner })
+    }
+
+    fn for_clip(&self, id: ClipId) -> String {
+        format!("{}{}{}", self.before_owner, id.0, self.after_owner)
+    }
+}
+
+fn metadata_parts(key: &str) -> Option<(&'static str, &str, &str)> {
+    for prefix in ["clip_fx.bypass.", "clip_gain.bypass.", "clip.bpm.", "clip.len0.", "clip.conformed_len.", "clip.pitch.", "midi.step_swing."] {
+        if let Some(id) = key.strip_prefix(prefix) {
+            return Some((prefix, id, ""));
         }
     }
-    for family in ["clip.bpm", "clip.len0", "clip.pitch", "clip_fx.bypass"] {
-        if key == format!("{family}.{}", id.0) {
-            return Some(format!("{family}.{{id}}"));
+    for prefix in ["clip_fx.", "elastic.", STEP_ROW, "step_swing_state."] {
+        if let Some(rest) = key.strip_prefix(prefix) {
+            let (id, _) = rest.split_once('.')?;
+            return Some((prefix, id, &rest[id.len()..]));
         }
     }
     None
 }
 
 /// The families of per-clip metadata whose keys are `<family>.<clip>.<setting>`.
-const PREFIXED_FAMILIES: [&str; 2] = ["clip_fx", "elastic"];
+const PREFIXED_FAMILIES: [&str; 4] = ["clip_fx", "elastic", "midi.step_row", "step_swing_state"];
 /// The families whose key is `<family>.<clip>`.
-const EXACT_FAMILIES: [&str; 4] = ["clip.bpm", "clip.len0", "clip.pitch", "clip_fx.bypass"];
+const EXACT_FAMILIES: [&str; 7] =
+    ["clip.bpm", "clip.len0", "clip.conformed_len", "clip.pitch", "clip_fx.bypass", "clip_gain.bypass", "midi.step_swing"];
 
-/// The keys of `edit.values` that belong to clip `id` (those `metadata_suffix` accepts), looked up by prefix, so the
+/// The templates of the keys that hold the lengths Conform to Tempo recorded for a whole clip.
+const CONFORMED_LENGTHS: [&str; 2] = ["clip.len0.", "clip.conformed_len."];
+
+/// The keys of `edit.values` that belong to clip `id` (those `ClipMetadataKey` accepts), looked up by prefix, so the
 /// work depends on the clip's own entries and not on the size of the session's metadata.
 fn clip_value_keys(s: &Session, id: ClipId) -> Vec<(&String, f64)> {
     let mut out = Vec::new();
@@ -123,18 +163,10 @@ fn clip_flag_keys(s: &Session, id: ClipId) -> Vec<&String> {
     out
 }
 
-fn metadata_owner(key: &str) -> Option<u64> {
-    for prefix in ["clip_fx.bypass.", "clip.bpm.", "clip.len0.", "clip.pitch."] {
-        if let Some(rest) = key.strip_prefix(prefix) {
-            return rest.parse().ok();
-        }
-    }
-    for prefix in ["clip_fx.", "elastic."] {
-        if let Some(rest) = key.strip_prefix(prefix) {
-            return rest.split_once('.').and_then(|(id, _)| id.parse().ok());
-        }
-    }
-    None
+/// Which clip owns a setting copied by Repeat or checked by Cancel Take.
+pub(super) fn metadata_owner(key: &str) -> Option<u64> {
+    // Reserve even a non-canonically spelled numeric owner when allocating IDs.
+    metadata_parts(key)?.1.parse().ok()
 }
 
 /// The events and bytes of the clip itself, then the number of its metadata entries and their bytes.
@@ -171,9 +203,10 @@ fn clip_cost(s: &Session, c: &Clip) -> Result<(usize, usize, usize, usize)> {
 /// Event fields a copy can carry. Events past the clip's end are allowed: a trim that keeps the
 /// sequence hides them, and playback skips them, so a whole copy keeps them hidden too
 /// (`keep_hidden`).
-fn check_sequence(sequence: &soundcraft_midi::Sequence) -> Result<()> {
+/// Refuses events no clip can hold, or that lie before the tick `first`.
+fn check_sequence(sequence: &soundcraft_midi::Sequence, first: i64) -> Result<()> {
     if sequence.notes.iter().any(|n| {
-        n.start < 0
+        n.start < first
             || n.length <= 0
             || n.start.checked_add(n.length).is_none()
             || n.pitch > 127
@@ -181,7 +214,7 @@ fn check_sequence(sequence: &soundcraft_midi::Sequence) -> Result<()> {
             || n.release_velocity > 127
             || n.channel > 15
     }) || sequence.ctrls.iter().any(|c| {
-        c.tick < 0
+        c.tick < first
             || c.channel > 15
             || match c.kind {
                 soundcraft_midi::CtrlKind::Cc(number) => number > 127 || !(0..=127).contains(&c.value),
@@ -189,7 +222,7 @@ fn check_sequence(sequence: &soundcraft_midi::Sequence) -> Result<()> {
                 soundcraft_midi::CtrlKind::PolyPressure(pitch) => pitch > 127 || !(0..=127).contains(&c.value),
                 _ => !(0..=127).contains(&c.value),
             }
-    }) || sequence.sysex.iter().any(|e| e.tick < 0)
+    }) || sequence.sysex.iter().any(|e| e.tick < first)
     {
         return Err(unsupported("MIDI content contains invalid events"));
     }
@@ -201,7 +234,8 @@ fn check_clip(s: &Session, c: &Clip) -> Result<()> {
         || c.length <= 0
         || c.start.checked_add(c.length).is_none_or(|end| end > cmd::MAX_POSITION)
         || c.sync_point < 0
-        || c.sync_point > c.length
+        // One past the end stays where Conform to Tempo or a slower speed left it.
+        || c.sync_point > cmd::MAX_POSITION
         || !c.gain_db.is_finite()
         || !c.stretch.is_finite()
         || c.stretch <= 0.0
@@ -232,9 +266,10 @@ fn check_clip(s: &Session, c: &Clip) -> Result<()> {
             }
         }
         ClipContent::Midi { sequence } => {
-            check_sequence(sequence)?;
+            check_sequence(sequence, 0)?;
             if let Some(original) = s.midi_originals.get(&c.id.0) {
-                check_sequence(original)?;
+                // What a start trim cut off is kept before the clip's start.
+                check_sequence(original, -cmd::MAX_POSITION)?;
             }
         }
         ClipContent::Video { .. } => return Err(unsupported("video repetition is not supported by this planner")),
@@ -250,10 +285,15 @@ fn check_fragment(s: &Session, c: &Clip, range: Range) -> Result<()> {
     if range == c.range() {
         return Ok(());
     }
-    // Per-clip effect, elastic and saved-performance settings describe the whole clip,
-    // so a piece can't carry them.
-    if s.midi_originals.contains_key(&c.id.0) || !clip_value_keys(s, c.id).is_empty() || !clip_flag_keys(s, c.id).is_empty() {
-        return Err(unsupported("a piece of a clip with clip effects or a saved performance cannot be copied or split safely"));
+    // Per-clip effect and elastic settings describe the whole clip, so a piece can't carry them. The
+    // tempo of its audio and a bypassed clip gain are the same for every piece, and the lengths that
+    // Conform to Tempo recorded only count for a clip that is still that long. The swing of its steps
+    // counts from the bar, and [`fragment`] says which pieces go without the step rows.
+    let of_pieces = ["clip.bpm.", "clip.len0.", "clip.conformed_len.", "clip_gain.bypass.", "midi.step_swing.", "step_swing_state.", STEP_ROW];
+    let whole_only = |key: &String| !of_pieces.iter().any(|c| key.starts_with(c));
+    let keys = clip_value_keys(s, c.id).into_iter().map(|(key, _)| key).chain(clip_flag_keys(s, c.id));
+    if keys.into_iter().any(whole_only) {
+        return Err(unsupported("a piece of a clip with clip effects cannot be copied or split safely"));
     }
     Ok(())
 }
@@ -261,13 +301,16 @@ fn check_fragment(s: &Session, c: &Clip, range: Range) -> Result<()> {
 /// The part of `c` inside `range`, placed at `start`. Source offset, stretch and gain follow
 /// the trim; a fade at a cut edge is dropped. Gain points before the piece's start and past its end stay, hidden.
 /// MIDI is assigned in the source before rebasing.
-fn fragment(s: &Session, c: &Clip, range: Range, start: i64, id: ClipId) -> Result<Clip> {
+/// The same part of the clip's saved performance goes into `plan`, with what the end of the clip hides, after the
+/// track's real-time `delay`, still hidden (see [`keep_hidden`]).
+fn fragment(s: &Session, c: &Clip, range: Range, start: i64, id: ClipId, delay: i64, plan: &mut Plan) -> Result<Clip> {
     if range.is_empty() || range.start < c.start || range.end > c.end() {
         return Err(unsupported("fragment lies outside its clip"));
     }
     let mut out = c.clone();
     out.id = id;
     if range.start > out.start {
+        plan.cut.insert(id);
         crate::edit::trim_start(&mut out, range.start);
         out.fade_in = soundcraft_model::Fade::default();
     }
@@ -301,6 +344,45 @@ fn fragment(s: &Session, c: &Clip, range: Range, start: i64, id: ClipId) -> Resu
             let sample = s.tempo.tick_to_samples(source_tick, s.sample_rate).max(c.start);
             (range.start..range.end).contains(&sample).then_some(source_tick.saturating_sub(piece_base).max(0))
         };
+        if let Some(played) = s.midi_originals.get(&c.id.0) {
+            // Notes hidden past the clip's end stay with the piece that ends there.
+            let open = range.end == c.end();
+            let keep = |tick: i64| {
+                in_piece(tick).is_some() || (open && s.tempo.tick_to_samples(source_base.saturating_add(tick), s.sample_rate) >= range.end)
+            };
+            let base = piece_base.saturating_sub(source_base);
+            let cut = s.tempo.samples_to_ticks(range.end, s.sample_rate).saturating_sub(source_base);
+            let shown = crate::edit::shown_starts(played, sequence, &[base, cut]);
+            // The last tick inside the copy, as playback places it.
+            let (to, stop) = (s.tempo.samples_to_ticks(start, s.sample_rate), start.saturating_add(range.len()));
+            let mut last = s.tempo.samples_to_ticks(stop, s.sample_rate).saturating_sub(to);
+            for _ in 0..4 {
+                if s.tempo.tick_to_samples(to.saturating_add(last), s.sample_rate) < stop {
+                    break;
+                }
+                last = last.saturating_sub(1);
+            }
+            // A note that belongs to the piece stays inside it, where the track's delay lets it play. One the
+            // clip's end already hid stays hidden.
+            let latest = |tick: i64| {
+                let plays = source_base.saturating_add(soundcraft_mix::delayed_tick(tick, delay));
+                let hidden = s.tempo.tick_to_samples(plays, s.sample_rate) >= c.end();
+                if open || hidden { i64::MAX } else { last.saturating_sub(delay) }
+            };
+            let mut piece = crate::edit::performance_piece(played, &shown, keep, base, latest);
+            if open {
+                keep_hidden(s, &mut piece, range, start, delay);
+            }
+            plan.metadata.performances.push((id.0, piece));
+        }
+        if let Some(state) = crate::clip_effects::swing_state(s, c.id) {
+            let delta = piece_base.saturating_sub(source_base);
+            let sliced = state.slice(in_piece, delta);
+            if let Some(encoded) = sliced.encode() {
+                plan.metadata.flags.push(format!("{}{encoded}", crate::clip_effects::step_swing_state_prefix(id)));
+            }
+            plan.rebased_swing.insert(id.0);
+        }
         sequence.notes.retain_mut(|n| {
             let Some(tick) = in_piece(n.start) else { return false };
             n.start = tick;
@@ -321,16 +403,14 @@ fn fragment(s: &Session, c: &Clip, range: Range, start: i64, id: ClipId) -> Resu
     Ok(out)
 }
 
-/// A whole copy of `c` placed at `start` keeps the events hidden past `c`'s end hidden: the copy's
-/// origin can round to another tick, which would move such an event inside the copy. Hidden and
-/// shown are judged where playback puts an event, after the track's real-time `delay`.
-fn keep_hidden(s: &Session, sequence: &mut soundcraft_midi::Sequence, c: &Clip, start: i64, delay: i64) {
+/// A copy placed at `start` of the material in `source`, which reaches its clip's end, keeps the events
+/// hidden past that end hidden: the copy's origin can round to another tick, which would move such an event
+/// inside the copy. Hidden and shown are judged where playback puts an event, after the track's real-time `delay`.
+fn keep_hidden(s: &Session, sequence: &mut soundcraft_midi::Sequence, source: Range, start: i64, delay: i64) {
     let (sr, tempo) = (s.sample_rate, &s.tempo);
-    let (from, to) = (tempo.samples_to_ticks(c.start, sr), tempo.samples_to_ticks(start, sr));
-    let end = start.saturating_add(c.length);
-    // Playback delays notes and controllers by the track's real-time delay; SysEx is not
-    // scheduled by playback, and export judges it on its plain tick, so it takes no delay.
-    let hidden = |tick: i64, delay: i64| tempo.tick_to_samples(from.saturating_add(soundcraft_mix::delayed_tick(tick, delay)), sr) >= c.end();
+    let (from, to) = (tempo.samples_to_ticks(source.start, sr), tempo.samples_to_ticks(start, sr));
+    let end = start.saturating_add(source.len());
+    let hidden = |tick: i64, delay: i64| tempo.tick_to_samples(from.saturating_add(soundcraft_mix::delayed_tick(tick, delay)), sr) >= source.end;
     // The first tick at or past the copy's end, as playback places it.
     let mut first = tempo.samples_to_ticks(end, sr).saturating_sub(to);
     for _ in 0..4 {
@@ -346,7 +426,18 @@ fn keep_hidden(s: &Session, sequence: &mut soundcraft_midi::Sequence, c: &Clip, 
     };
     sequence.notes.iter_mut().for_each(|n| fix(&mut n.start, delay));
     sequence.ctrls.iter_mut().for_each(|c| fix(&mut c.tick, delay));
-    sequence.sysex.iter_mut().for_each(|e| fix(&mut e.tick, 0));
+    // Playback delays SysEx too, but export judges it on its plain tick. Where rounding leaves no tick that suits
+    // both, export wins: a message sent at the very end does less harm than one lost from the file.
+    let last_exported = tempo.samples_to_ticks(end, sr).saturating_sub(to).saturating_sub(1);
+    sequence.sysex.iter_mut().for_each(|e| {
+        let tick = e.tick;
+        fix(&mut e.tick, delay);
+        if hidden(tick, 0) {
+            e.tick = e.tick.max(first);
+        } else {
+            e.tick = e.tick.min(last_exported).max(tick);
+        }
+    });
 }
 
 struct Ids {
@@ -369,11 +460,13 @@ struct TrackPlan {
 
 struct Plan {
     tracks: Vec<TrackPlan>,
-    mappings: Vec<(ClipId, ClipId)>,
+    /// Each new clip identity, the clip it came from, and whether it is all of that clip (not a piece of it).
+    mappings: Vec<(ClipId, ClipId, bool)>,
     removed: BTreeSet<ClipId>,
-    values: Vec<(String, f64)>,
-    flags: Vec<String>,
-    performances: Vec<(u64, soundcraft_midi::Sequence)>,
+    /// The identities of the pieces that start mid-clip: they have ordinary step rows.
+    cut: BTreeSet<ClipId>,
+    metadata: CopiedClipMetadata,
+    rebased_swing: BTreeSet<u64>,
     next_id: u64,
     selection: Range,
     selected_clips: Vec<ClipId>,
@@ -625,8 +718,8 @@ fn check_target(s: &Session, track: &soundcraft_model::Track) -> Result<()> {
 }
 
 /// The gain points a crossfade that an edge of `range` cuts adds to `c`.
-fn added_points(c: &Clip, clips: &[Clip], range: Range) -> usize {
-    keep_cut_crossfades(c, clips, range).map_or(0, |kept| kept.gain_env.len().saturating_sub(c.gain_env.len()))
+fn added_points(s: &Session, c: &Clip, clips: &[Clip], range: Range) -> usize {
+    keep_cut_crossfades(s, c, clips, range).map_or(0, |kept| kept.gain_env.len().saturating_sub(c.gain_env.len()))
 }
 
 /// Check and cost one clip of a target track: its copies, and how the destination edit touches it.
@@ -640,16 +733,17 @@ fn cost_clip(s: &Session, c: &Clip, clips: &[Clip], span: Span, limit: i64, budg
     let (points, bytes, metadata, metadata_bytes) = clip_cost(s, c)?;
     let touched = if shuffle { end > destination.start && c.start < limit } else { c.range().overlaps(&destination) };
     // The clip stays once; a touched one may be split into two pieces. The session already holds its
-    // metadata (a split piece carries none), so only the copies add entries and their bytes.
+    // metadata (a split piece carries at most its tempo and gain bypass, which `CopiedClipMetadata::collect` counts), so only the
+    // copies add entries and their bytes.
     let pieces = if touched { 2 } else { 1 };
     // A crossfade at an edge of the destination (outside Shuffle) adds points to the pieces that stay.
-    let added = if shuffle || !touched { 0 } else { added_points(c, clips, destination) };
+    let added = if shuffle || !touched { 0 } else { added_points(s, c, clips, destination) };
     let (kept_points, kept_bytes) = (points.saturating_add(added), bytes.saturating_add(added.saturating_mul(64)));
     budget.charge(pieces, kept_points.saturating_mul(pieces), kept_bytes.saturating_mul(pieces), 0, 1)?;
     if let Some(piece) = c.range().intersect(&range) {
         check_fragment(s, c, piece)?;
         // A crossfade the selection cuts adds points to the copy's gain line.
-        let added = added_points(c, clips, range);
+        let added = added_points(s, c, clips, range);
         let (points, bytes) = (points.saturating_add(added), bytes.saturating_add(added.saturating_mul(64)));
         budget.charge(1, points, bytes.saturating_add(metadata_bytes), metadata, count)?;
     }
@@ -662,8 +756,7 @@ fn cost_clip(s: &Session, c: &Clip, clips: &[Clip], span: Span, limit: i64, budg
         add(end, destination.len())?;
         return Ok(());
     }
-    // In Slip a piece that keeps the clip's own identity keeps its per-clip settings and saved
-    // performance, as when Clear or Paste trim a clip. Only a piece that gets a new identity (the
+    // In Slip a piece that keeps the clip's own identity keeps its per-clip settings, as when Clear or Paste trim a clip. Only a piece that gets a new identity (the
     // suffix of a clip the destination cuts in two, or the one Shuffle moves) must be copyable.
     if shuffle || (c.start < destination.start && end > destination.end) {
         let start = if shuffle { destination.start } else { destination.end };
@@ -717,10 +810,10 @@ fn place_existing(s: &Session, c: &Clip, span: Span, limit: i64, ids: &mut Ids, 
             check_clip(s, &moved)?;
             clips.push(moved);
         } else {
-            clips.push(fragment(s, c, Range::new(c.start, destination.start), c.start, c.id)?);
+            clips.push(fragment(s, c, Range::new(c.start, destination.start), c.start, c.id, span.delay, plan)?);
             let fresh = ids.take()?;
-            clips.push(fragment(s, c, Range::new(destination.start, c.end()), destination.end, fresh)?);
-            plan.mappings.push((c.id, fresh));
+            clips.push(fragment(s, c, Range::new(destination.start, c.end()), destination.end, fresh, span.delay, plan)?);
+            plan.mappings.push((c.id, fresh, false));
         }
         return Ok(());
     }
@@ -731,13 +824,13 @@ fn place_existing(s: &Session, c: &Clip, span: Span, limit: i64, ids: &mut Ids, 
     let left = c.start < destination.start;
     let right = c.end() > destination.end;
     if left {
-        clips.push(fragment(s, c, Range::new(c.start, destination.start), c.start, c.id)?);
+        clips.push(fragment(s, c, Range::new(c.start, destination.start), c.start, c.id, span.delay, plan)?);
     }
     if right {
         let retained = if left { ids.take()? } else { c.id };
-        clips.push(fragment(s, c, Range::new(destination.end, c.end()), destination.end, retained)?);
+        clips.push(fragment(s, c, Range::new(destination.end, c.end()), destination.end, retained, span.delay, plan)?);
         if retained != c.id {
-            plan.mappings.push((c.id, retained));
+            plan.mappings.push((c.id, retained, false));
         }
     }
     if !left && !right {
@@ -754,41 +847,134 @@ fn place_copies(s: &Session, c: &Clip, span: Span, positions: &[i64], ids: &mut 
         let fresh = ids.take()?;
         let start = add(*at, piece.start - span.range.start)?;
         add(start, piece.len())?;
-        let mut copied = fragment(s, c, piece, start, fresh)?;
+        let mut copied = fragment(s, c, piece, start, fresh, span.delay, plan)?;
         if piece == c.range()
             && let ClipContent::Midi { sequence } = &mut copied.content
         {
-            keep_hidden(s, sequence, c, start, span.delay);
+            keep_hidden(s, sequence, piece, start, span.delay);
+            if let Some(played) = s.midi_originals.get(&c.id.0) {
+                let mut played = played.clone();
+                keep_hidden(s, &mut played, piece, start, span.delay);
+                plan.metadata.performances.push((fresh.0, played));
+            }
         }
         check_clip(s, &copied)?;
         clips.push(copied);
-        plan.mappings.push((c.id, fresh));
+        plan.mappings.push((c.id, fresh, piece == c.range()));
         copied_ids.push(fresh);
         plan.copies += 1;
     }
     Ok(copied_ids)
 }
 
-/// Give every new clip identity the per-clip settings and saved performance of the clip it came from.
-fn map_metadata(s: &Session, plan: &mut Plan) -> Result<()> {
-    for (old, new) in &plan.mappings {
-        for (key, value) in clip_value_keys(s, *old) {
-            if let Some(template) = metadata_suffix(key, *old) {
-                plan.values.push((template.replacen("{id}", &new.0.to_string(), 1), value));
+type ParseKey = for<'a> fn(&'a str) -> Option<ClipMetadataKey<'a>>;
+
+fn metadata_targets<'key, 'copies, T>(
+    key: &'key str,
+    parse: ParseKey,
+    copies: &'copies BTreeMap<u64, T>,
+) -> Option<(ClipMetadataKey<'key>, &'copies T)> {
+    let key = parse(key)?;
+    let targets = copies.get(&key.owner)?;
+    Some((key, targets))
+}
+
+/// Settings stored by clip ID instead of in the clip record.
+#[derive(Default)]
+struct CopiedClipMetadata {
+    values: Vec<(String, f64)>,
+    flags: Vec<String>,
+    performances: Vec<(u64, soundcraft_midi::Sequence)>,
+}
+
+/// The new identities that are pieces of a clip, and what they keep of its settings.
+struct PieceIds<'a> {
+    /// The identities whose swing state was rebased (see [`fragment`]).
+    rebased_swing: &'a BTreeSet<u64>,
+    /// The identities of the pieces that start mid-clip: they have ordinary step rows.
+    cut: &'a BTreeSet<ClipId>,
+}
+
+impl CopiedClipMetadata {
+    /// Gives every new clip identity the per-clip settings and saved performance of the clip it came from. Each mapping
+    /// holds that clip, the new identity, and whether the new clip is all of it. A piece keeps the tempo of the clip's
+    /// audio, but not the lengths that Conform to Tempo recorded for the whole clip, and it already has its part of the
+    /// performance and, for an identity in `pieces.rebased_swing`, of the swing state (see [`fragment`]). A piece in
+    /// `pieces.cut` does not take the step rows. Refuses with
+    /// `capacity_error` when the copies need more than `room` entries.
+    fn collect(
+        &mut self,
+        s: &Session,
+        mappings: &[(ClipId, ClipId, bool)],
+        pieces: PieceIds,
+        parse: ParseKey,
+        room: usize,
+        capacity_error: impl Fn() -> EngineError,
+    ) -> Result<()> {
+        let mut copies = BTreeMap::<u64, Vec<(ClipId, bool)>>::new();
+        for (old, new, whole) in mappings {
+            copies.entry(old.0).or_default().push((*new, *whole));
+        }
+
+        let check_capacity = |used: usize, additional: usize| {
+            if used.saturating_add(additional) > room {
+                return Err(capacity_error());
+            }
+            Ok(())
+        };
+        // The pieces brought their part of the swing state with them.
+        check_capacity(self.values.len(), self.flags.len())?;
+        if copies.is_empty() {
+            return Ok(());
+        }
+        for (key, value) in &s.edit.values {
+            if let Some((metadata_key, targets)) = metadata_targets(key, parse, &copies) {
+                let conformed = CONFORMED_LENGTHS.contains(&metadata_key.before_owner);
+                let step_row = metadata_key.before_owner == STEP_ROW;
+                let takes = |(id, whole): &&(ClipId, bool)| (*whole || !conformed) && !(step_row && pieces.cut.contains(id));
+                check_capacity(self.values.len().saturating_add(self.flags.len()), targets.iter().filter(takes).count())?;
+                self.values.extend(targets.iter().filter(takes).map(|(id, _)| (metadata_key.for_clip(*id), *value)));
             }
         }
-        for key in clip_flag_keys(s, *old) {
-            if let Some(template) = metadata_suffix(key, *old) {
-                plan.flags.push(template.replacen("{id}", &new.0.to_string(), 1));
+        for key in &s.edit.flags {
+            if let Some((metadata_key, targets)) = metadata_targets(key, parse, &copies) {
+                let swing = metadata_key.before_owner == crate::clip_effects::STEP_SWING_STATE;
+                let takes = |(id, _): &&(ClipId, bool)| !swing || !pieces.rebased_swing.contains(&id.0);
+                check_capacity(self.values.len().saturating_add(self.flags.len()), targets.iter().filter(takes).count())?;
+                self.flags.extend(targets.iter().filter(takes).map(|(id, _)| metadata_key.for_clip(*id)));
             }
         }
-        if let Some(sequence) = s.midi_originals.get(&old.0) {
-            plan.performances.push((new.0, sequence.clone()));
+        let with_performance: BTreeSet<u64> = self.performances.iter().map(|(id, _)| *id).collect();
+        for (old, targets) in copies {
+            if let Some(performance) = s.midi_originals.get(&old) {
+                let others = targets.into_iter().filter(|(id, _)| !with_performance.contains(&id.0));
+                self.performances.extend(others.map(|(id, _)| (id.0, performance.clone())));
+            }
         }
+        Ok(())
     }
-    if plan.values.len().saturating_add(plan.flags.len()) > MAX_METADATA {
-        return Err(unsupported("copied clip metadata exceeds 65536 entries"));
+
+    fn install(self, s: &mut Session) {
+        s.edit.values.extend(self.values);
+        s.edit.flags.extend(self.flags);
+        s.midi_originals.extend(self.performances);
     }
+}
+
+/// Copy the settings of whole clips to IDs allocated by a track duplication. As before the copies kept their settings,
+/// a track copy has no limit on them: the 65536-entry limit is for Duplicate and Repeat.
+pub(crate) fn duplicate_whole_clip_metadata(s: &mut Session, mappings: &[(ClipId, ClipId)]) -> Result<()> {
+    let mappings: Vec<_> = mappings.iter().map(|&(old, new)| (old, new, true)).collect();
+    let mut metadata = CopiedClipMetadata::default();
+    metadata.collect(
+        s,
+        &mappings,
+        PieceIds { rebased_swing: &BTreeSet::new(), cut: &BTreeSet::new() },
+        ClipMetadataKey::parse_for_track_copy,
+        usize::MAX,
+        || cmd::bad("track.duplicate", "copied clip metadata is too large"),
+    )?;
+    metadata.install(s);
     Ok(())
 }
 
@@ -847,9 +1033,9 @@ fn prepare(e: &Engine, p: &Value, kind: Kind) -> Result<Plan> {
         tracks: Vec::new(),
         mappings: Vec::new(),
         removed: BTreeSet::new(),
-        values: Vec::new(),
-        flags: Vec::new(),
-        performances: Vec::new(),
+        metadata: CopiedClipMetadata::default(),
+        cut: BTreeSet::new(),
+        rebased_swing: BTreeSet::new(),
         next_id: first_id,
         selection: range,
         selected_clips: Vec::new(),
@@ -863,15 +1049,15 @@ fn prepare(e: &Engine, p: &Value, kind: Kind) -> Result<Plan> {
         let track = s.track(id).ok_or_else(|| unsupported("target disappeared"))?;
         let limit = shuffle_limits.get(&id).copied().ok_or_else(|| unsupported("target insertion boundary disappeared"))?;
         let mut clips = Vec::new();
+        let span = Span { delay: soundcraft_mix::rtp_delay(s, id), ..span };
         for c in track.clips() {
             // Outside Shuffle the destination cuts the clips it overlaps, so a crossfade at its edges keeps its
             // level as a gain line, like the copies. Shuffle cuts them at its insertion point instead.
-            let kept = if span.shuffle { None } else { keep_cut_crossfades(c, track.clips(), destination) };
+            let kept = if span.shuffle { None } else { keep_cut_crossfades(s, c, track.clips(), destination) };
             place_existing(s, kept.as_ref().unwrap_or(c), span, limit, &mut ids, &mut plan, &mut clips)?;
         }
-        let span = Span { delay: soundcraft_mix::rtp_delay(s, id), ..span };
         for c in track.clips() {
-            let kept = keep_cut_crossfades(c, track.clips(), range);
+            let kept = keep_cut_crossfades(s, c, track.clips(), range);
             copied_ids.extend(place_copies(s, kept.as_ref().unwrap_or(c), span, &positions, &mut ids, &mut plan, &mut clips)?);
         }
         clips.sort_by_key(|c| (c.start, c.id.0));
@@ -882,7 +1068,14 @@ fn prepare(e: &Engine, p: &Value, kind: Kind) -> Result<Plan> {
         };
         plan.tracks.push(TrackPlan { id, clips, automation });
     }
-    map_metadata(s, &mut plan)?;
+    plan.metadata.collect(
+        s,
+        &plan.mappings,
+        PieceIds { rebased_swing: &plan.rebased_swing, cut: &plan.cut },
+        ClipMetadataKey::parse,
+        MAX_METADATA,
+        || unsupported("copied clip metadata exceeds 65536 entries"),
+    )?;
     plan.next_id = ids.next;
     plan.selection = match kind {
         Kind::Duplicate => destination,
@@ -916,15 +1109,18 @@ pub(crate) fn run(e: &mut Engine, p: &Value, kind: Kind) -> Result<Value> {
             }
         }
     }
-    // A removed clip's entries are found by their owner, one lookup per entry.
-    let removed_entry =
-        |key: &str| metadata_owner(key).is_some_and(|owner| plan.removed.contains(&ClipId(owner)) && metadata_suffix(key, ClipId(owner)).is_some());
-    s.edit.values.retain(|key, _| !removed_entry(key));
-    s.edit.flags.retain(|key| !removed_entry(key));
+    // A piece that keeps its clip's identity but not its start loses the step rows.
+    let cut_row = |key: &ClipMetadataKey| key.before_owner == STEP_ROW && plan.cut.contains(&ClipId(key.owner));
+    let removed_or_cut = |key: &ClipMetadataKey| plan.removed.contains(&ClipId(key.owner)) || cut_row(key);
+    s.edit.values.retain(|key, _| !ClipMetadataKey::parse(key).is_some_and(|key| removed_or_cut(&key)));
+    s.edit.flags.retain(|key| !ClipMetadataKey::parse(key).is_some_and(|key| plan.removed.contains(&ClipId(key.owner))));
     s.midi_originals.retain(|id, _| !plan.removed.contains(&ClipId(*id)));
-    s.edit.values.extend(plan.values);
-    s.edit.flags.extend(plan.flags);
-    s.midi_originals.extend(plan.performances);
+    // A clip that keeps its id has the swing state of its piece in place of the one it had.
+    for id in &plan.rebased_swing {
+        let prefix = crate::clip_effects::step_swing_state_prefix(ClipId(*id));
+        s.edit.flags.retain(|key| !key.starts_with(&prefix));
+    }
+    plan.metadata.install(s);
     s.next_id = plan.next_id;
     s.edit.selection = plan.selection;
     s.edit.selected_clips = plan.selected_clips;

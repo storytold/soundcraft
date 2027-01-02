@@ -36,6 +36,10 @@ pub(crate) enum CliError {
     Roots(#[from] RootError),
     #[error(transparent)]
     Serve(std::io::Error),
+    #[error("{source}\nthe recorded take was autosaved for recovery in {}", recovery.display())]
+    WithRecovery { source: Box<CliError>, recovery: PathBuf },
+    #[error("{source}\nthe recorded take could not be autosaved for recovery: {reason}")]
+    RecoveryFailed { source: Box<CliError>, reason: String },
 }
 
 /// A path as the text the engine's commands take.

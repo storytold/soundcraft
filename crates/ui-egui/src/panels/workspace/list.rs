@@ -19,7 +19,8 @@ use web_time::Instant;
 pub enum Column {
     #[default]
     Name,
-    /// (a picture: nothing to sort by)
+    /// (a picture: nothing to sort by, so no state holds it)
+    #[serde(skip)]
     Waveform,
     Length,
     Format,
@@ -31,7 +32,8 @@ pub enum Column {
 impl Column {
     /// The ones after the name.
     const REST: [Column; 6] = [Column::Waveform, Column::Length, Column::Format, Column::Rate, Column::Channels, Column::Date];
-    /// The order in which they go where there is no room for all.
+    /// The order in which they go where there is no room for all: the last one is the first to stay.
+    /// A column that doesn't fit beside the name is skipped, and a later one that does is kept.
     const GO: [Column; 6] = [Column::Date, Column::Channels, Column::Rate, Column::Waveform, Column::Format, Column::Length];
 
     fn label(self) -> &'static str {
@@ -150,6 +152,23 @@ pub(super) struct Order {
     rows: Arc<Vec<usize>>,
     /// The chosen file, and the row it was found in.
     chosen: Option<(PathBuf, Option<usize>)>,
+    /// What was known of the files is gone (see [`Order::hold`]): all of it is asked for again.
+    refill: bool,
+    /// The rows stay until the files were read again, however long that takes: also when the
+    /// listing or the search changes meanwhile, which keeps the places of the rows that stay.
+    held: bool,
+}
+
+impl Order {
+    /// What was read of the files is dropped, as when someone else takes over. The rows stay as they
+    /// are until the files were read again, however long that takes, so that a press lands on the
+    /// row it was aimed at; then they are sorted once, by all that was read. No detail of the old
+    /// reading is shown meanwhile.
+    pub(super) fn hold(&mut self) {
+        if self.of.is_some() {
+            (self.at, self.stands, self.refill, self.held) = (Some(Instant::now()), self.stands.max(SETTLE), true, true);
+        }
+    }
 }
 
 /// The row of the chosen file. A long list is only searched when another was chosen or it changed.
@@ -172,15 +191,41 @@ fn order(app: &mut SoundApp, entries: &Arc<Vec<Entry>>, ctx: &egui::Context) -> 
     let version = w.details.version();
     let news = sort != Column::Name && version != w.order.version;
     let settled = w.order.at.is_none_or(|at| at.elapsed() >= w.order.stands);
-    if !same || (news && settled) {
+    if same && sort != Column::Name && std::mem::take(&mut w.order.refill) {
+        // The rows stay while it is read again, the files on screen first.
+        w.details.want_all(entries.iter().filter(|e| !e.2).map(|e| e.0.as_path()), sort == Column::Date);
+    }
+    // (the reader ends its thread with a repaint, which is when the rows are sorted)
+    // (also before they were asked for, when the listing or the search changed with the takeover)
+    let waiting = w.order.held && (w.order.refill || !w.details.idle());
+    if !same || (news && settled && !waiting) {
         let began = Instant::now();
-        let rows = w.details.with(|known, stamps| {
-            let key = |path: &Path| match known.get(path) {
-                Some((d, _)) => sort.key(d),
-                None => sort.key(&Details { stamp: *stamps.get(path)?, ..Details::default() }),
-            };
-            sorted(entries, &w.search, sort, descending, &key)
-        });
+        // The listing or the search changed while the files are read again: the rows that stay keep
+        // their places, those that come are put last, and nothing is sorted by what is half read.
+        // Another column or direction is asked for: that is sorted by what there is.
+        let held = if waiting && sort != Column::Name {
+            w.order.of.as_ref().filter(|(.., s, d)| (*s, *d) == (sort, descending)).map(|(old, ..)| {
+                let at = |pos: usize| i128::try_from(pos).unwrap_or(i128::MAX);
+                let places: std::collections::HashMap<&Path, i128> =
+                    w.order.rows.iter().enumerate().filter_map(|(pos, i)| Some((old.get(*i)?.0.as_path(), at(pos)))).collect();
+                // (the keys of a descending order are turned around by `sorted`)
+                move |path: &Path| places.get(path).map(|pos| SortKey::Number(if descending { -*pos } else { *pos }))
+            })
+        } else {
+            None
+        };
+        let keep_held = held.is_some();
+        let rows = match held {
+            Some(place) => sorted(entries, &w.search, sort, descending, &place),
+            None => w.details.with(|known, stamps| {
+                let key = |path: &Path| match known.get(path) {
+                    Some((d, _)) => sort.key(d),
+                    None => sort.key(&Details { stamp: *stamps.get(path)?, ..Details::default() }),
+                };
+                sorted(entries, &w.search, sort, descending, &key)
+            }),
+        };
+
         if sort != Column::Name && !same {
             // Everything has to be known to sort by it. The date is, without opening the file.
             w.details.want_all(entries.iter().filter(|e| !e.2).map(|e| e.0.as_path()), sort == Column::Date);
@@ -192,8 +237,10 @@ fn order(app: &mut SoundApp, entries: &Arc<Vec<Entry>>, ctx: &egui::Context) -> 
             stands: SETTLE.max(began.elapsed() * 20),
             rows: Arc::new(rows),
             chosen: None,
+            refill: false,
+            held: keep_held,
         };
-    } else if news {
+    } else if news && !waiting {
         ctx.request_repaint_after(w.order.stands);
     }
     Arc::clone(&w.order.rows)
@@ -201,13 +248,16 @@ fn order(app: &mut SoundApp, entries: &Arc<Vec<Entry>>, ctx: &egui::Context) -> 
 
 /// The columns that fit `width`, each with where it begins and how wide it is.
 fn columns(width: f32) -> Vec<(Column, f32, f32)> {
-    let mut shown: Vec<Column> = Column::REST.to_vec();
-    for gone in Column::GO {
-        if Column::Name.width() + shown.iter().map(|c| c.width()).sum::<f32>() <= width {
-            break;
+    // From the one that goes last: each is kept when it still fits in the room left beside the name.
+    let mut left = width - Column::Name.width();
+    let mut kept: Vec<Column> = Vec::new();
+    for c in Column::GO.into_iter().rev() {
+        if c.width() <= left {
+            left -= c.width();
+            kept.push(c);
         }
-        shown.retain(|c| *c != gone);
     }
+    let shown: Vec<Column> = Column::REST.into_iter().filter(|c| kept.contains(c)).collect();
     let rest: f32 = shown.iter().map(|c| c.width()).sum();
     let mut out = vec![(Column::Name, 0.0, (width - rest).max(0.0))];
     let mut x = (width - rest).max(0.0);
@@ -401,10 +451,9 @@ pub(super) fn show(app: &mut SoundApp, ui: &mut Ui, listing: &WorkspaceListing, 
         }
     });
     let file = |i: usize| entry(i).filter(|e| !e.2).map(|e| e.0.as_path());
-    // Where there is no room for them, the small waveforms are no work for the drive either.
-    if columns.iter().any(|(c, ..)| *c == Column::Waveform) {
-        app.workspace.thumbs.want(seen.clone().filter_map(file), ui.ctx());
-    }
+    // Where there is no room for them, the small waveforms are no work for the drive either, also those asked for before.
+    let pictures = columns.iter().any(|(c, ..)| *c == Column::Waveform);
+    app.workspace.thumbs.want(seen.clone().filter_map(file).filter(|_| pictures), ui.ctx());
     app.workspace.details.want(seen.filter_map(file), ui.ctx());
     if let Some(path) = dragged {
         // One not looked at yet may be too.
@@ -449,7 +498,7 @@ fn row(
     } else if r.hovered() {
         t.button_hi
     } else if odd {
-        t.playlist_alt
+        t.panel_bg2
     } else {
         egui::Color32::TRANSPARENT
     };
@@ -530,6 +579,68 @@ mod tests {
         assert_eq!(names(" BASS", Column::Length, false), "Bass.wav");
     }
 
+    /// A script can set the order too, and it is saved with the window.
+    #[test]
+    fn the_list_is_never_sorted_by_the_small_waveforms() {
+        let mut app = SoundApp::new(soundcraft_engine::Engine::default(), None, crate::Services::default());
+        app.run("ui.set", serde_json::json!({"workspace_sort": "length"})).unwrap();
+        let _ = app.run("ui.set", serde_json::json!({"workspace_sort": "waveform"}));
+        assert_eq!(app.ui.workspace_sort, Column::Length);
+    }
+
+    /// A press right after someone else took over must land on the file the person aimed at.
+    #[test]
+    fn the_rows_keep_their_places_while_the_files_are_read_again_after_a_takeover() {
+        let mut app = SoundApp::new(soundcraft_engine::Engine::default(), None, crate::Services::default());
+        app.ui.workspace_sort = Column::Length;
+        let entries: Arc<Vec<Entry>> = Arc::new(["a.wav", "b.wav", "c.wav"].map(|n| (n.into(), n.to_owned(), false)).to_vec());
+        let ctx = egui::Context::default();
+        order(&mut app, &entries, &ctx);
+        app.workspace.order.rows = Arc::new(vec![2, 0, 1]);
+        // (what was known is gone, which is news)
+        app.workspace.details.hand_over(&None);
+        app.workspace.order.hold();
+        assert_eq!(*order(&mut app, &entries, &ctx), [2, 0, 1], "the rows stay while the order stands");
+        assert!(!app.workspace.order.refill, "the files were asked for again");
+        assert!(!app.workspace.details.idle(), "they are not read yet");
+        // However long it takes, the rows stay until they are read.
+        app.workspace.order.at = Instant::now().checked_sub(Duration::from_secs(60));
+        assert_eq!(*order(&mut app, &entries, &ctx), [2, 0, 1], "the rows stay while the files are read again");
+        // (nothing is left to read)
+        app.workspace.details.want_all(std::iter::empty(), false);
+        assert!(app.workspace.details.idle());
+        assert_eq!(*order(&mut app, &entries, &ctx), [0, 1, 2], "then they are sorted by what was read again");
+    }
+
+    /// A new file in the folder, or a search typed, is no reason to shuffle what is half read.
+    #[test]
+    fn the_rows_stay_in_their_places_when_the_listing_or_the_search_changes_during_the_re_read() {
+        let mut app = SoundApp::new(soundcraft_engine::Engine::default(), None, crate::Services::default());
+        app.ui.workspace_sort = Column::Length;
+        let files = |names: &[&str]| -> Arc<Vec<Entry>> { Arc::new(names.iter().map(|n| ((*n).into(), (*n).to_owned(), false)).collect()) };
+        let ctx = egui::Context::default();
+        let entries = files(&["a.wav", "b.wav", "c.wav"]);
+        order(&mut app, &entries, &ctx);
+        app.workspace.order.rows = Arc::new(vec![2, 0, 1]);
+        app.workspace.details.hand_over(&None);
+        app.workspace.order.hold();
+
+        // (before the files were asked for again, too)
+        let more = files(&["a.wav", "b.wav", "c.wav", "d.wav"]);
+        assert_eq!(*order(&mut app, &more, &ctx), [2, 0, 1, 3], "the new file comes last, the others stay");
+        app.workspace.order.at = Instant::now().checked_sub(Duration::from_secs(60));
+        assert_eq!(*order(&mut app, &more, &ctx), [2, 0, 1, 3], "and they stay while the files are read again");
+
+        app.workspace.search = "b.wav".into();
+        assert_eq!(*order(&mut app, &more, &ctx), [1], "a search keeps the rows that match");
+        app.workspace.search.clear();
+
+        // Another column is asked for: that is sorted by what there is.
+        app.ui.workspace_sort = Column::Format;
+        order(&mut app, &more, &ctx);
+        assert!(!app.workspace.order.held);
+    }
+
     #[test]
     fn a_date_before_1970_shows_and_sorts_before_the_others() {
         let day = std::time::Duration::from_secs(86_400);
@@ -556,5 +667,8 @@ mod tests {
             assert!(c.windows(2).all(|w| w[0].1 + w[0].2 <= w[1].1 + 0.01), "side by side");
         }
         assert_eq!(columns(0.0).len(), 1);
+        let middle: Vec<Column> = columns(400.0).iter().map(|c| c.0).collect();
+        assert!(middle.contains(&Column::Rate) && !middle.contains(&Column::Waveform), "the rate fits, the waveform doesn't");
+        assert!(columns(450.0).iter().any(|c| c.0 == Column::Waveform));
     }
 }

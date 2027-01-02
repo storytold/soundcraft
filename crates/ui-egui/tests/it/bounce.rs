@@ -1,5 +1,5 @@
 //! Bounce Mix renders across frames behind a progress window instead of freezing the app.
-use egui::vec2;
+use egui::{accesskit::Role, vec2};
 use egui_kittest::{
     Harness,
     kittest::{NodeT, Queryable},
@@ -102,6 +102,12 @@ fn a_bounce_renders_across_frames_with_progress_until_its_file_is_written() {
     assert!(h.state().bounce.is_none());
     assert!(h.state().ui.status.starts_with("Bounced Mix.wav (peak"), "{}", h.state().ui.status);
     let (_, file) = craft_audio::decode(&std::fs::read(dir.join("Mix.wav")).unwrap(), None).unwrap();
+    // The true peak too, which a 0 dBFS sample peak can hide: the number shown is the written
+    // audio's true peak, not its sample peak.
+    let mut meter = soundcraft_dsp::meter::LoudnessMeter::new(h.state().engine.session().sample_rate.as_f64() as f32, file.channels.len());
+    meter.process(&file.channels, file.frames());
+    let status = &h.state().ui.status;
+    assert!(status.ends_with(&format!("true peak {:.1} dBTP)", meter.true_peak_db())), "{status}");
     assert_eq!(file.frames() as i64, frames);
     assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 1);
     let _ = std::fs::remove_dir_all(&dir);
@@ -262,7 +268,7 @@ fn bounce_does_not_publish_when_recording_is_queued_in_the_same_frame() {
     assert!(app.run("transport.record", json!({})).unwrap_err().contains("before recording"));
     assert!(app.bounce.is_some());
     // Model a request already enqueued before the bounce's command gate could refuse it.
-    app.engine.transport_requests.push(soundcraft_engine::TransportRequest::Record);
+    app.engine.transport_requests.push(soundcraft_engine::TransportRequest::Record(Default::default()));
     soundcraft_ui_egui::bounce::step(app, &egui::Context::default());
     assert!(app.bounce.is_none());
     assert!(!path.exists());
@@ -272,7 +278,7 @@ fn bounce_does_not_publish_when_recording_is_queued_in_the_same_frame() {
     assert!(app.bounce.is_some());
     app.ui.status.clear();
     app.engine.transport_requests.clear();
-    app.engine.transport_requests.push(soundcraft_engine::TransportRequest::RecordInto(soundcraft_time::Range::new(0, 48_000)));
+    app.engine.transport_requests.push(soundcraft_engine::TransportRequest::RecordInto(soundcraft_time::Range::new(0, 48_000), Default::default()));
     app.engine.transport_requests.push(soundcraft_engine::TransportRequest::ReturnToZero);
     soundcraft_ui_egui::bounce::step(app, &egui::Context::default());
     assert!(app.bounce.is_none());
@@ -660,6 +666,28 @@ fn the_status_line_names_a_plugin_that_dropped_out_of_a_bounce() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+/// The status line names a plugin the bounce went out without, and so it does for Commit.
+#[test]
+fn the_status_line_names_a_plugin_that_could_not_be_loaded() {
+    soundcraft_clap_host::set_system_folders(false);
+    soundcraft_vst3_host::set_system_folders(false);
+    let dir = scratch("bounce-missing-plugin");
+    let mut h = harness();
+    let s = h.state_mut().engine.session_mut();
+    let track = s.tracks.iter_mut().find(|t| t.kind == soundcraft_model::TrackKind::Audio && !t.clips().is_empty()).expect("a demo track");
+    track.mixer.inserts[0] = Some(soundcraft_model::Insert::new("clap:test.gone"));
+    let (id, name) = (track.id, track.name.clone());
+    let says = format!("clap:test.gone on {name} could not be loaded, so the result is without it.");
+    soundcraft_ui_egui::bounce::start(h.state_mut(), &json!({"path": dir.join("Mix.wav"), "end": 4_800}));
+    finish_bounce(&mut h);
+    let status = &h.state().ui.status;
+    assert!(status.starts_with(&format!("{says} Bounced Mix.wav (")), "{status}");
+    assert_eq!(&h.state().ui.announcement, status, "screen readers hear it");
+    h.state_mut().run("track.commit", json!({"tracks": [id.0]})).unwrap();
+    assert_eq!(h.state().ui.status, says);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 /// The status line says when a clip's file is missing from a bounce, before the "Bounced" that looks fine.
 #[test]
 fn the_status_line_names_audio_that_is_missing_from_a_bounce() {
@@ -684,6 +712,16 @@ fn the_status_line_names_audio_that_is_missing_from_a_bounce() {
     h.state_mut().ui.say(String::new());
     h.state_mut().run("file.bounce_stems", json!({"dir": dir.join("stems")})).unwrap();
     assert_eq!(h.state().ui.status, says);
+
+    // A plugin that could not be loaded comes after it: neither hides the other.
+    soundcraft_clap_host::set_system_folders(false);
+    h.state_mut().engine.session_mut().tracks[0].mixer.inserts[0] = Some(soundcraft_model::Insert::new("clap:test.gone"));
+    let both = format!("{says} clap:test.gone on Vox could not be loaded, so the result is without it.");
+    soundcraft_ui_egui::bounce::start(h.state_mut(), &json!({"path": dir.join("Mix.wav"), "replace": true}));
+    finish_bounce(&mut h);
+    assert!(h.state().ui.status.starts_with(&format!("{both} Bounced Mix.wav (")), "{}", h.state().ui.status);
+    h.state_mut().run("file.bounce_stems", json!({"dir": dir.join("stems")})).unwrap();
+    assert_eq!(h.state().ui.status, both);
     let _ = std::fs::remove_dir_all(&dir);
 }
 
@@ -782,4 +820,47 @@ fn space_stops_playback_while_the_mix_is_being_written() {
     finish_bounce(&mut h);
     assert!(path.exists(), "{}", h.state().ui.status);
     let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn enter_in_the_file_field_starts_the_bounce() {
+    let dir = scratch("bounce-file-enter");
+    let file = dir.join("Mix.wav");
+    let mut h = harness();
+    let app = h.state_mut();
+    assert!(app.dialogs.open_for_command(&app.engine, "file.bounce_mix"));
+    if let Some(Dialog::Bounce { path, .. }) = &mut app.dialogs.open {
+        *path = file.to_string_lossy().into_owned();
+    }
+    h.run_steps(3);
+    h.get_by_role_and_label(Role::TextInput, "File").focus();
+    h.run_steps(2);
+    h.key_press(egui::Key::Enter);
+    h.run_steps(3);
+    assert!(h.state().dialogs.open.is_none());
+    assert!(h.state().bounce.is_some(), "{}", h.state().ui.status);
+    h.key_press(egui::Key::Escape);
+    finish_bounce(&mut h);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn escape_from_the_keyboard_sample_rate_list_keeps_a_custom_rate() {
+    let mut h = harness();
+    let app = h.state_mut();
+    assert!(app.dialogs.open_for_command(&app.engine, "file.bounce_mix"));
+    if let Some(Dialog::Bounce { sample_rate, .. }) = &mut app.dialogs.open {
+        *sample_rate = 50_001;
+    }
+    h.run_steps(3);
+    h.get_by_role_and_label(Role::ComboBox, "Sample Rate").focus();
+    h.run_steps(2);
+    h.key_press(egui::Key::Enter);
+    h.run_steps(3);
+    assert!(h.query_by_label("48000 Hz").is_some(), "the rate list opened");
+    h.key_press(egui::Key::Escape);
+    h.run_steps(3);
+    assert!(h.query_by_label("48000 Hz").is_none());
+    assert!(matches!(h.state().dialogs.open, Some(Dialog::Bounce { sample_rate: 50_001, .. })));
+    assert!(h.state().bounce.is_none());
 }

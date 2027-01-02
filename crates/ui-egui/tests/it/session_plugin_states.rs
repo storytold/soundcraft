@@ -2,8 +2,8 @@
 
 use serde_json::json;
 use soundcraft_engine::Engine;
-use soundcraft_engine::autosave::{Autosaver, leftovers};
-use soundcraft_model::b64;
+use soundcraft_engine::autosave::{Autosaver, recover};
+use soundcraft_model::{AutoParam, Insert, b64};
 use soundcraft_playback::Player;
 use soundcraft_ui_egui::{Services, SoundApp};
 
@@ -18,7 +18,10 @@ fn two_sessions(dir: &std::path::Path) -> (SoundApp, [String; 2]) {
     two_sessions_with(dir, |e, gain| {
         e.execute("track.new", &json!({"name": "Vox", "format": "stereo"})).unwrap();
         e.execute("mix.insert", &json!({"track": "Vox", "slot": "a", "plugin": "clap:org.soundcraft.test.gain"})).unwrap();
-        e.execute("mix.insert_state", &json!({"track": "Vox", "slot": "a", "state": b64::encode(&gain_state(gain))})).unwrap();
+        // Its Gain parameter with it, as in a saved session: once it plays, the plugin gets the parameters stored beside
+        // its state, and the default there would replace the gain of the state.
+        let state = json!({"track": "Vox", "slot": "a", "state": b64::encode(&gain_state(gain)), "params": {"7": gain}});
+        e.execute("mix.insert_state", &state).unwrap();
     })
 }
 
@@ -94,7 +97,7 @@ fn a_session_recovered_after_another_was_open_keeps_its_plugin_settings() {
     Autosaver::new(autosaves.clone()).write(lost.session_arc(), None, None);
     app.run("session.open", json!({"path": first})).unwrap();
     next_frame(&app);
-    app.recover(&leftovers(&autosaves)[0]);
+    crate::unsaved_work::recover_in(&mut app, &autosaves);
     app.capture_plugin_states();
     assert_eq!(stored(&app), Some(gain_state(1.5)), "{}", app.ui.status);
     let _ = std::fs::remove_dir_all(&dir);
@@ -111,7 +114,7 @@ fn reverting_a_session_brings_back_its_plugin_settings() {
     app.player().unwrap().set_state_reader(vox, 0, Box::new(|| Some(gain_state(1.5))));
     app.capture_plugin_states();
     assert_eq!(stored(&app), Some(gain_state(1.5)));
-    app.run("session.revert", json!({})).unwrap();
+    app.run("session.revert", json!({"replace": true})).unwrap();
     next_frame(&app);
     assert_eq!(live(&app), gain_state(0.5));
     let _ = std::fs::remove_dir_all(&dir);
@@ -153,6 +156,51 @@ fn an_edit_in_an_instrument_of_the_session_before_stays_out_of_the_session_opene
     let app = h.state_mut();
     app.capture_plugin_states();
     assert_eq!(app.engine.session().tracks[0].instrument.as_ref().unwrap().params.get("12"), Some(&1.5));
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// A plugin that saves a setting another way than it takes it (the gain's mode B) sounds the same
+/// after its session was saved and opened again: once it played with the stored values, its state
+/// holds them, and they are not sent on top.
+#[test]
+fn a_plugin_sounds_the_same_after_its_session_is_opened_again() {
+    let dir = std::env::temp_dir().join(format!("soundcraft-session-plugin-states-sound-{}", std::process::id()));
+    let (mut app, [first, _]) = two_sessions_with(&dir, |e, gain| {
+        e.execute("track.new", &json!({"name": "Vox", "format": "stereo"})).unwrap();
+        let params = json!({"7": gain, "3": 1.0});
+        e.execute("mix.insert", &json!({"track": "Vox", "slot": "a", "plugin": "clap:org.soundcraft.test.gain", "params": params})).unwrap();
+    });
+    // Its gain as it plays, from the state of an instance made for a bounce: half of it.
+    let plays = |app: &SoundApp| {
+        let ins = app.engine.session().tracks[0].mixer.inserts[0].clone().unwrap();
+        ins.state_bytes().map(|s| 2.0 * f64::from_le_bytes(s[..8].try_into().unwrap()))
+    };
+    let holds = |app: &SoundApp| {
+        let s = app.engine.session();
+        soundcraft_mix::settled_values(s, s.tracks[0].id, 0).len() == 2
+    };
+    app.run("session.open", json!({"path": first})).unwrap();
+    for _ in 0..2 {
+        next_frame(&app);
+        app.player().unwrap().play(0, None, None);
+        let until = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        while !holds(&app) && std::time::Instant::now() < until {
+            std::thread::sleep(std::time::Duration::from_millis(20));
+            app.capture_plugin_states();
+        }
+        assert!(holds(&app), "the state goes with the values stored");
+        assert_eq!(plays(&app), Some(0.5));
+        app.player().unwrap().stop();
+        app.run("session.save", json!({})).unwrap();
+        assert!(!app.engine.is_dirty());
+        app.run("session.open", json!({"path": first})).unwrap();
+        assert!(holds(&app), "also in the file");
+    }
+    next_frame(&app);
+    app.player().unwrap().play(0, None, None);
+    std::thread::sleep(std::time::Duration::from_millis(300));
+    app.capture_plugin_states();
+    assert_eq!(plays(&app), Some(0.5), "nothing was sent on top");
     let _ = std::fs::remove_dir_all(&dir);
 }
 
@@ -471,6 +519,73 @@ fn a_plugin_that_never_gives_its_settings_does_not_hold_a_width_change_back() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+/// Another plugin's settings can hold back a plugin that would make a mono aux stereo. Tried again after a knob was turned,
+/// it still leaves the first plugin with settings it takes.
+#[test]
+fn a_plugin_put_on_a_mono_aux_again_still_goes_back_to_the_settings_the_others_take() {
+    let dir = std::env::temp_dir().join(format!("soundcraft-session-plugin-states-widened-again-{}", std::process::id()));
+    let inserted = json!({"track": "Verb", "slot": "c", "plugin": "plate_reverb"});
+    let dragged = json!({"track": "Other", "slot": "a", "to_track": "Verb", "to_slot": "c"});
+    for (id, params) in [("mix.insert", inserted), ("mix.insert_transfer", dragged)] {
+        let (mut app, [first, _]) = two_sessions_with(&dir, |e, gain| {
+            e.execute("track.new", &json!({"name": "Verb", "kind": "aux", "format": "mono"})).unwrap();
+            for slot in ["a", "b"] {
+                e.execute("mix.insert", &json!({"track": "Verb", "slot": slot, "plugin": "clap:org.soundcraft.test.gain"})).unwrap();
+                e.execute("mix.insert_state", &json!({"track": "Verb", "slot": slot, "state": b64::encode(&gain_state(gain))})).unwrap();
+            }
+            e.execute("track.new", &json!({"name": "Other", "kind": "aux", "format": "stereo"})).unwrap();
+            e.execute("mix.insert", &json!({"track": "Other", "slot": "a", "plugin": "plate_reverb"})).unwrap();
+        });
+        app.run("session.open", json!({"path": first})).unwrap();
+        let mut h = egui_kittest::Harness::new_ui_state(|ui, app: &mut SoundApp| app.logic(ui.ctx()), app);
+        h.run_steps(2);
+        let app = h.state_mut();
+        let verb = app.engine.session().tracks[0].id;
+        app.player().unwrap().set_state_reader(verb, 0, Box::new(|| Some(vec![0xff; 16])));
+        app.player().unwrap().set_state_reader(verb, 1, Box::new(|| None));
+        assert!(app.run(id, params.clone()).is_err(), "{id}");
+        app.player().unwrap().set_state_reader(verb, 0, Box::new(|| Some(vec![0xfe; 16])));
+        app.player().unwrap().set_state_reader(verb, 1, Box::new(|| Some(gain_state(1.5))));
+        app.run(id, params).unwrap();
+        h.run_steps(2);
+        let states = h.state().player().unwrap().capture_states();
+        assert_eq!(
+            states.into_iter().map(|(_, slot, state)| (slot, state)).collect::<Vec<_>>(),
+            [(0, gain_state(0.5)), (1, gain_state(1.5))],
+            "{id}"
+        );
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// A failed output takes no session and makes no plugin again, so a refusal from before it says nothing about the
+/// settings the session holds since.
+#[test]
+fn plugin_settings_stay_in_the_session_while_the_output_has_failed() {
+    let dir = std::env::temp_dir().join(format!("soundcraft-session-plugin-states-failed-output-{}", std::process::id()));
+    let (mut app, [first, _]) = two_sessions(&dir);
+    app.run("session.open", json!({"path": first})).unwrap();
+    let mut h = egui_kittest::Harness::new_ui_state(|ui, app: &mut SoundApp| app.logic(ui.ctx()), app);
+    h.run_steps(2);
+    let vox = h.state().engine.session().tracks[0].id;
+    for (format, gain) in [("mono", 1.0), ("stereo", 1.5)] {
+        let app = h.state_mut();
+        app.player().unwrap().set_state_reader(vox, 0, Box::new(move || Some(gain_state(gain))));
+        app.run("track.change_width", json!({"tracks": ["Vox"], "format": format})).unwrap();
+        h.run_steps(2);
+    }
+    assert_eq!(stored(h.state()), Some(gain_state(1.5)));
+    let player = h.state().player().unwrap();
+    player.set_state_refused(vox, 0);
+    player.fail_output();
+    for _ in 0..2 {
+        h.state_mut().run("track.new", json!({"kind": "audio"})).unwrap();
+        h.run_steps(2);
+        assert_eq!(stored(h.state()), Some(gain_state(1.5)));
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 /// A plugin that makes a mono aux stereo has the aux's other plugins made again, as a width change does.
 #[test]
 fn a_plugin_that_refuses_its_own_settings_on_a_widened_aux_goes_back_to_the_stored_ones() {
@@ -564,6 +679,73 @@ fn every_save_says_which_plugin_did_not_hand_over_its_settings() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+/// The same gain in two strips and the Master. The selected strip need not be the
+/// first one requested by a preset, and its Master goes into a session but not a preset.
+fn saving_tracks(unread: &[&str]) -> SoundApp {
+    crate::track_preset_state::install_clap_fixture();
+    let mut e = Engine::default();
+    for (name, kind) in [("Vox", "audio"), ("Keys", "audio"), ("Main", "master")] {
+        e.execute("track.new", &json!({"name": name, "kind": kind, "format": "stereo"})).unwrap();
+        e.execute("mix.insert", &json!({"track": name, "slot": "a", "plugin": "clap:org.soundcraft.test.gain"})).unwrap();
+    }
+    e.execute("edit.select", &json!({"tracks": ["Vox"]})).unwrap();
+    let player = Player::with_generations(e.session_arc(), e.state_generations(), &Default::default());
+    for name in unread {
+        let id = e.session().track_by_name(name).unwrap().id;
+        player.set_state_reader(id, 0, Box::new(|| None));
+    }
+    SoundApp::new(e, Some(player), Services::default())
+}
+
+#[test]
+fn an_unread_plugin_outside_the_file_causes_no_save_warning() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut app = saving_tracks(&["Keys"]);
+    for (id, params) in [
+        ("track.save_preset", json!({"path": dir.path().join("Vox.json"), "tracks": ["Vox", "Keys"]})),
+        ("file.export_selected_tracks_as_session", json!({"path": dir.path().join("Vox.scraft")})),
+        ("track.commit", json!({"tracks": ["Vox"]})),
+    ] {
+        let reply = app.run(id, params).unwrap();
+        assert!(reply.get("unread_plugins").is_none() && reply.get("warning").is_none(), "{id}: {reply}");
+        assert!(!app.ui.status.contains("on Keys") && !app.ui.announcement.contains("on Keys"), "{id}");
+    }
+}
+
+#[test]
+fn unread_plugins_match_the_tracks_written_by_each_save() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut app = saving_tracks(&["Vox", "Keys", "Main"]);
+    let preset = dir.path().join("Keys.json");
+    let export = dir.path().join("Keys.scraft");
+    let keys = app.engine.session().track_by_name("Keys").unwrap().id;
+    for (id, params, names) in [
+        ("track.save_preset", json!({"path": preset, "tracks": ["Keys", "Vox"]}), &["Keys"][..]),
+        ("file.export_selected_tracks_as_session", json!({"path": export, "tracks": [keys.0]}), &["Keys", "Main"]),
+        ("session.save_as", json!({"path": dir.path().join("All.scraft")}), &["Keys", "Main", "Vox"]),
+    ] {
+        app.ui.status.clear();
+        app.ui.announcement.clear();
+        let reply = app.run(id, params).unwrap();
+        let mut warned: Vec<_> = reply["unread_plugins"].as_array().unwrap().iter().map(|p| p["track"].as_str().unwrap()).collect();
+        warned.sort_unstable();
+        assert_eq!(warned, names, "{id}");
+        for name in ["Vox", "Keys", "Main"] {
+            let label = format!("on {name}");
+            assert_eq!(reply["warning"].as_str().unwrap().contains(&label), names.contains(&name), "{id}: {reply}");
+            assert_eq!(app.ui.status.contains(&label), names.contains(&name), "{id}: {}", app.ui.status);
+        }
+        assert_eq!(app.ui.status, app.ui.announcement, "{id}");
+    }
+    let saved: serde_json::Value = serde_json::from_slice(&std::fs::read(preset).unwrap()).unwrap();
+    assert_eq!(saved["name"], "Keys");
+    let mut reopened = Engine::default();
+    reopened.execute("session.open", &json!({"path": export})).unwrap();
+    let mut tracks: Vec<_> = reopened.session().tracks.iter().map(|t| t.name.as_str()).collect();
+    tracks.sort_unstable();
+    assert_eq!(tracks, ["Keys", "Main"]);
+}
+
 #[test]
 fn a_save_that_reads_the_settings_takes_the_note_away() {
     let dir = std::env::temp_dir().join(format!("soundcraft-session-plugin-states-reread-{}", std::process::id()));
@@ -633,4 +815,135 @@ fn the_note_stays_after_the_save_dialog_closes() {
         drop(h);
         let _ = std::fs::remove_dir_all(&dir);
     }
+}
+
+/// Play hands the player a changed session before the frame does. When the output fails right after, the settings the
+/// plugin refused there are still taken back.
+#[test]
+fn settings_refused_at_play_are_taken_back_when_the_output_fails_right_after() {
+    let dir = std::env::temp_dir().join(format!("soundcraft-session-plugin-states-play-{}", std::process::id()));
+    let (mut app, [first, _]) = two_sessions(&dir);
+    app.run("session.open", json!({"path": first})).unwrap();
+    let mut h = egui_kittest::Harness::new_ui_state(|ui, app: &mut SoundApp| app.logic(ui.ctx()), app);
+    h.run_steps(2);
+    let app = h.state_mut();
+    let vox = app.engine.session().tracks[0].id;
+    let before = stored(app);
+    app.player().unwrap().set_state_reader(vox, 0, Box::new(|| Some(vec![0xff; 16])));
+    app.run("track.change_width", json!({"tracks": ["Vox"], "format": "mono"})).unwrap();
+    app.play_from_selection();
+    app.player().unwrap().fail_output();
+    h.run_steps(2);
+    h.state_mut().run("session.save", json!({})).unwrap();
+    assert_eq!(stored(h.state()), before);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// A plugin this computer can't load (removed, or its file is broken) is only silent: saving the session here, or
+/// recovering it after a crash, keeps its settings for the day the plugin is back.
+#[test]
+fn a_plugin_that_cannot_be_loaded_keeps_its_settings() {
+    crate::track_preset_state::install_clap_fixture();
+    let dir = std::env::temp_dir().join(format!("soundcraft-session-plugin-states-missing-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let mut e = Engine::default();
+    e.execute("track.new", &json!({"name": "Keys", "kind": "instrument"})).unwrap();
+    let mut missing = Insert::new("clap:org.soundcraft.test.not-installed");
+    missing.params.insert("7".into(), 0.25);
+    missing.preset = "Warm".into();
+    missing.set_state_bytes(b"what the plugin saved");
+    let lanes = [1, soundcraft_model::INSTRUMENT_AUTO_SLOT].map(|slot| AutoParam::Plugin { slot, param: "7".into() });
+    let track = &mut e.session_mut().tracks[0];
+    track.instrument = Some(missing.clone());
+    // Beside one that loads, whose settings are read from the live plugin at every save.
+    track.mixer.inserts[0] = Some(Insert::new("clap:org.soundcraft.test.gain"));
+    track.mixer.inserts[1] = Some(missing.clone());
+    for lane in &lanes {
+        track.lane_mut(lane).set_point(480, 0.75);
+    }
+    let path = dir.join("Song.scraft").to_string_lossy().into_owned();
+    e.execute("session.save_as", &json!({"path": path})).unwrap();
+
+    let e = Engine::default();
+    let player = Player::with_generations(e.session_arc(), e.state_generations(), &Default::default());
+    let mut app = SoundApp::new(e, Some(player), Services::default());
+    app.run("session.open", json!({"path": path})).unwrap();
+    next_frame(&app);
+    app.run("mix.volume", json!({"track": "Keys", "db": -6})).unwrap();
+    next_frame(&app);
+    app.run("session.save", json!({})).unwrap();
+    assert!(stored(&app).is_some(), "the plugin that loads was read");
+
+    let mut saved = Engine::default();
+    saved.execute("session.open", &json!({"path": path})).unwrap();
+    app.run("mix.volume", json!({"track": "Keys", "db": -9})).unwrap();
+    app.capture_plugin_states();
+    // A recovery copy is offered when it is newer than the session file, and both can be written in one clock tick.
+    let earlier = std::time::SystemTime::now() - std::time::Duration::from_secs(60);
+    std::fs::File::options().write(true).open(&path).unwrap().set_modified(earlier).unwrap();
+    let autosaves = dir.join("Autosave");
+    Autosaver::new(autosaves.clone()).write(app.engine.session_arc(), Some(path), None);
+    let mut recovered = Engine::default();
+    crate::unsaved_work::recover_with(&autosaves, |left| recover(&mut recovered, left).map(|_| ()).map_err(|e| e.to_string()));
+    for (what, e) in [("saved", saved), ("recovered", recovered)] {
+        let track = &e.session().tracks[0];
+        for (place, found) in [("insert", &track.mixer.inserts[1]), ("instrument", &track.instrument)] {
+            assert_eq!(serde_json::to_value(found).unwrap(), serde_json::to_value(&missing).unwrap(), "{what}, {place}");
+        }
+        for lane in &lanes {
+            let points = track.lane(lane).map(|l| l.points.iter().map(|p| (p.at, p.value)).collect::<Vec<_>>());
+            assert_eq!(points, Some(vec![(480, 0.75)]), "{what}: its automation ({lane:?})");
+        }
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// The loudest sample of a 32-bit float WAV file.
+fn peak(path: &std::path::Path) -> f32 {
+    let bytes = std::fs::read(path).unwrap();
+    let data = bytes.windows(4).position(|w| w == b"data").unwrap() + 8;
+    bytes[data..].as_chunks::<4>().0.iter().map(|b| f32::from_le_bytes(*b).abs()).fold(0.0, f32::max)
+}
+
+/// A bounce and Save Copy In take the settings of the live plugins along, and what those hold: a plugin that saves a
+/// setting another way than it takes it (the gain's mode B) sounds there as it plays, also when nothing was saved yet.
+#[test]
+fn a_bounce_and_a_saved_copy_sound_as_the_live_plugin_does() {
+    crate::track_preset_state::install_clap_fixture();
+    let dir = tempfile::tempdir().unwrap();
+    let mut e = Engine::default();
+    e.execute("track.new", &json!({"name": "Tone", "format": "stereo"})).unwrap();
+    e.execute("mix.insert", &json!({"track": "Tone", "slot": "a", "plugin": "signal_generator"})).unwrap();
+    let bounce = |app: &mut SoundApp, name: &str| {
+        let path = dir.path().join(name);
+        app.run("file.bounce_mix", json!({"path": path, "bit_depth": "32f", "start": 0, "end": 24000})).unwrap();
+        peak(&path)
+    };
+    let player = Player::with_generations(e.session_arc(), e.state_generations(), &Default::default());
+    let mut app = SoundApp::new(e, Some(player), Services::default());
+    let tone = bounce(&mut app, "tone.wav");
+    assert!(tone > 0.001, "{tone}");
+    let params = json!({"7": 0.5, "3": 1.0});
+    app.run("mix.insert", json!({"track": "Tone", "slot": "b", "plugin": "clap:org.soundcraft.test.gain", "params": params})).unwrap();
+    next_frame(&app);
+    app.player().unwrap().play(0, None, None);
+    let track = app.engine.session().tracks[0].id;
+    let until = std::time::Instant::now() + std::time::Duration::from_secs(10);
+    let played = |app: &SoundApp| {
+        app.player().unwrap().capture_states();
+        app.player().unwrap().captured_values(track, 1).len() == 2
+    };
+    while !played(&app) && std::time::Instant::now() < until {
+        std::thread::sleep(std::time::Duration::from_millis(20));
+    }
+    app.player().unwrap().stop();
+    assert!(played(&app));
+    let copy = dir.path().join("Copy.scraft").to_string_lossy().into_owned();
+    app.run("session.save_copy", json!({"path": copy})).unwrap();
+    let mut opened = Engine::default();
+    opened.execute("session.open", &json!({"path": copy})).unwrap();
+    let held = soundcraft_mix::settled_values(opened.session(), track, 1).len();
+    let gain = bounce(&mut app, "gain.wav") / tone;
+    assert!((gain - 0.5).abs() < 1e-3 && held == 2, "the bounce plays the gain at {gain}, not 0.5; the copy's state holds {held} of 2 values");
 }

@@ -5,7 +5,7 @@ use crate::plugin::ClapPlugin;
 use crate::scan as paths;
 use crate::{ClapDescriptor, ClapError, parse_id};
 use clap_sys::ext::params::{CLAP_PARAM_IS_AUTOMATABLE, CLAP_PARAM_IS_ENUM, CLAP_PARAM_IS_HIDDEN, CLAP_PARAM_IS_READONLY, CLAP_PARAM_IS_STEPPED};
-use soundcraft_dsp::plugin_activity::{Action, note};
+use soundcraft_dsp::plugin_activity::{self, Action, note};
 use soundcraft_dsp::{ParamInfo, Plugin, PluginInfo, Taper, Unit};
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
@@ -40,6 +40,8 @@ struct Registry {
     mono_to_stereo: HashSet<String>,
     /// Ids that failed to instantiate (not retried every UI frame), with the file that failed: another copy is tried.
     failed: HashMap<String, PathBuf>,
+    /// Why each of them failed.
+    reasons: HashMap<String, String>,
     /// Each file the last scan read, with its modified time and the plugins in it, so a scan for new plugins reads
     /// only files that are new or changed.
     files: HashMap<PathBuf, (Stamp, Vec<ClapDescriptor>)>,
@@ -61,6 +63,12 @@ impl Registry {
     fn publish(&mut self, list: Option<Vec<ClapDescriptor>>) {
         self.scanned = list;
         self.published = self.published.wrapping_add(1);
+    }
+
+    /// `id`, made from the file `path`, failed to start.
+    fn fail(&mut self, id: &str, path: &Path, why: &ClapError) {
+        self.failed.insert(id.to_string(), path.to_path_buf());
+        self.reasons.insert(id.to_string(), why.to_string());
     }
 
     /// Publishes the list the files' plugins make.
@@ -149,6 +157,30 @@ fn info_for(r: &Registry, id: &str) -> Option<&'static PluginInfo> {
 /// `id` failed to start, and the copy that failed is the one it would be made from now.
 fn failed_now(r: &Registry, id: &str) -> bool {
     r.failed.get(id).is_some_and(|p| copy_for(r, id).is_some_and(|d| d.path == *p))
+}
+
+/// The name of `id` while it is kept switched off after a crash ([`plugin_activity::hold`]).
+fn held_now(r: &Registry, id: &str) -> Option<String> {
+    if !plugin_activity::any_held(crate::FORMAT) {
+        return None;
+    }
+    copy_for(r, id).map(|d| d.name).filter(|name| plugin_activity::is_held(crate::FORMAT, name))
+}
+
+pub fn held_name(id: &str) -> Option<String> {
+    parse_id(id)?;
+    let mut r = lock();
+    // The name comes from the list. When nothing has asked for it yet, it is only worth reading for a switched-off plugin.
+    if copy_for(&r, id).is_none() && plugin_activity::any_held(crate::FORMAT) {
+        r = ensure_scanned(r);
+    }
+    held_now(&r, id)
+}
+
+/// Why `id` can't be used now, if it was tried and failed.
+pub fn failure_reason(id: &str) -> Option<String> {
+    let r = lock();
+    failed_now(&r, id).then(|| r.reasons.get(id).cloned()).flatten()
 }
 
 fn registry() -> &'static Mutex<Registry> {
@@ -321,8 +353,9 @@ impl Drop for ScanOwner {
 /// for it rather than starting a second one.
 fn ensure_scanned(r: MutexGuard<'static, Registry>) -> MutexGuard<'static, Registry> {
     let mut r = r;
-    if r.scanned.is_none() {
-        r = wait_idle(r);
+    // Until there is a list, not until no scan reads: Rescan all goes on with its second scan at once.
+    while r.scanning && r.scanned.is_none() {
+        r = scan_finished().wait(r).unwrap_or_else(PoisonError::into_inner);
     }
     if r.scanned.is_some() {
         return r;
@@ -499,7 +532,9 @@ fn apply_scan(
         reread.insert(path.clone());
         match read {
             Ok(ds) => {
-                if in_process || is_loaded(&path) {
+                // What an insertion loaded while the files were read has its own record (the file as it was when
+                // its code was loaded): the stamp taken for this scan may be an earlier copy.
+                if in_process || (is_loaded(&path) && !r.loaded.contains_key(&path)) {
                     r.loaded.insert(path.clone(), (stamp.clone(), ds.clone()));
                 }
                 files.insert(path, (stamp, ds));
@@ -581,6 +616,7 @@ pub fn scan_reporting(all: bool) -> crate::ScanRead {
     if all {
         r.publish(None);
         r.failed.clear();
+        crate::isolated::forget_tries(None);
         r.force_next = true;
     }
     let known = r.scanned.is_some();
@@ -607,6 +643,7 @@ pub fn rescan_file(path: &Path) -> Result<usize, ClapError> {
     let result = results.into_iter().next().unwrap_or_else(|| Err(ClapError::Load(path.display().to_string(), "it was not read".into())));
     let in_process = !crate::isolated::enabled() || loaded.contains(path);
     record_rescan(&mut r, path, stamp, &result, in_process);
+    crate::isolated::forget_tries(Some(path));
     r.publish_merged();
     result.map(|ds| ds.len())
 }
@@ -773,6 +810,7 @@ pub fn rescan() -> Vec<ClapDescriptor> {
     let mut r = wait_idle(lock());
     r.publish(None);
     r.failed.clear();
+    crate::isolated::forget_tries(None);
     r.force_next = true;
     ensure_scanned(r).scanned.clone().unwrap_or_default()
 }
@@ -804,11 +842,36 @@ pub fn scan_in_background() -> crate::ScanState {
     crate::ScanState::Scanning { done, total }
 }
 
-/// [`scan_new`] on the background thread, for a caller that already has a list and wants the new and changed files in
-/// it. The receiver gets what the scan read once its list is published, or hangs up if the scan ended without one. A
-/// scan that is running already goes first. `None`, with nothing started, without helper processes (see
+/// A scan on the background thread, for a caller that already has a list: [`scan_new`], or with `all` a scan that reads
+/// every file again. The list there was stays published until the new one takes its place, so nothing that asks for a
+/// plugin meanwhile waits. The receiver gets what the scan read once its list is published, or hangs up if the scan
+/// ended without one. A scan that is running already goes first. `None`, with nothing started, without helper processes (see
 /// [`scan_in_background`]) or when no thread could be started.
-pub fn scan_new_in_background() -> Option<Receiver<crate::ScanRead>> {
+pub fn scan_reporting_in_background(all: bool) -> Option<Receiver<crate::ScanRead>> {
+    in_background(move || if all { reread_all(crate::isolated::has_cache(), walk) } else { scan_reporting(false) })
+}
+
+/// [`rescan_file`] on the background thread, answered and refused as [`scan_reporting_in_background`] is.
+pub fn rescan_file_in_background(path: PathBuf) -> Option<Receiver<Result<usize, ClapError>>> {
+    in_background(move || rescan_file(&path))
+}
+
+/// Reads every file again with the list there is still published: [`rescan`] takes it away first, and whoever then asks
+/// for a plugin waits for the whole scan. When nothing asked for a plugin in this run yet and the last run's results are
+/// `on_disk`, those are taken in first, so there is a list to keep.
+fn reread_all(on_disk: bool, walk_with: impl FnOnce(&[PathBuf], &[PathBuf]) -> Walk) -> crate::ScanRead {
+    crate::isolated::forget_tries(None);
+    let mut r = wait_idle(lock());
+    if on_disk && r.scanned.is_none() {
+        r = ensure_scanned_idle(r);
+    }
+    // A plugin that failed to start stays refused while its copy is the one listed: the scan forgets it when it
+    // reads the file again ([`adopt`]), not before, so an insertion meanwhile isn't let into trying the old copy.
+    scan_into_with(r, false, true, walk_with).1
+}
+
+/// Runs `read`, which scans, on the background thread, counted as a running scan from now on.
+fn in_background<T: Send + 'static>(read: impl FnOnce() -> T + Send + 'static) -> Option<Receiver<T>> {
     if !crate::isolated::enabled() {
         return None;
     }
@@ -826,7 +889,7 @@ pub fn scan_new_in_background() -> Option<Receiver<crate::ScanRead>> {
     let spawned = std::thread::Builder::new().name("clap-scan".into()).spawn(move || {
         let read = {
             let _done = done;
-            scan_reporting(false)
+            read()
         };
         // Sent once the scan no longer counts as running. A caller that is gone needs no answer.
         let _ = tell.send(read);
@@ -987,13 +1050,25 @@ fn instantiate_raw(id: &str) -> Result<(Instance, &'static PluginInfo), ClapErro
         if r.failed.get(id) == Some(&desc.path) {
             return Err(ClapError::Instantiate(plugin_id.to_string(), "failed before".into()));
         }
+        if held_now(&r, id).is_some() {
+            return Err(ClapError::Instantiate(plugin_id.to_string(), plugin_activity::held_reason().into()));
+        }
         (desc, r.infos.contains_key(id))
     };
     // The first successful instance pins the verified copy and its info for this id.
-    if !known && let Err(why) = crate::isolated::confirm_first_load(&mut desc) {
-        lock().failed.insert(id.to_string(), desc.path.clone());
-        return Err(helper_error(&desc.path, why));
+    if !known && let Err(refused) = crate::isolated::first_use(&mut desc) {
+        let crate::isolated::Refused::Because(why) = refused else { return Err(ClapError::Trying(id.to_string())) };
+        let e = helper_error(&desc.path, why);
+        log::warn!("{e}");
+        lock().fail(id, &desc.path, &e);
+        return Err(e);
     }
+    // On a thread that must not stand still, one plugin's code runs per turn.
+    if !known && !crate::isolated::waits() && soundcraft_dsp::load_turn::used_up() {
+        soundcraft_dsp::load_turn::put_off(id);
+        return Err(ClapError::Trying(id.to_string()));
+    }
+    soundcraft_dsp::load_turn::take(id);
     // The file as it is just before its code is loaded: that is the copy this process then keeps.
     let at_load = stamp(&desc.path);
     let activity = note(crate::FORMAT, &desc.name, Action::Load);
@@ -1028,10 +1103,21 @@ fn instantiate_raw(id: &str) -> Result<(Instance, &'static PluginInfo), ClapErro
             Ok((inst, info))
         }
         Err(e) => {
-            r.failed.insert(id.to_string(), desc.path.clone());
+            r.fail(id, &desc.path, &e);
             Err(e)
         }
     }
+}
+
+/// In a helper process: makes plugin `id` in `path`, reads its parameters, prepares it and drops it, as its first use in
+/// the app does.
+pub(crate) fn try_out(path: &Path, id: &str) -> Result<ClapDescriptor, ClapError> {
+    let plugin_id = parse_id(id).ok_or_else(|| ClapError::NotFound(id.to_string()))?;
+    let desc = load_bundle(path)?.into_iter().find(|d| d.id == id).ok_or_else(|| ClapError::NotFound(id.to_string()))?;
+    let inst = Bundle::load(path)?.instantiate(plugin_id)?;
+    let info = build_info(&desc, &inst);
+    ClapPlugin::new(inst, info).prepare(48_000.0, 1024, 2);
+    Ok(desc)
 }
 
 pub fn instantiate(id: &str) -> Result<Box<dyn Plugin>, ClapError> {
@@ -1046,6 +1132,10 @@ pub fn plugin_info(id: &str) -> Option<&'static PluginInfo> {
     parse_id(id)?;
     {
         let r = registry().lock().unwrap_or_else(PoisonError::into_inner);
+        // Before what is remembered of it: a plugin that is kept switched off doesn't play, known or not.
+        if held_now(&r, id).is_some() {
+            return None;
+        }
         if let Some(i) = info_for(&r, id) {
             return Some(i);
         }
@@ -1083,6 +1173,35 @@ mod tests {
         assert!(scan_running(), "the queued one is still to come");
         drop(BackgroundDone);
         assert!(!scan_running());
+    }
+
+    /// *Rescan all* publishes the list on disk and reads every file again without letting go in between: a plugin asked
+    /// for during the first scan comes with that list.
+    #[test]
+    fn a_list_is_handed_out_while_the_next_scan_reads() {
+        let _registry = crate::registry_test_guard();
+        let had = lock().scanned.take();
+        let (listed, list_done) = std::sync::mpsc::channel::<()>();
+        let (answered, answer) = std::sync::mpsc::channel();
+        let scans = std::thread::spawn(move || {
+            let (mut r, _) = unlocked(lock(), false, || list_done.recv().is_ok());
+            r.scanned = Some(Vec::new());
+            unlocked(r, false, || answer.recv_timeout(std::time::Duration::from_secs(10)).is_ok()).1
+        });
+        while !lock().scanning {
+            std::thread::yield_now();
+        }
+        let asks = std::thread::spawn(move || {
+            drop(ensure_scanned(lock()));
+            let _ = answered.send(());
+        });
+        // Long enough for the question to be waiting.
+        std::thread::sleep(std::time::Duration::from_millis(100));
+        listed.send(()).unwrap();
+        let in_time = scans.join().unwrap();
+        asks.join().unwrap();
+        lock().scanned = had;
+        assert!(in_time, "the question waited for the second scan");
     }
 
     #[test]
@@ -1282,6 +1401,65 @@ mod tests {
         r.loaded.insert(path.clone(), (at(2), vec![desc("clap:late", &path)]));
         assert!(restart_needed(&r, &path, &at(2), true).is_none(), "the copy now on disk is the one loaded");
         assert!(restart_needed(&r, &path, &at(3), true).is_some(), "a later change still asks for a restart");
+    }
+
+    /// A copy an insertion loaded while a scan's helpers read the files keeps its own record: the scan took an earlier
+    /// stamp of the file, which must not stand for the code that is loaded.
+    #[test]
+    fn a_scan_keeps_the_record_of_a_copy_loaded_while_it_read() {
+        let path = PathBuf::from("Meanwhile.clap");
+        let mut r = Registry::default();
+        r.loaded.insert(path.clone(), (at(2), vec![desc("clap:meanwhile", &path)]));
+        let plan = ScanPlan { files: HashMap::new(), failures: HashMap::new(), todo: vec![(path.clone(), at(1))] };
+        apply_scan(&mut r, plan, vec![Ok(vec![desc("clap:meanwhile", &path)])], false, |_| true);
+        assert!(restart_needed(&r, &path, &at(2), true).is_none(), "the copy loaded is still the one on record");
+    }
+
+    /// While every file is read again in the background, the plugins listed before can still be found; the new list
+    /// takes over at the end.
+    #[test]
+    fn reading_every_file_again_keeps_the_old_list_until_it_ends() {
+        let _guard = crate::registry_test_guard();
+        let gone = PathBuf::from("Gone.clap");
+        let mut r = lock();
+        let before = (r.files.clone(), r.failures.clone(), r.scanned.clone());
+        r.files.insert(gone.clone(), (at(1), vec![desc("clap:gone", &gone)]));
+        r.scanned = Some(merged(&r.files));
+        drop(r);
+        let listed = || lock().scanned.as_ref().map(|l| l.iter().any(|d| d.id == "clap:gone"));
+        let mut during = None;
+        reread_all(false, |_, _| {
+            during = listed();
+            Walk::default()
+        });
+        let after = listed();
+        let mut r = lock();
+        (r.files, r.failures, r.scanned) = before;
+        drop(r);
+        assert_eq!(during, Some(true), "listed while the scan runs");
+        assert_eq!(after, Some(false), "and replaced once it is over");
+    }
+
+    /// Right after a start nothing is listed yet: what the last run left on disk is, before every file is read again.
+    /// Whoever asks for a plugin meanwhile would wait for the whole scan otherwise.
+    #[test]
+    fn reading_every_file_again_first_lists_what_the_last_run_left() {
+        let _guard = crate::registry_test_guard();
+        let mut r = lock();
+        let before = (r.files.clone(), r.failures.clone(), r.scanned.take(), std::mem::replace(&mut r.no_system_folders, true));
+        drop(r);
+        let mut during = [false; 2];
+        for on_disk in [false, true] {
+            lock().scanned = None;
+            reread_all(on_disk, |_, _| {
+                during[usize::from(on_disk)] = lock().scanned.is_some();
+                Walk::default()
+            });
+        }
+        let mut r = lock();
+        (r.files, r.failures, r.scanned, r.no_system_folders) = before;
+        drop(r);
+        assert_eq!(during, [false, true], "there is a list while the files are read when the disk has one");
     }
 
     /// A scan counts the files it took in, whether it read them or the helpers' cache answered for them.
