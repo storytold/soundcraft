@@ -7,8 +7,8 @@ use super::locked_take::{TakesOverLocked, place_take_clips};
 #[cfg(test)]
 use super::session::{save_copy, save_session};
 use super::{
-    Arc, AudioBuffer, BusId, ChannelFormat, Clip, Engine, EngineError, FileFormat, OsStr, Path, PathBuf, Range, Samples, Session, SourceAudio,
-    TrackId, TrackKind, probe_file, read_file,
+    Arc, AudioBuffer, ChannelFormat, Clip, Engine, EngineError, FileFormat, OsStr, Path, PathBuf, Range, Samples, Session, SourceAudio, TrackId,
+    TrackKind, probe_file, read_file,
 };
 use crate::SrcQuality;
 use soundcraft_model::{Bus, Route, SourceId, Track};
@@ -93,7 +93,7 @@ pub struct Take {
     /// Negative places it earlier. Older plans have none.
     #[serde(default)]
     pub input_offset: Samples,
-    /// A bus is already on the session clock. The input can change before Stop or recovery.
+    /// A bus (or an instrument's output) is already on the session clock. The input can change before Stop or recovery.
     #[serde(default)]
     pub bus: bool,
 }
@@ -103,8 +103,8 @@ pub struct Take {
 pub enum TakePlan {
     /// The audio input: the input channel that each channel of the take records.
     Input(Vec<usize>),
-    /// A bus, as a track of this format hears it.
-    Bus(BusId, ChannelFormat),
+    /// A bus, or an output of another track's instrument, as a track of this format hears it. The mixer makes both.
+    Bus(Route, ChannelFormat),
 }
 
 impl TakePlan {
@@ -129,7 +129,7 @@ pub(super) fn recorded_loop<'a>(s: &'a Session, t: &Track) -> Option<&'a Bus> {
     soundcraft_mix::feeds_itself(s, t).then(|| s.bus(*input)).flatten()
 }
 
-/// What each record-enabled audio track records: the bus that is its input, or the input channels its input route names,
+/// What each record-enabled audio track records: the bus or instrument output that is its input, or the input channels its input route names,
 /// "In 3" → 2, whether or not the device's `input_channels` reach that far (only a one-channel input goes to every channel
 /// of a track that starts at In 1); with no input, [`NO_INPUT_CHANNEL`](crate::no_input::NO_INPUT_CHANNEL), which records
 /// silence. A track that would record its own output is left out ([`refused_takes`]).
@@ -137,9 +137,10 @@ pub fn take_inputs(s: &Session, input_channels: usize) -> impl Iterator<Item = (
     audio_takes(s).filter(|t| recorded_loop(s, t).is_none()).map(move |t| {
         let first = super::input_start(t);
         let from = match &t.mixer.input {
-            Route::Bus(bus) if s.bus(*bus).is_some() => TakePlan::Bus(*bus, t.format),
-            // A bus that is gone is no input either.
-            Route::None | Route::Bus(_) => TakePlan::Input(vec![crate::no_input::NO_INPUT_CHANNEL; t.channels()]),
+            Route::Bus(bus) if s.bus(*bus).is_some() => TakePlan::Bus(t.mixer.input.clone(), t.format),
+            Route::Instrument { track, .. } if s.track(*track).is_some() => TakePlan::Bus(t.mixer.input.clone(), t.format),
+            // A bus or an instrument track that is gone is no input either.
+            Route::None | Route::Bus(_) | Route::Instrument { .. } => TakePlan::Input(vec![crate::no_input::NO_INPUT_CHANNEL; t.channels()]),
             // A one-channel microphone goes to every channel of the track.
             _ if input_channels == 1 && first == 0 => TakePlan::Input(vec![0; t.channels()]),
             _ => TakePlan::Input((0..t.channels()).map(|k| first.saturating_add(k)).collect()),
@@ -1853,7 +1854,7 @@ mod record_tests {
     }
 
     /// The bus called `name`.
-    fn bus(e: &Engine, name: &str) -> BusId {
+    fn bus(e: &Engine, name: &str) -> soundcraft_model::BusId {
         e.session().busses.iter().find(|b| b.name == name).unwrap().id
     }
 
@@ -1904,6 +1905,22 @@ mod record_tests {
         assert_eq!(placed(print), (1_000, 1_000, 0));
     }
 
+    /// An armed audio track on an instrument's extra output records that output, not a channel of the input device (#1549).
+    #[test]
+    fn a_take_of_an_instruments_output_needs_no_device() {
+        let dir = std::env::temp_dir().join(format!("soundcraft-inst-take-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let mut e = Engine::default();
+        let inst = e.execute("track.new", &json!({"kind": "instrument", "name": "Kit"})).unwrap()["tracks"][0].as_u64().unwrap();
+        let kit = e.execute("track.new", &json!({"name": "KitPrint", "format": "stereo"})).unwrap()["tracks"][0].as_u64().unwrap();
+        e.execute("track.input", &json!({"tracks": [kit], "input": format!("inst:{inst}:1")})).unwrap();
+        e.execute("mix.record_arm", &json!({"tracks": [kit], "value": true})).unwrap();
+        let from = TakePlan::Bus(Route::Instrument { track: TrackId(inst), bus: 1 }, ChannelFormat::Stereo);
+        assert_eq!(plan_takes(&e, &dir, 0).unwrap(), vec![(TrackId(kit), from, dir.join("Audio Files/KitPrint_01.wav"))]);
+        assert_eq!(track_beyond_input(&e, 1), None, "a stereo take needs no stereo input");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     /// It recorded hardware input 1.
     #[test]
     fn a_track_whose_input_is_a_bus_records_that_bus_in_its_own_format() {
@@ -1912,11 +1929,18 @@ mod record_tests {
         let mono = armed(&mut e, "Mono", "mono", "Mix");
         let mic = armed(&mut e, "Mic", "mono", "In 2");
         let mix = bus(&e, "Mix");
-        let takes =
-            [(vox, TakePlan::Bus(mix, ChannelFormat::Stereo)), (mono, TakePlan::Bus(mix, ChannelFormat::Mono)), (mic, TakePlan::Input(vec![1]))];
+        let takes = [
+            (vox, TakePlan::Bus(Route::Bus(mix), ChannelFormat::Stereo)),
+            (mono, TakePlan::Bus(Route::Bus(mix), ChannelFormat::Mono)),
+            (mic, TakePlan::Input(vec![1])),
+        ];
         assert_eq!(planned(&e), takes);
         assert_eq!(takes.map(|(_, from)| from.channels()), [2, 1, 1]);
-        assert_eq!(TakePlan::Bus(mix, ChannelFormat::Ambisonics(8)).channels(), soundcraft_mix::MAX_CHANNELS, "as many as the mixer makes");
+        assert_eq!(
+            TakePlan::Bus(Route::Bus(mix), ChannelFormat::Ambisonics(8)).channels(),
+            soundcraft_mix::MAX_CHANNELS,
+            "as many as the mixer makes"
+        );
     }
 
     /// Only a damaged session has such an input: deleting a bus takes its tracks off it.
@@ -1959,7 +1983,7 @@ mod record_tests {
         let (mut e, vox) = routed(&[("audio", "In 1", "Mix"), ("aux", "Next", "main")]);
         e.execute("track.output", &json!({"tracks": [vox.0], "output": "Next"})).unwrap();
         let other = armed(&mut e, "Other", "stereo", "Mix");
-        let mix = TakePlan::Bus(bus(&e, "Mix"), ChannelFormat::Stereo);
+        let mix = TakePlan::Bus(Route::Bus(bus(&e, "Mix")), ChannelFormat::Stereo);
         assert_eq!(planned(&e), [(vox, mix.clone()), (other, mix)]);
         assert_eq!(refused_takes(e.session()), [""; 0]);
     }

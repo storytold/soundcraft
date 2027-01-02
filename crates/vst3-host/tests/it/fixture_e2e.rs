@@ -840,6 +840,24 @@ fn a_host_value_and_later_controller_points_in_one_block_all_arrive() {
     assert!((gain_block(&mut p)[63] - cc2).abs() < 1e-6, "an older value came back");
 }
 
+/// A track can pick an instrument's second output while the song plays, when it is too late to switch it on (#1549): the
+/// API allows that only while the plugin is inactive.
+#[test]
+fn an_instruments_second_output_plays_without_switching_it_on() {
+    let mut p = soundcraft_vst3_host::create(&id_of("Fixture Synth")).unwrap();
+    p.prepare(48_000.0, 64, 2);
+    let mut io = vec![vec![0.0f32; 64]; 2];
+    p.process(&mut io, 64);
+    let mut second = vec![vec![0.0f32; 64]; 2];
+    p.tap_output(1, &mut second, 64);
+    assert!(second.iter().flatten().all(|x| x.abs() > 0.1), "the second output is silent");
+
+    // A block the plugin refused leaves nothing of the one before it in the output.
+    p.process(&mut io, 61);
+    p.tap_output(1, &mut second, 61);
+    assert!(second.iter().all(|c| c[..61].iter().all(|x| *x == 0.0)), "the last block sounded again");
+}
+
 #[test]
 fn reset_after_all_notes_off_still_releases_held_voices() {
     let mut p = soundcraft_vst3_host::create(&id_of("Fixture Synth")).unwrap();

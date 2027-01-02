@@ -123,7 +123,7 @@ pub(crate) fn play(audio: &SourceAudio, pos: Samples, frames: usize, buf: &mut [
     }
 }
 
-/// The tracks `track` sounds through and from: itself, what feeds the bus an aux or folder reads
+/// The tracks `track` sounds through and from: itself, what feeds the bus or instrument output an aux or folder reads
 /// (and what feeds those), and the VCAs of the feeders.
 fn heard_through(s: &Session, track: TrackId) -> Vec<&Track> {
     let mut busses: Vec<BusId> = Vec::new();
@@ -131,8 +131,16 @@ fn heard_through(s: &Session, track: TrackId) -> Vec<&Track> {
     let mut next = 0;
     while let Some(&t) = found.get(next) {
         next += 1;
+        if !reads_bus(t) {
+            continue;
+        }
+        if let Route::Instrument { track, .. } = t.mixer.input
+            && let Some(instrument) = s.track(track).filter(|i| !i.inactive && !found.iter().any(|x| x.id == i.id))
+        {
+            found.push(instrument);
+        }
         let Route::Bus(bus) = t.mixer.input else { continue };
-        if !reads_bus(t) || busses.contains(&bus) {
+        if busses.contains(&bus) {
             continue;
         }
         busses.push(bus);
@@ -155,7 +163,8 @@ fn plugin_lanes(t: &Track) -> impl Iterator<Item = &AutomationLane> {
 
 /// Whether a freeze of `track` made in `a` still sounds right in `b`: nothing that was rendered
 /// into it changed (clips, instrument, inserts and their automation, tempo, and for an aux or a
-/// folder everything that feeds it). The fader, pan, mute, sends and names may differ.
+/// folder everything that feeds it). The fader, pan, mute, sends and names may differ, also those of an
+/// instrument that only an extra output is heard of: it comes before them.
 pub fn same_freeze(a: &Session, b: &Session, track: TrackId) -> bool {
     let (ta, tb) = (heard_through(a, track), heard_through(b, track));
     let rates = a.sample_rate == b.sample_rate && a.tempo == b.tempo && a.edit.delay_compensation == b.edit.delay_compensation;
@@ -168,7 +177,14 @@ pub fn same_freeze(a: &Session, b: &Session, track: TrackId) -> bool {
         return false;
     }
     // By id: moving a track up or down changes no sound.
-    ta.iter().all(|x| tb.iter().find(|y| y.id == x.id).is_some_and(|y| same_sound(a, x, b, y) && (x.id == track || same_mix(x, y))))
+    let fader = |x: &Track, y: &Track| x.id != track && !(only_taps(&ta, x) && only_taps(&tb, y));
+    ta.iter().all(|x| tb.iter().find(|y| y.id == x.id).is_some_and(|y| same_sound(a, x, b, y) && (!fader(x, y) || same_mix(x, y))))
+}
+
+/// Whether `t` feeds the tracks in `found` by the extra outputs of its instrument alone, not over a bus.
+fn only_taps(found: &[&Track], t: &Track) -> bool {
+    let plays = |to: &Route| matches!(to, Route::Bus(_)) && found.iter().any(|r| reads_bus(r) && r.mixer.input == *to);
+    t.instrument.is_some() && !plays(&t.mixer.output) && !t.mixer.sends.iter().flatten().any(|x| plays(&x.target))
 }
 
 /// The busses the aux and folder tracks among `tracks` read, each with its format.
@@ -391,7 +407,9 @@ impl FreezeRender {
         let read = |to: &Route| matches!(to, Route::Bus(_)) && tracks.iter().any(|t| !t.inactive && reads_bus(t) && t.mixer.input == *to);
         // A muted track still feeds its pre-fader sends.
         let sends = |t: &Track| t.mixer.sends.iter().flatten().any(|x| x.pre_fader && read(&x.target));
-        let heard = |t: &&Track| !t.inactive && (t.id == self.track || !t.mixer.mute || sends(t));
+        // Nor does a mute keep the extra outputs of an instrument from what plays them.
+        let taps = |t: &Track| tracks.iter().any(|r| !r.inactive && reads_bus(r) && plays_output_of(r, t));
+        let heard = |t: &&Track| !t.inactive && (t.id == self.track || !t.mixer.mute || sends(t) || taps(t));
         tracks.iter().filter(heard).find_map(|t| {
             // A frozen one plays its render, without its plugins.
             let strip = self.render.eng.strips.get(&t.id).filter(|s| !s.plays_frozen)?;
@@ -454,11 +472,20 @@ pub fn feeds(s: &Session, track: TrackId) -> Vec<TrackId> {
     heard_through(s, track).iter().skip(1).map(|t| t.id).collect()
 }
 
-/// Whether a frozen `t` plays live all the same while the transport runs: a track that hears its input does, and an aux
-/// while a solo or a live input among its `feeds` may change what reaches it.
+/// Whether the input of `reader` is an output of the instrument on `t`.
+fn plays_output_of(reader: &Track, t: &Track) -> bool {
+    matches!(&reader.mixer.input, Route::Instrument { track, .. } if *track == t.id)
+}
+
+/// Whether a frozen `t` plays live all the same while the transport runs: a track that hears its input does, an aux
+/// while a solo or a live input among its `feeds` may change what reaches it, and an instrument while another track
+/// plays one of its extra outputs, which aren't in its render.
 fn plays_live(s: &Session, t: &Track, feeds: &[TrackId], any_solo: bool) -> bool {
     let hears_input = |t: &Track| t.mixer.record_arm || t.mixer.input_monitor || crate::plays_live_input(t);
-    hears_input(t) || (reads_bus(t) && any_solo) || feeds.iter().any(|id| s.track(*id).is_some_and(hears_input))
+    let alone = |t: &Track| hears_input(t) || (reads_bus(t) && any_solo);
+    // An audio track plays its input only while it hears it.
+    let taps = |r: &Track| plays_output_of(r, t) && !r.inactive && (alone(r) || (reads_bus(r) && !has_render(s, r)));
+    alone(t) || feeds.iter().any(|id| s.track(*id).is_some_and(hears_input)) || (t.instrument.is_some() && s.tracks.iter().any(taps))
 }
 
 /// Whether `track` is heard by its render while the transport runs, and not by its plugins.

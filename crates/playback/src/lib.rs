@@ -2346,6 +2346,12 @@ impl Player {
         self.asked.position().is_none() && self.shared.heard.midi_punch_read.load(Ordering::Acquire)
     }
 
+    /// The outputs of each instrument that reports several, with the plugin's names for them: what the input menu offers.
+    /// Empty until such an instrument has loaded.
+    pub fn instrument_outs(&self) -> Vec<(TrackId, Vec<soundcraft_dsp::OutputBus>)> {
+        self.side().instrument_outs().to_vec()
+    }
+
     /// A copy of the meters accumulated since the last [`Player::take_meters`], leaving them in
     /// place (for inspection; the UI takes them instead).
     pub fn meters(&self) -> MeterSnapshot {

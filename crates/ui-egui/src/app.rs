@@ -868,6 +868,7 @@ impl SoundApp {
         }
         let held = shortcuts::keys_from_tool_windows(self, &ctx);
         shortcuts::clipboard_keys(&ctx, &self.scripted_key_press_indices());
+        edit_window::file_drop::cancel_on_escape(self, &ctx);
         shortcuts::handle(self, &ctx);
         if let Some(keys) = held {
             ctx.input_mut(|i| i.keys_down = keys);

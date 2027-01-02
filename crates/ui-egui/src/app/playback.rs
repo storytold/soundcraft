@@ -1236,7 +1236,7 @@ impl SoundApp {
         for (_, from) in soundcraft_engine::io::take_inputs(self.engine.session(), channels) {
             match from {
                 TakePlan::Input(_) if self.recorder.is_none() => return Err(crate::localization::text("no audio input device").into()),
-                // The player makes the busses.
+                // The player makes the busses and the instruments' outputs.
                 TakePlan::Bus(..) if self.player.is_none() => return Err(crate::localization::text("no audio output device").into()),
                 // The browser has no folder for its file.
                 TakePlan::Bus(..) if cfg!(target_arch = "wasm32") => {
@@ -8652,7 +8652,7 @@ mod tests {
         use soundcraft_playback::record::{Recorder, TakeFiles};
         let (mut app, track, path) = app_punched_to_60_000("late-bus-post-roll");
         std::fs::remove_file(&path).unwrap();
-        let mut bus = Recorder::of_bus(BusId(1), ChannelFormat::Mono, 48_000);
+        let mut bus = Recorder::of_bus(soundcraft_model::Route::Bus(BusId(1)), ChannelFormat::Mono, 48_000);
         let files =
             TakeFiles { create_parent: false, samples: u64::MAX, part: soundcraft_engine::io::take_part, header: soundcraft_engine::io::take_header };
         bus.arm(vec![(track, vec![0], path.clone())], files).unwrap();
@@ -8700,7 +8700,7 @@ mod tests {
         assert!(app.take_plan.as_ref().unwrap().large_capture(input.taken(), 0, 48_000));
         app.recorder = Some(input);
 
-        let mut bus = Recorder::of_bus(BusId(1), ChannelFormat::Mono, 48_000);
+        let mut bus = Recorder::of_bus(soundcraft_model::Route::Bus(BusId(1)), ChannelFormat::Mono, 48_000);
         bus.arm(vec![(track, vec![0], path.clone())], files).unwrap();
         for _ in 0..96 {
             bus.feed(&[0.25; 1000]);
@@ -8749,7 +8749,7 @@ mod tests {
         let path = dir.path().join("Print.wav");
         let files =
             TakeFiles { create_parent: false, samples: u64::MAX, part: soundcraft_engine::io::take_part, header: soundcraft_engine::io::take_header };
-        let mut writer = Recorder::of_bus(bus, ChannelFormat::Mono, 48_000);
+        let mut writer = Recorder::of_bus(Route::Bus(bus), ChannelFormat::Mono, 48_000);
         writer.arm(vec![(track, vec![0], path.clone())], files).unwrap();
         app.bus_recorders.push(writer);
         app.arm_in_test = Some(Box::new(move || Ok(vec![soundcraft_engine::io::Take { track, path, channels: 1, bus: true, input_offset: 0 }])));
