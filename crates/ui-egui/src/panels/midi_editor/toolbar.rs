@@ -106,15 +106,18 @@ enum Item {
 }
 
 /// The groups shown in `view`. The Step Sequencer edits steps, so the note tools and settings
-/// don't apply to it. The neck doesn't color its notes or show which are selected, has no rows for a scale to highlight and
-/// always shows whole. Without a clip there is nothing for the clip's controls to act on.
+/// don't apply to it. The neck doesn't color its notes, show which are selected or draw Humanize's preview, has no rows for
+/// a scale to highlight and always shows whole. Without a clip there is nothing for the clip's controls to act on.
 fn groups(view: MidiEditorView, has_clip: bool) -> Vec<Vec<Item>> {
     let mut groups = vec![MidiEditorView::ALL.map(Item::View).to_vec()];
     if view != MidiEditorView::StepGrid {
         groups.push(MidiEditorTool::ALL.map(Item::Tool).to_vec());
         if has_clip {
-            let select = (view == MidiEditorView::PianoRoll).then_some(Item::SelectNotes);
-            groups.push([Item::Actions, Item::Humanize].into_iter().chain(select).collect());
+            let mut notes = vec![Item::Actions];
+            if view == MidiEditorView::PianoRoll {
+                notes.extend([Item::Humanize, Item::SelectNotes]);
+            }
+            groups.push(notes);
             let color = (view == MidiEditorView::PianoRoll).then_some(Item::Color);
             groups.push(color.into_iter().chain([Item::Grid, Item::Length]).collect());
             if view == MidiEditorView::PianoRoll {

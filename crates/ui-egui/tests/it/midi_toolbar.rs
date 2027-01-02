@@ -46,10 +46,10 @@ fn press(h: &mut Harness<'_, SoundApp>, key: Key) {
 fn controls(view: &str) -> Vec<&'static str> {
     let mut names = vec!["Piano roll", "Step Sequencer", "Fretboard", "Follow track selection"];
     if view != "step_grid" {
-        names.extend(["Select", "Draw", "Erase", "Actions", "Humanize…", "Grid: ", "Length: ", "Quantize", "Strength", "Swing"]);
+        names.extend(["Select", "Draw", "Erase", "Actions", "Grid: ", "Length: ", "Quantize", "Strength", "Swing"]);
     }
     if view == "piano_roll" {
-        names.extend(["Select…", "Note color: ", "Scale root", "Scale", "Fit"]);
+        names.extend(["Humanize…", "Select…", "Note color: ", "Scale root", "Scale", "Fit"]);
     }
     names
 }
