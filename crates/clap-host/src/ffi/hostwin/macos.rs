@@ -15,7 +15,10 @@ pub const SUPPORTED: bool = true;
 
 /// Whether a mouse button is down. No global mouse state is read on macOS, so this says no, as on
 /// Linux: a control grabbed in a plugin's editor is taken as grabbed without the mouse, which
-/// counts once it moves (see `soundcraft_dsp::GestureTracker::begin`).
+/// counts once it moves (see `soundcraft_dsp::GestureTracker::begin`). A value rescan the plugin
+/// asks for before that first move drops the grab, so the rest of that drag isn't recorded
+/// (`GestureTracker::take`); reading the pressed button over the editor, as Windows does, would
+/// close that gap.
 pub fn mouse_down() -> bool {
     false
 }
