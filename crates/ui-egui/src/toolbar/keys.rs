@@ -87,7 +87,7 @@ pub(super) fn palette_face(
         green_face(p, r, resp, fill, corners);
         return ink;
     }
-    let fill = palette.fill(fill);
+    let fill = palette.color(fill);
     let toward = if crate::theme::contrast_ratio(Color32::BLACK, fill) >= crate::theme::contrast_ratio(Color32::WHITE, fill) {
         Color32::BLACK
     } else {

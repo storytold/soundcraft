@@ -36,10 +36,10 @@ fn settings(app: &mut SoundApp, ui: &mut Ui) -> (egui::Response, egui::Response,
     let visuals = ui.visuals_mut();
     let panel_fill = visuals.window_fill();
     for widget in [&mut visuals.widgets.inactive, &mut visuals.widgets.hovered, &mut visuals.widgets.active, &mut visuals.widgets.open] {
-        let fill = palette.fill(widget.weak_bg_fill);
+        let fill = palette.color(widget.weak_bg_fill);
         widget.fg_stroke.color = palette.ink_on(widget.fg_stroke.color, crate::theme::composite(fill, panel_fill));
         widget.weak_bg_fill = fill;
-        widget.bg_fill = palette.fill(widget.bg_fill);
+        widget.bg_fill = palette.color(widget.bg_fill);
     }
     let (ink, fill) = palette.pair(visuals.selection.stroke.color, visuals.selection.bg_fill);
     visuals.selection.stroke.color = ink;

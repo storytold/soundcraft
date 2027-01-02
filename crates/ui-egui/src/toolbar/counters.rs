@@ -163,7 +163,7 @@ fn clear_keys(app: &mut SoundApp, ui: &mut Ui, r: Rect) {
     let text = crate::localization::text;
     let palette = app.toolbar_display_palette();
     let off = palette.key(colours.off);
-    let [s, m, f] = keys::panel_row(ui.painter(), r, [25.0; 3], palette.fill(colours.line));
+    let [s, m, f] = keys::panel_row(ui.painter(), r, [25.0; 3], palette.color(colours.line));
     let [left, middle, right] = [0, 1, 2].map(|i| keys::joined(keys::SMALL_CORNER, i, 3));
     // The visible letter leads the name, in every language.
     let resp = clear_key(ui, (s, left), "S", text("S, Solo: Clear All Solos"), "Clear All Solos", (off, solo.then_some(colours.solo)));

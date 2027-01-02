@@ -1091,7 +1091,7 @@ fn tempo(app: &mut SoundApp, ui: &mut Ui) {
         tempo_value(app, ui, [r.min.x + 8.0, right], tempo_y, bpm);
 
         let row = Rect::from_min_size(r.min + vec2(6.0, 52.0), vec2(121.0, 16.0));
-        let [metronome, quantize, tap, count] = keys::panel_row(ui.painter(), row, [24.0, 24.0, 29.0, 39.0], palette.fill(t.panel_keys.line));
+        let [metronome, quantize, tap, count] = keys::panel_row(ui.painter(), row, [24.0, 24.0, 29.0, 39.0], palette.color(t.panel_keys.line));
         let corners = |i| joined(SMALL_CORNER, i, 4);
         let colours = |on: bool| if on { t.panel_keys.on } else { palette.key(t.panel_keys.off) };
 
@@ -1168,7 +1168,7 @@ fn tempo_value(app: &mut SoundApp, ui: &mut Ui, [left, right]: [f32; 2], y: f32,
     c.style_mut().override_font_id = Some(regular(TEMPO_SIZE));
     let v = c.visuals_mut();
     v.override_text_color = Some(t.group_text);
-    let field = palette.fill(crate::theme::group_field(&Tokens::current()));
+    let field = palette.color(crate::theme::group_field(&Tokens::current()));
     if palette != DisplayPalette::default() {
         v.override_text_color = Some(crate::waveform_appearance::ensure_contrast(t.group_text, field));
     }

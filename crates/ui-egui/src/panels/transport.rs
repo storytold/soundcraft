@@ -18,28 +18,19 @@ pub(super) fn transport_window(app: &mut SoundApp, ctx: &egui::Context) {
     }
     let t = Tokens::current();
     let palette = app.toolbar_display_palette();
-    let brightness = app.surface_brightness().toolbar;
     let theme = if crate::look::chosen(app) == craft_theme::Mode::Light { egui::Theme::Light } else { egui::Theme::Dark };
     let style = ctx.style_of(theme);
-    let window_fill = crate::look::shade_surface(style.visuals.window_fill(), brightness);
-    let window_ink = crate::waveform_appearance::ensure_contrast(style.visuals.text_color(), window_fill);
-    let title = egui::RichText::new(crate::localization::text("Transport"));
-    let title = if brightness == 0 { title } else { title.color(window_ink) };
-    let window = egui::Window::new(title)
+    let window = egui::Window::new(crate::localization::text("Transport"))
         .id(egui::Id::unique("Transport"))
         .open(&mut open)
         .resizable(false)
         .default_pos(pos2(400.0, 500.0))
         // The bars fill the window's width: room for the options on one line in English.
         .default_width(364.0);
-    let window = if brightness == 0 { window } else { window.frame(egui::Frame::window(&style).fill(window_fill)) };
     let shown = window.show(ctx, |ui| {
-        let display_fill = palette.fill(style.visuals.window_fill());
+        let display_fill = palette.color(style.visuals.window_fill());
         let display_ink = palette.ink_on(t.counter_text, display_fill);
         let display = egui::Frame::new().fill(display_fill);
-        if brightness != 0 {
-            ui.visuals_mut().override_text_color = Some(window_ink);
-        }
         let flags = &app.engine.session().edit.flags;
         let flags: std::collections::BTreeSet<String> = flags.iter().filter(|f| !f.starts_with(soundcraft_mix::SETTLED_FLAG)).cloned().collect();
         let expanded = flags.contains("view.transport.expanded");
@@ -97,7 +88,7 @@ pub(super) fn transport_window(app: &mut SoundApp, ctx: &egui::Context) {
             display.show(ui, |ui| {
                 if palette != crate::look::DisplayPalette::default() {
                     ui.visuals_mut().override_text_color = Some(display_ink);
-                    ui.visuals_mut().text_edit_bg_color = Some(palette.fill(style.visuals.text_edit_bg_color()));
+                    ui.visuals_mut().text_edit_bg_color = Some(palette.color(style.visuals.text_edit_bg_color()));
                 }
                 egui::Grid::new("tx_exp").num_columns(4).show(ui, |ui| {
                     ui.caption(crate::localization::text("Start"));
@@ -219,7 +210,7 @@ fn roll_field(app: &mut SoundApp, ui: &mut Ui, roll: Roll) {
     let mut text = entry.text.clone();
     let mut field = egui::TextEdit::singleline(&mut text).id(id).font(mono(11.0)).desired_width(96.0);
     let palette = app.toolbar_display_palette();
-    if palette != crate::look::DisplayPalette::default() || app.surface_brightness().toolbar != 0 {
+    if palette != crate::look::DisplayPalette::default() {
         let fill = ui.visuals().text_edit_bg_color();
         let ink = palette.ink_on(Tokens::current().counter_text, fill);
         field = field.text_color(crate::waveform_appearance::ensure_contrast(ink, fill));

@@ -79,8 +79,6 @@ pub(crate) struct DisplayPalette {
     contrast: i8,
     #[serde(skip)]
     protect_neutrals: bool,
-    #[serde(skip)]
-    surface_brightness: i8,
 }
 
 impl DisplayPalette {
@@ -110,12 +108,8 @@ impl DisplayPalette {
         Self { lightness: self.lightness.clamp(-85, 85), ..self }
     }
 
-    pub(crate) fn fill(self, fill: Color32) -> Color32 {
-        shade_surface(self.color(fill), self.surface_brightness)
-    }
-
     pub(crate) fn pair(self, ink: Color32, fill: Color32) -> (Color32, Color32) {
-        let fill = self.fill(fill);
+        let fill = self.color(fill);
         (self.ink_on(ink, fill), fill)
     }
 
@@ -144,7 +138,6 @@ impl DisplayPalette {
         let target = if contrast < 0.0 { fill } else { limit };
         let adjusted = ink.lerp_to_gamma(target, contrast.abs());
         let correction = self.hue.unsigned_abs() as f32 / 180.0;
-        let correction = correction.max(f32::from(self.surface_brightness.unsigned_abs()) / 100.0);
         let correction =
             correction.max(f32::from(self.saturation.unsigned_abs().max(self.lightness.unsigned_abs()).max(self.contrast.unsigned_abs())) / 100.0);
         adjusted.lerp_to_gamma(crate::waveform_appearance::ensure_contrast(adjusted, fill), (correction * 8.0).min(1.0))
@@ -222,7 +215,6 @@ impl SoundApp {
     pub(crate) fn toolbar_display_palette(&self) -> DisplayPalette {
         let mut palette = self.ui.theme_adjustments.toolbar_palette();
         palette.protect_neutrals = palette.hue != 0 || palette.saturation != 0;
-        palette.surface_brightness = self.surface_brightness().toolbar;
         palette
     }
 
