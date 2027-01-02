@@ -12,7 +12,7 @@ Hours are Opus 5.5 agent-hours.
    correctness backlog (G-04). ≈ 15–25 h.
 2. **Audio interface basics** (G-01): duplex stream on one clock, hardware input mapping, ASIO in official builds; device, rate and buffer choice is in. ≈ 25–40 h.
 3. **MIDI devices** (G-02): input to armed tracks and instruments is in, and tracks play to external MIDI ports (checked on macOS with a hardware synth, and on Windows with virtual ports and a TASCAM Model 12 over USB), and MIDI Thru plays a keyboard through to them (checked on macOS); current physical input checks on macOS and Windows, clock and loop/merge recording remain. ≈ 6–12 h.
-4. **macOS plugin hosting** (G-05): embedded CLAP editors on macOS. The signed build loads third-party plugins (#153) and AU editors are hosted (#501). ≈ 4–9 h.
+4. **macOS plugin hosting** (G-05): the signed build loads third-party plugins (#153); AU editors are hosted (#501) and so are embedded CLAP editors on macOS; the rest is not yet re-estimated.
 5. **A PR CI that runs `cargo xtask ci`** on Linux, macOS and Windows (G-14). ≈ 5–10 h.
 
 ## Alpha gate
