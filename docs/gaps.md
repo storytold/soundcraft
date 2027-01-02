@@ -1,6 +1,6 @@
 # Where SoundCraft falls short of Pro Tools
 
-> **Last reviewed:** 2026-11-14 · **Last updated:** 2026-12-31 · **Change:** trivial (G-05: embedded CLAP editors on macOS; previously minor: G-02 shrunk: MIDI Thru plays a keyboard through to external MIDI outputs; previously minor: G-01: on one Core Audio or ASIO device the input opens before the output, so monitoring waits one device buffer less; previously minor: G-01: per-input offsets for inputs whose delay differs from the one the driver reports, #1782; previously minor: G-01: a take from a second device keeps time with the output, steady over one ten-minute take on Windows; previously minor: G-01: headless MCP records audio too; previously minor: G-01: `soundcraft-cli` records audio without the window; previously trivial: G-05: third-party plugins checked in the signed macOS 0.21.0 build, #153; previously minor: G-03: export selected audio tracks as AAF with linked or embedded audio; previously minor: G-03: AAF songs whose WAVs have several sample rates come in; previously minor: G-01: a directly chosen ALSA `hw:` interface opens every output; previously minor: G-01, opt-in `asio` build: takes on one ASIO device are placed by the shared callback cycle and driver latency; previously minor: G-01: the output opens at the chosen rate on interfaces that offer only their full width; previously minor: G-02: the MIDI Keyboard window plays and records through the live MIDI path, from the mouse (primary button), the computer keyboard and `midi.keyboard_send`; previously trivial: G-02: Setup › MIDI › MIDI Studio opens Audio MIDI Setup on macOS; previously trivial: mix blocks follow the device callback, up to 512 samples; previously minor: G-02 shrunk: MIDI and instrument tracks play to external MIDI ports; previously trivial: G-04: built-in and CLAP plugin parameters follow their lanes in steps of at most 64 samples; previously minor: G-01: with delay compensation on, takes line up with what was heard whatever latent plug-ins the session has; previously minor: G-01: monitored inputs are kept out of delay compensation, as in Pro Tools; previously minor: G-01: Setup › I/O routes named output paths to hardware channels, sends go to output paths as well as busses, and I/O Setup's Default restores the default output paths; previously trivial: G-14: the tests run on Windows and macOS in CI; previously minor: G-06: long imports play from disk at once; previously trivial: G-03: embedded AAF import now keeps gain lines, linear fades and markers; previously trivial: G-01: the open input says when it does not run at the chosen buffer; previously trivial: G-01: Window › System Usage also shows the dropouts the audio device reported (xruns); previously trivial: G-19: what of the shared craft-libs UI layer is done, and the hours left per phase; previously trivial: G-01: record-enable no longer forces input monitoring; Options > Monitor Input on Record-Enabled Tracks turns it back on, #42; previously minor: G-07: phase-1 mix-engine verification harness; previously minor: G-05: AU editors (#501); previously minor: G-02: `setup.midi_input_devices` switches the devices in the app; previously minor: G-19: the shared craft-libs UI layer is listed, with its phases; previously minor: G-01: latency reporting; previously minor: G-09: the zh-Hans catalog now covers the fixed UI strings, with a Han fallback and a web subset; previously minor: G-05: the signed macOS app and CLI carry the plugin-loading entitlements; previously minor: G-01: the Playback Engine shows the current device choice after a command changes it, and a buffer size the driver does not take is reported; previously trivial: G-04: Number of Loops accepts up to 1,000; crossfade remains open; previously minor: G-06: recording to disk is done (#84, long takes #888); streaming sources remain; previously minor: G-02 shrunk: MIDI input devices work; G-03: strict external-WAV AAF import; previously minor: G-05: plugin editors on Linux/X11; previously trivial: G-09: the pt-BR catalog now covers helper-passed tooltips, the status bar, the remove-session prompt and engine error text; G-08: Frequency Shifter, 28 processors; G-04: volume automation read at every sample, #1354; G-01: `setup.playback_engine` applies the device buffer in the desktop app; G-04: Clip Looping crossfade and loop count) · **Target:** Avid Pro Tools Ultimate 2026.4.1
+> **Last reviewed:** 2026-11-14 · **Last updated:** 2026-12-31 · **Change:** minor (Mix MIDI Learn for track and send controls; previously trivial: G-05: embedded CLAP editors on macOS; previously minor: G-02 shrunk: MIDI Thru plays a keyboard through to external MIDI outputs; previously minor: G-01: on one Core Audio or ASIO device the input opens before the output, so monitoring waits one device buffer less; previously minor: G-01: per-input offsets for inputs whose delay differs from the one the driver reports, #1782; previously minor: G-01: a take from a second device keeps time with the output, steady over one ten-minute take on Windows; previously minor: G-01: headless MCP records audio too; previously minor: G-01: `soundcraft-cli` records audio without the window; previously trivial: G-05: third-party plugins checked in the signed macOS 0.21.0 build, #153; previously minor: G-03: export selected audio tracks as AAF with linked or embedded audio; previously minor: G-03: AAF songs whose WAVs have several sample rates come in; previously minor: G-01: a directly chosen ALSA `hw:` interface opens every output; previously minor: G-01, opt-in `asio` build: takes on one ASIO device are placed by the shared callback cycle and driver latency; previously minor: G-01: the output opens at the chosen rate on interfaces that offer only their full width; previously minor: G-02: the MIDI Keyboard window plays and records through the live MIDI path, from the mouse (primary button), the computer keyboard and `midi.keyboard_send`; previously trivial: G-02: Setup › MIDI › MIDI Studio opens Audio MIDI Setup on macOS; previously trivial: mix blocks follow the device callback, up to 512 samples; previously minor: G-02 shrunk: MIDI and instrument tracks play to external MIDI ports; previously trivial: G-04: built-in and CLAP plugin parameters follow their lanes in steps of at most 64 samples; previously minor: G-01: with delay compensation on, takes line up with what was heard whatever latent plug-ins the session has; previously minor: G-01: monitored inputs are kept out of delay compensation, as in Pro Tools; previously minor: G-01: Setup › I/O routes named output paths to hardware channels, sends go to output paths as well as busses, and I/O Setup's Default restores the default output paths; previously trivial: G-14: the tests run on Windows and macOS in CI; previously minor: G-06: long imports play from disk at once; previously trivial: G-03: embedded AAF import now keeps gain lines, linear fades and markers; previously trivial: G-01: the open input says when it does not run at the chosen buffer; previously trivial: G-01: Window › System Usage also shows the dropouts the audio device reported (xruns); previously trivial: G-19: what of the shared craft-libs UI layer is done, and the hours left per phase; previously trivial: G-01: record-enable no longer forces input monitoring; Options > Monitor Input on Record-Enabled Tracks turns it back on, #42; previously minor: G-07: phase-1 mix-engine verification harness; previously minor: G-05: AU editors (#501); previously minor: G-02: `setup.midi_input_devices` switches the devices in the app; previously minor: G-19: the shared craft-libs UI layer is listed, with its phases; previously minor: G-01: latency reporting; previously minor: G-09: the zh-Hans catalog now covers the fixed UI strings, with a Han fallback and a web subset; previously minor: G-05: the signed macOS app and CLI carry the plugin-loading entitlements; previously minor: G-01: the Playback Engine shows the current device choice after a command changes it, and a buffer size the driver does not take is reported; previously trivial: G-04: Number of Loops accepts up to 1,000; crossfade remains open; track presets saved to and recalled from the Track Presets folder (#639); previously minor: G-06: recording to disk is done (#84, long takes #888); streaming sources remain; previously minor: G-02 shrunk: MIDI input devices work; G-03: strict external-WAV AAF import; previously minor: G-05: plugin editors on Linux/X11; previously trivial: G-09: the pt-BR catalog now covers helper-passed tooltips, the status bar, the remove-session prompt and engine error text; G-08: Frequency Shifter, 28 processors; G-04: volume automation read at every sample, #1354; G-01: `setup.playback_engine` applies the device buffer in the desktop app; G-04: Clip Looping crossfade and loop count) · **Target:** Avid Pro Tools Ultimate 2026.4.1
 
 Every known shortfall, one entry each, ranked by how much it stops a Pro Tools user from doing
 real work in SoundCraft. This is the work list: pick from the top. Rows marked **alpha blocker**
@@ -23,18 +23,18 @@ When you close a gap, delete its entry (or shrink it) in the same PR, and bump t
 | G-06 | Short sources, and long ones that can't play as they are when linked, copied into a Media Folder, part of a movie, or imported by command into a session never saved, decoded whole into RAM (recording to disk is done: #84, #888; long files play from disk) | Performance | [hardware-parity.md](hardware-parity.md) | 15–25 |
 | G-07 | Pro Tools comparison and wider fidelity cases (phase-1 harness in) | Features | this file | 15–25 |
 | G-08 | Built-in plugin catalogue thin and unverified | Features | [plugin-parity.md](plugin-parity.md) | 80–120 |
-| G-09 | English-first UI with pt-BR and zh-Hans catalogs (neither native-reviewed); all fixed UI strings covered, CJK fallback ships, no other Pro Tools languages and no RTL/complex-script shaping | Localization | [localization-parity.md](localization-parity.md) | 55–90 |
+| G-09 | English-first UI with pt-BR and zh-Hans catalogs (neither native-reviewed); newer UI strings (the MIDI Learn texts) show in English until translated, CJK fallback ships, no other Pro Tools languages and no RTL/complex-script shaping | Localization | [localization-parity.md](localization-parity.md) | 55–90 |
 | G-10 | No control surfaces (HUI/MCU, EUCON) | Hardware | [hardware-parity.md](hardware-parity.md) | 40–70 |
 | G-11 | No external sync (MTC, LTC, MIDI clock, video reference) | Hardware | [hardware-parity.md](hardware-parity.md) | 15–25 |
 | G-12 | Immersive delivery: no Dolby Atmos/ADM BWF, MPEG-H, binaural | Features | [file-format-parity.md](file-format-parity.md) | 50–80 |
 | G-13 | Sidechain inputs, ARA, out-of-process plugin sandboxing | Ecosystem | [plugin-parity.md](plugin-parity.md) | 30–50 |
 | G-14 | Windows/Linux/Web exercised only lightly at runtime; tests on Windows and macOS run only for some PRs | Platforms / Stability | this file | 20–40 |
 | G-15 | Elastic Audio depth: one algorithm, no Elastic Pitch | Features | [target-app-parity.md](target-app-parity.md) | 30–45 |
-| G-16 | Template browser, track presets, workspace browser, batch rename | Features | [target-app-parity.md](target-app-parity.md) | 25–40 |
+| G-16 | Template browser, track preset recall from a slot, workspace browser, batch rename | Features | [target-app-parity.md](target-app-parity.md) | 22–36 |
 | G-17 | Video: HEVC/DNx decode, video export, external timecode | Features / Formats | [file-format-parity.md](file-format-parity.md) | 30–50 |
 | G-18 | Speech-to-text transcription | AI | this file | 30–50 |
 | G-19 | UI feel: shared craft-libs UI layer, generic plugin windows, shortcut collisions, pro-grade meters and scaling | UI/UX | [ui-parity.md](ui-parity.md) | 60–100 |
-| G-20 | MIDI/instrument depth: MIDI learn, notation editing | Features | [target-app-parity.md](target-app-parity.md) | 40–60 |
+| G-20 | MIDI/instrument depth: more mapping targets, notation editing | Features | [target-app-parity.md](target-app-parity.md) | 40–60 |
 | G-21 | Compressed export (MP3, AAC/M4A, Ogg/Opus) | File formats | [file-format-parity.md](file-format-parity.md) | 10–20 |
 | G-22 | Avid cloud services (collaboration, Sketch, Splice, sign-in) | Ecosystem | — | not estimated (owner decision) |
 
@@ -461,8 +461,8 @@ parametric request #139. ≈ 80–120 h.
 ### G-09. Localization
 
 See [`localization-parity.md`](localization-parity.md): pt-BR and zh-Hans catalogs cover the menu
-labels and every fixed UI string passed to `text` / `localized_format!` or localized inside a button,
-toggle or close button (test-checked), including the Edit-window status bar, the remove-session
+labels (test-checked) and the fixed UI strings passed to `text` / `localized_format!` or localized inside a button,
+toggle or close button (newer ones, such as the MIDI Learn texts, show in English until translated), including the Edit-window status bar, the remove-session
 question and the send help text; pt-BR also matches engine errors against catalog templates through
 `error_text`, while zh-Hans keeps diagnostics English. Chinese has a Han font fallback on the desktop
 (a system face, never redistributed) and an OFL subset in the web build, ordered ahead of the Hangul
@@ -474,9 +474,8 @@ documentation stay untranslated. ≈ 55–90 h plus native-speaker review.
 
 ### G-10. Control surfaces
 
-None: no HUI or Mackie Control, no EUCON (Avid-proprietary, needs Avid's SDK: owner decision),
-no generic MIDI controller mapping. Pro Tools users on S1/S3/S4/S6/Dock or HUI devices can't
-switch. ≈ 40–70 h for HUI/MCU plus a mapping layer; hardware needed to verify.
+Generic MIDI Learn covers track Volume, Pan, Mute, Solo and bus Send Level/Pan. HUI, Mackie Control and EUCON remain open on this base. EUCON requires Avid's SDK and an owner decision. Pro Tools users on S1/S3/S4/S6/Dock or HUI devices can't
+switch. The original 40–70 h estimate included the mixer mapping delivered here. HUI/MCU support still needs separate hardware verification.
 
 ### G-11. Sync
 
@@ -511,10 +510,12 @@ varispeed, high-quality offline) plus Elastic Pitch and warp-marker editing dept
 
 ### G-16. Session management
 
-A session template browser (Save As Template and New from a saved template are in), track-preset
-recall UI and browser, tags and a search across folders in the workspace browser (it sorts, searches and plays the files of one folder), batch rename (new in 2026.4),
-disk-usage and relink depth remain. Track-preset saves capture the current hosted-plugin state before
-writing (#661); recall UI, partial recall and preset browsing remain tracked in #639. ≈ 25–40 h.
+A session template browser (Save As Template and New from a saved template are in), tags and a
+search across folders in the workspace browser (it sorts, searches and plays the files of one folder),
+batch rename (new in 2026.4), disk-usage and relink depth remain. Track presets are saved by name to
+a Track Presets folder and recalled from the Track menu or a track name's menu, capturing the current
+hosted-plugin state before writing (#661); recalling only a preset's inserts or sends from a slot
+remains (#639). ≈ 22–36 h.
 
 ### G-17. Video and post
 
@@ -554,7 +555,7 @@ See [`ui-parity.md`](ui-parity.md). ≈ 60–100 h.
 
 ### G-20. MIDI and instrument depth
 
-MIDI learn, drum machine depth, notation editing (tuplets, lyrics,
+More MIDI Learn targets (plug-ins and faders outside Mix), drum machine depth, notation editing (tuplets, lyrics,
 articulations, parts). ≈ 40–60 h.
 
 ### G-21. Compressed export
@@ -604,6 +605,8 @@ missing. Out of scope unless the owner decides otherwise.
 | 2026-11-24 | minor | G-01: record-offset compensation from device timing, with a per-machine record offset; estimates unchanged |
 | 2026-11-23 | trivial | G-04: Clip Looping Number of Loops accepts up to 1,000; crossfade remains open; estimates unchanged |
 | 2026-11-25 | minor | G-01: monitored inputs are kept out of delay compensation automatically, as in Pro Tools (#1754); estimates unchanged |
+| 2026-11-19 | minor | G-16 shrunk: track presets saved to and recalled from a Track Presets folder (#639); recall from a slot remains; estimate 25–40 → 22–36 h |
+| 2026-11-19 | minor | Project-scoped MIDI Learn for track Volume, Pan, Mute, Solo and bus Send Level/Pan |
 | 2026-11-14 | minor | G-03: strict external-WAV AAF import with bounded property caching; AAF/OMF export, OMF import and `.ptx` remain; estimates unchanged |
 | 2026-11-13 | trivial | G-09: the pt-BR catalog now covers tooltips localized inside buttons and toggles, the Edit-window status bar, the remove-session question, the send help text and engine errors shown in the status line; estimates unchanged |
 | 2026-11-09 | trivial | G-08: 28 processors + 3 instruments with the Frequency Shifter |

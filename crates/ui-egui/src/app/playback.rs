@@ -566,6 +566,7 @@ impl SoundApp {
         let recording = self.engine.transport.recording;
         let midi_pass = if recording { self.end_capture() } else { None };
         self.write_automation();
+        self.end_key_hold();
         if recording {
             self.finish_recording_as(midi_pass, unasked);
         } else {
@@ -1240,7 +1241,7 @@ impl SoundApp {
         for (_, from) in soundcraft_engine::io::take_inputs(self.engine.session(), channels) {
             match from {
                 TakePlan::Input(_) if self.recorder.is_none() => return Err(crate::localization::text("no audio input device").into()),
-                // The player makes the busses.
+                // The player makes the busses and the instruments' outputs.
                 TakePlan::Bus(..) if self.player.is_none() => return Err(crate::localization::text("no audio output device").into()),
                 // The browser has no folder for its file.
                 TakePlan::Bus(..) if cfg!(target_arch = "wasm32") => {
@@ -2427,10 +2428,39 @@ impl SoundApp {
         Ok(reply)
     }
 
+    /// Holds the undo merge of an automation pass while one may write, and says whether it may.
+    pub(super) fn prepare_automation_merge(&mut self) -> bool {
+        use soundcraft_model::AutomationMode as M;
+        let may_write = self.is_playing()
+            && self.engine.session().tracks.iter().any(|t| matches!(t.mixer.automation_mode, M::Write | M::Touch | M::Latch | M::TouchLatch));
+        self.engine.hold_merge(may_write.then_some(PASS));
+        may_write
+    }
+
+    /// A send retargeted since its touch releases the latch, even if it later returns to that bus.
+    /// So does its MIDI touch: a CC that moved the send to the old bus no longer counts as held.
+    /// Run after every command and before each automation pass, so a send moved away and back
+    /// between two passes is released too.
+    ///
+    /// A send that took the slot of another one is not a retarget: what the pass held for the old one is set
+    /// aside first (see [`Self::forget_replaced_sends`]), and an empty slot keeps its touch for Undo.
+    pub(crate) fn release_retargeted_sends(&mut self) {
+        self.forget_replaced_sends();
+        let session = self.engine.session();
+        let send_route = |t, slot: usize| session.track(t).and_then(|tr| tr.mixer.sends.get(slot)?.as_ref()).map(|send| &send.target);
+        self.touched_sends.retain(|&(t, slot), route| send_route(t, slot).is_none_or(|now| now == route));
+        self.midi_moves.retain(|(target, _)| match target.parameter {
+            soundcraft_engine::midi_learn::Parameter::SendLevel { slot, bus } | soundcraft_engine::midi_learn::Parameter::SendPan { slot, bus } => {
+                send_route(target.track, slot) == Some(&soundcraft_model::Route::Bus(bus))
+            }
+            _ => true,
+        });
+    }
+
     /// While playing, record volume automation from fader positions for tracks in Write mode, and
-    /// for Touch/Latch tracks whose fader is (or, for Latch, was) being moved. Send levels follow the
-    /// same rules, per send, from its slot or its floating send window. A plugin's parameters do
-    /// too, from its own editor or its window here, except that Write starts each one where it is
+    /// for Touch/Latch tracks whose fader is (or, for Latch, was) being moved by the mouse or a
+    /// learned MIDI CC. Pan (per side) and send levels follow the same rules, sends per send from
+    /// their slot or floating send window. A plugin's parameters do too, from its own editor or its window here, except that Write starts each one where it is
     /// first moved (see [`crate::app::param_touch`]). Each point replaces the
     /// automation since the previous one, and Stop writes a last point. A pass and whatever is
     /// dragged during it, its fader included, are one undo step; a locate while playing ends that
@@ -2453,12 +2483,26 @@ impl SoundApp {
     /// was there, this pass's ride included (see [`Self::leave_pass`]). Before its first written
     /// point a lane keeps the curve, or for a lane with no points the level, it had before the pass.
     pub(crate) fn write_automation(&mut self) {
-        use soundcraft_model::AutomationMode as M;
+        self.write_pass_now(false);
+    }
+
+    /// Undo or Redo comes: a fader the keyboard still holds is let go, and what that writes goes in the ride's step.
+    /// Written only later, it would be a new step, which Redo would be lost to.
+    pub(crate) fn let_go_before_history(&mut self) {
+        if self.key_hold.is_some() {
+            self.end_key_hold();
+            if self.is_playing() && self.write_pass.wrote {
+                self.write_pass_now(true);
+            }
+        }
+    }
+
+    /// [`Self::write_automation`], also when the next point isn't due yet (`early`).
+    fn write_pass_now(&mut self, early: bool) {
         let playing = self.is_playing();
-        let may_write =
-            playing && self.engine.session().tracks.iter().any(|t| matches!(t.mixer.automation_mode, M::Write | M::Touch | M::Latch | M::TouchLatch));
-        self.engine.hold_merge(may_write.then_some(PASS));
-        if !self.pointer_down {
+        let may_write = self.prepare_automation_merge();
+        self.release_retargeted_sends();
+        if !self.fader_held() {
             self.write_pass.held_over_wrap = false;
         }
         self.release_panel_params();
@@ -2469,6 +2513,7 @@ impl SoundApp {
         if !playing
             && self.touched.is_empty()
             && self.touched_sends.is_empty()
+            && self.touched_pans.is_empty()
             && !self.params_written()
             && !grabbed_in_pass
             && !self.write_pass.wrote
@@ -2476,6 +2521,9 @@ impl SoundApp {
             self.settle_params();
             self.last_write_at = i64::MIN;
             self.write_pass = crate::WritePass::default();
+            if self.engine.merge_key() == Some(PASS) {
+                self.engine.end_merge();
+            }
             return;
         }
         self.forget_replaced_sends();
@@ -2488,7 +2536,7 @@ impl SoundApp {
         }
         let pos = self.engine.transport.position;
         let step = self.engine.session().sample_rate.samples(0.02);
-        if playing && !automation_step_due(pos, self.last_write_at, step) {
+        if playing && !early && !automation_step_due(pos, self.last_write_at, step) {
             return;
         }
         let mut from = std::mem::replace(&mut self.last_write_at, if playing { pos } else { i64::MIN });
@@ -2551,6 +2599,8 @@ impl SoundApp {
         self.engine.end_linked_moves();
         if self.touched.is_empty()
             && self.touched_sends.is_empty()
+            && self.touched_pans.is_empty()
+            && self.midi_gesture_over()
             && !self.write_pass.wrote
             // The pointer turning a knob in a plugin's own window isn't seen here.
             && !self.plugin_turn_goes_on()
@@ -2610,7 +2660,7 @@ impl SoundApp {
             _ => None,
         };
         let riding: Vec<TrackId> = lead
-            .filter(|_| self.pointer_down && !self.write_pass.held_over_wrap)
+            .filter(|_| self.fader_held() && !self.write_pass.held_over_wrap)
             .map_or_else(Vec::new, |t| crate::mix_window::carried_members(self, t, send).map(|m| m.id).collect());
         // Those a move has carried along since the last write are not in the pass yet.
         let mut lanes = self.write_pass.carried.clone();
@@ -2725,8 +2775,8 @@ impl SoundApp {
         if held.carried {
             pass.carried.insert(key);
         }
-        if held.touched {
-            self.touched_sends.insert((t, slot));
+        if let Some(route) = held.touched {
+            self.touched_sends.insert((t, slot), route);
         }
     }
 
@@ -2748,7 +2798,7 @@ impl SoundApp {
     fn pass_points(&mut self) -> Vec<(TrackId, String, f32, soundcraft_model::AutomationMode)> {
         use soundcraft_model::AutomationMode as M;
         // The gesture state cached from the known UI phase, never hidden-tick stale input.
-        let dragging = self.pointer_down && !self.write_pass.held_over_wrap;
+        let dragging = self.fader_held() && !self.write_pass.held_over_wrap;
         // A group rides with the held fader on either level; only the play level of the lead itself is a touch.
         let fader_lead = match &self.gesture {
             Some(Gesture::Fader { track, .. }) => Some(*track),
@@ -2775,6 +2825,8 @@ impl SoundApp {
             let riding: Vec<TrackId> = crate::mix_window::ridden_members(self, lead, send).map(|m| m.id).collect();
             self.carried.retain(|t, _| riding.contains(t) || send.is_some() && *t == lead);
         }
+        use soundcraft_engine::midi_learn::{Parameter, Target};
+        let moved_by_midi = |track, parameter| self.midi_moves.iter().any(|(target, _)| *target == Target { track, parameter });
         let writes = |m: M, touched_now: bool, touched: bool| match m {
             M::Write => true,
             M::Touch => touched_now,
@@ -2787,7 +2839,13 @@ impl SoundApp {
             let m = t.mixer.automation_mode;
             let member = fader_group.contains(&t.id);
             // A fader on its record level sets the monitor level, not the automated play level.
-            if !self.engine.on_record_level(t) && writes(m, dragging && (fader_track == Some(t.id) || member), self.touched.contains(&t.id)) {
+            if !self.engine.on_record_level(t)
+                && writes(
+                    m,
+                    dragging && (fader_track == Some(t.id) || member) || moved_by_midi(t.id, Parameter::Volume),
+                    self.touched.contains(&t.id),
+                )
+            {
                 points.push((t.id, "volume".to_string(), t.mixer.volume_db, m));
                 self.touched.insert(t.id);
                 if member {
@@ -2800,14 +2858,46 @@ impl SoundApp {
                 let Some(s) = s else { continue };
                 let member = send_fader.is_some_and(|(_, held)| held == slot) && send_group.contains(&t.id);
                 let lead = send_fader == Some((t.id, slot));
-                if writes(m, dragging && (lead || member), self.touched_sends.contains(&(t.id, slot))) {
+                let moved = matches!(s.target, soundcraft_model::Route::Bus(bus) if moved_by_midi(t.id, Parameter::SendLevel { slot, bus }));
+                let held = self.touched_sends.get(&(t.id, slot)) == Some(&s.target);
+                if writes(m, dragging && (lead || member) || moved, held) {
                     points.push((t.id, send_lane(slot), s.level_db, m));
-                    self.touched_sends.insert((t.id, slot));
+                    self.touched_sends.insert((t.id, slot), s.target.clone());
                     if member {
                         carried.insert((t.id, send_lane(slot)));
                     } else if lead {
                         carried.remove(&(t.id, send_lane(slot)));
                     }
+                }
+            }
+        }
+        // A MIDI encoder has no touch switch. Its final CC keeps Touch active for the
+        // release interval; Latch and TouchLatch keep the individual pan side until Stop.
+        for t in self.engine.session().tracks.iter().filter(|t| t.kind != soundcraft_model::TrackKind::Vca) {
+            let m = t.mixer.automation_mode;
+            for (index, &value) in t.mixer.pan.iter().take(2).enumerate() {
+                let moved = (dragging && matches!(self.gesture, Some(Gesture::Pan { track, index: side }) if track == t.id && side == index))
+                    || moved_by_midi(t.id, Parameter::Pan(index));
+                let key = (t.id, index);
+                let write = match m {
+                    M::Touch => {
+                        // Kept for the Stop pass only; Touch writes while the pan moves.
+                        if moved {
+                            self.touched_pans.insert(key);
+                        }
+                        moved
+                    }
+                    M::Write => true,
+                    M::Latch | M::TouchLatch => {
+                        if moved {
+                            self.touched_pans.insert(key);
+                        }
+                        self.touched_pans.contains(&key)
+                    }
+                    _ => false,
+                };
+                if write {
+                    points.push((t.id, if index == 0 { "pan" } else { "pan2" }.to_owned(), value, m));
                 }
             }
         }
@@ -3138,9 +3228,10 @@ impl SoundApp {
         }
         let s = self.engine.session();
         self.touched.retain(|t| mode(s, *t) == Some(M::Write));
-        self.touched_sends.retain(|(t, _)| mode(s, *t) == Some(M::Write));
+        self.touched_sends.retain(|(t, _), _| mode(s, *t) == Some(M::Write));
         self.wrap_params();
-        self.write_pass.held_over_wrap = self.pointer_down && matches!(self.gesture, Some(Gesture::Fader { .. } | Gesture::SendFader { .. }));
+        self.end_key_rest();
+        self.write_pass.held_over_wrap = self.fader_held() && matches!(self.gesture, Some(Gesture::Fader { .. } | Gesture::SendFader { .. }));
     }
 
     /// The playhead leaves `at` while playing (a locate, Play From, or Play Edit or Half-Speed
@@ -3189,6 +3280,7 @@ impl SoundApp {
             }
             self.write_pass.writing.remove(&(t, param));
         }
+        self.end_key_rest();
     }
 
     /// Stop ended the pass at `pos`: Touch and Latch lanes step back to the curve they had just
@@ -3220,6 +3312,7 @@ impl SoundApp {
         }
         self.touched.clear();
         self.touched_sends.clear();
+        self.touched_pans.clear();
         self.settle_params();
         self.write_pass = crate::WritePass::default();
         self.engine.end_merge();
@@ -3819,6 +3912,7 @@ impl SoundApp {
                     self.gesture = None;
                     self.touched.clear();
                     self.touched_sends.clear();
+                    self.touched_pans.clear();
                     self.touched_params.clear();
                     self.editor_instrument_params.clear();
                     self.export_edits.clear();
@@ -4099,7 +4193,7 @@ fn punch_tail(
 }
 
 /// The merge key that makes an automation pass, and what is dragged during it, one undo step.
-pub(super) const PASS: &str = "automation_pass";
+pub(crate) const PASS: &str = "automation_pass";
 
 /// Seconds a lane let go of in Touch takes to glide back to the curve it had before the pass.
 const TOUCH_RETURN: f64 = 0.25;
@@ -8962,7 +9056,7 @@ pub(super) mod tests {
         use soundcraft_playback::record::{Recorder, TakeFiles};
         let (mut app, track, path) = app_punched_to_60_000("late-bus-post-roll");
         std::fs::remove_file(&path).unwrap();
-        let mut bus = Recorder::of_bus(BusId(1), ChannelFormat::Mono, 48_000);
+        let mut bus = Recorder::of_bus(soundcraft_model::Route::Bus(BusId(1)), ChannelFormat::Mono, 48_000);
         let files =
             TakeFiles { create_parent: false, samples: u64::MAX, part: soundcraft_engine::io::take_part, header: soundcraft_engine::io::take_header };
         bus.arm(vec![(track, vec![0], path.clone())], files).unwrap();
@@ -9010,7 +9104,7 @@ pub(super) mod tests {
         assert!(app.take_plan.as_ref().unwrap().large_capture(input.taken(), 0, 48_000));
         app.recorder = Some(input);
 
-        let mut bus = Recorder::of_bus(BusId(1), ChannelFormat::Mono, 48_000);
+        let mut bus = Recorder::of_bus(soundcraft_model::Route::Bus(BusId(1)), ChannelFormat::Mono, 48_000);
         bus.arm(vec![(track, vec![0], path.clone())], files).unwrap();
         for _ in 0..96 {
             bus.feed(&[0.25; 1000]);
@@ -9059,7 +9153,7 @@ pub(super) mod tests {
         let path = dir.path().join("Print.wav");
         let files =
             TakeFiles { create_parent: false, samples: u64::MAX, part: soundcraft_engine::io::take_part, header: soundcraft_engine::io::take_header };
-        let mut writer = Recorder::of_bus(bus, ChannelFormat::Mono, 48_000);
+        let mut writer = Recorder::of_bus(Route::Bus(bus), ChannelFormat::Mono, 48_000);
         writer.arm(vec![(track, vec![0], path.clone())], files).unwrap();
         app.bus_recorders.push(writer);
         app.arm_in_test = Some(Box::new(move || Ok(vec![soundcraft_engine::io::Take { track, path, channels: 1, bus: true, input_offset: 0 }])));

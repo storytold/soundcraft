@@ -1573,11 +1573,16 @@ fn volume_fader(app: &mut SoundApp, ui: &mut Ui, track: &Track, interactive: boo
         crate::mix_window::commit_volume(app, id, db);
     }
     ui.add_space(4.0);
-    // ponytail: the fader is drawn, not focusable, so the keyboard sets the volume in the readout above it. Upgrade: arrow keys in `widgets::fader`.
     let (slot, _) = ui.allocate_exact_size(vec2(56.0, 170.0), Sense::hover());
-    let moved = crate::widgets::track_fader(ui, slot, db, ui.scope_id().with(("io-fader", id.0)), &format!("{} level", track.name), record);
-    if let Some(moved) = moved.filter(|_| interactive) {
-        crate::mix_window::move_track_fader(app, id, db, moved);
+    if !interactive {
+        // The press on the readout moves it: it takes no keys or requests of its own, and says so. It looks the same.
+        let opacity = ui.opacity();
+        ui.disable();
+        ui.set_opacity(opacity);
+    }
+    let (moved, pass) = crate::widgets::track_fader(ui, slot, db, ui.scope_id().with(("io-fader", id.0)), &format!("{} level", track.name), record);
+    if interactive {
+        crate::mix_window::track_fader_edit(app, ui, id, db, moved, &pass);
     }
 }
 
@@ -1594,7 +1599,10 @@ fn pan_sliders(app: &mut SoundApp, ui: &mut Ui, track: &Track) {
             .text(if stereo { side } else { "Pan" })
             .custom_formatter(|v, _| crate::widgets::pan_text(v as f32))
             .custom_parser(|s| crate::mix_window::parse_pan(s).map(f64::from));
-        crate::widgets::add_slider(ui, slider);
+        let resp = crate::widgets::add_slider(ui, slider);
+        if resp.dragged() {
+            app.gesture = Some(crate::Gesture::Pan { track: track.id, index: i });
+        }
         if (pan - before).abs() > f32::EPSILON {
             let _ = app.engine.execute_merged("mix.pan", &json!({"track": track.id.0, "pan": pan, "index": i}), &format!("pan:{}:{i}", track.id.0));
         }

@@ -270,10 +270,18 @@ impl SoundApp {
             "edit.undo" | "edit.redo" => self.forget_song_start_warning(),
             "track.split_into_mono" => self.report_split(v),
             "mix.headphone_mix" => self.report_headphone_mix(params, v),
+            "track.save_preset" | "track.load_preset" => self.report_track_preset(v),
             _ if id.starts_with("midi.pattern_") => midi_editor::patterns::report(self, id, v),
             _ => self.explain_result(id, v),
         }
         Ok(())
+    }
+
+    /// Says what a saved or recalled track preset went without, and what a recall did about its sends' buses.
+    fn report_track_preset(&mut self, v: &Value) {
+        if let Some(note) = crate::track_presets::result_note(v) {
+            self.ui.say(note);
+        }
     }
 
     /// Says where Send To wrote the score: without a `path` it picks the temporary folder itself.
@@ -778,6 +786,7 @@ impl SoundApp {
             if id == "ui.set" && r.is_ok() && params.get("status").is_some() {
                 self.document_command_status = None;
             }
+            self.sync_midi_routes();
             return r;
         }
         if let Some(why) = self.refused_while_opening(id) {
@@ -793,6 +802,7 @@ impl SoundApp {
         // automation that goes with it): a drag in progress drops nothing after either.
         if matches!(id, "edit.undo" | "edit.redo") {
             self.drag_origin = None;
+            self.let_go_before_history();
             self.take_waiting_edits();
             // Undo can remove a track and a later one take its id: a MIDI Track Offset still being dragged is the
             // old track's.
@@ -966,6 +976,9 @@ impl SoundApp {
                 self.follow_record_changes(id, &v);
                 self.mix_find.follow(self.engine.session());
                 self.tell_unasked_settings(id, &status_before, &mut v);
+                self.sync_midi_routes();
+                // Before a later command can put a send back on the bus its touch was on.
+                self.release_retargeted_sends();
                 Ok(v)
             }
             Err(e) => {

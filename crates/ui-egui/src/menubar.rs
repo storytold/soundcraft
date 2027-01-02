@@ -251,6 +251,42 @@ fn instrument_body(app: &mut SoundApp, ui: &mut egui::Ui) {
     ui.data_mut(|d| d.insert_temp(id, (frame, query)));
 }
 
+/// The content key of Track › Recall Track Preset, which the bar's drawer draws (`recall_preset_body`).
+const RECALL_PRESET: &str = "recall_track_preset";
+
+/// Track › Recall Track Preset and Recall Track Preset from File..., both for the selected tracks. The presets are
+/// listed by the drawer, so the folder is read when the submenu opens and not each time the bar's model is built.
+fn recall_preset(app: &SoundApp) -> [Node; 2] {
+    let on = !app.ui.show_preferences && !app.engine.session().edit.selected_tracks.is_empty();
+    let title = text("Recall Track Preset");
+    let submenu = Node::submenu(title.clone(), vec![Node::heading(title)])
+        .custom_content(RECALL_PRESET)
+        .keyed("Track > Recall Track Preset")
+        .open_with_disabled_children(true)
+        .enabled(on);
+    let file = Item::new(app_row("recall_preset_file", Value::Null), text("Recall Track Preset from File...")).enabled(on);
+    [submenu, Node::Item(file)]
+}
+
+/// The body of Track › Recall Track Preset: a row for each preset in the Track Presets folder.
+fn recall_preset_body(app: &SoundApp, ui: &mut egui::Ui) {
+    use craft_ui::contract::{Props as _, Show as _};
+    use craft_ui::menu::MenuItem;
+    let (dir, names) = match crate::track_presets::listing(app, ui) {
+        Ok(listed) => listed,
+        Err(why) => {
+            MenuItem::heading(why).show(ui);
+            return;
+        }
+    };
+    let tracks: Vec<u64> = app.engine.session().edit.selected_tracks.iter().map(|t| t.0).collect();
+    for n in names.iter() {
+        let path = dir.join(format!("{n}.json"));
+        let command = app_row("recall_preset", json!({ "path": path.to_string_lossy(), "tracks": tracks }));
+        MenuItem::command(command).label(n.clone()).id_salt(n.clone()).show(ui);
+    }
+}
+
 /// The SoundCraft menu: About, Settings (macOS), updates, session info and Quit.
 fn app_menu(app: &SoundApp, mac: bool) -> Menu {
     let on = !app.ui.show_preferences;
@@ -291,6 +327,9 @@ pub fn model(app: &SoundApp, mac: bool, exists: &[bool]) -> MenuBar {
             }
             if c.path == "Track > New..." {
                 children.push(instrument(app));
+            }
+            if c.path == "Track > Save Track Preset..." {
+                children.extend(recall_preset(app));
             }
         }
         if root.path == "AudioSuite" {
@@ -373,16 +412,18 @@ pub fn show(app: &mut SoundApp, ui: &mut egui::Ui) {
     refresh_model(app, ui.ctx(), mac);
     // A dialog that holds back the shortcuts keeps F10, Alt and Alt with a letter from the bar too.
     let keyboard = !crate::shortcuts::shortcuts_held(app);
-    // Out of the app while the bar draws, which borrows the app for Track › Instrument's body.
+    // Out of the app while the bar draws, which borrows the app for the bodies of its own submenus.
     let Some(cache) = app.menu_model.take() else { return };
     let bar = &cache.bar;
     let frame = egui::Frame::NONE.fill(t.menu_bar).inner_margin(egui::Margin::symmetric(8, 2));
     egui::Panel::top("menu_bar").exact_size(24.0).frame(frame).show(ui, |ui| {
-        // The drawer borrows the app only while the bar draws Track › Instrument's body.
+        // The drawer borrows the app only while the bar draws the body of a submenu of the app's.
         let picker = std::cell::RefCell::new(&mut *app);
         let draw = |key: &str, ui: &mut egui::Ui| {
             if key == INSTRUMENT {
                 instrument_body(&mut picker.borrow_mut(), ui);
+            } else if key == RECALL_PRESET {
+                recall_preset_body(&picker.borrow(), ui);
             }
         };
         let out = MenuBarUi::new(bar).custom_content(&draw).keyboard(keyboard).show(ui);
@@ -538,6 +579,11 @@ pub fn dispatch(app: &mut SoundApp, command: &CommandRef) {
             }
         }
         "clear_recent" => crate::dialogs::recent::clear(app),
+        "recall_preset" => {
+            // A refusal is on the status line already (`SoundApp::run`).
+            let _ = app.run("track.load_preset", json!({ "path": p["path"], "tracks": p["tracks"] }));
+        }
+        "recall_preset_file" => crate::track_presets::open_recall(app),
         "instrument_pick" => {
             if let (Some(track), Some(plugin)) = (track(), p.get("plugin").and_then(Value::as_str)) {
                 crate::mix_window::pick_instrument(app, track, plugin);

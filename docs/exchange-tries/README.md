@@ -45,8 +45,8 @@ a page name that is the song or the session. Whether the song sounds right is st
 
 ## From SoundCraft to the other program
 
-**Waits on [#2597](https://github.com/storytold/soundcraft/pull/2597)** for AAF and
-[#2140](https://github.com/storytold/soundcraft/pull/2140) for OMF: until then SoundCraft can't export these.
+SoundCraft exports AAF. OMF **waits on [#2140](https://github.com/storytold/soundcraft/pull/2140)**: until then
+SoundCraft can't export it.
 
 1. Make the test song in SoundCraft and export it, once with the audio inside and once with separate files.
 2. Open it in the other program, compare and listen.
@@ -72,8 +72,7 @@ issue for it and link it in the page.
 | AAF from Pro Tools, audio inside and separate | not tried |
 | AAF from another audio or video program | not tried |
 | OMF from another program | not tried |
-| Our AAF in Pro Tools | waits on #2597 |
-| Our AAF in another audio program | waits on #2597 |
+| Our AAF in Pro Tools | not tried |
 | Our OMF in another program | waits on #2140 |
 
 Take a line out when a page for it is here.

@@ -3514,6 +3514,11 @@ impl Side {
         self.capture_states_checked().0
     }
 
+    /// The outputs of each instrument in the session last sent that reports several.
+    pub(crate) fn instrument_outs(&self) -> &[(TrackId, Vec<soundcraft_dsp::OutputBus>)] {
+        self.maker.instrument_outs()
+    }
+
     /// The slots whose instance can be asked for its state.
     pub(crate) fn state_slots(&self) -> Vec<(TrackId, usize)> {
         self.states.keys().filter(|k| !matches!(self.refused.get(*k), Some(Refused::Unopened(_)))).copied().collect()

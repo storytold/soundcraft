@@ -79,6 +79,25 @@ impl Key {
     pub fn is_minor(self) -> bool {
         self.minor
     }
+
+    /// The sharps in the key's signature, or the flats as a negative number: -7 to 7.
+    pub fn sharps(self) -> i8 {
+        let letter = match self.tonic.as_bytes().first() {
+            Some(b'F') => -1,
+            Some(b'G') => 1,
+            Some(b'D') => 2,
+            Some(b'A') => 3,
+            Some(b'E') => 4,
+            Some(b'B') => 5,
+            _ => 0,
+        };
+        let sign = match self.tonic.as_bytes().get(1) {
+            Some(b'#') => 7,
+            Some(b'b') => -7,
+            _ => 0,
+        };
+        letter + sign - if self.minor { 3 } else { 0 }
+    }
 }
 
 #[cfg(test)]

@@ -47,6 +47,8 @@ pub struct WorkspacePanel {
     roots: Roots,
     /// The list takes the keyboard when it is next drawn: the folder it had it in was left.
     focus_list: bool,
+    /// The height a finger that scrolls the list, from one of its rows, was last at.
+    swiping: Option<f32>,
     /// The folder shown is empty, so the way back up takes the keyboard for the list.
     focus_up: bool,
     /// The file being listened to, whoever asked for it.
@@ -198,7 +200,7 @@ pub(crate) fn after_command(app: &mut SoundApp) {
     app.workspace.open = app.ui.show_workspace;
 }
 
-fn stop(app: &mut SoundApp) {
+pub(crate) fn stop(app: &mut SoundApp) {
     if app.workspace.previewing.is_some() {
         let _ = app.run("file.preview_stop", json!({}));
     }
@@ -340,7 +342,8 @@ pub(super) fn content(app: &mut SoundApp, ui: &mut Ui, dir: &str, listing: Optio
     let audio = app.workspace.selected.clone().filter(|p| !app.workspace.folder && is_audio(p));
     waveform(app, ui, audio.as_deref());
     bar(app, ui, audio.as_deref());
-    ui.label(egui::RichText::new(text("Double-click to import audio/MIDI at the insertion point or open a session.")).small());
+    let open = text("Double-click to import audio/MIDI at the insertion point or open a session.");
+    ui.label(egui::RichText::new(format!("{} {open}", text("Drag audio onto a track, or below the last one for a new track."))).small());
 }
 
 /// The list of files, once the folder was read, with room for `below` under it.

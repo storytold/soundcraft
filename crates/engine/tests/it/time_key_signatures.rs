@@ -122,3 +122,19 @@ fn a_key_change_with_older_free_text_can_still_be_edited() {
     engine.execute("event.key_change_edit", &json!({"at": 900, "key": "Bbm"})).unwrap();
     assert_eq!(keys(&engine), vec![k(900, "Bb minor")]);
 }
+
+#[test]
+fn midi_export_writes_the_key_changes_at_their_ticks() {
+    let mut engine = soundcraft_engine::demo::demo_engine();
+    // Two flats, three sharps, and both ends of the range a MIDI file has.
+    let changes = [(0, "Bb major", -2, false), (48_000, "F# minor", 3, true), (96_000, "Cb major", -7, false), (144_000, "A# minor", 7, true)];
+    for (at, key, ..) in changes {
+        engine.execute("event.add_key_change", &json!({"key": key, "at": at})).unwrap();
+    }
+    // A session file can hold text that names no key signature: a MIDI file has no place for it.
+    engine.session_mut().key_signatures.push((192_000, "my own key".into()));
+    let s = engine.session();
+    let expected: Vec<_> = changes.map(|(at, _, sharps, minor)| (s.tempo.samples_to_ticks(at, s.sample_rate), sharps, minor)).to_vec();
+    let file = soundcraft_midi::read_smf(&soundcraft_engine::io::export_midi(&engine, None).unwrap()).unwrap();
+    assert_eq!(file.key_sigs, expected);
+}

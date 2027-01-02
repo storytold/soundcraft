@@ -3561,6 +3561,14 @@ fn recover_with_reader(
     *e.session_mut() = s;
     e.renew_state_generations();
     e.path = origin;
+    // Opened again without a save, that file plays its own sources: no new audio takes their names until then.
+    e.recovered_over = e.path.as_deref().and_then(|own| match crate::io::sources_of(Path::new(own)) {
+        Ok(sources) => Some(Arc::new(sources)),
+        Err(err) => {
+            log::warn!("recovery couldn't read which audio the saved session plays: {err}");
+            None
+        }
+    });
     // The recovered work is not what the file at `path` holds, and the Undo that led to it is gone: no track ID is
     // known to be the file's own track (Revert drops copied track markers).
     e.id_floor = 0;
@@ -5907,6 +5915,39 @@ mod tests {
         let mut again = Engine::default();
         assert_eq!(open_session(&mut again, &path).unwrap(), Vec::<String>::new());
         assert_eq!(levels(&again), [0.5, -0.25]);
+    }
+
+    /// The song on disk plays a file that is missing, and the recovered work no longer does. Until a save, that song
+    /// can still be opened again: new audio with the missing file's name would play in its clips.
+    #[test]
+    fn new_audio_after_a_recovery_never_takes_the_name_of_a_file_the_song_on_disk_misses() {
+        let dir = Gone(folder("autosave-missing-in-song"));
+        let path = dir.0.join("Song/Song.scraft");
+        let mut e = Engine::default();
+        record(&mut e, 0.5);
+        crate::io::save_session(&mut e, &path.to_string_lossy()).unwrap();
+        backdate(&path);
+        let s = e.session_mut();
+        s.sources.clear();
+        s.tracks[0].playlist_mut().unwrap().clips.clear();
+        let mut a = Autosave::create(&dir.0.join("Autosave"), "Song").unwrap();
+        a.write(e.session(), e.path.as_deref(), None).unwrap();
+        drop((a, e));
+        std::fs::remove_file(dir.0.join("Song/Audio Files/Audio 1_01.wav")).unwrap();
+
+        let mut r = Engine::default();
+        assert!(recover(&mut r, &leftovers(&dir.0.join("Autosave")).remove(0)).unwrap().is_empty());
+        assert!(r.path.is_some() && r.session().sources.is_empty());
+        let track = r.session().tracks[0].id;
+        r.execute("mix.record_arm", &serde_json::json!({"tracks": [track.0], "value": true})).unwrap();
+        let taken = |e: &Engine| {
+            let import = crate::io::LargeImport::for_session(e, None).unwrap().named.contains("audio 1_01.wav");
+            let take = crate::io::plan_takes(e, &dir.0, 1).unwrap().remove(0).2;
+            (import, take.file_name().unwrap() != "Audio 1_01.wav")
+        };
+        assert_eq!(taken(&r), (true, true));
+        crate::io::save_session(&mut r, &path.to_string_lossy()).unwrap();
+        assert_eq!(taken(&r), (false, false), "no session names the file any more");
     }
 
     /// Recovering again from an autosave whose session was saved since (one kept to place a take

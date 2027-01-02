@@ -5,7 +5,7 @@
 //! streams the ring into one WAV file per take, rewriting the header every second so a crash leaves
 //! a playable file. A take that fills its file goes on in a new one ([`TakeFiles`]).
 //!
-//! A take of a bus needs no device ([`Recorder::of_bus`]): the output callback copies the bus from the
+//! A take of a bus, or of an instrument's output, needs no device ([`Recorder::of_bus`]): the output callback copies the bus from the
 //! mix into the ring, with every block of the pass it plays ([`crate::Player::record_busses`]).
 
 use std::fs::File;
@@ -16,7 +16,7 @@ use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, Instant, SystemTime};
 
 use soundcraft_mix::{MAX_CHANNELS, MixEngine, RecordedOverview};
-use soundcraft_model::{BusId, ChannelFormat, TrackId};
+use soundcraft_model::{ChannelFormat, Route, TrackId};
 use soundcraft_time::{Range, Samples};
 
 use crate::drift::{Follower, FrameClock};
@@ -489,9 +489,9 @@ fn ring_for(rate: u32, channels: usize) -> CaptureRing {
     CaptureRing::new((rate as usize).saturating_mul(channels * RING_SECONDS).min(1 << 25))
 }
 
-/// A take of a bus as the output callback fills it. Only the callback uses the counts.
+/// A take of a bus, or of an instrument's output, as the output callback fills it. Only the callback uses the counts.
 pub(crate) struct BusTap {
-    bus: BusId,
+    bus: Route,
     /// The bus is recorded as a track of this format hears it.
     format: ChannelFormat,
     /// Where the take starts on the timeline; `None`: with the first block it is given.
@@ -508,7 +508,7 @@ impl BusTap {
 
     /// How many frames the bus is behind the mix's position by its delay compensation; 0 when it isn't being recorded.
     pub(crate) fn behind(&self, mix: &MixEngine) -> Samples {
-        if self.shared.armed.load(Ordering::Relaxed) { Samples::try_from(mix.bus_latency(self.bus)).unwrap_or(0) } else { 0 }
+        if self.shared.armed.load(Ordering::Relaxed) { Samples::try_from(mix.input_latency(&self.bus)).unwrap_or(0) } else { 0 }
     }
 
     /// The output callback's work after a block of a record pass: add what the bus holds, the `n` frames `mix` has just
@@ -550,7 +550,7 @@ impl BusTap {
         let mut owed = self.owed.load(Ordering::Relaxed).saturating_add(missing.saturating_mul(channels));
         let (heard, frames) = scratch;
         if let (Some(heard), Some(frames)) = (heard.get_mut(..channels), frames.get_mut(..kept * channels)) {
-            mix.read_bus(self.bus, self.format, n, heard);
+            mix.read_input(&self.bus, self.format, n, heard);
             for (i, x) in frames.iter_mut().enumerate() {
                 *x = heard.get(i % channels).and_then(|c| c.get(skip + i / channels)).copied().unwrap_or(0.0);
             }
@@ -580,8 +580,8 @@ pub struct Recorder {
     /// Live input for monitoring (always fed while the input stream runs).
     pub monitor: Arc<InputRing>,
     _stream: Option<cpal::Stream>,
-    /// The bus it records, as a track of this format hears it, instead of a device's input.
-    bus: Option<(BusId, ChannelFormat)>,
+    /// The bus or instrument output it records, as a track of this format hears it, instead of a device's input.
+    bus: Option<(Route, ChannelFormat)>,
     pub device_name: String,
     /// The audio system (cpal host name) the device was opened on.
     pub audio_system: Option<String>,
@@ -1048,9 +1048,9 @@ impl Recorder {
         })
     }
 
-    /// A recorder for a take of `bus` as a track of `format` hears it, at the session's rate. It has no device: once
+    /// A recorder for a take of `bus` (or of an instrument's output) as a track of `format` hears it, at the session's rate. It has no device: once
     /// armed, [`crate::Player::record_busses`] makes the output callback feed it.
-    pub fn of_bus(bus: BusId, format: ChannelFormat, sample_rate: u32) -> Recorder {
+    pub fn of_bus(bus: Route, format: ChannelFormat, sample_rate: u32) -> Recorder {
         let channels = format.channels().clamp(1, MAX_CHANNELS);
         Recorder {
             shared: Arc::new(Shared::new(ring_for(sample_rate, channels), channels, sample_rate)),
@@ -1080,7 +1080,7 @@ impl Recorder {
 
     /// What the output callback needs to feed the take of a bus that starts at `start` (see [`BusTap::start`]).
     pub(crate) fn tap(&self, start: Option<Samples>) -> Option<BusTap> {
-        let (bus, format) = self.bus?;
+        let (bus, format) = self.bus.clone()?;
         let (shared, played) = (Arc::clone(&self.shared), AtomicI64::new(BusTap::UNSET));
         Some(BusTap { bus, format, start, shared, played, owed: AtomicUsize::new(0) })
     }
@@ -2606,7 +2606,7 @@ mod tests {
     fn only_the_disk_is_trouble_for_a_take_of_a_bus() {
         let shared = Arc::new(Shared::new(CaptureRing::new(64), 1, 0));
         let mut r = recorder(&shared);
-        r.bus = Some((BusId(1), ChannelFormat::Mono));
+        r.bus = Some((Route::Bus(soundcraft_model::BusId(1)), ChannelFormat::Mono));
         shared.armed.store(true, Ordering::Release);
         r.seen.1 = Instant::now().checked_sub(STALL).unwrap();
         assert_eq!(r.trouble(), None);
