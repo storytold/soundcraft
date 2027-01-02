@@ -3359,6 +3359,9 @@ impl SoundApp {
                     // The old capture belongs to the replaced document, never to the new one.
                     // A pass from stop that waits has begun its MIDI pass: that goes too.
                     self.cancel_arming();
+                    // Whatever pass the MIDI feed was told of and the audio engine was not: it
+                    // belongs to the replaced document, and a key played in the new one is not in it.
+                    self.cancel_midi_take();
                     self.recorder = None;
                     self.collect_retro();
                     self.retro.clear();
