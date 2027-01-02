@@ -254,6 +254,7 @@ impl Bundle {
                 alive: true,
                 created: false,
                 visible: false,
+                unconfirmed: false,
                 window: None,
                 dock: None,
                 sizer: None,

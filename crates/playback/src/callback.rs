@@ -3810,6 +3810,10 @@ impl Side {
                 let params = ids.iter().filter_map(|&id| Some((id, e.param(id)?))).collect();
                 self.refused.insert(key, Refused::Opened { state, params, edited: false, before_close: None });
                 first_open = true;
+            } else if asks && !e.shown_confirmed() {
+                // Without a state, and with an editor the plugin didn't say it showed: the user may have had
+                // nothing to edit, so what the plugin gives later can't be told from its defaults. The slot stays
+                // as it was until an opening that reads the state.
             } else {
                 // Without it, what the user does can't be told from the plugin's defaults: saves read it from now on.
                 self.refused.remove(&key);
@@ -3824,6 +3828,9 @@ impl Side {
             }
             heard.first_open = first_open;
             (heard.opened, heard.was_settled) = (Some(std::time::Instant::now()), false);
+        } else if first_open && let Some(heard) = self.heard.get_mut(&key) {
+            // Asked for again before the window settled: what the plugin does until then is still its own.
+            heard.first_open = !heard.was_settled;
         }
         Ok(())
     }

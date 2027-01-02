@@ -60,6 +60,9 @@ pub(super) struct GuiInner {
     pub(super) alive: bool,
     pub(super) created: bool,
     pub(super) visible: bool,
+    /// The plugin said, at its last `show` into a host window of ours, that it could not show its
+    /// editor there (which every plugin made with nih-plug says, also when it does): the window may be empty.
+    pub(super) unconfirmed: bool,
     /// The host window of an embedded editor (`None` for floating editors).
     pub(super) window: Option<hostwin::HostWindow>,
     /// The place in a window of SoundCraft's the next editor opens in (see `PluginEditor::dock`).
@@ -122,6 +125,7 @@ impl Default for GuiLink {
                 alive: false,
                 created: false,
                 visible: false,
+                unconfirmed: false,
                 window: None,
                 dock: None,
                 sizer: None,
@@ -344,11 +348,7 @@ impl GuiLink {
             if self.host.gui_closed.load(Ordering::Relaxed) == GUI_DESTROYED {
                 return false;
             }
-            let shown = match vt.show {
-                // SAFETY: as above.
-                Some(show) => unsafe { show(plugin) },
-                None => true,
-            };
+            let shown = self.show(plugin, vt, !floating);
             // A request from inside `show` is met; kept, it would hide and show the editor at every idle.
             self.host.gui_show.store(false, Ordering::Relaxed);
             let mut g = self.lock();
@@ -360,6 +360,25 @@ impl GuiLink {
         if let Some(w) = &self.lock().window {
             w.raise();
         }
+        true
+    }
+
+    /// Calls `show` on a created GUI. Whether the editor is on screen now: as the plugin says for a
+    /// floating one. An embedded one is in our window, which is open, so a "no" is only logged:
+    /// every plugin made with nih-plug answers that, also when its editor shows (#4230). Unless the
+    /// plugin told from inside `show` that it lost its GUI: that one is no editor in our window, and
+    /// its "no" stays a "no". An embedded editor that said "no" is `unconfirmed` (see `shown_confirmed`).
+    /// Main thread only, without the lock: the caller counts it in `calls`.
+    fn show(&self, plugin: *const clap_plugin, vt: clap_plugin_gui, embedded: bool) -> bool {
+        // SAFETY: live plugin with a created GUI, parented if it is embedded.
+        let shown = vt.show.is_none_or(|show| unsafe { show(plugin) });
+        if embedded {
+            self.lock().unconfirmed = !shown;
+        }
+        if shown || !embedded || self.host.gui_closed.load(Ordering::Relaxed) == GUI_DESTROYED {
+            return shown;
+        }
+        log::warn!("clap: the plugin says it could not show its editor in the host window; leaving it open");
         true
     }
 
@@ -502,12 +521,7 @@ impl GuiLink {
         if !unsafe { set_parent(plugin, &parent) } {
             return Err("the editor could not attach to its window".into());
         }
-        let shown = match vt.show {
-            // SAFETY: live plugin with a created, parented GUI.
-            Some(f) => unsafe { f(plugin) },
-            None => true,
-        };
-        if !shown {
+        if !self.show(plugin, vt, true) {
             return Err("the plugin could not show its editor".into());
         }
         self.host.gui_show.store(false, Ordering::Relaxed); // asked for from inside `show`
@@ -580,6 +594,7 @@ impl GuiLink {
         let destroy = if g.created { unsafe { g.gui.as_ref() }.and_then(|v| v.destroy) } else { None };
         g.created = false;
         g.visible = false;
+        g.unconfirmed = false;
         g.closing = true;
         g.close_asked = false;
         let in_use = g.calls > 0;
@@ -719,6 +734,12 @@ impl GuiLink {
 
     pub fn is_open(&self) -> bool {
         GuiLink::shows(&self.lock())
+    }
+
+    /// Whether the plugin said yes to its last `show` in our window, or has no embedded editor open: `false`
+    /// when that window may be empty, as an editor that really failed to show leaves it.
+    pub fn shown_confirmed(&self) -> bool {
+        !self.lock().unconfirmed
     }
 
     fn shows(g: &GuiInner) -> bool {
@@ -2106,5 +2127,100 @@ mod tests {
         assert!(!link.busy(), "the next pass takes it");
         sizer.user_resized(600.0, 450.0, |_, _| {});
         assert_eq!(ADJUSTS.load(Ordering::Relaxed), 1, "a resize still reaches it");
+    }
+
+    unsafe extern "C" fn only_embedded(_p: *const clap_plugin, _api: *const c_char, floating: bool) -> bool {
+        !floating
+    }
+
+    unsafe extern "C" fn only_floating(_p: *const clap_plugin, _api: *const c_char, floating: bool) -> bool {
+        floating
+    }
+
+    unsafe extern "C" fn created(_p: *const clap_plugin, _api: *const c_char, _floating: bool) -> bool {
+        true
+    }
+
+    unsafe extern "C" fn takes_parent(_p: *const clap_plugin, _window: *const clap_window) -> bool {
+        true
+    }
+
+    unsafe extern "C" fn says_no(_p: *const clap_plugin) -> bool {
+        false
+    }
+
+    unsafe extern "C" fn says_yes(_p: *const clap_plugin) -> bool {
+        true
+    }
+
+    unsafe extern "C" fn destroyed(_p: *const clap_plugin) {}
+
+    /// Like the editor of a plugin made with nih-plug, whose `show` always says no (#4230).
+    static NEVER_SHOWN: clap_plugin_gui = clap_plugin_gui {
+        is_api_supported: Some(only_embedded),
+        create: Some(created),
+        destroy: Some(destroyed),
+        adjust_size: None,
+        set_size: None,
+        set_parent: Some(takes_parent),
+        show: Some(says_no),
+        hide: Some(says_yes),
+        ..GUI
+    };
+    static NEVER_SHOWN_FLOATING: clap_plugin_gui = clap_plugin_gui { is_api_supported: Some(only_floating), ..NEVER_SHOWN };
+
+    /// An embedded editor is in our window, whatever its `show` answers. A floating one is only on screen when it says so.
+    #[test]
+    fn an_embedded_editor_that_says_it_was_not_shown_stays_open() {
+        std::thread::Builder::new()
+            .name("main".into())
+            .spawn(|| {
+                let link = |gui: &'static clap_plugin_gui| {
+                    let link = GuiLink::default();
+                    let mut g = link.lock();
+                    g.plugin = std::ptr::NonNull::<clap_plugin>::dangling().as_ptr().cast_const();
+                    g.gui = gui;
+                    g.alive = true;
+                    drop(g);
+                    link
+                };
+                let floating = link(&NEVER_SHOWN_FLOATING);
+                assert!(floating.open("Floating", "Floating").is_err());
+                assert!(!floating.is_open());
+                // The host window needs a screen, which a Linux machine may not have.
+                if cfg!(unix) && std::env::var_os("DISPLAY").is_none() {
+                    return;
+                }
+                let embedded = link(&NEVER_SHOWN);
+                embedded.open("Embedded", "Embedded").expect("open");
+                assert!(embedded.is_open());
+                embedded.host.gui_hide.store(true, Ordering::Relaxed);
+                embedded.idle("Fake");
+                assert!(!embedded.is_open(), "hidden, as the plugin asked");
+                embedded.open("Embedded", "Embedded").expect("shown again");
+                assert!(embedded.is_open());
+                embedded.close();
+                assert!(!embedded.is_open());
+            })
+            .expect("spawn")
+            .join()
+            .expect("test thread");
+    }
+
+    /// Needs no screen: an embedded editor's "no" is only a warning, unless the plugin lost its GUI meanwhile.
+    #[test]
+    fn a_no_from_show_is_kept_for_a_floating_editor_and_an_embedded_one_that_lost_its_gui() {
+        let link = GuiLink::default();
+        let plugin = std::ptr::NonNull::<clap_plugin>::dangling().as_ptr().cast_const();
+        assert!(link.shown_confirmed());
+        assert!(link.show(plugin, NEVER_SHOWN, true), "an embedded editor stays in our window");
+        assert!(!link.shown_confirmed(), "but the window may be empty");
+        assert!(!link.show(plugin, NEVER_SHOWN, false), "a floating one is as the plugin says");
+        assert!(link.show(plugin, clap_plugin_gui { show: Some(says_yes), ..NEVER_SHOWN }, true));
+        assert!(link.shown_confirmed(), "a yes confirms it");
+        link.host.gui_closed.store(GUI_CLOSED, Ordering::Relaxed);
+        assert!(link.show(plugin, NEVER_SHOWN, true), "a closed window is the user's, not a lost GUI");
+        link.host.gui_closed.store(GUI_DESTROYED, Ordering::Relaxed);
+        assert!(!link.show(plugin, NEVER_SHOWN, true), "a GUI the plugin reported destroyed is not shown");
     }
 }

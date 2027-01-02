@@ -929,6 +929,10 @@ impl PluginEditor for ClapEditor {
         self.link.is_open()
     }
 
+    fn shown_confirmed(&self) -> bool {
+        self.link.shown_confirmed()
+    }
+
     fn set_aside(&mut self, aside: bool) {
         self.link.set_aside(aside);
     }
