@@ -291,7 +291,7 @@ pub(crate) fn take_plugin(s: &mut Session, from: &Session, track: TrackId, slot:
     if let (Some(to), Some(from)) = (plugin_mut(s, track, slot), plugin(from, track, slot))
         && to.plugin == from.plugin
     {
-        (to.state, to.params) = (from.state.clone(), from.params.clone());
+        (to.state, to.own_params, to.params) = (from.state.clone(), from.own_params.clone(), from.params.clone());
     }
 }
 

@@ -52,7 +52,7 @@ pub(super) fn drag_and_drop(app: &mut SoundApp, ui: &Ui, resp: &Response, r: Rec
     }
 }
 
-/// What `slot` holds, as it was when a drag picked it up. The plugin's stored state is left out:
+/// What `slot` holds, as it was when a drag picked it up. The plugin's stored state and what belongs to it are left out:
 /// a plugin reporting a change in its own state during the drag is no change to what was picked
 /// up (the move reads the live state anyway), and the state may be large. A state given to the
 /// slot on purpose (another session, a caller replacing it) changes the slot's state generation,
@@ -61,6 +61,7 @@ fn picked_up(app: &SoundApp, slot: InsertDrag) -> String {
     let mut ins = app.engine.session().track(slot.track).and_then(|t| t.mixer.inserts.get(slot.slot).cloned().flatten());
     if let Some(ins) = ins.as_mut() {
         ins.state = None;
+        ins.own_params.clear();
     }
     serde_json::to_string(&(ins, app.engine.state_generation(slot.track, slot.slot))).unwrap_or_default()
 }

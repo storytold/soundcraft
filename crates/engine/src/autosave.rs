@@ -1029,7 +1029,12 @@ pub struct KnownSettings {
     pub states: Vec<((TrackId, usize), Vec<u8>, bool)>,
     /// Values of single parameters.
     pub params: Vec<((TrackId, usize), String, f32, bool)>,
+    /// The plugins' own values that go with `states` (see [`OwnValues`]).
+    pub own: Vec<((TrackId, usize), OwnValues)>,
 }
+
+/// A plugin's own values of the parameters automation drove when its settings were read.
+pub type OwnValues = Vec<(&'static str, f32)>;
 
 /// The plugins' settings being read on the main thread, which a plugin can hold up for good: then the [`Autosaver`]
 /// writes what is known so far as a recovery copy. The one who reads says before each plugin that it asks it, and after
@@ -1048,6 +1053,8 @@ struct Reading {
     asking: Option<(Asked, Instant)>,
     /// What came so far, and whether the plugin still sounds the same.
     read: Vec<(Slot, Vec<u8>, bool)>,
+    /// The own values that came with them.
+    own: Vec<(Slot, OwnValues)>,
     /// The ids of the plugins a recovery copy was made for.
     late: Vec<String>,
 }
@@ -1068,8 +1075,14 @@ impl SettingsRead {
     /// The plugin asked last came back, with its settings unless it has none to give, and whether it still sounds the
     /// same with them (see [`KnownSettings`]).
     pub fn answered(&self, settings: Option<(Vec<u8>, bool)>) {
+        self.answered_with(settings, None);
+    }
+
+    /// As [`Self::answered`], with the plugin's own values when they are known. The copy keeps the last ones it has otherwise.
+    pub fn answered_with(&self, settings: Option<(Vec<u8>, bool)>, own: Option<OwnValues>) {
         let mut r = self.lock();
         if let (Some((asked, _)), Some((settings, same_sound))) = (r.asking.take(), settings) {
+            r.own.extend(own.map(|own| (asked.slot, own)));
             r.read.push((asked.slot, settings, same_sound));
         }
     }
@@ -1119,7 +1132,12 @@ impl Reading {
         }
         for (slot, settings, same_sound) in self.known.states.iter().chain(&self.read) {
             if fits(settings) {
-                store(*slot, *same_sound, &|i| i.set_state_bytes(settings));
+                let own = self.known.own.iter().chain(&self.own).rfind(|(read, _)| read == slot);
+                store(*slot, *same_sound, &|i| {
+                    let had = std::mem::take(&mut i.own_params);
+                    i.set_state_bytes(settings);
+                    i.own_params = own.map_or(had, |(_, own)| crate::cmd::own_values(i, own.iter().copied()));
+                });
             }
         }
         let mut s = Arc::new(s);
@@ -9749,7 +9767,12 @@ mod tests {
     #[test]
     fn a_plugin_that_never_answers_leaves_a_recovery_copy_and_the_song_alone() {
         let dir = folder("never-answers");
-        let (root, (e, song, [a, b])) = (dir.join("Autosave"), asked(&dir));
+        let (root, (mut e, song, [a, b])) = (dir.join("Autosave"), asked(&dir));
+        for (track, slot) in [a, b] {
+            let ins = e.session_mut().track_mut(track).unwrap().mixer.inserts[slot].as_mut().unwrap();
+            ins.params.insert("gain".into(), -3.0);
+            ins.own_params.insert("drive".into(), 0.25);
+        }
         let before = std::fs::read(&song).unwrap();
         std::thread::sleep(Duration::from_millis(20));
         let saver = Autosaver::with_answer_time(root.clone(), Duration::from_millis(30));
@@ -9758,7 +9781,7 @@ mod tests {
         saver.write(e.session_arc(), e.path.clone(), None);
         let reading = saver.watch(e.session_arc(), e.path.clone(), None, KnownSettings::default());
         reading.asking(a, "a", "A");
-        reading.answered(Some((b"new".to_vec(), false)));
+        reading.answered_with(Some((b"new".to_vec(), false)), Some(vec![("drive", 0.5), ("gain", 1.0)]));
         reading.asking(b, "b", "B");
         wait_for(|| named(&root, UNANSWERED) == 1);
         // (killed here; ending the writer lets its folder go as that would)
@@ -9770,6 +9793,9 @@ mod tests {
         let mut r = Engine::default();
         recover(&mut r, &left[0]).unwrap();
         assert_eq!((settings(&r, a), settings(&r, b)), (b"new".to_vec(), b"last known".to_vec()));
+        let own = |(track, slot): (TrackId, usize)| r.session().track(track).unwrap().mixer.inserts[slot].as_ref().unwrap().own_params.clone();
+        assert_eq!(own(a), [("drive".to_owned(), 0.5)].into(), "its own values go along, save where the song stores one");
+        assert_eq!(own(b), [("drive".to_owned(), 0.25)].into(), "what was known last stays");
         assert_eq!(std::fs::read(&song).unwrap(), before);
         let _ = std::fs::remove_dir_all(&dir);
     }

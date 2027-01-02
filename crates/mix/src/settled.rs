@@ -70,8 +70,8 @@ pub struct LiveValues {
     /// The plugin's own value of each parameter that reports one: what it had when it was made,
     /// before anything was sent to it. For those in `own_before`, what an instance before it had.
     own: HashMap<&'static str, f32>,
-    /// The stored parameters whose own value this instance can't tell: the state it was made from
-    /// can hold the stored value already.
+    /// The parameters whose own value this instance can't tell: the state it was made from can hold the stored value
+    /// or a lane's already.
     pub(crate) own_before: Vec<(&'static str, f32)>,
 }
 
@@ -99,10 +99,23 @@ impl LiveValues {
     pub(crate) fn note_own(&mut self, plugin: &dyn Plugin, given: impl Fn(&str) -> bool, before: Option<&LiveValues>) {
         let finite = |v: &f32| v.is_finite();
         self.own = self.params.iter().filter_map(|p| Some((p.id, plugin.param(p.id).filter(finite)?))).collect();
-        let Some(before) = before else { return };
-        let stored = self.params.iter().filter(|p| given(p.id));
-        self.own_before = stored.filter_map(|p| Some((p.id, *before.own.get(p.id)?))).collect();
+        if let Some(before) = before {
+            // Those read with the state are newer.
+            let unknown = self.params.iter().filter(|p| given(p.id) && self.own_before(p.id).is_none());
+            let had: Vec<_> = unknown.filter_map(|p| Some((p.id, *before.own.get(p.id)?))).collect();
+            self.own_before.extend(had);
+        }
         self.own.extend(self.own_before.iter().copied());
+    }
+
+    /// Takes the plugin's own values that were read with the state the instance was made from.
+    pub(crate) fn take_own<'a>(&mut self, own: impl Fn(&str) -> Option<&'a f32>) {
+        self.own_before = self.params.iter().filter_map(|p| Some((p.id, *own(p.id).filter(|v| v.is_finite())?))).collect();
+    }
+
+    /// The plugin's own value of `id`, where the state the instance was made from can hold another.
+    pub fn own_before(&self, id: &str) -> Option<f32> {
+        self.own_before.iter().find(|(own, _)| *own == id).map(|(_, v)| *v)
     }
 
     pub(crate) fn own(&self, id: &str) -> Option<f32> {

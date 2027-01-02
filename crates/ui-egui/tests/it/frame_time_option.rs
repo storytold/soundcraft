@@ -29,4 +29,11 @@ fn the_frame_time_readout_is_off_until_its_checkbox_turns_it_on() {
     h.run_steps(3);
     assert!(h.state().ui.show_frame_time, "checking it turns the readout on");
     assert_eq!(toggled(&h), Some(Toggled::True), "and the checkbox reads as checked");
+    // Outside a dialog there is no default button that Enter could press in its place.
+    h.get_by_role_and_label(Role::CheckBox, LABEL).focus();
+    h.run_steps(2);
+    h.key_press(egui::Key::Enter);
+    h.run_steps(3);
+    assert!(!h.state().ui.show_frame_time, "Enter on the focused checkbox clears it");
+    assert!(!h.state().engine.transport.playing, "and does not play the song");
 }

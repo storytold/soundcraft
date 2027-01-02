@@ -266,10 +266,13 @@ impl SoundApp {
             }
             let state = state.filter(|_| current);
             match (&watch, state) {
-                (Some(w), state) => w.answered(state.map(|state| {
-                    let same_sound = self.engine.plugin_state_keeps_freeze(t, slot, &state, p.touched(t, slot));
-                    (state, same_sound)
-                })),
+                (Some(w), state) => {
+                    let settings = state.map(|state| {
+                        let same_sound = self.engine.plugin_state_keeps_freeze(t, slot, &state, p.touched(t, slot));
+                        (state, same_sound)
+                    });
+                    w.answered_with(settings, Some(p.captured_own(t, slot)));
+                }
                 (None, Some(state)) => states.push((t, slot, state)),
                 (None, None) => {}
             }
@@ -460,7 +463,9 @@ impl SoundApp {
         reports: &[soundcraft_playback::EditorEdit],
     ) -> soundcraft_engine::autosave::KnownSettings {
         let current = |t, slot| self.live_generation(t, slot).is_none_or(|g| g == self.engine.state_generation(t, slot));
-        let states = states.iter().filter(|(t, slot, _)| current(*t, *slot)).map(|(t, slot, state)| {
+        let read = states.iter().filter(|(t, slot, _)| current(*t, *slot));
+        let own = read.clone().filter_map(|(t, slot, _)| Some(((*t, *slot), self.player.as_ref()?.captured_own(*t, *slot)))).collect();
+        let states = read.map(|(t, slot, state)| {
             let same_sound = self.engine.plugin_state_keeps_freeze(*t, *slot, state, !self.untouched(*t, *slot));
             ((*t, *slot), state.clone(), same_sound)
         });
@@ -488,7 +493,7 @@ impl SoundApp {
                 }
             }
         }
-        soundcraft_engine::autosave::KnownSettings { states: states.collect(), params }
+        soundcraft_engine::autosave::KnownSettings { states: states.collect(), params, own }
     }
 
     /// Stores states read from live instances, returning the slots whose state couldn't be stored.
@@ -514,8 +519,8 @@ impl SoundApp {
             let mut params =
                 json!({"track": t.0, "slot": slot, "state": soundcraft_model::b64::encode(&data), "generation": generation, "edited": changed});
             if let Some(p) = &self.player {
-                params["values"] =
-                    p.captured_values(key.0, key.1).into_iter().map(|(id, v)| (id.to_string(), json!(v))).collect::<serde_json::Map<_, _>>().into();
+                params["values"] = crate::export::by_id(p.captured_values(key.0, key.1)).into();
+                params["own"] = crate::export::by_id(p.captured_own(key.0, key.1)).into();
             }
             let mut edited = Vec::new();
             if instrument && !before_opening {

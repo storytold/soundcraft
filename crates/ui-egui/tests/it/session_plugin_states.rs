@@ -947,3 +947,129 @@ fn a_bounce_and_a_saved_copy_sound_as_the_live_plugin_does() {
     let gain = bounce(&mut app, "gain.wav") / tone;
     assert!((gain - 0.5).abs() < 1e-3 && held == 2, "the bounce plays the gain at {gain}, not 0.5; the copy's state holds {held} of 2 values");
 }
+
+/// Waits until the live plugin of the first track's first insert has this gain, playing meanwhile.
+fn plays_at(app: &SoundApp, gain: f64) {
+    let until = std::time::Instant::now() + std::time::Duration::from_secs(10);
+    app.player().unwrap().play(0, None, None);
+    while live(app) != gain_state(gain) && std::time::Instant::now() < until {
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    }
+    assert_eq!(live(app), gain_state(gain));
+}
+
+/// The gain plugin set to 0.5 in its own window, so the session has that only in its state, on a track of a new
+/// session in `dir`. A lane drives the gain at 1.25, and it plays.
+fn driven_gain(dir: &std::path::Path) -> (SoundApp, String) {
+    let (mut app, [first, _]) = two_sessions_with(dir, |e, gain| {
+        e.execute("track.new", &json!({"name": "Vox", "format": "stereo"})).unwrap();
+        e.execute("mix.insert", &json!({"track": "Vox", "slot": "a", "plugin": "clap:org.soundcraft.test.gain"})).unwrap();
+        e.execute("mix.insert_state", &json!({"track": "Vox", "slot": "a", "state": b64::encode(&gain_state(gain))})).unwrap();
+    });
+    app.run("session.open", json!({"path": first})).unwrap();
+    assert!(app.engine.session().tracks[0].mixer.inserts[0].as_ref().unwrap().params.is_empty());
+    lane(&mut app, Some(1.25));
+    plays_at(&app, 1.25);
+    (app, first)
+}
+
+/// Draws the lane of the gain at `value`, or takes it away.
+fn lane(app: &mut SoundApp, value: Option<f32>) {
+    let track = &mut app.engine.session_mut().tracks[0];
+    let param = AutoParam::Plugin { slot: 0, param: "7".into() };
+    track.automation.retain(|l| l.param != param);
+    if let Some(value) = value {
+        track.mixer.automation_mode = soundcraft_model::AutomationMode::Read;
+        track.lane_mut(&param).set_point(0, value);
+    }
+    next_frame(app);
+}
+
+fn own(app: &SoundApp) -> Option<f32> {
+    app.engine.session().tracks[0].mixer.inserts[0].as_ref()?.own_params.get("7").copied()
+}
+
+/// #2917: the state saved while a lane drives a knob has the lane's value. The knob's own goes along, also through a
+/// save before anything played, and it is what the knob returns to without the lane.
+#[test]
+fn a_knob_is_where_the_user_had_it_when_the_lane_it_was_saved_under_goes() {
+    let dir = tempfile::tempdir().unwrap();
+    let (mut app, path) = driven_gain(&dir.path().join("s"));
+    app.run("session.save", json!({})).unwrap();
+    assert_eq!((stored(&app), own(&app)), (Some(gain_state(1.25)), Some(0.5)));
+    app.player().unwrap().stop();
+    for _ in 0..2 {
+        app.run("session.open", json!({"path": path})).unwrap();
+        next_frame(&app);
+        assert_eq!(own(&app), Some(0.5));
+        app.run("session.save", json!({})).unwrap();
+        assert_eq!(own(&app), Some(0.5), "a save before anything played keeps it");
+    }
+    plays_at(&app, 1.25);
+    lane(&mut app, None);
+    plays_at(&app, 0.5);
+    app.capture_plugin_states();
+    assert_eq!((stored(&app), own(&app)), (Some(gain_state(0.5)), None), "nothing drives it any more");
+}
+
+/// A lane taken away before the session is opened again, by hand or by an older save.
+#[test]
+fn a_knob_saved_under_a_lane_that_is_gone_when_it_is_opened_is_where_the_user_had_it() {
+    let dir = tempfile::tempdir().unwrap();
+    let (mut app, _) = driven_gain(&dir.path().join("s"));
+    app.capture_plugin_states();
+    app.player().unwrap().stop();
+    let mut s = app.engine.session().clone();
+    s.tracks[0].automation.clear();
+    let copy = dir.path().join("No lane.scraft").to_string_lossy().into_owned();
+    Engine::new(s).execute("session.save_as", &json!({"path": copy})).unwrap();
+    app.run("session.open", json!({"path": copy, "replace": true})).unwrap();
+    next_frame(&app);
+    plays_at(&app, 0.5);
+}
+
+/// A copy of the track, a saved copy and a bounce without the lane all agree.
+#[test]
+fn a_copy_made_under_a_lane_has_the_knobs_own_value_too() {
+    let dir = tempfile::tempdir().unwrap();
+    let (mut app, _) = driven_gain(&dir.path().join("s"));
+    let copy = dir.path().join("Copy.scraft").to_string_lossy().into_owned();
+    app.run("session.save_copy", json!({"path": copy})).unwrap();
+    app.run("track.duplicate", json!({"tracks": ["Vox"]})).unwrap();
+    let kept = |s: &soundcraft_model::Session| -> Vec<Option<f32>> {
+        s.tracks.iter().filter_map(|t| t.mixer.inserts[0].as_ref()).map(|i| i.own_params.get("7").copied()).collect()
+    };
+    assert_eq!(kept(app.engine.session()), [Some(0.5), Some(0.5)]);
+    let mut opened = Engine::default();
+    opened.execute("session.open", &json!({"path": copy})).unwrap();
+    assert_eq!(kept(opened.session()), [Some(0.5)]);
+}
+
+/// Another width makes the plugin again from its settings of now, which have the lane's value.
+#[test]
+fn a_knob_under_a_lane_keeps_its_own_value_through_a_width_change() {
+    let dir = tempfile::tempdir().unwrap();
+    let (mut app, _) = driven_gain(&dir.path().join("s"));
+    app.engine.session_mut().tracks[0].format = soundcraft_model::ChannelFormat::Mono;
+    next_frame(&app);
+    plays_at(&app, 1.25);
+    app.capture_plugin_states();
+    assert_eq!(own(&app), Some(0.5));
+    lane(&mut app, None);
+    plays_at(&app, 0.5);
+}
+
+/// A preset's state, or a stored value, takes the place of the plugin's own.
+#[test]
+fn another_state_or_a_stored_value_replaces_the_knobs_own_value() {
+    let dir = tempfile::tempdir().unwrap();
+    let (mut app, _) = driven_gain(&dir.path().join("s"));
+    app.capture_plugin_states();
+    assert_eq!(own(&app), Some(0.5));
+    app.run("mix.insert_state", json!({"track": "Vox", "slot": "a", "state": b64::encode(&gain_state(0.75))})).unwrap();
+    assert_eq!(own(&app), None);
+    next_frame(&app);
+    plays_at(&app, 1.25);
+    lane(&mut app, None);
+    plays_at(&app, 0.75);
+}

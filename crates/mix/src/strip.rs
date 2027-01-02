@@ -343,6 +343,8 @@ impl PluginSlot {
     /// Allocates nothing.
     pub(crate) fn with_room(room: SlotRoom, ch: usize, plugin: Box<dyn Plugin>) -> Self {
         let SlotRoom { id, applied, params, lanes, holds, by_id, impulse, values } = room;
+        // What the state it was made from holds a lane's value for goes back when no lane drives it now.
+        let give_back_due = params.iter().any(|p| matches!(p.own, Own::Value(_)));
         PluginSlot {
             id,
             ch,
@@ -352,7 +354,7 @@ impl PluginSlot {
             values,
             untold: false,
             unplayed: false,
-            give_back_due: false,
+            give_back_due,
             deferred_target: 0,
             lanes,
             holds,
@@ -2695,6 +2697,8 @@ fn give_back_undriven(slot: &mut PluginSlot, ins: &soundcraft_model::Insert, has
             waits_for_hold = true;
         } else if !give_back(slot, param) {
             return false;
+        } else {
+            slot.plugin.publish_automation_base(param, None);
         }
     }
     slot.give_back_due = waits_for_hold;

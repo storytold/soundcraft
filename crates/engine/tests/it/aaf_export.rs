@@ -135,7 +135,7 @@ fn stereo_becomes_two_mono_tracks_each_with_its_own_audio() {
     // The reply counts what the person exported, not the mono tracks it became.
     assert!(reply["tracks"].as_u64().unwrap() < tracks.len() as u64, "{reply}");
     assert!(reply["clips"].as_u64().unwrap() < tracks.len() as u64, "{reply}");
-    let audio: Vec<&Vec<u8>> = (0..2).map(|t| document.sources[placed(&document, t)[0].3.source].embedded.as_ref().unwrap()).collect();
+    let audio: Vec<&std::sync::Arc<[u8]>> = (0..2).map(|t| document.sources[placed(&document, t)[0].3.source].embedded.as_ref().unwrap()).collect();
     // 24-bit mono, the whole file so the clip keeps its handles.
     assert_eq!(audio[0].len(), FRAMES * 3);
     assert_ne!(audio[0], audio[1]);

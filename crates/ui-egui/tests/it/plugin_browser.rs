@@ -308,7 +308,7 @@ fn a_search_finds_the_category_as_shown_in_the_interface_language() {
 fn the_focused_line_keeps_the_keyboard_when_the_list_changes_above_it() {
     let _hosts = crate::plugin_manager::stable_hosts();
     for middle in [true, false] {
-        let mut h = open(harness_sized(app(true), vec2(1600.0, 360.0)));
+        let mut h = open(harness_sized(app(true), vec2(1600.0, 460.0)));
         let v = h.state_mut().engine.execute("plugins.list", &json!({})).unwrap();
         let mut all: Vec<(String, String)> = v["plugins"]
             .as_array()
@@ -348,7 +348,7 @@ fn the_focused_line_keeps_the_keyboard_when_the_list_changes_above_it() {
 #[test]
 fn down_reaches_a_line_past_the_edge_wherever_the_list_was_scrolled() {
     let _hosts = crate::plugin_manager::stable_hosts();
-    let mut h = open(harness_sized(app(true), vec2(1600.0, 360.0)));
+    let mut h = open(harness_sized(app(true), vec2(1600.0, 460.0)));
     let v = h.state_mut().engine.execute("plugins.list", &json!({})).unwrap();
     let ids: Vec<&str> = v["plugins"].as_array().unwrap().iter().map(|p| p["id"].as_str().unwrap_or_default()).collect();
     // The lines drawn now, from the top down.

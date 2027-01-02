@@ -283,7 +283,7 @@ fn write_all(
     if embedded {
         for (source, media) in export.document.sources.iter_mut().zip(&export.media) {
             let file = wav(session, media, bits, &mut clipped)?;
-            source.embedded = Some(pcm(&file).ok_or_else(|| bad("could not encode the audio"))?.to_vec());
+            source.embedded = Some(pcm(&file).ok_or_else(|| bad("could not encode the audio"))?.into());
         }
     } else if !export.media.is_empty() {
         let target = &destination.path;

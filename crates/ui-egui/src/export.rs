@@ -75,7 +75,8 @@ impl SoundApp {
         let same_sound = |t, slot, state: &[u8]| self.engine.plugin_state_keeps_freeze(t, slot, state, !self.untouched(t, slot));
         // The copy sounds as the live plugins do: what their states hold is not sent on top of them.
         let played = |t, slot| self.player.as_ref().map(|p| p.captured_values(t, slot)).unwrap_or_default();
-        let (mut copy, refused) = detached_engine(&self.engine, states, same_sound, played);
+        let own = |t, slot| self.player.as_ref().map(|p| p.captured_own(t, slot)).unwrap_or_default();
+        let (mut copy, refused) = detached_engine(&self.engine, states, same_sound, played, own);
         unread.extend(refused);
         let mut instruments = Vec::new();
         for report in self.export_edits.iter().filter(|e| e.current(self)) {
@@ -168,14 +169,20 @@ impl SoundApp {
     }
 }
 
+/// Values of a plugin's parameters as `mix.insert_state` takes them.
+pub(crate) fn by_id(values: Vec<(&'static str, f32)>) -> Map<String, Value> {
+    values.into_iter().map(|(id, v)| (id.to_string(), json!(v))).collect()
+}
+
 /// A copy of `original` with `states` stored in it, and the slots whose state couldn't be stored. `same_sound` says
 /// whether a state is only the settings a freeze was made with, maybe written differently. `played` gives the stored values
-/// the instance in a slot had played with when its state was read.
+/// the instance in a slot had played with when its state was read, and `own` its own ones of what automation drove.
 fn detached_engine(
     original: &Engine,
     states: Vec<(TrackId, usize, Vec<u8>)>,
     same_sound: impl Fn(TrackId, usize, &[u8]) -> bool,
     played: impl Fn(TrackId, usize) -> Vec<(&'static str, f32)>,
+    own: impl Fn(TrackId, usize) -> Vec<(&'static str, f32)>,
 ) -> (Engine, Vec<(TrackId, usize)>) {
     let mut refused = Vec::new();
     let mut copy = Engine::new(original.session().clone());
@@ -196,13 +203,14 @@ fn detached_engine(
             copy.keep_freeze_of(track, slot);
         }
         let key = (track, slot);
-        let values: Map<String, Value> = played(track, slot).into_iter().map(|(id, v)| (id.to_string(), json!(v))).collect();
+        let (values, own) = (by_id(played(track, slot)), by_id(own(track, slot)));
         let generation = copy.state_generation(track, slot);
         let slot = if slot == soundcraft_mix::INSTRUMENT_SLOT { json!("instrument") } else { json!(slot) };
         let state = soundcraft_model::b64::encode(&bytes);
-        if let Err(error) =
-            copy.execute("mix.insert_state", &json!({"track": track.0, "slot": slot, "state": state, "generation": generation, "values": values}))
-        {
+        if let Err(error) = copy.execute(
+            "mix.insert_state",
+            &json!({"track": track.0, "slot": slot, "state": state, "generation": generation, "values": values, "own": own}),
+        ) {
             log::warn!("export: live plug-in state skipped; retaining saved state: {error}");
             refused.push(key);
         }
