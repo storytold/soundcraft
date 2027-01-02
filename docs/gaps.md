@@ -221,6 +221,26 @@ When you close a gap, delete its entry (or shrink it) in the same PR, and bump t
   its first input channel. On an RME UFX (Core Audio, 48 kHz, 256 and 1024 frames) an ADAT
   take recorded in one pass with an analog one sat 42 samples ahead of it on every pulse; with
   inputs 15–22 at +42 both land on the same sample.
+- **Done (2026-11-30, #1942):** WASAPI mode in Setup › Playback Engine, Shared (the default, as
+  before) or Exclusive, for the whole device (input and output); also
+  `ui.audio_device {wasapi_mode}`. Exclusive opens the input and the output endpoints with
+  `IAudioClient` in exclusive mode, the input with the most channels the driver takes (32, 24, 20, 18, 16, 14, 12, 10,
+  8, 6, 4 or 2, or the device format's when it has more; Windows' default format does not limit it)
+  and the output with the fewest that hold the main output (stereo: 2), as the shared output, the
+  session's rate where the device takes it, event-driven at the Playback Engine's buffer size as
+  the period (raised to the device's minimum period, or to the next period the driver takes; the
+  buffer it runs at is reported, and the input asks for the output's), so the buffer size sets
+  the latency in this mode too (`soundcraft-wasapi-host`); an output whose driver signals
+  only at its own larger buffer (it then does not play) is reopened at a period that covers it,
+  and the status says so (#1963); Apply and Reconnect open an exclusive output on a thread of its
+  own, so the window keeps running while it opens (the status says so; Record waits for it, and
+  `ui.audio_device` returns `opening: true` until it is there); a refused open says why and never
+  falls back to shared mode, and a chosen device that is missing is not replaced by the default
+  (the status names it). A WASAPI pass that delivers no frames, or in Shared mode exact digital
+  silence while the endpoint's device format and Windows' mix format differ, is reported as such
+  instead of plain success; a track whose input lies beyond the open input's channels is refused
+  instead of recording another channel. The control method `audio.health` reports the input.
+  Hardware runs: see the PR.
 - **Missing:** full hardware input mapping in I/O Setup, outputs past the main mix's width on ASIO,
   ALSA devices behind a sound server and the web, one duplex stream on one clock (input and output are still separate cpal streams),
   ASIO in official builds (owner decision: Steinberg's SDK is proprietary or GPLv3), JACK, and
@@ -596,6 +616,7 @@ missing. Out of scope unless the owner decides otherwise.
 | 2026-12-10 | minor | G-05 shrunk: AU editors (Cocoa views) hosted (#501); estimate ≈ 4–9 h |
 | 2026-12-09 | minor | G-19: add the shared craft-libs UI layer (menus, keymap, dialogs, theme tokens, generic widgets) in six phases, ≈ 70–115 h, none an alpha blocker; what is shared already is listed; Phases 0–2 (≈ 25–35 h) are inside G-19's estimate, Phases 3–5 (≈ 50–80 h) come on top. G-19 estimate unchanged |
 | 2026-12-08 | minor | G-01: latency reporting (Playback Engine, `ui.audio_device`, `setup.playback_engine`); record-offset compensation remains; estimates unchanged |
+| 2026-11-30 | minor | G-01: WASAPI mode (Shared, Exclusive) in the Playback Engine and `ui.audio_device`; Exclusive opens the input with the most channels the driver takes and the output as wide as the main output, at the Playback Engine's buffer size as the period; silent WASAPI passes and inputs beyond the open input are reported, not recorded as success (#1942); estimates unchanged |
 | 2026-11-29 | trivial | G-02: Setup › MIDI › MIDI Studio opens Audio MIDI Setup on macOS and says it is not available elsewhere; estimates unchanged |
 | 2026-11-28 | minor | G-05: library-validation and unsigned-executable-memory entitlements for the macOS app and CLI, so signed builds load third-party plugins (#153, #149); G-05 estimate ≈ 9–14 h |
 | 2026-11-25 | minor | G-02: the MIDI Keyboard window plays and records like a MIDI device (#1752); estimates unchanged |

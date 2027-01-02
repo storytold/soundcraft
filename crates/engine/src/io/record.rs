@@ -1848,6 +1848,22 @@ mod record_tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+    /// A new stereo track, armed with the input it gets by itself, records a one-channel microphone
+    /// (a laptop's, many USB ones) on both its channels; any other input past the end is refused.
+    #[test]
+    fn a_stereo_track_records_a_one_channel_microphone_on_both_channels() {
+        let dir = std::env::temp_dir().join(format!("soundcraft-mic-takes-{}", std::process::id()));
+        let mut e = Engine::default();
+        let vox = armed(&mut e, "Vox", "stereo", "In 1-2");
+        let plan = plan_takes(&e, &dir, 1).unwrap();
+        assert_eq!(plan, vec![(vox, TakePlan::Input(vec![0, 0]), dir.join("Audio Files/Vox_01.wav"))]);
+        e.execute("track.input", &json!({"tracks": [vox.0], "input": "In 3-4"})).unwrap();
+        let Err(crate::EngineError::MissingInput(missing)) = plan_takes(&e, &dir, 1) else { panic!("expected MissingInput") };
+        assert_eq!(missing.missing, vec![2, 3], "another input is never swapped for the microphone");
+        e.execute("track.input", &json!({"tracks": [vox.0], "input": "In 2"})).unwrap();
+        assert!(plan_takes(&e, &dir, 1).is_err(), "In 2 is not the microphone");
+    }
+
     /// What each record-enabled audio track is to record.
     fn planned(e: &Engine) -> Vec<(TrackId, TakePlan)> {
         plan_takes(e, Path::new("."), 2).unwrap().into_iter().map(|(track, from, _)| (track, from)).collect()

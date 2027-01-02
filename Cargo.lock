@@ -7023,6 +7023,7 @@ dependencies = [
  "soundcraft-mix",
  "soundcraft-model",
  "soundcraft-time",
+ "soundcraft-wasapi-host",
  "soundcraft-winmm-midi",
  "thread-priority",
  "web-time",
@@ -7115,6 +7116,14 @@ dependencies = [
  "windows-sys 0.101.0",
  "x11rb 0.14.0",
  "xkbcommon-dl",
+]
+
+[[package]]
+name = "soundcraft-wasapi-host"
+version = "0.21.0"
+dependencies = [
+ "log",
+ "windows",
 ]
 
 [[package]]

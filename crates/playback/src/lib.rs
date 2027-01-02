@@ -171,6 +171,8 @@ mod preview;
 mod priority;
 mod queue;
 mod stream;
+#[cfg(windows)]
+mod wasapi;
 
 use callback::{AudioState, Fault, PublicationSlot, Side, take_meter_snapshot};
 #[cfg(test)]
@@ -499,6 +501,8 @@ pub struct Player {
     plays: AtomicU64,
     side: Arc<Mutex<Side>>,
     _stream: Option<Held>,
+    /// Render passes skipped by a WASAPI Exclusive output (`AUDCLNT_E_BUFFER_ERROR`).
+    skipped_passes: Option<Arc<dyn Fn(bool) -> u64 + Send + Sync>>,
     /// The output device's answer when it had not come within [`OPEN_LIMIT`] (see
     /// [`Player::late_output`]), or the open that has yet to ask for it; `None` once the answer was
     /// taken, and when it came in time.
@@ -547,6 +551,14 @@ pub struct Player {
     pub device_buffer_running: Option<u32>,
     /// True when no audio device could be opened (silent clock).
     pub silent: bool,
+    /// On WASAPI, the mode the output opened in; `None` on other systems.
+    pub wasapi_mode: Option<devices::WasapiMode>,
+    /// Why the chosen device did not open, when the reason should reach the user (an exclusive
+    /// open the device refused); the player then runs the silent clock.
+    pub open_error: Option<String>,
+    /// WASAPI Exclusive: the output did not keep up at the period it first opened at and runs at
+    /// a larger one (#1963); the status says so.
+    pub exclusive_pace: Option<PaceNote>,
     /// The input opened before the output on its device, until the app takes it
     /// ([`Player::take_opened_input`]).
     opened_input: Mutex<Option<record::Recorder>>,
@@ -554,6 +566,31 @@ pub struct Player {
     /// [`Player::reopened_after_reset_with_input`]): the input does not ask for the chosen rate
     /// either.
     keeps_device_rate: bool,
+}
+
+/// A WASAPI Exclusive output that did not keep up at the buffer it first opened at, and what it
+/// runs at instead (#1963; `soundcraft_wasapi_host::PaceNote` on Windows): the driver signalled
+/// only every `event_interval_hns`, so its frames (and the device position) went out at `ratio` × the rate and the
+/// output did not play.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct PaceNote {
+    /// The buffer (frames) that did not keep up.
+    pub slow_frames: u32,
+    /// The mean time between the driver's events there, in 100 ns units (0: no event came).
+    pub event_interval_hns: u64,
+    /// How fast the frames went out there, as a share of the rate.
+    pub ratio: f64,
+    /// The buffer (frames) the output runs at now.
+    pub running: u32,
+    /// Whether it keeps up at `running` (false: no larger period was left to try).
+    pub keeps_up: bool,
+}
+
+impl PaceNote {
+    /// The time between the driver's events in milliseconds, to 0.1 ms.
+    pub fn event_interval_ms(&self) -> f64 {
+        (self.event_interval_hns as f64 / 1_000.0).round() / 10.0
+    }
 }
 
 #[cfg(any(test, all(windows, feature = "asio")))]
@@ -648,6 +685,9 @@ struct OpenOutput {
     extras: extra::Extras,
     buffer_range: Option<(u32, u32)>,
     running: Option<u32>,
+    wasapi_mode: Option<devices::WasapiMode>,
+    exclusive_pace: Option<PaceNote>,
+    skipped_passes: Option<Arc<dyn Fn(bool) -> u64 + Send + Sync>>,
     /// The input opened before the output on its device (see [`Player::with_input`]).
     input: Option<record::Recorder>,
     /// The ASIO device the stream runs on, which a shared input opens on ([`Player::open_input`]).
@@ -673,6 +713,9 @@ enum Late {
 /// What opening the output device came to.
 enum Tried {
     Opened(Box<OpenOutput>),
+    /// WASAPI Exclusive mode refused or the chosen device was missing; do not fall back.
+    #[cfg(windows)]
+    ExclusiveFailed(String),
     /// The device is there, but no stream configuration starts on it.
     NoStream,
     NoDevice,
@@ -891,6 +934,38 @@ impl Player {
         self.load.take()
     }
 
+    /// [`Player::with_config`] without the plugins: it opens only the output device. Safe to call
+    /// off the UI thread; the caller hands the session over with [`Player::update_session`] on the
+    /// UI thread, where the plugins are created, so no plugin lives on (or is dropped from) a
+    /// short-lived thread.
+    pub fn open_device(session: Arc<Session>, cfg: &AudioConfig) -> Player {
+        Player::open_device_with(session, cfg, false, false)
+    }
+
+    /// [`Player::open_device`] for the reopen `after_reset` ([`Player::reopened_after_reset`]) and
+    /// with the input opened first where `input_first` ([`Player::with_input`]). The player starts
+    /// with [`Player::started_in_place_of`].
+    pub fn open_device_with(session: Arc<Session>, cfg: &AudioConfig, after_reset: bool, input_first: bool) -> Player {
+        let mut p = Player::open(session, cfg, after_reset, input_first);
+        p.keeps_device_rate = after_reset;
+        #[cfg(test)]
+        p.side().return_old_sessions(&p.tx);
+        p
+    }
+
+    /// Hand a player of [`Player::open_device`] the session it starts with, as
+    /// [`Player::in_place_of`] does for the one it replaces (`before`): its third-party plugins
+    /// are made on the calling thread, which is the UI thread.
+    pub fn started_in_place_of(self, before: OwnValues, session: Arc<Session>, gens: &StateGenerations) -> Player {
+        self.started_after(before, session, gens)
+    }
+
+    /// Whether the plugin instance of `track`'s `slot` has been made (or tried) by this player.
+    #[cfg(test)]
+    fn has_prepared(&self, track: TrackId, slot: usize) -> bool {
+        self.side().shadow.contains_key(&(track, slot))
+    }
+
     /// Whether the main output still plays: its device is there and asks for audio, and the engine runs.
     pub fn output_works(&self) -> bool {
         self.fault.works()
@@ -1007,9 +1082,12 @@ impl Player {
 
     /// How the realtime path has kept up since the output opened or the last
     /// [`Player::take_health`]: callbacks, device-reported underruns, late callbacks and the
-    /// worst callback load.
+    /// worst callback load. A WASAPI Exclusive render pass skipped because the device had no
+    /// buffer for it counts as an underrun.
     pub fn health(&self) -> AudioHealth {
-        self.fault.health()
+        let mut h = self.fault.health();
+        h.xruns += self.skipped_passes.as_ref().map_or(0, |f| f(false));
+        h
     }
 
     /// Dropouts the output device has reported since it opened. Unlike [`Player::health`] this never
@@ -1021,7 +1099,9 @@ impl Player {
     /// [`Player::health`] so far, then count afresh (a stress run measures from a take). No
     /// event is lost between the reading and the restart.
     pub fn take_health(&self) -> AudioHealth {
-        self.fault.take_health()
+        let mut h = self.fault.take_health();
+        h.xruns += self.skipped_passes.as_ref().map_or(0, |f| f(true));
+        h
     }
 
     fn side(&self) -> std::sync::MutexGuard<'_, Side> {
@@ -1129,6 +1209,9 @@ impl Player {
                 extras: extra::Extras::default(),
                 buffer_range: None,
                 running: None,
+                wasapi_mode: None,
+                exclusive_pace: None,
+                skipped_passes: None,
                 input: None,
                 #[cfg(all(windows, feature = "asio"))]
                 asio_device: None,
@@ -1245,6 +1328,9 @@ impl Player {
                     extras,
                     buffer_range,
                     running,
+                    wasapi_mode,
+                    exclusive_pace,
+                    skipped_passes,
                     input,
                     #[cfg(all(windows, feature = "asio"))]
                     asio_device,
@@ -1263,6 +1349,7 @@ impl Player {
                     plays: AtomicU64::new(0),
                     side: Arc::new(Mutex::new(new_side(grx).with_device_channels(usize::from(config.channels)))),
                     _stream: Some(stream),
+                    skipped_passes,
                     #[cfg(any(target_os = "linux", target_os = "macos", target_os = "windows"))]
                     sync_output: Mutex::default(),
                     #[cfg(not(target_arch = "wasm32"))]
@@ -1291,12 +1378,24 @@ impl Player {
                     device_buffer_range: buffer_range,
                     device_buffer_running: running,
                     silent: false,
+                    wasapi_mode,
+                    open_error: None,
+                    exclusive_pace,
                     opened_input: Mutex::new(input),
                 };
                 // The mix knows from its first blocks which outputs no device plays (the numbers
                 // of a removed device stay free), not only from the UI's next frame.
                 player.refresh_unplayable_outputs();
                 player
+            }
+            #[cfg(windows)]
+            Tried::ExclusiveFailed(e) => {
+                let (tx, rx) = channel();
+                let (gtx, grx) = channel();
+                let mut p = Player::silent_clock_with(Shared::new(), tx, rx, Arc::clone(session), shared_side(grx), gtx);
+                p.wasapi_mode = Some(devices::WasapiMode::Exclusive);
+                p.open_error = Some(e);
+                p
             }
             Tried::NoStream => {
                 let (tx, rx) = channel();
@@ -1377,6 +1476,7 @@ impl Player {
             plays: AtomicU64::new(0),
             side,
             _stream: None,
+            skipped_passes: None,
             #[cfg(any(target_os = "linux", target_os = "macos", target_os = "windows"))]
             sync_output: Mutex::default(),
             #[cfg(all(windows, feature = "asio"))]
@@ -1401,6 +1501,9 @@ impl Player {
             device_buffer_range: None,
             device_buffer_running: None,
             silent: true,
+            wasapi_mode: None,
+            open_error: None,
+            exclusive_pace: None,
             opened_input: Mutex::new(None),
         }
     }
@@ -1424,6 +1527,7 @@ impl Player {
             plays: AtomicU64::new(0),
             side,
             _stream: None,
+            skipped_passes: None,
             clock: None,
             returned: mpsc::channel().1,
             held: Mutex::new(None),
@@ -1439,6 +1543,9 @@ impl Player {
             device_buffer_range: None,
             device_buffer_running: None,
             silent: true,
+            wasapi_mode: None,
+            open_error: None,
+            exclusive_pace: None,
             opened_input: Mutex::new(None),
         }
     }
@@ -2610,6 +2717,11 @@ fn try_output(session: &Arc<Session>, cfg: &AudioConfig, keep_device_rate: bool,
     // The audio system every candidate is found on. It does not depend on the device's own id.
     let host = devices::host(cfg);
     let host_name = host.id().name();
+    // WASAPI Exclusive opens through the host of its own, and its input opens beside it.
+    #[cfg(windows)]
+    if devices::exclusive_applies(cfg.wasapi_mode, host_name) {
+        return wasapi::try_output(&host, shared, session, cfg);
+    }
     // What the output asks for; the input opened first asks for the same, so that it opens at the
     // rate the output opens at, also on a reopen after a reset.
     let (asked, rate, opens_first) = open_requests(cfg, want, present, input_first);
@@ -2796,6 +2908,7 @@ fn try_output(session: &Arc<Session>, cfg: &AudioConfig, keep_device_rate: bool,
     if !devices::one_device(&device) {
         shared.one_device.store(false, Ordering::Relaxed);
     }
+    let wasapi_mode = host_name.eq_ignore_ascii_case("WASAPI").then_some(devices::WasapiMode::Shared);
     extras.open(cfg, config.sample_rate, id.clone());
     let channel_names = devices::channel_names(&device, false, usize::from(config.channels));
     #[cfg(all(windows, feature = "asio"))]
@@ -2816,6 +2929,9 @@ fn try_output(session: &Arc<Session>, cfg: &AudioConfig, keep_device_rate: bool,
         extras,
         buffer_range,
         running,
+        wasapi_mode,
+        exclusive_pace: None,
+        skipped_passes: None,
         input,
         #[cfg(all(windows, feature = "asio"))]
         asio_device,
@@ -2850,6 +2966,9 @@ impl Drop for Player {
         self.close_editors();
         // Its thread ends by itself, once it sees this.
         self.stop_preview();
+        // The error counter of an exclusive stream shares the stream (WASAPI): let go of it first,
+        // or the stream outlives this call and its audio state is not handed back in time.
+        self.skipped_passes = None;
         // Stops the stream: the taken value is a temporary, dropped at the end of the statement.
         let mut had_output = self._stream.take().is_some();
         // An ASIO output's audio state is shared with its recovery: that goes too, so the state

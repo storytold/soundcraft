@@ -16,6 +16,7 @@ const ALLOWED_CRATE_OVERRIDES: &[(&str, &str)] = &[
     ("crates/au-host/Cargo.toml", "deny"),
     ("crates/clap-host/Cargo.toml", "deny"),
     ("crates/vst3-host/Cargo.toml", "deny"),
+    ("crates/wasapi-host/Cargo.toml", "deny"),
     ("crates/winmm-midi/Cargo.toml", "deny"),
 ];
 
@@ -25,6 +26,7 @@ const ALLOWED_ITEM_OVERRIDES: &[(&str, &str, &str)] = &[
     ("crates/au-host/src/lib.rs", "mod", "ffi"),
     ("crates/clap-host/src/lib.rs", "mod", "ffi"),
     ("crates/vst3-host/src/lib.rs", "mod", "ffi"),
+    ("crates/wasapi-host/src/lib.rs", "mod", "ffi"),
     ("crates/winmm-midi/src/lib.rs", "mod", "ffi"),
     ("crates/clap-host/tests/editor_main_thread.rs", "fn", "hand_out_messages"),
     ("crates/vst3-host/tests/common/mod.rs", "fn", "set_fixture_activation_mode"),
@@ -147,7 +149,14 @@ fn attribute_changes_unsafe_lint(attr: &Attribute) -> bool {
 }
 
 fn allowed_ffi_file_scope(file: &str) -> bool {
-    ["crates/clap-host/src/ffi.rs", "crates/vst3-host/src/ffi.rs", "crates/au-host/src/ffi.rs", "crates/winmm-midi/src/ffi.rs"].contains(&file)
+    [
+        "crates/clap-host/src/ffi.rs",
+        "crates/vst3-host/src/ffi.rs",
+        "crates/au-host/src/ffi.rs",
+        "crates/wasapi-host/src/ffi.rs",
+        "crates/winmm-midi/src/ffi.rs",
+    ]
+    .contains(&file)
 }
 
 fn allowed_ffi_location(file: &str) -> bool {
