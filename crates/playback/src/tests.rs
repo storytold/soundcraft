@@ -3088,6 +3088,25 @@ fn a_plugin_that_gives_no_state_as_its_editor_opens_is_read_again_by_saves() {
     assert_eq!(side.capture_states(), vec![(TrackId(1), 0, b"the user's".to_vec())]);
 }
 
+/// Nothing is lost when a plugin keeps no state, so saving, copying and freezing don't count it as unread (#4784).
+#[test]
+fn a_plugin_without_a_state_is_not_one_that_could_not_be_read() {
+    struct Stateless;
+    impl soundcraft_dsp::PluginStateReader for Stateless {
+        fn save_state(&mut self) -> Option<Vec<u8>> {
+            None
+        }
+        fn has_no_state(&self) -> bool {
+            true
+        }
+    }
+    let mut side = Side::new(48_000.0, channel().1);
+    side.states.insert((TrackId(1), 0), Box::new(Stateless));
+    side.states.insert((TrackId(1), 1), Box::new(|| None));
+    assert_eq!(side.capture_states_checked(), (Vec::new(), vec![(TrackId(1), 1)]));
+    assert_eq!(side.capture_base_states_checked(), (Vec::new(), vec![(TrackId(1), 1)]));
+}
+
 #[test]
 fn preparing_an_inactive_track_closes_only_its_hosted_editors() {
     use soundcraft_model::{ChannelFormat, TrackKind};
@@ -3796,6 +3815,59 @@ fn a_first_move_undone_in_the_callback_that_brings_the_plugin_goes_back() {
         tx.send(Cmd::GiveOwn(t, 0, "gain")).unwrap();
         st.fill(&mut [0.0; 2 * BLOCK], 2);
         assert_eq!(*has.lock().unwrap(), 0.5, "one callback: {one_callback}");
+    }
+}
+
+/// An instrument's window passes what is turned in it on before the session stores it. Told what the value was, Undo gives
+/// the plugin that one back, and Redo and a second Undo do the same again.
+#[test]
+fn a_value_passed_on_before_it_was_stored_goes_back_to_what_it_was() {
+    use soundcraft_model::{ChannelFormat, Insert, TrackKind};
+    struct Passed(Arc<Mutex<f32>>);
+    impl Plugin for Passed {
+        fn info(&self) -> &'static soundcraft_dsp::PluginInfo {
+            soundcraft_dsp::plugin_info("gain").unwrap()
+        }
+        fn prepare(&mut self, _sr: f32, _mb: usize, _ch: usize) {}
+        fn reset(&mut self) {}
+        fn set_param(&mut self, _id: &str, v: f32) -> bool {
+            *self.0.lock().unwrap() = v;
+            true
+        }
+        fn param(&self, _id: &str) -> Option<f32> {
+            Some(*self.0.lock().unwrap())
+        }
+        fn process(&mut self, _io: &mut [Vec<f32>], _frames: usize) {}
+    }
+    let (tx, rx) = channel();
+    let mut st = AudioState::new(rx, test_shared(), Arc::new(Session::default()), 48_000.0, channel().0);
+    let mut s = Session::default();
+    let t = s.add_track(TrackKind::Instrument, ChannelFormat::Stereo, None);
+    let slot = soundcraft_mix::INSTRUMENT_SLOT;
+    s.track_mut(t).unwrap().instrument = Some(Insert::new("clap:test.fake"));
+    let has = Arc::new(Mutex::new(0.5));
+    let made = PreparedInstance { track: t, slot, id: "clap:test.fake".into(), ch: 2, plugin: Box::new(Passed(Arc::clone(&has))), values: None };
+    let bring = |tx: &Sender<Cmd>, s: &Session, made| {
+        tx.send(Cmd::Publish(Arc::new(Mutex::new(callback::Publication::bringing(Arc::new(s.clone()), made))))).unwrap();
+    };
+    bring(&tx, &s, vec![made]);
+    tx.send(Cmd::Play { from: 0, end: None, looped: None, id: 0 }).unwrap();
+    let mut block = || (0..2).for_each(|_| st.fill(&mut [0.0; 2 * BLOCK], 2));
+    block();
+
+    *has.lock().unwrap() = -7.0;
+    block();
+    tx.send(Cmd::OwnWas(t, slot, "gain", 0.5)).unwrap();
+    for again in 0..2 {
+        s.track_mut(t).unwrap().instrument.as_mut().unwrap().params.insert("gain".into(), -7.0);
+        bring(&tx, &s, vec![]);
+        block();
+        assert_eq!(*has.lock().unwrap(), -7.0, "stored, {again}");
+        s.track_mut(t).unwrap().instrument.as_mut().unwrap().params.clear();
+        tx.send(Cmd::GiveOwn(t, slot, "gain")).unwrap();
+        bring(&tx, &s, vec![]);
+        block();
+        assert_eq!(*has.lock().unwrap(), 0.5, "undone, {again}");
     }
 }
 

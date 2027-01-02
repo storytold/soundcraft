@@ -740,6 +740,16 @@ impl MixEngine {
         }
     }
 
+    /// Says what a plugin's own value of a parameter was, before the next session stores one for it: the plugin has the
+    /// new value from its window already, and would be taken to have had it all along. Does not allocate.
+    pub fn own_was(&mut self, track: TrackId, slot: usize, id: &str, value: f32) {
+        let Some(strip) = self.strips.get_mut(&track) else { return };
+        let live = if slot == INSTRUMENT_SLOT { strip.instrument.as_mut() } else { strip.plugins.get_mut(slot).and_then(Option::as_mut) };
+        if let Some(live) = live {
+            strip::own_was(live, id, value);
+        }
+    }
+
     /// Sends the value `s` stores for a parameter to its plugin again in the next block. A plugin that
     /// changed it by itself may not have it any more, though the session didn't change. Does not
     /// allocate.

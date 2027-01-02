@@ -391,6 +391,8 @@ enum Cmd {
     ResetLoudness,
     /// The session no longer stores this parameter: its plugin gets its own value again.
     GiveOwn(TrackId, usize, &'static str),
+    /// What the plugin's own value of this parameter was, before the next session stores one.
+    OwnWas(TrackId, usize, &'static str, f32),
     /// A plugin may have left the session's value of this parameter: it gets that value again.
     ResendParam(TrackId, usize, &'static str),
 }
@@ -1534,6 +1536,17 @@ impl Player {
         self.side().states.contains_key(&(track, slot))
     }
 
+    /// Whether this slot's live instance keeps no state: it said so when last asked
+    /// ([`soundcraft_dsp::PluginStateReader::has_no_state`]), or there is nothing to ask, as for a CLAP plugin without the
+    /// state extension. An empty slot, and a plugin of SoundCraft's own, has no window to turn anything in: false.
+    pub fn keeps_no_state(&self, track: TrackId, slot: usize) -> bool {
+        let side = self.side();
+        match side.states.get(&(track, slot)) {
+            Some(reader) => reader.has_no_state(),
+            None => side.editors.contains_key(&(track, slot)),
+        }
+    }
+
     /// Whether this slot's live instance refused its stored state, which saves keep until the plugin has other settings.
     pub fn state_refused(&self, track: TrackId, slot: usize) -> bool {
         self.side().refused.contains_key(&(track, slot))
@@ -1795,6 +1808,14 @@ impl Player {
         }
         side.seal_publication();
         let _ = self.tx.send(Cmd::GiveOwn(track, slot, id));
+    }
+
+    /// Says what the plugin's own value of a parameter was before it was turned in its window. Call before the session
+    /// that stores the new value is published, when the window passed that value on already ([`Player::editor_pass_on`]):
+    /// Undo gives this one back.
+    pub fn own_param_was(&self, track: TrackId, slot: usize, id: &'static str, value: f32) {
+        self.side().seal_publication();
+        let _ = self.tx.send(Cmd::OwnWas(track, slot, id, value));
     }
 
     /// As [`Player::editor_set_param`], for a value Undo or Redo brought back: other values the plugin

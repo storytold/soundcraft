@@ -734,6 +734,11 @@ pub trait PluginStateReader: Send {
     fn save_base_state(&mut self) -> Option<Vec<u8>> {
         self.save_state()
     }
+    /// Whether the last read gave `None` because the plugin keeps no state at all: then nothing was lost. `false` when the
+    /// plugin refused or failed, and when this can't be told.
+    fn has_no_state(&self) -> bool {
+        false
+    }
 }
 
 impl<F: FnMut() -> Option<Vec<u8>> + Send> PluginStateReader for F {

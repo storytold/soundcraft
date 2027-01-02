@@ -833,6 +833,11 @@ impl AudioState {
                     self.finish_publication_sync();
                     self.mix.give_own(track, slot, id);
                 }
+                Cmd::OwnWas(track, slot, id, value) => {
+                    // (as above)
+                    self.finish_publication_sync();
+                    self.mix.own_was(track, slot, id, value);
+                }
                 Cmd::ResendParam(track, slot, id) => self.mix.resend_param(&self.session, track, slot, id),
                 Cmd::Publish(slot) => self.pending_publication = Some(slot),
                 #[cfg(test)]
@@ -2984,6 +2989,10 @@ impl PluginStateReader for BaseReader {
         }
         put_bases_back(info, self.rate, self.ch, data, held)
     }
+
+    fn has_no_state(&self) -> bool {
+        self.reader.has_no_state()
+    }
 }
 
 /// Keep the live state when copying is unsupported. Once a copy accepts targets,
@@ -3541,6 +3550,8 @@ impl Side {
         for (&key, r) in self.states.iter_mut().filter(|(k, _)| !matches!(self.refused.get(*k), Some(Refused::Unopened(_))) && wanted(k)) {
             match read_state(r.as_mut(), self.values.get(&key), self.captured.entry(key).or_default(), base) {
                 Some(data) => read.push((key.0, key.1, data)),
+                // A plugin that keeps no state has nothing a save could miss.
+                None if r.has_no_state() => {}
                 None => failed.push(key),
             }
         }

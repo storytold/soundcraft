@@ -373,6 +373,14 @@ pub(crate) struct EditorLink {
     pub(super) inner: Mutex<EditorInner>,
     /// Signalled when the last call without the lock returned (`calls` back to 0).
     pub(super) returned: std::sync::Condvar,
+    /// See [`EditorLink::has_no_state`].
+    pub(super) stateless: std::sync::atomic::AtomicBool,
+}
+
+/// Whether a controller that answered `getState` with `answer`, and wrote `state`, has no state of its own. One that
+/// refused or failed may have one.
+fn keeps_none(state: Option<&[u8]>, answer: sb::tresult) -> bool {
+    state.map_or(answer == sb::kNotImplemented, <[u8]>::is_empty)
 }
 
 impl EditorLink {
@@ -724,15 +732,26 @@ impl EditorLink {
     /// `STATE_MAGIC`). `None` when the component refuses `getState` or the instance is gone.
     pub fn save_state(&self) -> Option<Vec<u8>> {
         let g = self.lock_between_calls();
+        self.stateless.store(false, Ordering::Relaxed);
         let component = g.component.as_ref()?;
-        // SAFETY: valid component (the instance clears it under this lock before it terminates);
-        // the stream lives in `read_state` for the whole call.
-        let comp = Instance::read_state(|s| unsafe { component.getState(s) })?;
-        let ctrl = match &g.controller {
-            // SAFETY: valid controller; as above.
-            Some(c) => Instance::read_state(|s| unsafe { c.getState(s) }).unwrap_or_default(),
-            None => Vec::new(),
-        };
+        let mut answer = sb::kResultOk;
+        let comp = Instance::read_state(|s| {
+            // SAFETY: valid component (the instance clears it under this lock before it terminates);
+            // the stream lives in `read_state` for the whole call.
+            answer = unsafe { component.getState(s) };
+            answer
+        });
+        let mut ctrl_answer = sb::kNotImplemented;
+        let ctrl = g.controller.as_ref().and_then(|c| {
+            Instance::read_state(|s| {
+                // SAFETY: valid controller; as above.
+                ctrl_answer = unsafe { c.getState(s) };
+                ctrl_answer
+            })
+        });
+        self.stateless.store(comp.is_none() && answer == sb::kNotImplemented && keeps_none(ctrl.as_deref(), ctrl_answer), Ordering::Relaxed);
+        let ctrl = ctrl.unwrap_or_default();
+        let comp = comp?;
         let mut out = Vec::with_capacity(12 + comp.len() + ctrl.len());
         out.extend_from_slice(STATE_MAGIC);
         out.extend_from_slice(&u32::try_from(comp.len()).ok()?.to_le_bytes());
@@ -740,6 +759,12 @@ impl EditorLink {
         out.extend_from_slice(&u32::try_from(ctrl.len()).ok()?.to_le_bytes());
         out.extend_from_slice(&ctrl);
         Some(out)
+    }
+
+    /// Whether the last [`Self::save_state`] gave nothing because the plugin keeps no state: its component doesn't
+    /// implement `getState`, and its controller has nothing either. Not when it refused or failed.
+    pub fn has_no_state(&self) -> bool {
+        self.stateless.load(Ordering::Relaxed)
     }
 
     /// Closes the editor. Main thread only (no-op elsewhere).
@@ -1773,6 +1798,12 @@ mod nested_tests {
             self.in_create.run();
             self.view.to_com_ptr::<sb::IPlugView>().map_or(std::ptr::null_mut(), ComPtr::into_raw)
         }
+    }
+
+    #[test]
+    fn a_controller_that_fails_to_give_its_state_is_not_one_without() {
+        assert!(keeps_none(None, sb::kNotImplemented) && keeps_none(Some(&[]), sb::kResultOk));
+        assert!(!keeps_none(None, sb::kResultFalse) && !keeps_none(None, sb::kInternalError) && !keeps_none(Some(&[1]), sb::kResultOk));
     }
 
     /// A plugin may show a dialog while its editor opens, whose event loop closes the editor, serves

@@ -81,7 +81,7 @@ impl SoundApp {
         for report in self.export_edits.iter().filter(|e| e.current(self)) {
             let (track, slot, ref param, value) = report.edit;
             if slot == soundcraft_mix::INSTRUMENT_SLOT {
-                instruments.extend(self.editor_instrument_param(track, param.clone(), value));
+                instruments.push(self.editor_instrument_param(track, param.clone(), value));
             } else if held_value(&copy, track, slot, param) != Some(value) && !self.linked_echoes.is_echo(&(track, slot, param.clone()), value) {
                 if self.untouched(track, slot) {
                     copy.keep_freeze_of(track, slot);
@@ -96,11 +96,13 @@ impl SoundApp {
     }
 
     // The plugin state alone does not include parameters still held by the session: these
-    // override the state on load. Overlay pending editor values on the copy, not the live
-    // session, and use the same generation/value check as a normal save.
+    // override the state on load. Nor does a state hold anything of an instrument that keeps
+    // none. Overlay pending editor values on the copy, not the live session, and use the same
+    // generation/value check as a normal save.
     fn overlay_held_params(&self, copy: &mut Engine, fresh: &[crate::QueuedInstrumentParam]) {
         let mut held: Vec<(TrackId, Map<String, Value>)> = Vec::new();
-        for entry in self.editor_instrument_params.iter().chain(fresh).filter(|entry| self.queued_param_matches_session(entry)) {
+        let pending = self.editor_instrument_params.iter().chain(&self.unheld_instrument_edits).chain(fresh);
+        for entry in pending.filter(|entry| self.belongs_in_session(entry)) {
             let value = (entry.param.clone(), json!(entry.value));
             match held.iter_mut().find(|(track, _)| *track == entry.track) {
                 Some((_, values)) => values.extend([value]),

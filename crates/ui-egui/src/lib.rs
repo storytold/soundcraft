@@ -1599,12 +1599,20 @@ pub struct SoundApp {
     /// session value at queue time so a later command is not overwritten (see
     /// [`QueuedInstrumentParam`]).
     editor_instrument_params: Vec<QueuedInstrumentParam>,
+    /// Instrument parameters changed in their editors that the session doesn't hold: the instrument's
+    /// state has them once it is read. When it turns out to keep none, they are stored like those above.
+    unheld_instrument_edits: Vec<QueuedInstrumentParam>,
+    /// What those were before they were turned, by track, state generation and parameter: Undo gives it back.
+    turned_from: Vec<(TrackId, u64, String, f32)>,
     /// Tests stand in for an editor that shows host values: the corrections it was given.
     #[cfg(test)]
     editor_corrections: Option<Vec<(TrackId, usize, String, f32)>>,
     /// The plugin parameters given their own value back, for tests.
     #[cfg(test)]
     given_own: Vec<(TrackId, usize, &'static str)>,
+    /// What plugins were told their own values were, for tests.
+    #[cfg(test)]
+    told_own: Vec<(TrackId, usize, &'static str, f32)>,
     pub frame_ms: f32,
     last_frame: Option<f64>,
     /// Plugin scans started from the native menu bar that have not finished (#2632).
