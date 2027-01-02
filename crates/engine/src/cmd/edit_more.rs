@@ -44,7 +44,12 @@ fn has_clip_effects_clipboard(e: &Engine) -> std::result::Result<(), String> {
 }
 
 fn has_automation_clipboard(e: &Engine) -> std::result::Result<(), String> {
-    if e.clipboard.automation.iter().flatten().any(|l| !l.points.is_empty()) { Ok(()) } else { Err("no automation has been copied".into()) }
+    let cb = &e.clipboard;
+    if cb.automation.iter().chain(&cb.automation_curves).flatten().any(|l| !l.points.is_empty()) {
+        Ok(())
+    } else {
+        Err("no automation has been copied".into())
+    }
 }
 
 pub fn specs() -> Vec<CommandSpec> {
@@ -794,7 +799,11 @@ fn paste_to_current_automation(e: &mut Engine, p: &Value) -> Result<Value> {
         let inside = cb.automation.get(i % cb.automation.len().max(1)).and_then(|lanes| most(lanes));
         match (inside, cb.automation_curves.get(i % cb.automation_curves.len().max(1))) {
             (Some(src), Some(curves)) => Some(curves.iter().find(|l| l.param == src.param).unwrap_or(src)),
-            (None, Some(curves)) => most(curves),
+            // Every curve has the same two edges then, so the count can't tell which lane is meant.
+            (None, Some(curves)) => {
+                let same = curves.iter().find(|l| destinations.get(i) == Some(&l.param) && !l.points.is_empty());
+                same.or_else(|| most(curves))
+            }
             (inside, None) => inside,
         }
     };
@@ -1529,6 +1538,21 @@ mod tests {
         assert!(pasted["points"].as_u64().unwrap() > 0, "{pasted}");
         let vol = e.session().track(t).unwrap().lane(&AutoParam::Volume).unwrap().clone();
         assert!(vol.points.iter().any(|p| p.at >= 600 && (p.value + 6.0).abs() < 1e-2), "{:?}", vol.points);
+    }
+
+    #[test]
+    fn a_copy_between_breakpoints_pastes_the_curve_of_the_lane_it_goes_to() {
+        let (mut e, t, _) = session_with_clips(&[(0, 1000)]);
+        for (param, value) in [("volume", -6.0), ("pan", -1.0)] {
+            for at in [100, 400] {
+                e.execute("automation.set_point", &json!({"track": t.0, "param": param, "at": at, "value": value})).unwrap();
+            }
+        }
+        e.execute("edit.copy", &json!({"tracks": [t.0], "start": 200, "end": 300})).unwrap();
+        assert!(has_automation_clipboard(&e).is_ok(), "the menu item is disabled");
+        e.execute("edit.paste_to_current_automation", &json!({"tracks": [t.0], "at": 600})).unwrap();
+        let vol = e.session().track(t).unwrap().lane(&AutoParam::Volume).unwrap().clone();
+        assert!((vol.value_at(650, 0.0) + 6.0).abs() < 1e-2, "{:?}", vol.points);
     }
 
     #[test]
