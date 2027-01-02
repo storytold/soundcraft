@@ -2060,6 +2060,9 @@ impl MixEngine {
                 }
                 strip.readings = meter::InsertReadings::default();
                 for (i, ins) in t.mixer.inserts.iter().enumerate() {
+                    if let Some(at) = strip.insert_ages.get_mut(i) {
+                        *at = age;
+                    }
                     if let (Some(ins), Some(Some(slot))) = (ins, strip.plugins.get_mut(i)) {
                         if !slot.plays(ins) {
                             if strip::is_watched(strip.watched, i) && slot.is_bypassed(ins) {
@@ -2091,7 +2094,7 @@ impl MixEngine {
                 let m = self.meters.entry(t.id).or_default();
                 m.measure(&self.main, frames, &strip.readings);
                 m.plugin_failures = strip.failures;
-                m.late = Late { fader: clock.late(), ..Late::default() };
+                m.late = Late { fader: clock.late(), inserts: strip.insert_ages.map(|age| blk.clock(age).late()), ..Late::default() };
             }
         }
     }
@@ -2593,6 +2596,7 @@ impl MixEngine {
             fader: strip.clock.late(),
             pre_fader_sends: blk.clock(strip.send_pre_age).late(),
             post_fader_sends: blk.clock(strip.send_post_age).late(),
+            inserts: strip.insert_ages.map(|age| blk.clock(age).late()),
         };
         let src_fmt = strip_format(t, strip.buf.len());
         let law = self.pan_law;

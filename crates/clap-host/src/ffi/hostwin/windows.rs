@@ -18,7 +18,9 @@ use windows_sys::Win32::System::LibraryLoader::{
     GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS, GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT, GetModuleFileNameW, GetModuleHandleExW, GetModuleHandleW,
 };
 use windows_sys::Win32::System::Threading::GetCurrentThreadId;
-use windows_sys::Win32::UI::Input::KeyboardAndMouse::{GetActiveWindow, GetFocus, SetActiveWindow, SetFocus};
+use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
+    GetActiveWindow, GetAsyncKeyState, GetFocus, SetActiveWindow, SetFocus, VK_LBUTTON, VK_MBUTTON, VK_RBUTTON,
+};
 use windows_sys::Win32::UI::WindowsAndMessaging::{
     AdjustWindowRectEx, CS_GLOBALCLASS, CS_HREDRAW, CS_VREDRAW, CallNextHookEx, CallWindowProcA, CallWindowProcW, CreateWindowExW, DefWindowProcA,
     DefWindowProcW, DestroyWindow, DispatchMessageW, EnumChildWindows, EnumThreadWindows, FindWindowExW, GA_ROOT, GCLP_WNDPROC, GW_OWNER,
@@ -30,7 +32,7 @@ use windows_sys::Win32::UI::WindowsAndMessaging::{
     SetWindowLongPtrW, SetWindowPos, SetWindowTextW, SetWindowsHookExW, ShowWindow, UnhookWindowsHookEx, WH_GETMESSAGE, WM_CLOSE, WM_CREATE,
     WM_IME_COMPOSITION, WM_IME_COMPOSITIONFULL, WM_IME_ENDCOMPOSITION, WM_IME_NOTIFY, WM_IME_SELECT, WM_IME_SETCONTEXT, WM_IME_STARTCOMPOSITION,
     WM_LBUTTONDOWN, WM_MBUTTONDOWN, WM_NCDESTROY, WM_PARENTNOTIFY, WM_QUIT, WM_RBUTTONDOWN, WM_SIZE, WM_SIZING, WM_TIMER, WNDCLASSEXW, WNDPROC,
-    WS_CAPTION, WS_CHILD, WS_CLIPCHILDREN, WS_MAXIMIZEBOX, WS_MINIMIZEBOX, WS_OVERLAPPED, WS_POPUP, WS_SYSMENU, WS_THICKFRAME,
+    WS_CAPTION, WS_CHILD, WS_CLIPCHILDREN, WS_MAXIMIZEBOX, WS_MINIMIZEBOX, WS_OVERLAPPED, WS_POPUP, WS_SYSMENU, WS_THICKFRAME, WindowFromPoint,
 };
 use windows_sys::core::{PCWSTR, w};
 
@@ -39,6 +41,36 @@ pub const SUPPORTED: bool = true;
 /// Rust names the process's first thread "main"; the app runs its UI (and message loop) there.
 fn on_main_thread() -> bool {
     std::thread::current().name() == Some("main")
+}
+
+/// Whether a mouse button is down with the pointer on one of these host windows, or on a window a
+/// plugin made itself (a floating editor): taking hold of a control in a plugin's window begins so.
+pub fn mouse_down() -> bool {
+    // SAFETY: reads the state of three keys; no pointers.
+    [VK_LBUTTON, VK_RBUTTON, VK_MBUTTON].into_iter().any(|key| unsafe { GetAsyncKeyState(i32::from(key)) } < 0) && pointer_on_plugin_window()
+}
+
+fn pointer_on_plugin_window() -> bool {
+    let mut at = POINT { x: 0, y: 0 };
+    // SAFETY: `at` is valid and writable; the window functions accept a null or stale handle.
+    let root = unsafe { if GetCursorPos(&mut at) == 0 { std::ptr::null_mut() } else { GetAncestor(WindowFromPoint(at), GA_ROOT) } };
+    is_plugin_window(root)
+}
+
+/// One of these host windows, or one of this process that the app's own code didn't make.
+fn is_plugin_window(root: HWND) -> bool {
+    let (mut name, mut process) = ([0u16; 64], 0);
+    // SAFETY: `name` and `process` are valid, writable and live through the calls, and `name`'s length
+    // is passed along; the window functions accept a null or stale handle.
+    let (len, made_by, app) = unsafe {
+        GetWindowThreadProcessId(root, &mut process);
+        (GetClassNameW(root, name.as_mut_ptr(), name.len() as i32), GetWindowLongPtrW(root, GWLP_HINSTANCE), GetModuleHandleW(std::ptr::null()))
+    };
+    if process == std::process::id() && made_by != 0 && made_by != app as isize {
+        return true;
+    }
+    let name = usize::try_from(len).ok().and_then(|len| name.get(..len)).unwrap_or_default();
+    !name.is_empty() && class_name().is_some_and(|class| class.strip_suffix(&[0]) == Some(name))
 }
 
 fn wide(s: &str) -> Vec<u16> {

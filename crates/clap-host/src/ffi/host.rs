@@ -1,8 +1,9 @@
 use super::{
     AtomicBool, AtomicU8, AtomicU64, CLAP_EXT_GUI, CLAP_EXT_LATENCY, CLAP_EXT_LOG, CLAP_EXT_PARAMS, CLAP_EXT_STATE, CLAP_EXT_TRACK_INFO,
-    CLAP_EXT_TRACK_INFO_COMPAT, CLAP_LOG_ERROR, CLAP_LOG_FATAL, CLAP_LOG_WARNING, CLAP_TRACK_INFO_HAS_TRACK_NAME, CStr, EDIT_CAP, Mutex, Ordering,
-    PoisonError, c_char, c_void, clap_host, clap_host_gui, clap_host_latency, clap_host_log, clap_host_params, clap_host_state, clap_host_track_info,
-    clap_id, clap_log_severity, clap_param_clear_flags, clap_param_rescan_flags, clap_track_info, read_cstr, write_name,
+    CLAP_EXT_TRACK_INFO_COMPAT, CLAP_LOG_ERROR, CLAP_LOG_FATAL, CLAP_LOG_WARNING, CLAP_PARAM_RESCAN_VALUES, CLAP_TRACK_INFO_HAS_TRACK_NAME, CStr,
+    EDIT_CAP, Mutex, Ordering, PoisonError, c_char, c_void, clap_host, clap_host_gui, clap_host_latency, clap_host_log, clap_host_params,
+    clap_host_state, clap_host_track_info, clap_id, clap_log_severity, clap_param_clear_flags, clap_param_rescan_flags, clap_track_info, read_cstr,
+    write_name,
 };
 #[cfg(all(unix, not(target_os = "macos")))]
 use super::{CLAP_EXT_POSIX_FD_SUPPORT, CLAP_EXT_TIMER_SUPPORT, clap_host_posix_fd_support, clap_host_timer_support};
@@ -27,6 +28,8 @@ pub(crate) struct HostState {
     pub callback: AtomicBool,
     pub latency_changed: AtomicBool,
     pub params_rescan: AtomicBool,
+    /// The plugin replaced its parameter values itself (`CLAP_PARAM_RESCAN_VALUES`: a preset).
+    pub values_replaced: AtomicBool,
     /// Whether the plugin is active, and whose turn it is to say so.
     pub activation: super::activation::Activation,
     /// `clap_host_state.mark_dirty`.
@@ -38,9 +41,11 @@ pub(crate) struct HostState {
     pub gui_hide: AtomicBool,
     /// A size an embedded editor asked for (`width << 32 | height`; 0 = none pending).
     pub gui_resize: AtomicU64,
-    /// Parameter changes the plugin reported (output events: typically edits in its GUI),
-    /// waiting for the UI. Bounded by `EDIT_CAP`; the audio thread only `try_lock`s it.
-    pub edits: Mutex<Vec<(u32, f64)>>,
+    /// Parameter changes and gestures the plugin reported (output events: typically edits in its
+    /// GUI), waiting for the UI. Bounded by `EDIT_CAP`; the audio thread only `try_lock`s it.
+    pub edits: Mutex<Vec<super::events::Report>>,
+    /// Whether the editor's window is being opened, which the audio thread reads when the plugin reports a grab.
+    pub opening: super::events::Opening,
     /// How many blocks the plugin has processed.
     pub blocks: AtomicU64,
     /// The name of the track the plugin sits on, for `clap.track-info` (`None` until it is known).
@@ -62,6 +67,7 @@ impl Default for HostState {
             callback: AtomicBool::new(false),
             latency_changed: AtomicBool::new(false),
             params_rescan: AtomicBool::new(false),
+            values_replaced: AtomicBool::new(false),
             activation: super::activation::Activation::default(),
             dirty: AtomicBool::new(false),
             gui_closed: AtomicU8::new(0),
@@ -69,6 +75,7 @@ impl Default for HostState {
             gui_hide: AtomicBool::new(false),
             gui_resize: AtomicU64::new(0),
             edits: Mutex::new(Vec::with_capacity(EDIT_CAP)),
+            opening: super::events::Opening::default(),
             blocks: AtomicU64::new(0),
             track_name: Mutex::new(None),
             #[cfg(all(unix, not(target_os = "macos")))]
@@ -171,10 +178,13 @@ unsafe extern "C" fn host_log(_host: *const clap_host, severity: clap_log_severi
     }
 }
 
-unsafe extern "C" fn host_params_rescan(host: *const clap_host, _flags: clap_param_rescan_flags) {
+unsafe extern "C" fn host_params_rescan(host: *const clap_host, flags: clap_param_rescan_flags) {
     // SAFETY: the plugin passes back the host pointer we gave it.
     if let Some(s) = unsafe { state(host) } {
         s.params_rescan.store(true, Ordering::Relaxed);
+        if flags & CLAP_PARAM_RESCAN_VALUES != 0 {
+            s.values_replaced.store(true, Ordering::Relaxed);
+        }
     }
 }
 

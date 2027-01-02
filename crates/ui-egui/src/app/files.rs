@@ -20,6 +20,7 @@ impl SoundApp {
         self.settle_try_notes("");
         self.pending_send_pre_fader.clear();
         self.editor_instrument_params.clear();
+        self.touched_params.clear();
         // The marker a command went to was the old session's.
         self.marker_shown = None;
         self.replaced_states.clear();

@@ -455,8 +455,17 @@ unsafe fn push_param(out_events: *const clap_output_events, param_id: u32, value
 
 /// Push the host-visible parameter edit and an ignorable note event onto the output queue.
 unsafe fn push_gui_edit(out_events: *const clap_output_events, gain: u32) {
-    unsafe { push_param(out_events, gain, 0.25) };
     let out = unsafe { &*out_events };
+    // The hand on the control: a gesture around the value.
+    let gesture = |type_| {
+        let size = std::mem::size_of::<clap_event_param_gesture>() as u32;
+        let header = clap_event_header { size, time: 0, space_id: CLAP_CORE_EVENT_SPACE_ID, type_, flags: 0 };
+        let e = clap_event_param_gesture { header, param_id: gain };
+        assert!(unsafe { (out.try_push.unwrap())(out_events, &e.header) });
+    };
+    gesture(CLAP_EVENT_PARAM_GESTURE_BEGIN);
+    unsafe { push_param(out_events, gain, 0.25) };
+    gesture(CLAP_EVENT_PARAM_GESTURE_END);
     // Other event types are accepted and ignored by the host.
     let note = clap_event_note {
         header: clap_event_header {
@@ -519,7 +528,15 @@ unsafe fn process_block(f: &Fx, pr: &clap_process) -> clap_process_status {
         Some(unsafe { &*pr.audio_inputs })
     };
     let gain_id = if f.synth { 12 } else { 7 };
-    if f.gui_edit_pending.swap(false, Ordering::SeqCst) {
+    let mut next = 0u32;
+    let mode = f.mode.get();
+    if f.gui_edit_pending.load(Ordering::SeqCst) {
+        // The edit comes after what the host sets at the start of the block.
+        while next < count && unsafe { &*(ev.get.unwrap())(pr.in_events, next) }.time == 0 {
+            apply(f, unsafe { &*(ev.get.unwrap())(pr.in_events, next) });
+            next += 1;
+        }
+        f.gui_edit_pending.store(false, Ordering::SeqCst);
         f.gain.set(0.25);
         unsafe { push_gui_edit(pr.out_events, gain_id) };
     }
@@ -528,8 +545,6 @@ unsafe fn process_block(f: &Fx, pr: &clap_process) -> clap_process_status {
         f.start_reports_due.store(due - 1, Ordering::SeqCst);
         unsafe { push_param(pr.out_events, gain_id, 1.0) };
     }
-    let mode = f.mode.get();
-    let mut next = 0u32;
     let mut last_time = 0u32;
     for i in 0..n {
         while next < count {

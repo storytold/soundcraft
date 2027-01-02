@@ -1,9 +1,9 @@
 //! `ClapPlugin`: a loaded CLAP instance behind the safe `soundcraft_dsp::Plugin` trait.
 
-use crate::ffi::{EVENT_CAP, Event, GuiLink, Hosted, Instance, NotePort, PortBuffers, ProcessInput};
+use crate::ffi::{EVENT_CAP, Event, GuiLink, HostSet, Hosted, Instance, NotePort, PortBuffers, ProcessInput, Report, mouse_down};
 use clap_sys::ext::note_ports::{CLAP_NOTE_DIALECT_CLAP, CLAP_NOTE_DIALECT_MIDI};
 use soundcraft_dsp::plugin_activity::{Action, note};
-use soundcraft_dsp::{MidiMoved, ParamAdmission, Plugin, PluginEditor, PluginInfo, SysExQueue, Transport};
+use soundcraft_dsp::{GestureTracker, MidiMoved, ParamAdmission, ParamGesture, Plugin, PluginEditor, PluginInfo, RawGesture, SysExQueue, Transport};
 use std::sync::Arc;
 use std::sync::atomic::Ordering;
 
@@ -77,10 +77,11 @@ pub struct ClapPlugin {
     restarts: usize,
     steady: i64,
     transport: Option<Transport>,
+    host_set: Arc<HostSet>,
 }
 
 impl ClapPlugin {
-    pub(crate) fn new(inst: Instance, info: &'static PluginInfo) -> ClapPlugin {
+    pub(crate) fn new(mut inst: Instance, info: &'static PluginInfo) -> ClapPlugin {
         let ids: Vec<u32> = info
             .params
             .iter()
@@ -94,7 +95,10 @@ impl ClapPlugin {
         let read: Vec<Option<f32>> = info.params.iter().zip(&ids).map(|(p, id)| inst.param_value(*id).map(|v| p.clamp(v as f32))).collect();
         let known = read.iter().map(Option::is_some).collect();
         let values = read.iter().zip(info.params).map(|(r, p)| r.unwrap_or(p.default)).collect();
+        let host_set = Arc::new(HostSet::new(&ids));
+        inst.host_set = host_set.clone();
         ClapPlugin {
+            host_set,
             inst: Hosted::new(inst),
             bases: Default::default(),
             releasing: Vec::with_capacity(ids.len()),
@@ -160,6 +164,7 @@ impl ClapPlugin {
         let admission = queue(&mut self.queue, cid, f64::from(v));
         if admission == ParamAdmission::Accepted {
             *slot = v;
+            self.host_set.put(cid, f64::from(v));
             if let Some(k) = self.known.get_mut(i) {
                 *k = true;
             }
@@ -748,7 +753,15 @@ impl Plugin for ClapPlugin {
     fn open_editor(&mut self) -> Result<(), String> {
         let _activity = note(crate::FORMAT, self.info.name, Action::OpenWindow);
         let link = self.inst.gui().ok_or_else(|| "this plugin has no editor".to_string())?;
-        link.open(self.info.name, self.info.name)
+        // Just brought to the front: a control in it may be grabbed at once.
+        if link.is_open() {
+            return link.open(self.info.name, self.info.name);
+        }
+        // What it grabs while its window is made is not a hand, as when the editor handle opens it.
+        link.host().opening.begin();
+        let opened = link.open(self.info.name, self.info.name);
+        link.host().opening.end_in(GestureTracker::OPENING);
+        opened
     }
 
     fn close_editor(&mut self) {
@@ -759,7 +772,15 @@ impl Plugin for ClapPlugin {
 
     fn editor(&mut self) -> Option<Box<dyn PluginEditor>> {
         let window = self.inst.gui().is_some();
-        Some(Box::new(ClapEditor { link: self.inst.link(), info: self.info, ids: self.ids.clone(), window, track: None }))
+        Some(Box::new(ClapEditor {
+            link: self.inst.link(),
+            info: self.info,
+            ids: self.ids.clone(),
+            gestures: GestureTracker::default(),
+            host_set: self.host_set.clone(),
+            window,
+            track: None,
+        }))
     }
 
     fn state_reader(&mut self) -> Option<Box<dyn soundcraft_dsp::PluginStateReader>> {
@@ -778,10 +799,25 @@ struct ClapEditor {
     link: Arc<GuiLink>,
     info: &'static PluginInfo,
     ids: Vec<u32>,
+    gestures: GestureTracker,
+    host_set: Arc<HostSet>,
     /// The plugin has an editor (`clap.gui`).
     window: bool,
     /// The name of the track the plugin sits on, for the window title.
     track: Option<String>,
+}
+
+impl ClapEditor {
+    /// Notes the plugin's values, so a gesture can tell what a parameter was before it.
+    fn know_values(&mut self) {
+        for &id in &self.ids {
+            // Older than what the plugin says now.
+            self.host_set.take(id);
+            if let Some(v) = self.link.param_value(id) {
+                self.gestures.know(id, v);
+            }
+        }
+    }
 }
 
 impl PluginEditor for ClapEditor {
@@ -808,10 +844,25 @@ impl PluginEditor for ClapEditor {
     }
 
     fn open(&mut self) -> Result<(), String> {
+        let _activity = note(crate::FORMAT, self.info.name, Action::OpenWindow);
+        let title = soundcraft_dsp::editor_title(self.info.name, self.track.as_deref());
+        // Just brought to the front: a control in it may be grabbed at once.
+        if self.link.is_open() {
+            return self.link.open(self.info.name, &title);
+        }
         // Edits reported before the editor opened are stale.
         let _ = self.link.idle(self.info.name);
-        let _activity = note(crate::FORMAT, self.info.name, Action::OpenWindow);
-        self.link.open(self.info.name, &soundcraft_dsp::editor_title(self.info.name, self.track.as_deref()))
+        self.gestures.clear();
+        // Any grab it reports from now on, until the window has settled, is not a hand: the audio thread decides as it
+        // reports it, which the UI may read much later.
+        let host = self.link.host();
+        host.opening.begin();
+        let opened = self.link.open(self.info.name, &title);
+        // What it reported while its window was made; the edits in it still reach the session.
+        self.gestures.opened();
+        host.opening.end_in(GestureTracker::OPENING);
+        self.know_values();
+        opened
     }
 
     fn set_track_name(&mut self, name: &str) {
@@ -855,7 +906,33 @@ impl PluginEditor for ClapEditor {
             return Vec::new();
         }
         let mut out: Vec<(String, f32)> = Vec::new();
-        for (cid, v) in raw {
+        for report in raw {
+            let (cid, v) = match report {
+                Report::Value(id, v) => {
+                    self.gestures.change(id, v);
+                    (id, v)
+                }
+                // The session follows it, but no gesture takes it.
+                Report::Unrecorded(id, v) => {
+                    self.gestures.change_unrecorded(id, v);
+                    (id, v)
+                }
+                Report::Begin(id, host) => {
+                    if let Some(v) = host {
+                        self.gestures.know(id, v);
+                    }
+                    self.gestures.begin(id, mouse_down());
+                    continue;
+                }
+                Report::Aside(id) => {
+                    self.gestures.begin_aside(id);
+                    continue;
+                }
+                Report::End(id) => {
+                    self.gestures.end(id);
+                    continue;
+                }
+            };
             let Some(i) = self.ids.iter().position(|&x| x == cid) else { continue };
             let Some(p) = self.info.params.get(i) else { continue };
             let v = p.clamp(v as f32);
@@ -865,7 +942,29 @@ impl PluginEditor for ClapEditor {
                 None => out.push((p.id.to_string(), v)),
             }
         }
+        if self.link.host().values_replaced.swap(false, Ordering::Relaxed) {
+            self.gestures.values_replaced();
+        }
         out
+    }
+
+    fn gestures(&mut self) -> Vec<ParamGesture> {
+        let stale = self.gestures.is_stale();
+        // The range of a control, in the plugin's own numbers.
+        let span = |id: u32| {
+            let p = self.ids.iter().position(|&x| x == id).and_then(|i| self.info.params.get(i));
+            p.map_or(0.0, |p| f64::from(p.max - p.min))
+        };
+        let taken = self.gestures.take(span);
+        if stale {
+            self.know_values();
+        }
+        let gesture = |g: RawGesture| {
+            let p = self.info.params.get(self.ids.iter().position(|&x| x == g.id)?)?;
+            let value = |v: f64| p.clamp(v as f32);
+            Some(ParamGesture { id: p.id.to_string(), value: value(g.value), before: g.before.map(value), held: g.held })
+        };
+        taken.into_iter().filter_map(gesture).collect()
     }
 
     fn state_changed(&mut self) -> bool {
