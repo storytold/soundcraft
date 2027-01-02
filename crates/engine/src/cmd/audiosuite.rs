@@ -553,15 +553,17 @@ mod tests {
     }
 
     #[test]
-    fn hosted_plugin_ids_are_refused_with_the_reason() {
+    fn a_plugin_that_is_not_installed_is_named_and_leaves_the_clip() {
         crate::cmd::clap::leave_out_system_plugin_folders();
         let (mut e, id) = gained_clip();
-        for plugin in ["clap:com.example.reverb", "vst3:00112233445566778899AABBCCDDEEFF", "au:aufx:dely:appl"] {
+        let before = e.session_arc();
+        for plugin in ["clap:com.example.reverb", "vst3:00112233445566778899AABBCCDDEEFF", "au:aufx:zzzz:zzzz"] {
             let err = e.execute("audiosuite.process", &json!({"process": plugin, "clips": [id.0]})).unwrap_err().to_string();
-            assert!(err.contains("built-in"), "{plugin}: {err}");
+            assert!(err.contains(plugin), "{plugin}: {err}");
+            assert!(std::sync::Arc::ptr_eq(&before, &e.session_arc()), "{plugin} changed the session");
         }
         let spec = specs().into_iter().find(|s| s.id == "audiosuite.process").unwrap();
-        assert!(spec.params.contains("<built-in plugin id"), "the help says which ids it takes: {}", spec.params);
+        assert!(spec.params.contains("<plugin id: built-in (engine.plugins), or an installed"), "the help says which ids it takes: {}", spec.params);
     }
 
     #[test]
