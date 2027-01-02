@@ -3498,6 +3498,7 @@ mod tests {
         }
         let outputs_held = Arc::new(AtomicBool::new(false));
         let (inputs_tx, inputs_rx) = channel::<usize>();
+        let (let_go, late) = channel::<()>();
         let held = Arc::clone(&outputs_held);
         let worker = Worker::start(Duration::from_millis(20), move || {
             let feed = MidiFeed::default();
@@ -3517,8 +3518,8 @@ mod tests {
                         Hold(Arc::clone(&held))
                     },
                 );
-                // Opening takes longer than the caller waits.
-                std::thread::sleep(Duration::from_millis(80));
+                // Opening takes longer than the caller waits, however late the system wakes that one.
+                let _ = late.recv();
                 for (id, name) in &listed {
                     open.push((id.clone(), name.clone(), Arc::new(AtomicBool::new(true)), ()));
                 }
@@ -3529,6 +3530,7 @@ mod tests {
         });
         let mut worker = worker.unwrap();
         assert!(worker.ask(&[], false).is_none(), "not answered in time");
+        drop(let_go);
         assert_eq!(inputs_rx.recv_timeout(Duration::from_secs(5)), Ok(2), "both inputs are open again");
         assert!(!outputs_held.load(Ordering::Acquire), "the outputs are let go of with the scan, not with its answer");
     }
