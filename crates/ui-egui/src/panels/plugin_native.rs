@@ -168,11 +168,15 @@ pub(super) fn begin(app: &mut SoundApp, ctx: &Context) {
         app.native_plugins.keep(&open, app.ui.plugin_window_focus.replaced);
     } else if !app.native_plugins.open.is_empty() {
         // On Windows a plugin's own editor belongs to the window it was opened from, and is destroyed with it: it is
-        // closed first, while the plugin still has it.
-        if cfg!(windows)
-            && let Some(p) = app.player()
-        {
-            p.close_editors();
+        // closed first, while the plugin still has it. One in a window with SoundCraft's rows on top belongs to that
+        // window, which stays.
+        if cfg!(windows) {
+            let open = app.player().map(|p| p.open_editors()).unwrap_or_default();
+            for (track, slot) in open.into_iter().filter(|&at| !super::plugin_dock::shows(app, at)) {
+                if let Some(p) = app.player() {
+                    p.close_editor(track, slot);
+                }
+            }
         }
         app.native_plugins.open.clear();
     }
