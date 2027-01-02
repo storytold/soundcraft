@@ -154,9 +154,13 @@ pub fn sample_strip(app: &mut SoundApp, ui: &mut Ui, tid: TrackId, ins: &Insert)
     let audio = ins.sample.and_then(|id| s.pool.get(id)).cloned();
     ui.horizontal(|ui| {
         let can_pick = app.services.pick_open.is_some();
+        // Like Bypass and Impulse Response, leave Space for the transport before the focused button can act.
         let load = ui.add_enabled(can_pick, egui::Button::new(crate::localization::text("Load Sample…")));
-        let load = if can_pick { load } else { load.on_disabled_hover_text(crate::localization::text("Drop an audio file on this window")) };
-        if load.clicked()
+        let native = app.native_plugins.has(ui.ctx().viewport_id());
+        let load =
+            if can_pick || native { load } else { load.on_disabled_hover_text(crate::localization::text("Drop an audio file on this window")) };
+        let key = egui::Id::unique(("mix.sampler_load", tid.0));
+        if crate::panels::plugin_native::file_dialog_due(app, ui.ctx(), key, load.clicked())
             && let Some(pick) = &app.services.pick_open
             && let Some(path) = pick("mix.sampler_load", craft_audio::DECODE_EXTENSIONS)
         {
@@ -185,10 +189,10 @@ pub fn sample_strip(app: &mut SoundApp, ui: &mut Ui, tid: TrackId, ins: &Insert)
         (Some(src), None) => format!("{}: missing", src.name),
         _ => "No sample".to_string(),
     };
-    ui.label(egui::RichText::new(info).font(mono(11.0)).color(t.text_dim));
+    ui.add(crate::controls::report_text(egui::RichText::new(info).font(mono(11.0)).color(t.text_dim)));
     let (r, resp) = ui.allocate_exact_size(vec2(ui.available_width().max(300.0), 96.0), Sense::click_and_drag());
     let p = ui.painter_at(r);
-    p.rect_filled(r, 4.0, t.playlist_bg);
+    p.rect_filled(r, 4.0, t.waveform_ground);
     p.rect_stroke(r, 4.0, Stroke::new(1.0, t.border), StrokeKind::Inside);
     let grab_id = ui.scope_id().with(("sample_marker", tid.0));
     // Where the primary button went down: `press_origin` is that of the latest press of any button.
@@ -206,7 +210,10 @@ pub fn sample_strip(app: &mut SoundApp, ui: &mut Ui, tid: TrackId, ins: &Insert)
     let Some(audio) = audio else {
         // An empty strip has no marker: forget one grabbed before the sample went away.
         ui.ctx().data_mut(|d| d.remove::<Option<String>>(grab_id));
-        p.text(r.center(), Align2::CENTER_CENTER, crate::localization::text("Drop an audio file here"), regular(12.0), t.text_dim);
+        // A native window takes no drop (its Load button opens a file), so it does not offer one.
+        if !app.native_plugins.has(ui.ctx().viewport_id()) {
+            p.text(r.center(), Align2::CENTER_CENTER, crate::localization::text("Drop an audio file here"), regular(12.0), t.text_dim);
+        }
         return;
     };
     let frames = audio.frames().max(1);
@@ -278,6 +285,7 @@ pub fn sample_strip(app: &mut SoundApp, ui: &mut Ui, tid: TrackId, ins: &Insert)
         && let (Some(id), Some(pos)) = (grabbed.as_deref(), resp.interact_pointer_pos())
     {
         let pct = ((pos.x - r.min.x) / r.width().max(1.0) * 100.0).clamp(0.0, 100.0);
+        app.touch_panel_param(tid, soundcraft_mix::INSTRUMENT_SLOT, id, pct);
         let _ = app.engine.execute_merged(
             "mix.instrument_param",
             &json!({"track": tid.0, "param": id, "value": pct}),

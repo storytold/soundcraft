@@ -14,16 +14,18 @@ impl SoundApp {
         self.recovery_retention = RecoveryRetention::Normal;
         self.audio_health_report = None;
         self.doc_epoch = self.doc_epoch.wrapping_add(1);
+        // Pending plug-in edits belong to the previous document, even when the new one reuses its track IDs.
+        self.editor_states.clear();
+        self.unstored_plugins.clear();
         self.settle_try_notes("");
         self.pending_send_pre_fader.clear();
         self.editor_instrument_params.clear();
+        self.touched_params.clear();
         // The marker a command went to was the old session's.
         self.marker_shown = None;
         self.replaced_states.clear();
         self.watched_plugins.clear();
         self.export_edits.clear();
-        self.editor_states.clear();
-        self.unstored_plugins.clear();
         // What Undo changed, and where the last edit went, was the old session's too.
         self.history_moves.clear();
         self.instrument_panel_step = None;
@@ -211,10 +213,11 @@ impl SoundApp {
         if self.take_plan.is_none() || !std::mem::take(&mut self.take_unsaved) || !self.take_notice_shown() {
             return;
         }
-        let unread = super::playback::take_unread();
+        let in_media = self.take_plan.as_ref().is_none_or(|plan| plan.in_media_folder());
+        let unread = super::playback::take_unread(in_media);
         let Some(notice) = self.take_notice.take() else { return };
         let Some(at) = notice.find(unread) else { return };
-        let saved = format!("{} {}", &notice[..at + unread.len()], super::playback::take_waits());
+        let saved = format!("{} {}", &notice[..at + unread.len()], super::playback::take_waits(in_media));
         let mut status = self.ui.status.replacen(notice.as_str(), &saved, 1);
         if let Some(at) = status.find(&saved) {
             let end = at + saved.len();
@@ -398,7 +401,17 @@ impl SoundApp {
     /// `close_autosave`) even when its tail ends before the window closes.
     pub(crate) fn request_quit(&mut self) {
         self.take_at_quit |= self.engine.transport.recording || self.take_tail.is_some() || self.finishing.is_some();
-        self.quit_requested = true;
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            if self.clip_export.needs_quit_snapshot() {
+                self.apply_last_editor_edits();
+            }
+            self.quit_requested = !self.clip_export.defer_approved_quit(&self.engine, self.doc_epoch);
+        }
+        #[cfg(target_arch = "wasm32")]
+        {
+            self.quit_requested = true;
+        }
     }
 
     /// Done with the open session. Unsaved changes stay in its autosave folder for the next
@@ -546,7 +559,7 @@ impl SoundApp {
             self.close_autosave();
         }
         match claim.recover(&mut self.engine) {
-            Ok(soundcraft_engine::autosave::Recovered { missing, keep_plan, midi_unread, midi_gaps }) => {
+            Ok(soundcraft_engine::autosave::Recovered { missing, keep_plan, midi_unread, midi_gaps, midi_dropped }) => {
                 if keep_current {
                     self.release_autosave(true);
                 }
@@ -565,13 +578,27 @@ impl SoundApp {
                     && ((!left.is_copy() && self.engine.path == left.origin) || (left.recording && left.is_latest()))
                     && claim.retire_replaced(&mut self.engine, self.autosaver.as_ref().map(|writer| writer.replacement()));
                 let mut answer = soundcraft_engine::recovery::opened(&self.engine, left, &missing, keep_plan, removed);
+                // A movie that is away is among `missing` too, once.
+                let movies = self.engine.session().videos.iter().filter(|v| v.offline.is_some()).count();
+                let audio = missing.len().saturating_sub(movies);
                 let mut status = match missing.len() {
                     0 if self.engine.path.is_none() => crate::localization::text("Recovered as a copy. Use Save As to keep it.").into(),
                     0 => crate::localized_format!("Recovered “{name}”. Save it to keep the changes.", name = left.name),
-                    n => crate::localized_format!(
+                    n if movies == 0 => crate::localized_format!(
                         "Recovered “{name}”, but {n} audio file(s) are missing or cut off. Save it to keep the changes.",
                         name = left.name,
                         n = n
+                    ),
+                    _ if audio == 0 => crate::localized_format!(
+                        "Recovered “{name}”, but {n} movie(s) are missing. Save it to keep the changes.",
+                        name = left.name,
+                        n = movies
+                    ),
+                    _ => crate::localized_format!(
+                        "Recovered “{name}”, but {audio} audio file(s) are missing or cut off, and {movies} movie(s) are missing. Save it to keep the changes.",
+                        name = left.name,
+                        audio = audio,
+                        movies = movies
                     ),
                 };
                 if let Some(u) = left.unanswered() {
@@ -585,7 +612,7 @@ impl SoundApp {
                     let lost = crate::localization::text("Some of the recorded MIDI couldn't be read.");
                     status = format!("{status} {lost}");
                 }
-                if let Some(gap) = super::midi::midi_take_problem(midi_gaps, 0, true, 0) {
+                if let Some(gap) = super::midi::midi_take_problem(midi_gaps, &midi_dropped, 0, true, 0) {
                     status = format!("{status} {gap}.");
                 }
                 // The session file may have been saved since this autosave, so the recovery has no
@@ -602,6 +629,12 @@ impl SoundApp {
                 // The take of the session left behind won't be placed, and the user is told so too.
                 if let Some(note) = take_note {
                     status = format!("{status} {note}");
+                }
+                // A take of the unfinished pass was held over an edit-locked clip: say so, and ask.
+                if !self.engine.locked_takes.held.is_empty() {
+                    let held = super::playback::held_takes_status(&self.engine.locked_takes);
+                    status = format!("{status} {held}");
+                    self.dialogs.ask_place_takes();
                 }
                 self.ui.say(status);
                 Ok(answer)
@@ -656,6 +689,10 @@ fn plan_kept_notice(left: &soundcraft_engine::autosave::Leftover, why: soundcraf
             "A take recorded into a folder that is no longer in the Media Folders list stays on disk: save your work, add that folder back to the Media Folders list in Settings, then recover “{name}” again to place it.",
             name = left.name
         ),
+        PlanKept::SessionAway => crate::localized_format!(
+            "A take in the session's folder couldn't be read, and stays on disk: save your work, reconnect the drive it is on and restart SoundCraft, then recover “{name}” again to place it.",
+            name = left.name
+        ),
         PlanKept::Away => crate::localized_format!(
             "A take recorded into a Media Folder that isn't connected stays on disk: save your work, reconnect that folder and restart SoundCraft, then recover “{name}” again to place it.",
             name = left.name
@@ -692,7 +729,7 @@ fn recovery_waits_for_the_open_sessions_unplaced_take_even_if_the_session_is_cle
     app.run("session.save_as", json!({"path":dir.path().join("Song.scraft")})).unwrap();
     assert!(!app.has_unsaved_changes());
     let track = app.engine.session().tracks[0].id;
-    let take = Take { track, path: dir.path().join("Vocal_01.wav"), channels: 1, bus: false };
+    let take = Take { track, path: dir.path().join("Vocal_01.wav"), channels: 1, bus: false, input_offset: 0 };
     app.take_plan = Some(Recording {
         start: 0,
         pass: None,
@@ -702,6 +739,7 @@ fn recovery_waits_for_the_open_sessions_unplaced_take_even_if_the_session_is_cle
         rate: 48_000,
         new_playlists: false,
         takes: vec![take],
+        placed: Vec::new(),
     });
     let blocked = dir.path().join("Blocked");
     std::fs::write(&blocked, b"file, not a folder").unwrap();
@@ -790,7 +828,7 @@ mod tests {
         let blocked = dir.path().join("a file, not a folder");
         std::fs::write(&blocked, b"x").unwrap();
         let mut app = edited(&blocked);
-        let take = io::Take { track: app.engine.session().tracks[0].id, path: "Vox_01.wav".into(), channels: 1, bus: false };
+        let take = io::Take { track: app.engine.session().tracks[0].id, path: "Vox_01.wav".into(), channels: 1, bus: false, input_offset: 0 };
         app.take_plan = Some(io::Recording {
             start: 0,
             pass: None,
@@ -800,6 +838,7 @@ mod tests {
             rate: 48_000,
             takes: vec![take],
             new_playlists: false,
+            placed: Vec::new(),
         });
         app.recover(&left[0]);
         assert!(app.take_plan.is_some(), "{}", app.ui.status);

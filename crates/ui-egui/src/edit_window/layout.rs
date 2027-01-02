@@ -1,4 +1,4 @@
-use super::{Arc, Pos2, Rect, Samples, Session, Track, TrackId, Ui, pos2};
+use super::{Arc, Pos2, Rect, Samples, Session, Track, Ui, pos2};
 use soundcraft_engine::Engine;
 use soundcraft_engine::cmd::INSERT_SECTIONS;
 use soundcraft_model::ZoomState;
@@ -22,12 +22,13 @@ pub(super) type Column = (&'static str, &'static str, &'static str, f32);
 /// Every optional column, left to right.
 pub(super) fn columns() -> impl Iterator<Item = Column> {
     let inserts = INSERT_SECTIONS.iter().map(|s| (s.id, s.label, s.title, PLUGIN_COLUMN_W));
-    std::iter::once(("instruments", "Instruments", "INSTRUMENT", PLUGIN_COLUMN_W)).chain(inserts).chain([
-        ("sends_ae", "Sends A-E", "SENDS A-E", PLUGIN_COLUMN_W),
-        ("sends_fj", "Sends F-J", "SENDS F-J", PLUGIN_COLUMN_W),
-        ("io", "I/O", "I/O", 94.0),
-        ("comments", "Comments", "COMMENTS", COLUMN_W),
-    ])
+    [("comments", "Comments", "COMMENTS", COLUMN_W), ("instruments", "Instruments", "INSTRUMENT", PLUGIN_COLUMN_W)].into_iter().chain(inserts).chain(
+        [
+            ("sends_ae", "Sends A-E", "SENDS A-E", PLUGIN_COLUMN_W),
+            ("sends_fj", "Sends F-J", "SENDS F-J", PLUGIN_COLUMN_W),
+            ("io", "I/O", "I/O", 94.0),
+        ],
+    )
 }
 
 /// Whether column `id` holds insert slots.
@@ -60,10 +61,11 @@ pub fn meter_channels(s: &Session, t: &Track) -> usize {
 }
 
 /// The width of the track headers (without the optional columns). Like Pro Tools, it widens to fit
-/// the widest meter of the tracks shown, so every track's meter starts at the same place.
+/// the widest meter of the tracks shown, and the deepest nested one, so a track in folders has as much room as any other.
 pub fn track_header_width(s: &Session) -> f32 {
-    let widest = s.tracks.iter().filter(|t| super::tracks::in_edit_window(s, t)).map(|t| meter_channels(s, t)).max().unwrap_or(1);
-    HEADER_W + meter_width(widest) - METER_W
+    let shown = s.tracks.iter().filter(|t| super::tracks::in_edit_window(s, t));
+    let extra = shown.map(|t| super::tracks::nest_inset(s, t) + meter_width(meter_channels(s, t)) - METER_W);
+    HEADER_W + extra.fold(0.0, f32::max)
 }
 
 pub fn header_width(s: &Session, cols: &[Column]) -> f32 {
@@ -119,6 +121,11 @@ pub struct EditLayout {
     /// After Playback: where the view and the playhead were at a stop, until the view shows the playhead.
     #[serde(skip)]
     pub(crate) stopped: Option<(Samples, Samples)>,
+    /// The locator Left/Right Arrow last brought to the middle of the view, with the edit selection's start and end at
+    /// that moment: zoom holds it there only while that selection is unchanged. None once an arrow has centred the
+    /// selection instead, for a locator never set.
+    #[serde(skip)]
+    pub(crate) centred_locator: Option<(Samples, Samples, Samples)>,
     /// The current swipe's movement per axis until either passes 6 points; it scrolls only along the larger.
     #[serde(skip)]
     pub(super) swipe: egui::Vec2,
@@ -223,50 +230,33 @@ pub const LANE_H: f32 = 46.0;
 /// The gutter between two tracks.
 pub(super) const GUTTER: f32 = 1.0;
 
-/// The gutter above a folder and below its last shown member, so each folder reads as a block.
+/// The gutter around an outermost folder and everything inside it, so the whole of it reads as a block.
 pub(super) const FOLDER_GUTTER: f32 = 7.0;
 
-/// The gutters of `rows` (the tracks the Edit window shows, top to bottom): the one above the
-/// first row, then the one below each row. A gutter is [`FOLDER_GUTTER`] where the next row is a
-/// folder, sits in a folder the row is not in (a folder whose own row is hidden), or lies outside
-/// a folder the row is in (the row itself, when it is a folder), above a first row that is or sits
-/// in a folder, and below a last row that does; [`GUTTER`] between
-/// other rows, below a last row outside folders, and nothing above a first row outside folders.
-/// Each boundary gets one gutter, so a folder ending right where another starts doesn't double
-/// the gap.
+/// The gutters of `rows` (the tracks the Edit window shows, top to bottom): the one above the first row, then the one
+/// below each row. A gutter is [`FOLDER_GUTTER`] where an outermost folder's block starts or ends, and [`GUTTER`]
+/// between other rows, those inside one block included. Nothing goes above a first row outside folders.
 pub(super) fn gutters(s: &Session, rows: &[&Track]) -> (f32, Vec<f32>) {
     let parents: std::collections::HashMap<_, _> = s.tracks.iter().map(|t| (t.id, t.folder)).collect();
-    // A track's folders, innermost first, itself included when it is one, into `chain`. Bounded
-    // by the track count, so a folder chain that loops can't hang the frame.
-    let folders = |t: &Track, chain: &mut Vec<TrackId>| {
-        chain.clear();
-        chain.extend(t.is_folder().then_some(t.id));
+    // The outermost folder a track is or sits in. Bounded by the track count, so a folder chain that loops can't hang
+    // the frame.
+    let block = |t: &Track| {
+        let mut outermost = t.is_folder().then_some(t.id);
         let mut current = t.folder;
-        while let Some(f) = current.filter(|f| chain.len() <= s.tracks.len() && parents.contains_key(f)) {
-            chain.push(f);
+        for _ in 0..s.tracks.len() {
+            let Some(f) = current.filter(|f| parents.contains_key(f)) else { break };
+            outermost = Some(f);
             current = parents.get(&f).copied().flatten();
         }
+        outermost
     };
-    // Each row's chain is worked out once: the row's and the next row's, swapped as we go.
-    let (mut this, mut next) = (Vec::new(), Vec::new());
     let Some(first) = rows.first() else { return (0.0, Vec::new()) };
-    folders(first, &mut this);
-    let above = if this.is_empty() { 0.0 } else { FOLDER_GUTTER };
+    let mut this = block(first);
+    let above = if this.is_some() { FOLDER_GUTTER } else { 0.0 };
     let mut below = Vec::with_capacity(rows.len());
-    for after in rows.iter().skip(1).map(Some).chain([None]) {
-        let gutter = match after {
-            Some(after) => {
-                folders(after, &mut next);
-                // Above a folder the gutter is wide whatever the row leaves, and so is one where the rows enter or
-                // leave a folder, so a folder whose own row is hidden still gets a wide gutter on both sides.
-                let wide = after.is_folder() || this.iter().any(|f| !next.contains(f)) || next.iter().any(|f| !this.contains(f));
-                std::mem::swap(&mut this, &mut next);
-                if wide { FOLDER_GUTTER } else { GUTTER }
-            }
-            None if this.is_empty() => GUTTER,
-            None => FOLDER_GUTTER,
-        };
-        below.push(gutter);
+    for after in rows.iter().skip(1).map(|t| block(t)).chain([None]) {
+        below.push(if this == after { GUTTER } else { FOLDER_GUTTER });
+        this = after;
     }
     (above, below)
 }

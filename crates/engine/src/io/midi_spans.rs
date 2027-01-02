@@ -146,7 +146,7 @@ fn heard_before(events: &[MidiTakeEvent], span: &MidiTakeSpan, devices: &[String
 /// round with the next entry), the marks it lacks are added, so the keys still down end in the
 /// round the span ended in.
 fn loop_span_events(events: &[MidiTakeEvent], span: &MidiTakeSpan, devices: &[String]) -> Vec<MidiTakeEvent> {
-    let wrap = |at| MidiTakeEvent { at, device: u8::MAX, status: MidiTakeEvent::WRAP, data1: 0, data2: 0 };
+    let wrap = |at| MidiTakeEvent { at, device: u8::MAX, status: MidiTakeEvent::WRAP, data1: 0, data2: 0, echo: false };
     let (from, to) = (span.from.map_or(0, |p| p.entry), span.to.map_or(usize::MAX, |p| p.entry));
     let marker = |e: &MidiTakeEvent| matches!(e.status, MidiTakeEvent::WRAP | MidiTakeEvent::LOST);
     let mut kept: Vec<MidiTakeEvent> =
@@ -185,7 +185,8 @@ fn keys_down(events: &[MidiTakeEvent]) -> Vec<MidiTakeEvent> {
     let key = |e: &MidiTakeEvent| (e.device, e.status & 0x0F, e.data1 & 0x7F);
     let mut down: Vec<MidiTakeEvent> = Vec::new();
     for e in events {
-        if e.status == MidiTakeEvent::LOST {
+        // A loss ends the keys its input held, and so does the MIDI Keyboard window closing.
+        if matches!(e.status, MidiTakeEvent::LOST | MidiTakeEvent::CLOSED) {
             down.retain(|d| e.device != u8::MAX && e.device != d.device);
         } else if matches!(e.status & 0xF0, 0x80 | 0x90) {
             down.retain(|d| key(d) != key(e));
@@ -208,6 +209,53 @@ pub fn pass_with_known_stop(pass: MidiPass, uncollected: u64) -> MidiPass {
     }
 }
 
+/// The inputs whose events were dropped within `range` ([`MidiTakeEvent::LOST`] marks among the
+/// events the take keeps), by their names in `devices`, in the order of their first mark.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct DroppedMidi {
+    /// The inputs named by their marks.
+    pub names: Vec<String>,
+    /// How many of the marks those are.
+    pub named: usize,
+    /// A mark for every input (the record queue was full): what every input held ends there.
+    pub every: bool,
+    /// A part of the take counted more gaps than marks named here.
+    pub unnamed: bool,
+}
+
+impl DroppedMidi {
+    /// Add what one part of the take kept (`other`), for which the take counted `gaps` gaps.
+    pub(crate) fn merge(&mut self, other: DroppedMidi, gaps: usize) {
+        self.unnamed |= other.unnamed || gaps > other.named;
+        self.named += other.named;
+        self.every |= other.every;
+        for name in other.names {
+            if !self.names.contains(&name) {
+                self.names.push(name);
+            }
+        }
+    }
+}
+
+/// The [`DroppedMidi`] inputs of a take. A mark of an input without a name, or of no single input,
+/// names nothing; one for every input sets `every`. Only the events the take keeps count, as for
+/// its gaps.
+pub fn dropped_midi(events: &[MidiTakeEvent], range: Range, devices: &[String]) -> DroppedMidi {
+    let mut out = DroppedMidi::default();
+    let kept = events.iter().take(super::MAX_MIDI_TAKE_EVENTS);
+    for e in kept.filter(|e| e.status == MidiTakeEvent::LOST && e.at >= range.start && e.at < range.end) {
+        if e.device == u8::MAX {
+            out.every = true;
+        } else if let Some(name) = devices.get(usize::from(e.device)).filter(|n| !n.is_empty()) {
+            out.named += 1;
+            if !out.names.contains(name) {
+                out.names.push(name.clone());
+            }
+        }
+    }
+    out
+}
+
 /// Make the clips of a pass on the tracks that recorded it: those in record from its start to its end over the
 /// whole pass, and those whose take started or ended during it over their part of it, each part a clip of its own
 /// (in a loop pass, the parts of one track are one clip over the loop). `tracks` is settled
@@ -223,10 +271,19 @@ pub fn add_midi_tracks(
 ) -> MidiTake {
     let MidiTakeData { events, sysex } = take;
     let mut out = add_midi_take(e, range, pass, take, devices, &tracks.inputs, same_pass);
+    // The inputs dropped in what each part of the take keeps: a mark no part keeps names nothing.
+    if !tracks.inputs.is_empty() {
+        out.dropped.merge(dropped_midi(events, range, devices), out.gaps);
+    }
     let mut add = |out: &mut MidiTake, range: Range, parts: &[MidiTakePart<'_>]| {
         let same_pass = same_pass || !out.clips.is_empty();
         let more = add_midi_recording_parts(e, range, parts, devices, same_pass);
         out.clips.extend(more.clips);
+        let mut dropped = DroppedMidi::default();
+        for part in parts {
+            dropped.merge(dropped_midi(part.take.events, range, devices), 0);
+        }
+        out.dropped.merge(dropped, more.gaps);
         out.gaps = out.gaps.max(more.gaps);
     };
     match pass {
@@ -279,4 +336,19 @@ pub fn add_midi_tracks(
         }
     }
     out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A key held when the MIDI Keyboard window closes is not down for a span that starts after:
+    /// the close ends it, as a loss would.
+    #[test]
+    fn a_key_released_by_the_keyboard_window_closing_is_not_down_after_it() {
+        let ev = |at, status, data1, data2| MidiTakeEvent { at, device: 0, status, data1, data2, echo: false };
+        let events = [ev(10, 0x90, 60, 100), ev(20, MidiTakeEvent::CLOSED, 0, 0)];
+        assert!(keys_down(&events).is_empty());
+        assert_eq!(keys_down(&events[..1]).len(), 1);
+    }
 }

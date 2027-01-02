@@ -9,6 +9,7 @@ repository.workspace = true
 
 [dependencies]
 craft-aaf.workspace = true
+craft-atomic.workspace = true
 soundcraft-interchange.workspace = true
 craft-score.workspace = true
 craft-xml.workspace = true
@@ -26,7 +27,9 @@ soundcraft-mix.workspace = true
 soundcraft-video.workspace = true
 serde.workspace = true
 serde_json.workspace = true
+getrandom = "0.4"
 thiserror.workspace = true
+web-time.workspace = true
 log.workspace = true
 craft-docpath.workspace = true
 blake3 = "1"
@@ -42,8 +45,14 @@ craft-media = { workspace = true, features = ["mxf"] }
 same-file.workspace = true
 tempfile = "3"
 
+[target.'cfg(any(target_os = "macos", target_os = "freebsd"))'.dependencies]
+exacl = "0.13"
+
 [target.'cfg(windows)'.dependencies]
 winsafe = { version = "0.0.29", features = ["kernel"] }
+
+[target.'cfg(all(target_arch = "wasm32", target_os = "unknown"))'.dependencies]
+getrandom = { version = "0.4", features = ["wasm_js"] }
 
 # Unix: inspect native publication errors; Linux also preserves access lists and security labels.
 # The account SoundCraft runs as decides which kept copies it trusts and which files it may replace.

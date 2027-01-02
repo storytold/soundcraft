@@ -70,6 +70,13 @@ pub(super) fn overlay(app: &mut SoundApp, ui: &mut Ui, tl: Rect, area: Rect) {
     let s = app.engine.session();
     let painter = ui.painter().with_clip_rect(area);
     marker_notches(&painter.with_clip_rect(tl), s, tl, &app.edit_layout.rows);
+    // The left and right locators run through every track (#1969).
+    let (l, r) = soundcraft_engine::cmd::locators(&s.edit);
+    for x in [x_of(s, tl, l), x_of(s, tl, r)] {
+        if x >= tl.min.x && x <= tl.max.x {
+            painter.line_segment([pos2(x, tl.min.y), pos2(x, tl.max.y)], Stroke::new(1.0, t.text));
+        }
+    }
     let sel = s.edit.selection;
     // The insertion point blinks while playing too, standing still at its place
     // while the playhead (its own colour) moves on, like the incumbent.
@@ -95,9 +102,15 @@ pub(super) fn overlay(app: &mut SoundApp, ui: &mut Ui, tl: Rect, area: Rect) {
         }
         ui.ctx().request_repaint_after_secs(((1.0 - phase.fract()) / 2.0) as f32);
     }
-    if app.is_playing() {
+    // While paused the line stays where Play will continue from.
+    if app.is_playing() || app.engine.is_paused() {
         let x = x_of(s, tl, app.position());
-        painter.line_segment([pos2(x, area.min.y), pos2(x, area.max.y)], Stroke::new(1.5, playhead_colour(&t, app.engine.transport.recording)));
+        let (ends, recording) = ([pos2(x, area.min.y), pos2(x, area.max.y)], app.engine.transport.recording);
+        if recording {
+            // The red alone doesn't stand out from the lanes.
+            painter.line_segment(ends, Stroke::new(3.5, t.insertion));
+        }
+        painter.line_segment(ends, Stroke::new(1.5, playhead_colour(&t, recording)));
     }
     // Outline of where a clip move lands (the lanes draw the clips themselves there). A copy
     // also marks each outline with a plus and shows the copy pointer, so it doesn't rest on colour.
@@ -139,6 +152,16 @@ pub(super) fn overlay(app: &mut SoundApp, ui: &mut Ui, tl: Rect, area: Rect) {
         let x = x_of(s, tl, to);
         painter.line_segment([pos2(x, r[1]), pos2(x, r[3])], Stroke::new(2.0, Color32::WHITE));
     }
+    if let Some(Gesture::ZoomBox { start }) = &app.gesture
+        && !app.zoom_drag.out
+    {
+        let crate::ZoomDrag { current, lane_y, .. } = &app.zoom_drag;
+        let (x0, x1) = (start.min(*current).clamp(tl.min.x, tl.max.x), start.max(*current).clamp(tl.min.x, tl.max.x));
+        let box_rect = Rect::from_min_max(pos2(x0, lane_y[0].max(tl.min.y)), pos2(x1, lane_y[1].min(tl.max.y)));
+        let zoom_painter = painter.with_clip_rect(tl);
+        zoom_painter.rect_filled(box_rect, 0.0, Color32::from_white_alpha(16));
+        zoom_painter.rect_stroke(box_rect, 0.0, Stroke::new(1.0, Color32::WHITE), StrokeKind::Inside);
+    }
     if let Some(Gesture::Crossfade { track, clips, to }) = &app.gesture
         && let Some((_, row)) = app.edit_layout.rows.iter().find(|(i, _)| *i == track.0)
         && let Some(lane) = s.track(*track).map(|t| lane_rect(s, t, super::rect(*row), tl))
@@ -160,7 +183,7 @@ pub(super) fn overlay(app: &mut SoundApp, ui: &mut Ui, tl: Rect, area: Rect) {
     }
     if matches!(app.gesture, Some(Gesture::Fade { .. })) {
         ui.ctx().set_cursor_icon(egui::CursorIcon::ResizeNwSe);
-    } else if matches!(app.gesture, Some(Gesture::FadeCurve { .. })) {
+    } else if matches!(app.gesture, Some(Gesture::FadeCurve { .. } | Gesture::TrimAutomation { .. })) {
         ui.ctx().set_cursor_icon(egui::CursorIcon::ResizeVertical);
     }
 }

@@ -292,11 +292,11 @@ fn a_clip_before_the_punch_sets_the_folder_clock_even_when_the_input_bus_is_empt
 fn committing_a_track_that_hears_a_bus_renders_its_clips() {
     let Setup { mut s, rec, .. } = setup();
     add_ramp(&mut s, rec, 0.1);
-    let committed = render_track_pre_fader(&s, rec, ALL).audio;
+    let committed = render_track_pre_fader(&s, rec, ALL, ALL.len()).audio;
     s.track_mut(rec).unwrap().mixer.input = Route::None;
     s.track_mut(rec).unwrap().mixer.input_monitor = false;
     assert!(committed.iter().flatten().any(|x| x.abs() > 0.05));
-    assert_eq!(committed, render_track_pre_fader(&s, rec, ALL).audio);
+    assert_eq!(committed, render_track_pre_fader(&s, rec, ALL, ALL.len()).audio);
 }
 
 /// A bounce names the plugins that dropped out of what is heard in it. A track that plays a bus lets hear what goes into it.

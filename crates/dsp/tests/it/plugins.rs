@@ -1,7 +1,7 @@
 use std::collections::HashSet;
 use std::f32::consts::TAU;
 
-use soundcraft_dsp::{Plugin, Unit, create, db_to_gain, gain_to_db, is_generator, plugin_info, plugins};
+use soundcraft_dsp::{Plugin, Unit, create, db_to_gain, eq1_response, eq7_response, gain_to_db, is_generator, plugin_info, plugins};
 
 const SR: f32 = 48_000.0;
 const BLOCK: usize = 512;
@@ -327,16 +327,36 @@ fn a_7_band_eq_switch_during_anothers_fade_does_not_click() {
 
 #[test]
 fn phase_invert_flips_the_signal_and_glides_there() {
-    let x = [vec![0.5; 9600]];
-    let mut p = prepared("eq_7band");
-    let upright = run(p.as_mut(), &x);
-    p.set_param("invert", 1.0);
-    let turning = run(p.as_mut(), &x);
-    // From the last upright sample on, so a step right at the switch counts.
-    let heard = [&upright[0][9599..], &turning[0]].concat();
-    assert!(heard.windows(2).all(|w| (w[1] - w[0]).abs() < 0.05), "a click");
-    let (a, b) = (upright[0][9599], turning[0][9599]);
-    assert!((a + b).abs() < 1e-3 && a > 0.4, "{a} became {b}");
+    for id in ["eq_1band", "eq_7band"] {
+        let x = [vec![0.5; 9600]];
+        let mut p = prepared(id);
+        let upright = run(p.as_mut(), &x);
+        p.set_param("invert", 1.0);
+        let turning = run(p.as_mut(), &x);
+        // From the last upright sample on, so a step right at the switch counts.
+        let heard = [&upright[0][9599..], &turning[0]].concat();
+        assert!(heard.windows(2).all(|w| (w[1] - w[0]).abs() < 0.05), "{id}: a click");
+        let (a, b) = (upright[0][9599], turning[0][9599]);
+        assert!((a + b).abs() < 1e-3 && a > 0.4, "{id}: {a} became {b}");
+    }
+}
+
+#[test]
+fn the_levels_in_and_out_of_an_eq_add_up_in_its_sound_and_its_curve() {
+    for id in ["eq_1band", "eq_7band"] {
+        let x = [sine(1000.0, 0.25, 9600)];
+        let level = |settings: &[(&str, f32)]| {
+            let mut p = prepared(id);
+            settings.iter().for_each(|&(k, v)| assert!(p.set_param(k, v), "{id} {k}"));
+            p.reset();
+            gain_to_db(rms(&run(p.as_mut(), &x)[0][4800..]))
+        };
+        let set = [("input_gain", 6.0), ("output_gain", -2.0)];
+        let louder = level(&set) - level(&[]);
+        assert!((louder - 4.0).abs() < 0.05, "{id}: {louder} dB");
+        let curve = if id == "eq_1band" { eq1_response } else { eq7_response };
+        assert!((curve(&set, &[1000.0], SR)[0] - louder).abs() < 0.05, "{id}");
+    }
 }
 
 #[test]
@@ -1674,6 +1694,49 @@ fn channel_strip_compressor_comes_back_the_same_at_every_block_size() {
     }
 }
 
+/// The gain reduction a Channel Strip with these settings ends at after two seconds of `x` cycling.
+fn strip_reduction(set: &[(&str, f32)], cycle: &[f32]) -> f32 {
+    let mut p = prepared("channel_strip");
+    for (id, v) in set {
+        assert!(p.set_param(id, *v), "{id}");
+    }
+    p.reset();
+    let x: Vec<f32> = cycle.iter().copied().cycle().take(2 * SR as usize).collect();
+    run(p.as_mut(), &[x.clone(), x]);
+    p.gain_reduction_db()
+}
+
+#[test]
+fn the_channel_strips_compressor_hears_the_eq() {
+    let comp = [("comp_on", 1.0), ("comp_threshold", -30.0), ("comp_ratio", 2.0)];
+    let tone = sine(1000.0, 0.1, 48);
+    let boosted = strip_reduction(&[&comp[..], &[("mid_gain", 12.0)]].concat(), &tone);
+    let more = boosted - strip_reduction(&comp, &tone);
+    assert!((more - 6.0).abs() < 0.3, "12 dB more at 2:1 is 6 dB more reduction, not {more}");
+}
+
+#[test]
+fn the_channel_strips_gate_and_compressor_hear_the_same_sound_and_add_up() {
+    // The gate closes by its range, 10 dB, which would leave the compressor less to do if it came after it.
+    let gate = [("gate_on", 1.0), ("gate_threshold", 0.0), ("gate_range", 10.0)];
+    let comp = [("comp_on", 1.0), ("comp_threshold", -40.0), ("comp_ratio", 4.0)];
+    let tone = sine(1000.0, 0.25, 48);
+    let both = strip_reduction(&[gate, comp].concat(), &tone);
+    let sum = strip_reduction(&gate, &tone) + strip_reduction(&comp, &tone);
+    assert!(sum > 20.0 && (both - sum).abs() < 0.1, "together {both} dB, one by one {sum} dB");
+}
+
+#[test]
+fn the_channel_strips_compressor_goes_by_the_average_level_whatever_its_attack() {
+    let at = |attack: f32, cycle: &[f32]| {
+        strip_reduction(&[("comp_on", 1.0), ("comp_threshold", -40.0), ("comp_ratio", 10.0), ("comp_attack", attack), ("comp_release", 5.0)], cycle)
+    };
+    let tone = sine(1000.0, 0.5, 48);
+    let square: Vec<f32> = tone.iter().map(|x| if *x < 0.0 { -0.5 } else { 0.5 }).collect();
+    assert!(at(10.0, &square) > at(10.0, &tone) + 3.0, "a square wave is louder than a tone with its peak");
+    assert!((at(300.0, &tone) - at(10.0, &tone)).abs() < 0.5, "a slow attack gets there too");
+}
+
 #[test]
 fn a_new_channel_strip_in_the_middle_of_a_sound_does_not_click() {
     // The mixer prepares a plugin and then gives it its stored settings, so an insert that comes back
@@ -1736,7 +1799,7 @@ fn switches_do_not_click() {
         }
         out
     };
-    let cases: [(&str, &[(&str, f32)], &str, [f32; 2]); 8] = [
+    let cases: [(&str, &[(&str, f32)], &str, [f32; 2]); 13] = [
         ("phaser", &[("mix", 100.0)], "stages", [0.0, 4.0]),
         ("ring_mod", &[("frequency", 30.0)], "effect", [0.0, 1.0]),
         ("ring_mod", &[("frequency", 200.0)], "effect", [0.0, 2.0]),
@@ -1745,6 +1808,11 @@ fn switches_do_not_click() {
         ("saturator", &[], "tone", [1000.0, 20_000.0]),
         ("chorus", &[("mix", 100.0), ("rate", 5.0), ("depth", 100.0)], "spread", [0.0, 100.0]),
         ("de_esser", &[("freq", 2000.0)], "listen", [0.0, 1.0]),
+        ("de_esser", &[("freq", 2000.0), ("threshold", -60.0)], "hf_only", [0.0, 1.0]),
+        ("expander_gate", &[], "lookahead", [0.0, 1.0]),
+        ("expander_gate", &[("sc_lf_on", 1.0), ("sc_lf_freq", 200.0)], "sc_listen", [0.0, 1.0]),
+        ("expander_gate", &[("sc_listen", 1.0), ("sc_lf_freq", 200.0)], "sc_lf_on", [0.0, 1.0]),
+        ("expander_gate", &[("sc_listen", 1.0), ("sc_hf_on", 1.0), ("sc_hf_freq", 50.0)], "sc_hf_type", [0.0, 1.0]),
     ];
     for (id, set, param, ends) in cases {
         for [before, after] in [ends, [ends[1], ends[0]]] {

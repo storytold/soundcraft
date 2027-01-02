@@ -266,7 +266,11 @@ pub(crate) fn insert_list(app: &mut SoundApp, ui: &mut Ui, track: &Track, place:
         let (from, shown) = (first as f32 / slots as f32, (place.per * place.cols) as f32 / slots as f32);
         let thumb = Rect::from_min_size(place.bar.min + vec2(0.0, place.bar.height() * from), vec2(place.bar.width(), place.bar.height() * shown));
         let t = Tokens::current();
-        ui.painter().rect_filled(thumb.intersect(place.bar), 1.0, t.scroll_thumb(t.strip_section, false));
+        ui.painter().rect_filled(
+            thumb.intersect(place.bar),
+            1.0,
+            t.scroll_thumb(if super::slots::in_edit_column(&ui) { t.column_bg } else { t.strip_section }, false),
+        );
     }
     let drawn = Drawn { first, scrolls: scrolls && ui.input(|i| i.modifiers.is_none()) };
     ui.data_mut(|d| d.insert_temp(state_id, st));

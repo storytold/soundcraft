@@ -331,15 +331,19 @@ fn import_audio_copies_its_file_to_the_media_folder_chosen_for_it() {
     assert!(h.query_by_label("Copy to").is_none());
 }
 
+/// Typed and confirmed with OK, or chosen with Browse, which needs no OK.
 #[test]
 fn import_audio_links_its_file_only_when_asked() {
     let dir = Scratch::new("dialog");
     let take = dir.take("take.wav");
-    let mut h = harness(Services::default());
-    for link in [true, false] {
+    let chosen = take.clone();
+    let mut h = harness(Services { pick_open_many: Some(Box::new(move |_: &str| vec![chosen.clone()])), ..Services::default() });
+    for (link, browse) in [(true, false), (false, false), (true, true), (false, true)] {
         let app = h.state_mut();
         assert!(app.dialogs.open_for_command(&app.engine, "file.import_audio"));
-        if let Some(Dialog::PathPrompt { path, .. }) = &mut app.dialogs.open {
+        if let Some(Dialog::PathPrompt { path, .. }) = &mut app.dialogs.open
+            && !browse
+        {
             *path = take.display().to_string();
         }
         h.run_steps(3);
@@ -347,7 +351,7 @@ fn import_audio_links_its_file_only_when_asked() {
             h.get_by_label("Link to the file instead of copying it").click();
             h.run_steps(2);
         }
-        h.get_by_label("OK").click();
+        h.get_by_label(if browse { "Browse…" } else { "OK" }).click();
         let before = h.state().engine.session().sources.len();
         settle(&mut h, "import", |app| app.engine.session().sources.len() > before);
         assert_eq!(h.state().engine.session().sources[before].reference.external, link, "each import is asked anew");

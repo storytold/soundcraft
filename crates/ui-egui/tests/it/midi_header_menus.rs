@@ -151,6 +151,7 @@ fn notes_show_their_names_until_the_menu_hides_them() {
     let steps = h.state().engine.undo_history().len();
     open(&mut h, "Actions");
     assert_eq!(box_state(&h), Some(egui::accesskit::Toggled::True));
+    assert!(painted(&h, "Show Note Names"), "the Actions menu paints the checkbox label");
     h.get_by_role_and_label(Role::CheckBox, "Show Note Names").focus();
     h.run_steps(2);
     press(&mut h, Key::Space);

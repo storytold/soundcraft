@@ -61,6 +61,19 @@ pub fn set_fixture_gain_hidden(hidden: bool) {
     unsafe { set(hidden) };
 }
 
+/// Makes the fixture's gain controller show a restored gain as twice what the component plays on
+/// this thread, or show it as it is again.
+#[allow(unsafe_code, dead_code)] // test-only symbol lookup in the fixture; not every test binary uses it
+pub fn set_fixture_gain_shown_doubled(doubled: bool) {
+    type SetDoubled = unsafe extern "C" fn(bool);
+    // SAFETY: the library is the fixture this test run built; loading it runs no code that expects more.
+    let lib = unsafe { libloading::Library::new(fixture_library()) }.expect("open fixture library");
+    // SAFETY: the fixture exports this name, and the function takes one `bool`.
+    let set: libloading::Symbol<SetDoubled> = unsafe { lib.get(b"fixture_set_gain_shown_doubled\0") }.expect("fixture_set_gain_shown_doubled symbol");
+    // SAFETY: called as declared, while `lib` keeps the library loaded.
+    unsafe { set(doubled) };
+}
+
 /// Turns on the messages Fixture Gain sends itself on this thread (see `fixture_set_messages` in the
 /// fixture): 0 off, 1 on, 2 and 3 on with a component or a controller that fails to start.
 #[allow(unsafe_code, dead_code)] // test-only symbol lookup in the fixture; not every test binary uses it
