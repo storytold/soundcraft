@@ -1809,14 +1809,36 @@ pub(crate) fn surface_color(base: Color32, tint: Option<(Color32, f32)>, saturat
         }
     }
 
+    render_surface_chroma(chroma, adjusted_luminance(luminance, brightness), 1.0, alpha)
+}
+
+/// Preserve visible chroma when lifting a tinted timeline surface, with the usual gamut limit.
+pub(crate) fn brighten_tinted_timeline(base: Color32, brightness: i8) -> Color32 {
+    let [r, g, b, alpha] = base.to_srgba_unmultiplied();
+    if brightness <= 0 || alpha == 0 || (r == g && g == b) {
+        return surface_color(base, None, 0, brightness);
+    }
+    let rgb = [r, g, b].map(linear_srgb);
+    let luminance = linear_luminance(rgb);
+    let y = adjusted_luminance(luminance, brightness);
+    // Above the linear toe of sRGB, the encoding slope falls as Y^(1/2.4 - 1).
+    // Scale the RGB offsets by the reciprocal slope change to retain their visible separation.
+    let scale = (y.max(0.003_130_8) / luminance.max(0.003_130_8)).powf(1.0 - 1.0 / 2.4);
+    render_surface_chroma(rgb.map(|channel| channel - luminance), y, scale, alpha)
+}
+
+fn adjusted_luminance(luminance: f32, brightness: i8) -> f32 {
     const EPSILON: f32 = 216.0 / 24_389.0;
     const KAPPA: f32 = 24_389.0 / 27.0;
     let lightness = if luminance > EPSILON { 116.0 * luminance.cbrt() - 16.0 } else { KAPPA * luminance };
     let amount = f32::from(brightness.clamp(-100, 100)) / 100.0;
     let lightness = if amount < 0.0 { lightness * (1.0 + amount) } else { lightness + (100.0 - lightness) * amount };
-    let y = if lightness > 8.0 { ((lightness + 16.0) / 116.0).powi(3) } else { lightness / KAPPA };
+    if lightness > 8.0 { ((lightness + 16.0) / 116.0).powi(3) } else { lightness / KAPPA }
+}
+
+fn render_surface_chroma(chroma: [f32; 3], y: f32, scale: f32, alpha: u8) -> Color32 {
     // Reduce all channels' chroma equally when one channel would leave the gamut.
-    let scale = chroma.into_iter().fold(1.0_f32, |scale, channel| {
+    let scale = chroma.into_iter().fold(scale, |scale, channel| {
         if channel < 0.0 {
             scale.min(y / -channel)
         } else if channel > 0.0 {
