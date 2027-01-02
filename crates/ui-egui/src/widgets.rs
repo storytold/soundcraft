@@ -41,8 +41,12 @@ pub fn rounded_vgradient(p: &Painter, r: Rect, radius: impl Into<egui::CornerRad
 /// A raised key as Pro Tools draws them: a dark rim, a face shaded from `faces[0]` to `faces[1]`
 /// and a lit top edge. Returns the face's top colour.
 pub fn raised_key(p: &Painter, r: Rect, faces: [Color32; 2], hovered: bool) -> Color32 {
+    raised_key_with_rim(p, r, faces, hovered, shade(Tokens::current().slot_well, -0.3))
+}
+
+pub(crate) fn raised_key_with_rim(p: &Painter, r: Rect, faces: [Color32; 2], hovered: bool, rim: Color32) -> Color32 {
     let [top, bottom] = if hovered { faces.map(|c| shade(c, 0.06)) } else { faces };
-    p.rect_filled(r, 3.0, shade(Tokens::current().slot_well, -0.3));
+    p.rect_filled(r, 3.0, rim);
     rounded_vgradient(p, r.shrink(1.0), 2.0, top, bottom);
     p.hline(r.min.x + 2.0..=r.max.x - 2.0, r.min.y + 1.5, Stroke::new(1.0, shade(top, 0.17)));
     top
@@ -553,6 +557,10 @@ fn meter_marks(bar: Rect) -> impl Iterator<Item = (f32, f32)> {
 /// Vertical peak meter as Pro Tools draws it: a clip light above a bar that lights green, yellow
 /// and red over dark tints of those zones, ruled at the scale's marks. Values are linear peaks.
 pub fn meter(ui: &Ui, r: Rect, level: f32, hold: f32, clip: bool) {
+    meter_with_low_color(ui, r, level, hold, clip, Tokens::current().meter_green);
+}
+
+pub(crate) fn meter_with_low_color(ui: &Ui, r: Rect, level: f32, hold: f32, clip: bool, low_color: Color32) {
     let t = Tokens::current();
     let p = ui.painter();
     p.rect_filled(Rect::from_min_max(r.min, pos2(r.max.x, r.min.y + 3.0)), 1.0, if clip { t.meter_red } else { t.meter_clip_off });
@@ -560,7 +568,7 @@ pub fn meter(ui: &Ui, r: Rect, level: f32, hold: f32, clip: bool) {
     let bar = meter_bar(r);
     let y = |pos: f32| bar.max.y - bar.height() * pos;
     let (amber, red) = (meter_pos(-12.0), meter_pos(-3.0));
-    let zones = [(0.0, amber, t.meter_green), (amber, red, t.meter_yellow), (red, 1.0, t.meter_red)];
+    let zones = [(0.0, amber, low_color), (amber, red, t.meter_yellow), (red, 1.0, t.meter_red)];
     let lit = level_pos(level);
     let unlit = if t.meter_bg.intensity() > 0.5 { 0.08 } else { 0.18 };
     let mut mesh = Mesh::default();

@@ -23,9 +23,19 @@ const POINTER_END: f32 = 136.5;
 /// The joined keys, with the line around them.
 const KEYS: Rect = Rect::from_min_max(pos2(252.0, 53.0), pos2(331.0, 69.0));
 
+fn counter_tokens(app: &SoundApp) -> Tokens {
+    let mut t = Tokens::current();
+    let palette = app.toolbar_display_palette();
+    (t.counter_text, t.counter_bg) = palette.pair(t.counter_text, t.counter_bg);
+    t.counter_label = palette.ink_on(t.counter_label, t.counter_bg);
+    t.counter_rule = palette.detail(t.counter_rule);
+    t.counter_border = palette.detail(t.counter_border);
+    t
+}
+
 /// Main and sub position counters with their format menus, the selection, and what is under the pointer.
 pub(super) fn counters(app: &mut SoundApp, ui: &mut Ui) {
-    let t = Tokens::current();
+    let t = counter_tokens(app);
     let (main_fmt, sub_fmt, sel) = {
         let e = &app.engine.session().edit;
         (e.main_counter, e.sub_counter.filter(|_| shows_sub_counter(e)), e.selection)
@@ -80,7 +90,7 @@ pub(super) fn counters(app: &mut SoundApp, ui: &mut Ui) {
 /// The bottom row up to the keys: where the pointer is over the tracks, or the sub counter, and how loud the clip under
 /// the pointer is there.
 fn pointer_row(app: &mut SoundApp, ui: &mut Ui, r: Rect, sub: Option<(TimeFormat, String)>, main_fmt: TimeFormat) {
-    let t = Tokens::current();
+    let t = counter_tokens(app);
     let y = r.min.y + BOTTOM;
     let under = under_pointer(app, ui);
     const NOTHING: &str = "–";
@@ -151,10 +161,12 @@ fn clear_keys(app: &mut SoundApp, ui: &mut Ui, r: Rect) {
     let frozen: Vec<TrackId> = tracks.iter().filter(|tr| tr.frozen).map(|tr| tr.id).collect();
 
     let text = crate::localization::text;
-    let [s, m, f] = keys::panel_row(ui.painter(), r, [25.0; 3]);
+    let palette = app.toolbar_display_palette();
+    let off = palette.key(colours.off);
+    let [s, m, f] = keys::panel_row(ui.painter(), r, [25.0; 3], palette.color(colours.line));
     let [left, middle, right] = [0, 1, 2].map(|i| keys::joined(keys::SMALL_CORNER, i, 3));
     // The visible letter leads the name, in every language.
-    let resp = clear_key(ui, (s, left), "S", text("S, Solo: Clear All Solos"), "Clear All Solos", solo.then_some(colours.solo));
+    let resp = clear_key(ui, (s, left), "S", text("S, Solo: Clear All Solos"), "Clear All Solos", (off, solo.then_some(colours.solo)));
     let clear = solo && resp.clicked() && !context_menu_by_key(&resp);
     // Its right-click menu picks the solo mode and Latch or X-OR, as Options › Solo Mode does.
     context_menu(&resp, app.dialogs.open.is_none(), |ui| solo_mode_items(app, ui));
@@ -162,23 +174,30 @@ fn clear_keys(app: &mut SoundApp, ui: &mut Ui, r: Rect) {
         let _ = app.run("mix.clear_solos", json!({}));
     }
     let name = format!("M, {}", text("Clear All Mutes"));
-    if clear_key(ui, (m, middle), "M", &name, "Clear All Mutes", mute.then_some(colours.mute)).clicked() && mute {
+    if clear_key(ui, (m, middle), "M", &name, "Clear All Mutes", (off, mute.then_some(colours.mute))).clicked() && mute {
         let _ = app.run("mix.clear_mutes", json!({}));
     }
     let name = text("Clear All Freezes");
     let lit = (!frozen.is_empty()).then_some(colours.freeze);
-    if clear_key(ui, (f, right), "", name, "Clear All Freezes", lit).clicked() && lit.is_some() {
+    if clear_key(ui, (f, right), "", name, "Clear All Freezes", (off, lit)).clicked() && lit.is_some() {
         let _ = app.run("track.freeze", json!({"tracks": frozen, "value": false}));
     }
 }
 
 /// One of them, showing `letter`, or a snowflake without one. `lit` are its colours while there is something to clear.
 /// Not craft-ui's button, which reports no secondary click: the solo key has a menu.
-fn clear_key(ui: &mut Ui, (r, corners): (Rect, CornerRadius), letter: &str, name: &str, tip: &'static str, lit: Option<[Color32; 2]>) -> Response {
+fn clear_key(
+    ui: &mut Ui,
+    (r, corners): (Rect, CornerRadius),
+    letter: &str,
+    name: &str,
+    tip: &'static str,
+    (off, lit): ([Color32; 2], Option<[Color32; 2]>),
+) -> Response {
     let resp = ui.interact(r, ui.scope_id().with(tip), Sense::click());
     resp.widget_info(|| WidgetInfo::selected(egui::Role::Button, ui.is_enabled(), lit.is_some(), name));
     let resp = resp.on_hover_text(crate::localization::text(tip));
-    let ink = keys::panel_face(ui.painter(), r, &resp, corners, lit.unwrap_or(Tokens::current().panel_keys.off));
+    let ink = keys::panel_face(ui.painter(), r, &resp, corners, lit.unwrap_or(off));
     // Not colour alone: a lit key also has a line under its letter.
     let body = if lit.is_some() { r.translate(vec2(0.0, -1.0)) } else { r };
     if letter.is_empty() {

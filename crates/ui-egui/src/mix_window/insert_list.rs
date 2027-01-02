@@ -74,6 +74,7 @@ pub(crate) struct ListPlace<'a> {
     pub cell: &'a dyn Fn(isize, isize) -> Rect,
     /// Where the position bar goes when the chain is longer than the view.
     pub bar: Rect,
+    pub background: Option<egui::Color32>,
 }
 
 impl ListPlace<'_> {
@@ -269,7 +270,7 @@ pub(crate) fn insert_list(app: &mut SoundApp, ui: &mut Ui, track: &Track, place:
         ui.painter().rect_filled(
             thumb.intersect(place.bar),
             1.0,
-            t.scroll_thumb(if super::slots::in_edit_column(&ui) { t.column_bg } else { t.strip_section }, false),
+            t.scroll_thumb(place.background.unwrap_or_else(|| if super::slots::in_edit_column(&ui) { t.column_bg } else { t.strip_section }), false),
         );
     }
     let drawn = Drawn { first, scrolls: scrolls && ui.input(|i| i.modifiers.is_none()) };
@@ -307,7 +308,7 @@ mod tests {
     use super::*;
 
     fn place(cols: usize, per: usize) -> ListPlace<'static> {
-        ListPlace { area: Rect::NOTHING, cols, per, cell: &|_, _| Rect::NOTHING, bar: Rect::NOTHING }
+        ListPlace { area: Rect::NOTHING, cols, per, cell: &|_, _| Rect::NOTHING, bar: Rect::NOTHING, background: None }
     }
 
     /// The list scrolls only once the chain no longer leaves an empty slot in view, and then ends one empty slot past it.

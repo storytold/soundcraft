@@ -695,13 +695,12 @@ fn short_label(text: &str) -> &str {
 /// place wherever a narrower font (egui's built-in face on a system with no fonts) happened to fit.
 /// Other strips shorten a name only when it doesn't fit with 4 pt to spare on each side.
 fn section_label(ui: &Ui, r: Rect, text: &str, narrow: bool) {
-    caption(ui, r, crate::localization::text(text), crate::localization::text(short_label(text)), narrow);
+    caption(ui, r, crate::localization::text(text), crate::localization::text(short_label(text)), narrow, Tokens::current().section_label);
 }
 
 /// [`section_label`] with the full and the short name already in the user's language.
-fn caption(ui: &Ui, r: Rect, text: &str, short: &str, narrow: bool) {
+fn caption(ui: &Ui, r: Rect, text: &str, short: &str, narrow: bool, color: Color32) {
     let p = ui.painter();
-    let color = Tokens::current().section_label;
     let label = if narrow { short } else { text };
     let mut galley = p.layout_no_wrap(label.to_owned(), bold(10.0), color);
     if galley.size().x > r.width() - 8.0 {
@@ -1038,24 +1037,26 @@ pub(crate) fn midi_instrument_insert_name(track: &Track) -> Option<String> {
 const SLOT_PITCH: f32 = 17.0;
 
 /// The strip's inserts as one scrolling list; its caption names the slots in view.
-fn insert_list_section(app: &mut SoundApp, ui: &mut Ui, cx: &StripCtx<'_>, y: f32) -> f32 {
+fn insert_list_section(app: &mut SoundApp, ui: &mut Ui, cx: &StripCtx<'_>, y: f32, fill: Color32) -> f32 {
     let rows = cx.list.rows;
     let sec = Rect::from_min_size(pos2(cx.x0, y), vec2(cx.inner_w, 16.0 + rows as f32 * SLOT_PITCH));
-    inset(ui.painter(), sec, Tokens::current().strip_section);
+    let t = Tokens::current();
+    let background = (fill != t.strip_section).then_some(fill);
+    inset(ui.painter(), sec, fill);
     let top = sec.min.y + 15.0;
     // Room for the position bar at the right.
     let cell = |_: isize, row: isize| Rect::from_min_size(pos2(sec.min.x + 2.0, top + row as f32 * SLOT_PITCH), vec2(cx.inner_w - 7.0, 15.0));
     // A used slot is drawn a point larger than its cell.
     let area = Rect::from_min_size(pos2(sec.min.x, top - 1.0), vec2(sec.width(), rows as f32 * SLOT_PITCH));
     let bar = Rect::from_min_max(pos2(sec.max.x - 3.0, area.min.y), pos2(sec.max.x - 1.0, area.max.y));
-    let drawn = insert_list(app, ui, cx.track, &ListPlace { area, cols: 1, per: rows, cell: &cell, bar });
+    let drawn = insert_list(app, ui, cx.track, &ListPlace { area, cols: 1, per: rows, cell: &cell, bar, background });
     if drawn.scrolls && ui.rect_contains_pointer(area) {
         // The list took it: the Mix doesn't scroll as well.
         ui.input_mut(|i| i.smooth_scroll_delta.y = 0.0);
     }
     let (from, to) = (slots::slot_letter(drawn.first), slots::slot_letter(drawn.first + rows - 1));
     let (title, short) = (crate::localized_format!("INSERTS {}-{}", from, to), crate::localized_format!("I {}-{}", from, to));
-    caption(ui, sec, &title, &short, cx.narrow);
+    caption(ui, sec, &title, &short, cx.narrow, if fill == t.strip_section { t.section_label } else { t.text_on(fill) });
     sec.max.y + 4.0
 }
 
@@ -1063,8 +1064,15 @@ fn insert_list_section(app: &mut SoundApp, ui: &mut Ui, cx: &StripCtx<'_>, y: f3
 fn slot_sections(app: &mut SoundApp, ui: &mut Ui, cx: &StripCtx<'_>, mut y: f32) -> f32 {
     let StripCtx { track, narrow, x0, inner_w, .. } = *cx;
     let t = Tokens::current();
+    let fill = app.insert_send_background(t.strip_section, crate::theme::rgb(track.color));
+    let ink = if fill == t.strip_section { t.section_label } else { t.text_on(fill) };
+    let neutral = crate::look::shade_surface(t.strip_section, app.surface_brightness().inserts);
+    let background = (fill != neutral).then_some(fill);
+    let mut slot_ui = ui.new_child(
+        egui::UiBuilder::new().id_salt(("insert-send-slots", track.id.0)).max_rect(ui.max_rect()).ui_stack_info(slots::mix_slot_info(background)),
+    );
     if cx.list.rows > 0 {
-        y = insert_list_section(app, ui, cx, y);
+        y = insert_list_section(app, &mut slot_ui, cx, y, fill);
     }
     let inserts = INSERT_SECTIONS.iter().filter(|_| cx.list.rows == 0).map(|s| (s.id, s.title, s.first, false));
     for (key, title, off, is_send) in inserts.chain([("sends_ae", "SENDS A-E", 0, true), ("sends_fj", "SENDS F-J", 5, true)]) {
@@ -1073,18 +1081,18 @@ fn slot_sections(app: &mut SoundApp, ui: &mut Ui, cx: &StripCtx<'_>, mut y: f32)
         }
         let sec = Rect::from_min_size(pos2(x0, y), vec2(inner_w, 16.0 + 5.0 * 17.0));
         y = sec.max.y + 4.0;
-        inset(ui.painter(), sec, t.strip_section);
+        inset(ui.painter(), sec, fill);
         // An empty panel keeps the sections of all strips level.
         if is_send && !soundcraft_mix::has_pan_and_sends(track.kind) {
             continue;
         }
-        section_label(ui, sec, title, narrow);
+        caption(ui, sec, crate::localization::text(title), crate::localization::text(short_label(title)), narrow, ink);
         for k in 0..5 {
             let sr = Rect::from_min_size(pos2(x0 + 2.0, sec.min.y + 15.0 + k as f32 * 17.0), vec2(inner_w - 4.0, 15.0));
             if is_send {
-                send_slot(app, ui, track, off + k, sr);
+                send_slot(app, &mut slot_ui, track, off + k, sr);
             } else {
-                insert_slot(app, ui, track, off + k, sr);
+                insert_slot(app, &mut slot_ui, track, off + k, sr);
             }
         }
     }
@@ -1840,7 +1848,6 @@ fn name_and_readout(app: &mut SoundApp, ui: &mut Ui, cx: &StripCtx<'_>) {
         crate::icons::draw(ui.painter(), icon, "folder", ink);
         text_r.min.x = icon.max.x + 2.0;
     }
-    // Shortened word by word to fit the plate, beside the mark on a folder's strip.
     let font = bold(12.0);
     let shown = crate::name_fit::fit_to(ui.painter(), &track.name, &font, text_r.width() - 4.0);
     // An inactive track's name is dimmed and italic.

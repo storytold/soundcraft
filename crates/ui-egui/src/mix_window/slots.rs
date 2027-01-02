@@ -33,7 +33,7 @@ pub(crate) fn instrument_slot(app: &mut SoundApp, ui: &mut Ui, track: &Track, r:
     let color = if enabled { t.text } else { t.text_dim };
     match held.as_deref().or(shown) {
         Some(name) => used_slot(ui.painter(), r, faces, Mark::Dot, name, color, None),
-        None => empty_slot(ui, r, enabled && resp.hovered(), Mark::Dot),
+        None => empty_slot(ui, r, enabled && resp.hovered(), Mark::Dot, app.surface_brightness().empty_slots),
     }
     if !enabled {
         egui::Popup::close_id(ui.ctx(), egui::Popup::default_response_id(&resp));
@@ -134,6 +134,17 @@ pub(crate) fn dimmed(c: Color32, to: Color32, enabled: bool) -> Color32 {
     if enabled { c } else { c.lerp_to_gamma(to, 0.55) }
 }
 
+/// Adjust the drawn face of an active slot and keep its label readable against the new gradient.
+pub(super) fn brighten_active_slot(faces: [Color32; 2], ink: Color32, brightness: i8) -> ([Color32; 2], Color32) {
+    if brightness == 0 {
+        return (faces, ink);
+    }
+    let faces = faces.map(|fill| crate::look::shade_surface(fill, brightness));
+    let background = faces[0].lerp_to_gamma(faces[1], 0.5);
+    let ink = crate::look::tcp_control_ink(ink, background);
+    (faces, ink)
+}
+
 /// The width of a slot's mark, left of its groove: an insert's dot is a button of its own there.
 const DOT_WIDTH: f32 = 10.5;
 
@@ -175,10 +186,26 @@ fn draw_mark(p: &egui::Painter, r: Rect, mark: Mark, color: Color32) {
 
 /// Marks a Ui whose slots sit on the Edit window's track columns, which have a ground of their own.
 const EDIT_COLUMN: &str = "soundcraft_edit_column";
+const MIX_SLOT_BACKGROUND: &str = "soundcraft_mix_slot_background";
 
 /// The stack info of an Edit window track column; see [`empty_slot`].
-pub(crate) fn edit_column_info() -> egui::UiStackInfo {
-    egui::UiStackInfo::default().with_tag(EDIT_COLUMN)
+pub(crate) fn edit_column_info(tint: Option<(Color32, f32)>) -> egui::UiStackInfo {
+    egui::UiStackInfo::default().with_tag_value(EDIT_COLUMN, tint)
+}
+
+pub(super) fn mix_slot_info(background: Option<Color32>) -> egui::UiStackInfo {
+    egui::UiStackInfo::default().with_tag_value(MIX_SLOT_BACKGROUND, background)
+}
+
+fn slot_tint(ui: &Ui, edit_column: bool) -> Option<(Color32, f32)> {
+    if !edit_column {
+        return ui
+            .stack()
+            .iter()
+            .find_map(|s| s.info.tags.get_downcast::<Option<Color32>>(MIX_SLOT_BACKGROUND))
+            .and_then(|background| background.map(|fill| (fill, 1.0)));
+    }
+    ui.stack().iter().find_map(|s| s.info.tags.get_downcast::<Option<(Color32, f32)>>(EDIT_COLUMN)).and_then(|tint| *tint)
 }
 
 /// Whether `ui` is in an Edit window track column.
@@ -186,15 +213,21 @@ pub(super) fn in_edit_column(ui: &Ui) -> bool {
     ui.stack().iter().any(|s| s.tags().contains(EDIT_COLUMN))
 }
 
-pub(super) fn empty_slot(ui: &Ui, r: Rect, hovered: bool, mark: Mark) {
+pub(super) fn empty_slot(ui: &Ui, r: Rect, hovered: bool, mark: Mark, brightness: i8) {
     let t = Tokens::current();
-    let (fill, plain, letter) = if in_edit_column(ui) {
+    let edit_column = in_edit_column(ui);
+    let (fill, plain, letter) = if edit_column {
         (t.column_slot, t.column_mark, t.column_text)
     } else {
         (t.slot_empty, t.slot_mark, t.slot_mark.lerp_to_gamma(t.text, 0.55))
     };
-    ui.painter().rect_filled(r, 2.0, if hovered { shade(fill, 0.06) } else { fill });
-    draw_mark(ui.painter(), r, mark, if matches!(mark, Mark::Send { letter: Some(_), .. }) { letter } else { plain });
+    let tint = slot_tint(ui, edit_column);
+    let fill = crate::look::insert_send_surface(fill, tint, brightness);
+    let fill = if hovered { shade(fill, 0.06) } else { fill };
+    let ink = if matches!(mark, Mark::Send { letter: Some(_), .. }) { letter } else { plain };
+    let ink = if brightness != 0 || tint.is_some() { crate::look::tcp_control_ink(ink, fill) } else { ink };
+    ui.painter().rect_filled(r, 2.0, fill);
+    draw_mark(ui.painter(), r, mark, ink);
 }
 
 /// A used slot, a button a point bigger than the empty cell: the mark, a groove, the name
@@ -260,11 +293,18 @@ pub(crate) fn insert_slot(app: &mut SoundApp, ui: &mut Ui, track: &Track, slot: 
         });
         w
     });
+    let mut dot_face = t.slot_face;
     match &ins {
-        None => empty_slot(ui, r, enabled && resp.hovered(), Mark::Dot),
+        None => empty_slot(ui, r, enabled && resp.hovered(), Mark::Dot, app.surface_brightness().empty_slots),
         Some(i) => {
             let faces = if i.bypass || held.is_some() { t.slot_bypassed } else { t.slot_face }.map(|f| dimmed(f, t.slot_empty, enabled));
             let color = if enabled { t.text } else { t.text_dim };
+            let (faces, color) = if enabled && i.active && !i.bypass && held.is_none() {
+                brighten_active_slot(faces, color, app.surface_brightness().active_slots)
+            } else {
+                (faces, color)
+            };
+            dot_face = faces;
             slot_face(ui.painter(), r, faces, Mark::Dot, (name, !i.active), color, None);
         }
     }
@@ -386,7 +426,11 @@ pub(crate) fn insert_slot(app: &mut SoundApp, ui: &mut Ui, track: &Track, slot: 
     crate::plugin_browser::drop_target(app, ui, &resp, crate::plugin_browser::DropTarget::Insert(id, slot));
     if let Some(dot) = dot {
         // Keys let go of before the button still make a press a bypass gesture's, not the dot's.
-        dot_list(app, ui, id, slot, &dot, dot_clicked && !command && !bypass_owns_click && !mouse_gesture_owns_press(ui.ctx()));
+        if dot.has_focus() {
+            let ink = dot_focus_colour(t.text, dot_face);
+            ui.painter().rect_stroke(dot.rect.shrink(0.5), 1.0, Stroke::new(1.5, ink), egui::StrokeKind::Inside);
+        }
+        dot_list(app, id, slot, &dot, dot_clicked && !command && !bypass_owns_click && !mouse_gesture_owns_press(ui.ctx()));
     }
 }
 
@@ -426,11 +470,8 @@ fn insert_dot(ui: &mut Ui, track: &Track, slot: usize, r: Rect, enabled: bool) -
 }
 
 /// The dot's focus ring, its hover text and its plugin list, which `open` toggles.
-fn dot_list(app: &mut SoundApp, ui: &mut Ui, id: soundcraft_model::TrackId, slot: usize, dot: &egui::Response, open: bool) {
+fn dot_list(app: &mut SoundApp, id: soundcraft_model::TrackId, slot: usize, dot: &egui::Response, open: bool) {
     crate::plugin_windows::slot_drawn(app, (id, slot), dot);
-    if dot.has_focus() {
-        ui.painter().rect_stroke(dot.rect.shrink(0.5), 1.0, Stroke::new(1.5, dot_focus_colour(&Tokens::current())), egui::StrokeKind::Inside);
-    }
     let dot = dot.clone().on_hover_text(crate::localization::text("Click to replace the plugin"));
     let popup = egui::Popup::menu(&dot).open_memory(open.then_some(egui::SetOpenCommand::Toggle));
     let popup = popup.close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside);
@@ -442,8 +483,15 @@ fn dot_list(app: &mut SoundApp, ui: &mut Ui, id: soundcraft_model::TrackId, slot
 
 /// The dot's focus ring: the slot name's colour, which stands out from a used slot's face, active
 /// or bypassed, in either theme (the accent doesn't on the dark theme's grey and blue faces).
-fn dot_focus_colour(t: &Tokens) -> Color32 {
-    t.text
+fn dot_focus_colour(ink: Color32, faces: [Color32; 2]) -> Color32 {
+    let contrast = |ink| faces.map(|face| crate::theme::contrast_ratio(ink, face)).into_iter().fold(f32::INFINITY, f32::min);
+    if contrast(ink) >= 3.0 {
+        ink
+    } else if contrast(Color32::BLACK) >= contrast(Color32::WHITE) {
+        Color32::BLACK
+    } else {
+        Color32::WHITE
+    }
 }
 
 /// The tooltip of a used insert slot: every way to open it, change it and bypass it, and inserting
@@ -842,10 +890,15 @@ mod tests {
     #[test]
     fn the_dots_focus_ring_stands_out_on_every_used_slot_face() {
         for (name, t) in [("dark", Tokens::DARK), ("light", Tokens::LIGHT)] {
-            let ring = dot_focus_colour(&t);
-            for face in t.slot_face.iter().chain(&t.slot_bypassed) {
-                let ratio = contrast(ring, *face);
-                assert!(ratio >= 3.0, "{name}: focus ring {ring:?} on {face:?} is only {ratio:.2}:1");
+            for faces in [t.slot_face, t.slot_bypassed] {
+                for brightness in [-100, 0, 100] {
+                    let (faces, _) = super::brighten_active_slot(faces, t.text, brightness);
+                    let ring = dot_focus_colour(t.text, faces);
+                    for face in faces {
+                        let ratio = contrast(ring, face);
+                        assert!(ratio >= 3.0, "{name}: focus ring {ring:?} on {face:?} is only {ratio:.2}:1");
+                    }
+                }
             }
         }
     }

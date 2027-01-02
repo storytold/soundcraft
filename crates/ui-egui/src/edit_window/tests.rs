@@ -362,9 +362,9 @@ fn a_lane_without_automation_runs_at_the_value_of_its_control() {
 fn track_header_selectors_have_accessible_names() {
     let mut h = Harness::builder().with_context_setup(|ctx| crate::fonts::install(ctx, true)).build_ui(|ui| {
         let view = Rect::from_min_size(Pos2::ZERO, vec2(60.0, 17.0));
-        super::header_selector(ui, view, egui::Id::unique("test-view"), "Waveform", Color32::WHITE, true, "Track view");
+        super::header_selector(ui, view, egui::Id::unique("test-view"), "Waveform", Color32::WHITE, true, "Track view", 0);
         let mode = Rect::from_min_size(pos2(0.0, 20.0), vec2(60.0, 17.0));
-        super::header_selector(ui, mode, egui::Id::unique("test-mode"), "Read", Color32::WHITE, true, "Automation mode");
+        super::header_selector(ui, mode, egui::Id::unique("test-mode"), "Read", Color32::WHITE, true, "Automation mode", 0);
     });
     h.run();
     assert!(h.query_by_role_and_label(Role::ComboBox, "Track view").is_some());
@@ -908,7 +908,7 @@ fn the_track_height_button_fits_tracks_to_the_window() {
         s.edit.selected_tracks = selected.iter().map(|&i| s.tracks[i].id).collect();
         let name = s.tracks[0].name.clone();
         h.run_steps(4);
-        let view_h = super::track_area(h.state().engine.session(), super::layout::rect(h.state().edit_layout.body)).height();
+        let view_h = super::track_area(h.state(), super::layout::rect(h.state().edit_layout.body)).height();
         let want = ((view_h - changed.len() as f32 * super::layout::GUTTER) / changed.len() as f32).floor();
         h.get_by_label(&format!("Track height for {name}")).click();
         h.run_steps(8);
@@ -952,7 +952,7 @@ fn fit_to_window_with_a_row_between_the_targets_fits_them_in_the_view() {
     s.edit.selected_tracks = vec![s.tracks[1].id, s.tracks[3].id];
     let (ids, name) = ([s.tracks[0].id, s.tracks[1].id, s.tracks[2].id, s.tracks[3].id], s.tracks[1].name.clone());
     h.run_steps(4);
-    let view_h = super::track_area(h.state().engine.session(), super::layout::rect(h.state().edit_layout.body)).height();
+    let view_h = super::track_area(h.state(), super::layout::rect(h.state().edit_layout.body)).height();
     h.get_by_label(&format!("Track height for {name}")).click();
     h.run_steps(8);
     h.get_by_label("Fit to Window").click();
@@ -1743,15 +1743,66 @@ fn a_nested_tracks_color_strip_shifts_right_and_still_opens_the_palette() {
     h.run_steps(2);
     let i = row_ids(&h).iter().position(|id| *id == child).unwrap();
     let (s, head) = (h.state().engine.session(), row(&h, i));
-    let strip = tracks::strip_rect(s, s.track(child).unwrap(), head);
+    let strip = tracks::strip_rect(s, s.track(child).unwrap(), head, true);
     let outer = s.track(s.track(child).unwrap().folder.unwrap()).unwrap();
-    assert!(strip.min.x >= tracks::strip_rect(s, outer, head).max.x, "the nested track's strip is not clear of its folder's");
+    assert!(strip.min.x >= tracks::strip_rect(s, outer, head, true).max.x, "the nested track's strip is not clear of its folder's");
     let at = pos2(head.min.x + layout::STRIP_W + 1.0, head.center().y);
     assert!(strip.contains(at), "the shifted strip should reach past an unnested strip's edge");
     click(&mut h, at);
     click(&mut h, at);
     assert_eq!(h.state().engine.session().edit.selected_tracks, [child]);
     assert!(h.state().ui.show_color_palette, "a double click where the shifted strip is drawn opens the palette");
+}
+
+#[test]
+fn legacy_folder_layout_keeps_historical_bands_and_gutters() {
+    let mut h = harness(3);
+    let ids = row_ids(&h);
+    let e = &mut h.state_mut().engine;
+    let inner = e.execute("track.move_to_new_folder", &json!({"tracks": [ids[0].0]})).unwrap()["folder"].as_u64().unwrap();
+    e.execute("track.move_to_new_folder", &json!({"tracks": [inner]})).unwrap();
+    e.execute("track.move_to_new_folder", &json!({"tracks": [ids[2].0]})).unwrap();
+    h.run_steps(2);
+    let order = row_ids(&h);
+    let before: Vec<_> = (0..order.len()).map(|i| row(&h, i)).collect();
+    let before_tl = timeline(&h);
+    assert!(before[0].min.y > before_tl.min.y, "the first folder starts a group");
+    assert!(before.windows(2).any(|rows| rows[1].min.y - rows[0].max.y > layout::GUTTER));
+
+    let setting = "folder_indentation_and_spacing";
+    h.state_mut().run("ui.theme.adjust", json!({"setting": setting, "value": false})).unwrap();
+    h.run_steps(2);
+    let compact: Vec<_> = (0..order.len()).map(|i| row(&h, i)).collect();
+    let tl = timeline(&h);
+    assert_eq!(row_ids(&h), order);
+    assert!(tl.min.x < before_tl.min.x, "nested headers reserve no extra width in compact mode");
+    assert!((compact[0].min.y - tl.min.y - layout::FOLDER_GUTTER).abs() < 0.1);
+    let nested = order.iter().position(|id| id.0 == inner).unwrap();
+    assert!(nested > 0);
+    let before_gap = before[nested].min.y - before[nested - 1].max.y;
+    let legacy_gap = compact[nested].min.y - compact[nested - 1].max.y;
+    assert!(legacy_gap > before_gap, "the inner folder starts its own historical block");
+    for (id, (r, old)) in order.iter().zip(compact.iter().zip(before.iter())) {
+        assert!((r.height() - old.height()).abs() < 0.1);
+        let app = h.state();
+        let s = app.engine.session();
+        let strip = tracks::strip_rect(s, s.track(*id).unwrap(), *r, app.ui.theme_adjustments.folder_indentation_and_spacing);
+        let expected_inset = if *id == ids[0] {
+            6.0
+        } else if s.track(*id).unwrap().folder.is_some() {
+            3.0
+        } else {
+            0.0
+        };
+        assert_eq!(strip.min.x - r.min.x, expected_inset);
+    }
+    let last = compact.last().unwrap();
+    assert!((h.state().edit_layout.content_h - (last.max.y - tl.min.y + layout::FOLDER_GUTTER)).abs() < 0.1);
+
+    h.state_mut().run("ui.theme.adjust", json!({"setting": setting, "value": null})).unwrap();
+    h.run_steps(2);
+    assert_eq!(timeline(&h).min.x, before_tl.min.x);
+    assert_eq!(row(&h, 0).min.y, before[0].min.y);
 }
 
 /// #2020: three folders deep, a tall audio track's shifted strip and automation-lane toggle stay
@@ -1774,7 +1825,7 @@ fn a_deeply_nested_tracks_strip_and_lane_toggle_are_not_covered_by_the_controls_
         h.run_steps(2);
         let i = row_ids(&h).iter().position(|id| *id == child).unwrap();
         let (s, head) = (h.state().engine.session(), row(&h, i));
-        let strip = tracks::strip_rect(s, s.track(child).unwrap(), head);
+        let strip = tracks::strip_rect(s, s.track(child).unwrap(), head, true);
         assert!(head.height() >= 76.0, "the track is too short to show Freeze");
 
         // The automation-lane toggle in the strip's bottom corner, near its right edge, where it came
@@ -2761,6 +2812,38 @@ fn wheel(right: f32) -> egui::Event {
     egui::Event::MouseWheel { unit, delta, phase, source: egui::MouseWheelSource::Wheel, modifiers: egui::Modifiers::NONE }
 }
 
+#[test]
+fn stepped_horizontal_scroll_uses_the_end_delta_and_drops_momentum() {
+    let mut h = harness_with(soundcraft_engine::demo::demo_engine());
+    h.state_mut().run("ui.theme.adjust", json!({"setting": "scroll_granularity", "value": "stepped"})).unwrap();
+    let pointer = timeline(&h).center();
+    h.hover_at(pointer);
+    h.step();
+    let position = |h: &Harness<SoundApp>| h.state().engine.session().edit.zoom.scroll;
+    let emit = |h: &mut Harness<SoundApp>, phase, source, x| {
+        h.input_mut().events.push(egui::Event::MouseWheel {
+            unit: egui::MouseWheelUnit::Point,
+            delta: vec2(x, 0.0),
+            modifiers: egui::Modifiers::NONE,
+            phase,
+            source,
+        });
+        h.step();
+    };
+    let real = egui::MouseWheelSource::Wheel;
+    let start = position(&h);
+    emit(&mut h, egui::TouchPhase::Start, real, -18.0);
+    assert_eq!(position(&h), start);
+    emit(&mut h, egui::TouchPhase::End, real, -11.0);
+    let end = position(&h);
+    assert!(end > start, "the real delta on End completed the step");
+    emit(&mut h, egui::TouchPhase::Move, egui::MouseWheelSource::Momentum, -100.0);
+    h.run_steps(3);
+    assert_eq!(position(&h), end);
+    emit(&mut h, egui::TouchPhase::Start, real, -20.0);
+    assert_eq!(position(&h), end, "the remainder of the last gesture was dropped");
+}
+
 /// The view may change with the press or before the pointer has gone far enough for a drag.
 #[test]
 fn a_drag_is_of_what_was_pressed_when_the_view_changes_before_it_begins() {
@@ -3689,6 +3772,39 @@ fn waveforms_follow_fade_drags_before_release_and_match_the_committed_waveform()
                 }
             }
         }
+    }
+}
+
+#[test]
+fn resetting_a_fade_to_the_edge_hides_only_the_collapsed_minimum_curve() {
+    for fade_in in [true, false] {
+        let (mut h, id, _) = trim_harness("slip", 64_000);
+        h.state_mut().engine.execute("edit.tool", &json!({"tool": "smart"})).unwrap();
+        h.step();
+        let s = h.state().engine.session();
+        let tl = timeline(&h);
+        let (track, clip) = s.find_clip(id).unwrap();
+        let lane = lane_rect(s, track, row(&h, 0), tl);
+        let rect = super::clips::clip_rect(s, tl, lane, clip);
+        let edge = if fade_in { rect.min.x } else { rect.max.x };
+        let corner = pos2(edge + if fade_in { 6.0 } else { -6.0 }, rect.min.y + 3.0);
+        assert!(fade_curves(&h, rect).is_empty());
+
+        drag(&mut h, corner, pos2(rect.center().x, corner.y));
+        let curves = fade_curves(&h, rect);
+        let (curve, _) = curves.first().expect("the pulled fade is drawn");
+        let head = *if fade_in { curve.points.last() } else { curve.points.first() }.unwrap();
+        let beyond = edge + if fade_in { -2.0 } else { 2.0 };
+        drag(&mut h, head + vec2(0.0, 2.0), pos2(beyond, head.y + 2.0));
+        h.hover_at(pos2(rect.center().x, rect.max.y + 12.0));
+        h.step();
+        let clip = h.state().engine.session().find_clip(id).unwrap().1;
+        assert_eq!(if fade_in { clip.fade_in.len } else { clip.fade_out.len }, 1);
+        assert!(fade_curves(&h, rect).is_empty(), "the committed minimum fade does not mask the outline");
+
+        h.state_mut().engine.execute("edit.fades_create", &json!({"clip": id.0, "side": if fade_in { "in" } else { "out" }, "length": 2})).unwrap();
+        h.step();
+        assert_eq!(fade_curves(&h, rect).len(), 1, "other short fades remain visible");
     }
 }
 
@@ -6186,7 +6302,7 @@ fn the_selection_edge_reads_on_the_lane_and_on_every_clip_colour() {
 /// it is painted by one body fill (the covered part in other colours, inside the range only), and
 /// the edge marks the range. With transparency on, a translucent fill painted twice would read
 /// differently from a clip the selection covers whole.
-fn partly_selected_clip_case(transparent: bool) {
+fn partly_selected_clip_case(transparent: bool, inverted_muted: bool) {
     let mut engine = soundcraft_engine::demo::demo_engine();
     if transparent {
         engine.session_mut().edit.flags.insert("view.clip.transparency".into());
@@ -6195,6 +6311,14 @@ fn partly_selected_clip_case(transparent: bool) {
     let mut h = harness_with(engine);
     let (clip, lane) = clip_on_screen(&h, |a, b| b - a > 200.0);
     let tid = h.state().engine.session().find_clip(clip.id).unwrap().0;
+    if inverted_muted {
+        let app = h.state_mut();
+        let track = app.engine.session_mut().track_mut(tid).unwrap();
+        track.playlists.iter_mut().flat_map(|playlist| &mut playlist.clips).find(|c| c.id == clip.id).unwrap().muted = true;
+        app.run("ui.theme", json!({"mode": "light"})).unwrap();
+        app.run("ui.theme.adjust", json!({"setting": "custom_appearance", "value": true})).unwrap();
+        app.run("ui.theme.adjust", json!({"setting": "light_clip_inversion", "value": true})).unwrap();
+    }
     let (start, end) = (clip.start.saturating_sub(1_000), clip.start + clip.length / 2);
     h.state_mut().engine.execute("edit.select", &json!({"tracks": [tid.0], "start": start, "end": end})).unwrap();
     h.run_steps(2);
@@ -6220,6 +6344,12 @@ fn partly_selected_clip_case(transparent: bool) {
     assert_eq!(inside.len(), 1, "the covered part is painted by one body fill: {inside:?}");
     assert_eq!(outside.len(), 1, "the part past the range is painted by one body fill: {outside:?}");
     assert_ne!(inside, outside, "the covered part is drawn in its selected colours");
+    if inverted_muted {
+        assert!(
+            crate::theme::relative_luminance(inside[0]) < crate::theme::relative_luminance(outside[0]),
+            "in Light, the selected part of a muted clip has a darker body"
+        );
+    }
     let covered = bodies.iter().find(|(_, fill, _)| *fill == inside[0]).map(|b| b.2).unwrap_or(Rect::NOTHING);
     assert!(covered.min.x >= sx0.max(r.min.x) - 1.0 && covered.max.x <= sx1 + 1.0, "the selected colours stay inside the range: {covered:?}");
     // The veil keeps to the empty lane: under a translucent clip it would show through.
@@ -6268,12 +6398,17 @@ fn edge_lines_in(h: &Harness<SoundApp>, edge: Color32) -> Vec<Pos2> {
 
 #[test]
 fn a_time_selection_paints_covered_clip_parts_and_an_edge_instead_of_a_wash() {
-    partly_selected_clip_case(false);
+    partly_selected_clip_case(false, false);
 }
 
 #[test]
 fn with_transparency_a_partly_selected_clip_is_painted_once_per_point() {
-    partly_selected_clip_case(true);
+    partly_selected_clip_case(true, false);
+}
+
+#[test]
+fn light_inversion_darkens_the_selected_span_of_a_muted_clip() {
+    partly_selected_clip_case(false, true);
 }
 
 /// A narrow selection still gets an edge on its track, in the middle of the view and where it
@@ -6858,7 +6993,7 @@ fn a_nested_tracks_alternate_playlist_names_stay_clear_of_its_strip() {
             _ => None,
         })
         .expect("the alternate playlist's name");
-    assert!(x >= tracks::strip_rect(&s, track, r).max.x, "the name at {x} is on the strip or the folder lines");
+    assert!(x >= tracks::strip_rect(&s, track, r, true).max.x, "the name at {x} is on the strip or the folder lines");
 }
 
 /// The edit cursor stands still beside the moving playback line while playing: in both themes
@@ -7606,12 +7741,63 @@ fn clip_bodies(h: &Harness<SoundApp>, x0: f32) -> Vec<(usize, Rect)> {
         .iter()
         .enumerate()
         .filter_map(|(i, c)| match &c.shape {
-            Shape::Rect(b) if (b.rect.min.x - x0).abs() < 1.0 && b.rect.height() > 20.0 && r.contains(b.rect.center()) && b.rect.width() > 4.0 => {
+            Shape::Rect(b)
+                if b.fill.a() > 0
+                    && (b.rect.min.x - x0).abs() < 1.0
+                    && b.rect.height() > 20.0
+                    && r.contains(b.rect.center())
+                    && b.rect.width() > 4.0 =>
+            {
                 Some((i, b.rect))
             }
             _ => None,
         })
         .collect()
+}
+
+#[test]
+fn the_clip_outline_covers_aligned_bar_and_subdivision_lines() {
+    let (mut h, _, _) = trim_harness("slip", 96_000);
+    let s = h.state_mut().engine.session_mut();
+    let quarter = soundcraft_time::TICKS_PER_QUARTER;
+    let end_of_bar = s.tempo.tick_to_samples(4 * quarter, s.sample_rate);
+    let next_beat = s.tempo.tick_to_samples(5 * quarter, s.sample_rate);
+    s.edit.grid = GridValue::Note { value: NoteValue::Quarter, dotted: false, triplet: false };
+    s.edit.grid_lines = true;
+    let clips = &mut s.tracks[0].playlist_mut().unwrap().clips;
+    clips.truncate(1);
+    clips[0].start = end_of_bar;
+    clips[0].length = next_beat - end_of_bar;
+
+    for opacity in [0, 100] {
+        h.state_mut().run("ui.theme.adjust", json!({"setting": "grid_opacity_on_clips", "value": opacity})).unwrap();
+        h.run_steps(2);
+        let s = h.state().engine.session();
+        let track = &s.tracks[0];
+        let tl = timeline(&h);
+        let lane = lane_rect(s, track, row(&h, 0), tl);
+        let r = super::clips::clip_rect(s, tl, lane, &track.clips()[0]);
+        let shapes = &h.output().shapes;
+        let outlines: Vec<_> = shapes
+            .iter()
+            .enumerate()
+            .filter_map(|(i, shape)| {
+                matches!(&shape.shape, Shape::Rect(edge) if edge.rect == r && edge.stroke.color == super::clips::CLIP_OUTLINE).then_some(i)
+            })
+            .collect();
+        assert_eq!(outlines.len(), 1, "one outline at {opacity}%");
+        for x in [r.min.x, r.max.x] {
+            let line = shapes
+                .iter()
+                .rposition(|shape| {
+                    shape.clip_rect.y_range().contains(lane.center().y)
+                        && matches!(&shape.shape, Shape::LineSegment { points: [a, b], .. }
+                        if a.x == x && b.x == x && a.y == lane.min.y && b.y == lane.max.y)
+                })
+                .expect("a grid stroke is aligned with the clip edge");
+            assert!(line < outlines[0], "the outline covers the grid at {x}, {opacity}%");
+        }
+    }
 }
 
 #[test]
@@ -7621,9 +7807,10 @@ fn a_trim_drag_paints_the_clip_it_will_leave_without_changing_the_session() {
     let (old_a, old_b) = (s.find_clip(a).unwrap().1.clone(), s.find_clip(b).unwrap().1.clone());
     let xb = clip_x(&h, old_b.start);
     let seam = |h: &Harness<SoundApp>| {
-        h.output().shapes.iter().any(
-            |c| matches!(&c.shape, Shape::Rect(r) if r.fill == super::clips::CLIP_OUTLINE && (r.rect.min.x - xb).abs() < 0.5 && r.rect.width() <= 1.0),
-        )
+        h.output().shapes.iter().any(|c| {
+            matches!(&c.shape, Shape::Rect(r) if r.stroke.color == super::clips::CLIP_OUTLINE
+                && (r.rect.min.x - xb).abs() < 0.5 && r.corner_radius.nw == 0 && r.corner_radius.sw == 0)
+        })
     };
     assert!(seam(&h), "butted clips share a seam");
     let from = pos2(clip_x(&h, old_a.end()) - 2.0, row(&h, 0).center().y);

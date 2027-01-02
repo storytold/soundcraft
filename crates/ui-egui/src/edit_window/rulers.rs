@@ -1,5 +1,5 @@
 use super::input::{snap, snapping};
-use super::layout::{COLUMN_TITLES_H, Column, RULER_H, columns, edit_columns, is_insert_column, sample_at, track_header_width, x_of};
+use super::layout::{COLUMN_TITLES_H, Column, RULER_H, columns, edit_columns, is_insert_column, sample_at, x_of};
 use super::{
     Align2, Color32, GridValue, NoteValue, Range, Rect, Samples, Sense, Session, Shape, SoundApp, Stroke, TimeFormat, Tokens, Ui, bold,
     format_position, json, pos2, regular, rgb, vec2,
@@ -35,10 +35,18 @@ pub fn ruler_height(id: &str) -> f32 {
     if id == "tempo_editor" { 56.0 } else { RULER_H }
 }
 
+pub(super) fn ruler_ink(ink: Color32, fill: Color32, brightness: i8) -> Color32 {
+    if brightness == 0 { ink } else { crate::waveform_appearance::ensure_contrast(ink, fill) }
+}
+
 /// The tempo editor: a graph of tempo over time. Click adds a change, Alt-click removes the nearest.
 fn tempo_editor(app: &mut SoundApp, ui: &mut Ui, painter: &egui::Painter, s: &Session, tl: Rect, row: Rect) {
     let (colours, sr) = (Tokens::current().rulers, s.sample_rate);
-    painter.rect_filled(row, 0.0, colours.tempo_graph);
+    let brightness = app.surface_brightness().ruler;
+    let fill = crate::look::shade_surface(colours.tempo_graph, brightness);
+    let line = ruler_ink(colours.tempo_graph_line, fill, brightness);
+    let ink = ruler_ink(colours.tempo_graph_text, fill, brightness);
+    painter.rect_filled(row, 0.0, fill);
     let (lo, hi) = s.tempo.tempos().iter().fold((f64::MAX, f64::MIN), |(a, b), e| (a.min(e.bpm), b.max(e.bpm)));
     let (lo, hi) = ((lo - 20.0).max(20.0), (hi + 20.0).min(400.0));
     let y_of = |bpm: f64| row.max.y - 4.0 - ((bpm - lo) / (hi - lo).max(1.0)) as f32 * (row.height() - 8.0);
@@ -49,11 +57,11 @@ fn tempo_editor(app: &mut SoundApp, ui: &mut Ui, painter: &egui::Painter, s: &Se
         let x_next = evs.get(k + 1).map_or(tl.max.x, |n| x_of(s, tl, s.tempo.tick_to_samples(n.tick, sr)));
         pts.push(pos2(x, y_of(e.bpm)));
         pts.push(pos2(x_next.min(tl.max.x), y_of(e.bpm)));
-        painter.circle_filled(pos2(x, y_of(e.bpm)), 3.0, colours.tempo_graph_line);
+        painter.circle_filled(pos2(x, y_of(e.bpm)), 3.0, line);
     }
-    painter.add(Shape::line(pts, Stroke::new(1.5, colours.tempo_graph_line)));
-    painter.text(pos2(tl.min.x + 4.0, row.min.y + 8.0), Align2::LEFT_CENTER, format!("{hi:.0}"), regular(9.0), colours.tempo_graph_text);
-    painter.text(pos2(tl.min.x + 4.0, row.max.y - 8.0), Align2::LEFT_CENTER, format!("{lo:.0}"), regular(9.0), colours.tempo_graph_text);
+    painter.add(Shape::line(pts, Stroke::new(1.5, line)));
+    painter.text(pos2(tl.min.x + 4.0, row.min.y + 8.0), Align2::LEFT_CENTER, format!("{hi:.0}"), regular(9.0), ink);
+    painter.text(pos2(tl.min.x + 4.0, row.max.y - 8.0), Align2::LEFT_CENTER, format!("{lo:.0}"), regular(9.0), ink);
     let resp = ui.interact(row, ui.scope_id().with("tempo_editor"), Sense::CLICK);
     if resp.clicked()
         && let Some(p) = resp.interact_pointer_pos()
@@ -79,6 +87,9 @@ fn tempo_editor(app: &mut SoundApp, ui: &mut Ui, painter: &egui::Painter, s: &Se
 /// dialog, dragging a flag moves its change, Alt-click removes it.
 fn tempo_ruler(app: &mut SoundApp, ui: &mut Ui, painter: &egui::Painter, s: &Session, tl: Rect, row: Rect) {
     let t = Tokens::current();
+    let brightness = app.surface_brightness().ruler;
+    let fill = crate::look::shade_surface(t.tempo_ruler, brightness);
+    let ink = ruler_ink(t.text, fill, brightness);
     let sr = s.sample_rate;
     let mut last_label = f32::MIN;
     // Where each change after the first can be grabbed: its flag and its tempo.
@@ -89,7 +100,7 @@ fn tempo_ruler(app: &mut SoundApp, ui: &mut Ui, painter: &egui::Painter, s: &Ses
         let x = x_of(s, tl, at);
         painter.add(Shape::convex_polygon(
             vec![pos2(x, row.min.y + 3.0), pos2(x + 7.0, row.center().y), pos2(x, row.max.y - 3.0)],
-            t.rulers.tempo_flag,
+            ruler_ink(t.rulers.tempo_flag, fill, brightness),
             Stroke::NONE,
         ));
         let mut right = x + 9.0;
@@ -99,14 +110,14 @@ fn tempo_ruler(app: &mut SoundApp, ui: &mut Ui, painter: &egui::Painter, s: &Ses
             // A change close before another leaves out the note, so the tempo keeps its room.
             let roomy = changes.get(k + 1).is_none_or(|next| x_of(s, tl, s.tempo.tick_to_samples(next.tick, sr)) - x > 70.0);
             if roomy {
-                crate::icons::draw(painter, note, "quarter_note", t.text);
+                crate::icons::draw(painter, note, "quarter_note", ink);
             }
             let label = painter.text(
                 pos2(x + if roomy { 21.0 } else { 10.0 }, row.center().y),
                 Align2::LEFT_CENTER,
                 format!("{}", (ev.bpm * 100.0).round() / 100.0),
                 bold(RULER_FONT),
-                t.text,
+                ink,
             );
             right = label.max.x;
         }
@@ -914,8 +925,9 @@ fn label_controls(app: &mut SoundApp, ui: &Ui, s: &Session, id: &str, lab: Rect,
 /// Draw each enabled ruler and handle its clicks and double-clicks against the visible sample range.
 pub(super) fn draw_rulers(app: &mut SoundApp, ui: &mut Ui, area: Rect, tl: Rect, rulers: &[String]) {
     let t = Tokens::current();
+    let brightness = app.surface_brightness().ruler;
     let s = app.engine.session_arc();
-    ui.painter().rect_filled(area, 0.0, t.ruler_bg);
+    ui.painter().rect_filled(area, 0.0, crate::look::shade_surface(t.ruler_bg, brightness));
     let view = Range::new(sample_at(&s, tl, tl.min.x), sample_at(&s, tl, tl.max.x));
     let sr = s.sample_rate;
     // The selection is marked in the main timebase ruler, or in the top one when that is hidden.
@@ -935,10 +947,11 @@ pub(super) fn draw_rulers(app: &mut SoundApp, ui: &mut Ui, area: Rect, tl: Rect,
         let is_main = fmt == Some(s.edit.main_counter);
         ui.painter().rect_filled(lab, 0.0, t.panel_bg);
         if is_main {
-            ui.painter().rect_filled(lab.union(row), 0.0, t.main_ruler().0);
+            ui.painter().rect_filled(lab.union(row), 0.0, crate::look::shade_surface(t.main_ruler().0, brightness));
         }
         let named = ui.painter().with_clip_rect(lab.with_max_x(lab.max.x - ADD_W));
-        let ink = if is_main { t.main_ruler().1 } else { t.ruler_text };
+        let ink =
+            if is_main { ruler_ink(t.main_ruler().1, crate::look::shade_surface(t.main_ruler().0, brightness), brightness) } else { t.ruler_text };
         ruler_name(&named, pos2(lab.min.x + LABEL_X, lab.center().y), crate::localization::text(ruler_label(id)), ink);
         // Before the row's other keys, so the keyboard comes to it first.
         if selector == Some(i) {
@@ -950,11 +963,12 @@ pub(super) fn draw_rulers(app: &mut SoundApp, ui: &mut Ui, area: Rect, tl: Rect,
         label_controls(app, ui, &s, id, lab, selector == Some(i));
         match id.as_str() {
             "tempo" => {
-                painter.rect_filled(row, 0.0, t.tempo_ruler);
+                painter.rect_filled(row, 0.0, crate::look::shade_surface(t.tempo_ruler, brightness));
                 tempo_ruler(app, ui, &painter, &s, tl, row);
             }
             "meter" => {
-                painter.rect_filled(row, 0.0, t.meter_ruler);
+                let fill = crate::look::shade_surface(t.meter_ruler, brightness);
+                painter.rect_filled(row, 0.0, fill);
                 for ev in s.tempo.meters() {
                     let x = x_of(&s, tl, s.tempo.tick_to_samples(ev.tick, sr));
                     painter.text(
@@ -962,7 +976,7 @@ pub(super) fn draw_rulers(app: &mut SoundApp, ui: &mut Ui, area: Rect, tl: Rect,
                         Align2::LEFT_CENTER,
                         format!("{}/{}", ev.numerator, ev.denominator),
                         bold(RULER_FONT),
-                        t.text,
+                        ruler_ink(t.text, fill, brightness),
                     );
                 }
             }
@@ -979,7 +993,14 @@ pub(super) fn draw_rulers(app: &mut SoundApp, ui: &mut Ui, area: Rect, tl: Rect,
                 } else {
                     soundcraft_time::FrameRate::Fps25
                 };
-                timebase_ruler(&painter, &s, &RulerRow { tl, row, view, bottom: i + 1 == rulers.len(), main: is_main }, TimeFormat::Timecode, alt);
+                timebase_ruler(
+                    &painter,
+                    &s,
+                    &RulerRow { tl, row, view, bottom: i + 1 == rulers.len(), main: is_main },
+                    TimeFormat::Timecode,
+                    alt,
+                    brightness,
+                );
                 let resp = named_ruler(ui, row, ui.scope_id().with(("ruler", id.as_str())), id);
                 locate_or_select(app, ui, &s, tl, &resp);
             }
@@ -988,7 +1009,14 @@ pub(super) fn draw_rulers(app: &mut SoundApp, ui: &mut Ui, area: Rect, tl: Rect,
             }
             _ => {
                 if let Some(f) = fmt {
-                    timebase_ruler(&painter, &s, &RulerRow { tl, row, view, bottom: i + 1 == rulers.len(), main: is_main }, f, s.frame_rate);
+                    timebase_ruler(
+                        &painter,
+                        &s,
+                        &RulerRow { tl, row, view, bottom: i + 1 == rulers.len(), main: is_main },
+                        f,
+                        s.frame_rate,
+                        brightness,
+                    );
                     let resp = named_ruler(ui, row, ui.scope_id().with(("ruler", id.as_str())), id);
                     locate_or_select(app, ui, &s, tl, &resp);
                 }
@@ -1116,7 +1144,8 @@ fn marker_ruler(app: &mut SoundApp, ui: &mut Ui, painter: &egui::Painter, s: &Se
     let RulerRow { tl, row, .. } = *place;
     let t = Tokens::current();
     let lane = marker_lane(id).unwrap_or(1);
-    painter.rect_filled(row, 0.0, if id == "chords" { t.rulers.chords } else { t.marker_ruler });
+    let fill = if id == "chords" { t.rulers.chords } else { t.marker_ruler };
+    painter.rect_filled(row, 0.0, crate::look::shade_surface(fill, app.surface_brightness().ruler));
     let session_end = super::universe::content_end(app, ui.ctx());
     let stops = marker_stops(&s.markers, lane, session_end);
     let xs: Vec<f32> = stops.iter().map(|stop| x_of(s, tl, stop.markers[0].start)).collect();
@@ -1554,10 +1583,13 @@ pub(super) fn first_ruler_bar(first: i64, every: i64) -> i64 {
     i64::try_from(aligned).unwrap_or(first)
 }
 
-fn timebase_ruler(painter: &egui::Painter, s: &Session, place: &RulerRow, f: TimeFormat, rate: soundcraft_time::FrameRate) {
+fn timebase_ruler(painter: &egui::Painter, s: &Session, place: &RulerRow, f: TimeFormat, rate: soundcraft_time::FrameRate, brightness: i8) {
     let RulerRow { tl, row, view, bottom, main } = *place;
     let t = Tokens::current();
-    let ink = if main { t.main_ruler().1 } else { t.ruler_text };
+    let (base, text) = if main { t.main_ruler() } else { (t.ruler_bg, t.ruler_text) };
+    let fill = crate::look::shade_surface(base, brightness);
+    let ink = ruler_ink(text, fill, brightness);
+    let tick = ruler_ink(t.ruler_tick, fill, brightness);
     let sr = s.sample_rate;
     let spp = s.edit.zoom.samples_per_px;
     let mut marks: Vec<(Samples, bool)> = Vec::new();
@@ -1634,7 +1666,7 @@ fn timebase_ruler(painter: &egui::Painter, s: &Session, place: &RulerRow, f: Tim
     for (at, major) in marks {
         let x = x_of(s, tl, at);
         if major {
-            painter.line_segment([pos2(x, row.min.y), pos2(x, row.max.y)], Stroke::new(1.0, t.ruler_tick));
+            painter.line_segment([pos2(x, row.min.y), pos2(x, row.max.y)], Stroke::new(1.0, tick));
             let label = match f {
                 TimeFormat::BarsBeats => s.tempo.bar_beat_at(at, sr).bar.to_string(),
                 TimeFormat::MinSecs => {
@@ -1652,7 +1684,7 @@ fn timebase_ruler(painter: &egui::Painter, s: &Session, place: &RulerRow, f: Tim
             prev_right = left + galley.size().x;
             painter.galley(pos2(left, row.center().y - galley.size().y * 0.5), galley, ink);
         } else {
-            painter.line_segment([pos2(x, row.max.y - 4.0), pos2(x, row.max.y)], Stroke::new(1.0, t.ruler_tick));
+            painter.line_segment([pos2(x, row.max.y - 4.0), pos2(x, row.max.y)], Stroke::new(1.0, tick));
         }
     }
     if bottom {
@@ -1662,11 +1694,10 @@ fn timebase_ruler(painter: &egui::Painter, s: &Session, place: &RulerRow, f: Tim
 
 /// The strip under the rulers: room for the view selector over the track headers, then the titles over the optional
 /// columns; with `list` the insert columns hold one scrolling list.
-pub(super) fn column_titles(ui: &Ui, s: &Session, rulers: Rect, cols: &[Column], list: bool) {
+pub(super) fn column_titles(ui: &Ui, rulers: Rect, end: f32, cols: &[Column], list: bool) {
     let t = Tokens::current();
     let line = Stroke::new(1.0, t.border);
-    let mut x = rulers.min.x + track_header_width(s);
-    let end = x + cols.iter().map(|c| c.3).sum::<f32>();
+    let mut x = end - cols.iter().map(|c| c.3).sum::<f32>();
     let row = strip(rulers).with_max_x(end);
     // The view selector's ink is for a panel; only the titles stand on the columns' ground.
     ui.painter().rect_filled(row, 0.0, t.panel_bg2);

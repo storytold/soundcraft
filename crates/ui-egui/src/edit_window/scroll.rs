@@ -6,10 +6,10 @@ use super::{Gesture, Pos2, Rect, Samples, Sense, SoundApp, Tokens, Track, TrackI
 /// The tracks the Edit window shows, each with its top in the content and the gutter below it,
 /// and the content's height: the layout the next frame will draw, worked out from the session
 /// rather than from the rows the last frame drew.
-fn content_rows(e: &soundcraft_engine::Engine) -> (Vec<(&Track, f32, f32)>, f32) {
+pub(super) fn content_rows(e: &soundcraft_engine::Engine, folder_spacing: bool) -> (Vec<(&Track, f32, f32)>, f32) {
     let s = e.session();
     let shown: Vec<&Track> = s.tracks.iter().filter(|t| in_edit_window(s, t)).collect();
-    let (above, below) = gutters(s, &shown);
+    let (above, below) = gutters(s, &shown, folder_spacing);
     let mut y = above;
     let rows = shown
         .into_iter()
@@ -26,7 +26,7 @@ fn content_rows(e: &soundcraft_engine::Engine) -> (Vec<(&Track, f32, f32)>, f32)
 /// Scroll Into View: track `id` to the top, as far as the scroll bar reaches. A track the Edit
 /// window doesn't show (hidden, or in a closed folder) leaves the view where it is.
 pub(super) fn scroll_into_view(app: &mut SoundApp, id: TrackId, view_h: f32) {
-    let (rows, total) = content_rows(&app.engine);
+    let (rows, total) = content_rows(&app.engine, app.ui.theme_adjustments.folder_indentation_and_spacing);
     if let Some(top) = rows.iter().find(|(t, ..)| t.id == id).map(|(_, top, _)| *top) {
         let l = &mut app.edit_layout;
         l.content_h = total;
@@ -88,7 +88,7 @@ fn middle_pan(app: &mut SoundApp, ui: &Ui, tl: Rect) {
                     if delta.x != 0.0 {
                         pan(app, -f64::from(delta.x));
                     }
-                    app.edit_layout.scroll_by(-delta.y, tl.height());
+                    pan_vertical(app, -delta.y, tl.height());
                     app.edit_layout.middle_pan = Some(pos);
                 }
                 if matches!(event, egui::Event::PointerButton { .. }) {
@@ -235,7 +235,7 @@ fn pinch(app: &mut SoundApp, ui: &Ui, area: Rect, tl: Rect) {
     }
     if factor != 1.0 && by_finger {
         let x = middle.clamp(tl.min.x, tl.max.x) - tl.min.x;
-        let _ = app.engine.execute("view.zoom_by", &json!({"factor": factor, "x": x}));
+        let _ = app.execute_with_zoom_granularity("view.zoom_by", &json!({"factor": factor, "x": x}));
     }
 }
 
@@ -270,6 +270,25 @@ struct WheelFrame {
     in_touch: bool,
     /// The frame belongs to a gesture that has a `Start`, its `End` frame included.
     in_gesture: bool,
+    /// The real, normalized wheel deltas, in order, without the OS momentum or egui smoothing.
+    coarse_events: Vec<(egui::TouchPhase, egui::Vec2)>,
+}
+
+/// Input for stepped zoom before egui spreads a wheel notch across several frames.
+enum ZoomInput {
+    Begin,
+    End,
+    Playhead(f64),
+    Pointer(f64),
+}
+
+fn wheel_points(unit: egui::MouseWheelUnit, source: egui::MouseWheelSource, delta: egui::Vec2, line_speed: f32, page: egui::Vec2) -> egui::Vec2 {
+    match unit {
+        egui::MouseWheelUnit::Point => delta,
+        egui::MouseWheelUnit::Line if source == egui::MouseWheelSource::Wheel => (delta * line_speed).clamp(-page, page),
+        egui::MouseWheelUnit::Line => delta * line_speed,
+        egui::MouseWheelUnit::Page => delta * page.y,
+    }
 }
 
 fn wheel_zoom_mods(m: egui::Modifiers) -> WheelZoom {
@@ -290,15 +309,64 @@ fn wheel_zoom_mods(m: egui::Modifiers) -> WheelZoom {
 pub(super) fn scroll_and_zoom(app: &mut SoundApp, ui: &Ui, area: Rect, tl: Rect) {
     middle_pan(app, ui, tl);
     pinch(app, ui, Rect::from_min_max(pos2(tl.min.x, area.min.y), tl.max), tl);
-    let zoom_speed = ui.ctx().options(|o| o.input_options.scroll_zoom_speed);
+    let (zoom_speed, line_speed, zoom_modifier) =
+        ui.ctx().options(|o| (o.input_options.scroll_zoom_speed, o.input_options.line_scroll_speed, o.input_options.zoom_modifier));
+    let coarse = app.stepped_scrolling();
+    let coarse_zoom = app.stepped_zooming();
+    let exp_factor = |axis: f32| f64::from(zoom_speed * axis).clamp(-50.0, 50.0).exp();
+    let page = ui.ctx().viewport_rect().size();
     let was_in_touch = app.edit_layout.in_touch;
-    let (mut delta, zoom, pointer, scrolling, wheel) = ui.input(|i| {
-        let zoom = if i.multi_touch().is_some() { 1.0 } else { i.zoom_delta() };
+    let (mut delta, zoom, pointer, scrolling, wheel, zoom_events, command_gesture) = ui.input(|i| {
+        let multi_touch = i.multi_touch().is_some();
+        let zoom = if multi_touch { 1.0 } else { i.zoom_delta() };
         let mut wheel = WheelFrame::default();
+        let mut zoom_events = Vec::new();
         let mut in_touch = was_in_touch;
+        let mut raw_in_touch = was_in_touch;
+        let mut wheel_axis = app.edit_layout.wheel_zoom;
+        let mut command_gesture = raw_in_touch && app.edit_layout.coarse_zoom_command;
         for e in &i.events {
-            if let egui::Event::MouseWheel { phase, modifiers, source, .. } = e {
+            if let egui::Event::MouseWheel { phase, modifiers, source, unit, delta, .. } = e {
+                if coarse && *source != egui::MouseWheelSource::Momentum {
+                    let points = if modifiers.alt || modifiers.ctrl || modifiers.command {
+                        egui::Vec2::ZERO
+                    } else {
+                        wheel_points(*unit, *source, *delta, line_speed, page)
+                    };
+                    wheel.coarse_events.push((*phase, points));
+                }
                 let mode = wheel_zoom_mods(*modifiers);
+                if coarse_zoom && *source != egui::MouseWheelSource::Momentum {
+                    if *phase == egui::TouchPhase::Start {
+                        zoom_events.push(ZoomInput::Begin);
+                        raw_in_touch = true;
+                        wheel_axis = WheelZoom::None;
+                        command_gesture = false;
+                    }
+                    let command = modifiers.matches_any(zoom_modifier) && mode != WheelZoom::Midi;
+                    let other = mode == WheelZoom::None && (modifiers.command || modifiers.ctrl || modifiers.shift);
+                    if mode != WheelZoom::None || other {
+                        wheel_axis = mode;
+                    }
+                    command_gesture |= raw_in_touch && command;
+                    let mode = if raw_in_touch { wheel_axis } else { mode };
+                    if *phase != egui::TouchPhase::Cancel && matches!(mode, WheelZoom::Horizontal | WheelZoom::None) {
+                        let points = wheel_points(*unit, *source, *delta, line_speed, page);
+                        if (command || command_gesture) && !multi_touch {
+                            let axis = points.x + points.y;
+                            if axis.is_finite() && axis != 0.0 {
+                                zoom_events.push(ZoomInput::Pointer(exp_factor(axis)));
+                            }
+                        } else if mode == WheelZoom::Horizontal && points.y.is_finite() && points.y != 0.0 {
+                            zoom_events.push(ZoomInput::Playhead(exp_factor(points.y)));
+                        }
+                    }
+                    if matches!(phase, egui::TouchPhase::End | egui::TouchPhase::Cancel) {
+                        zoom_events.push(ZoomInput::End);
+                        raw_in_touch = false;
+                        command_gesture = false;
+                    }
+                }
                 match phase {
                     egui::TouchPhase::Start => {
                         wheel.start_zoom = Some(mode);
@@ -318,14 +386,23 @@ pub(super) fn scroll_and_zoom(app: &mut SoundApp, ui: &Ui, area: Rect, tl: Rect)
                 }
                 wheel.has_shift |= modifiers.shift && !modifiers.alt && !modifiers.command && !modifiers.ctrl;
                 wheel.has_other_mod |= mode == WheelZoom::None && (modifiers.command || modifiers.ctrl || modifiers.shift);
+            } else if coarse_zoom
+                && !multi_touch
+                && let egui::Event::Zoom(factor) = e
+                && factor.is_finite()
+                && *factor > 0.0
+                && *factor != 1.0
+            {
+                zoom_events.push(ZoomInput::Pointer(f64::from(*factor)));
             }
         }
         let scrolling = i.is_scrolling();
         wheel.in_touch = in_touch && scrolling;
         // A finger gesture is live through its own End frame, which egui no longer counts as scrolling.
         wheel.in_gesture = wheel.started || (was_in_touch && (scrolling || wheel.ended));
-        (i.smooth_scroll_delta, zoom, i.pointer.hover_pos(), scrolling, wheel)
+        (i.smooth_scroll_delta, zoom, i.pointer.hover_pos(), scrolling, wheel, zoom_events, command_gesture)
     });
+    app.edit_layout.coarse_zoom_command = command_gesture;
     let WheelFrame {
         start_zoom: wheel_start_zoom,
         zoom: wheel_frame_zoom,
@@ -375,28 +452,62 @@ pub(super) fn scroll_and_zoom(app: &mut SoundApp, ui: &Ui, area: Rect, tl: Rect)
     }
     let mut swipe = if scrolling && !alt_zoom { app.edit_layout.swipe } else { egui::Vec2::ZERO };
     if !alt_zoom && swipe.max_elem() < 6.0 {
-        swipe += delta.abs();
+        let raw = wheel.coarse_events.iter().fold(egui::Vec2::ZERO, |total, (_, delta)| total + delta.abs());
+        swipe += if coarse && raw.x > 0.0 { raw } else { delta.abs() };
     }
     app.edit_layout.swipe = swipe;
     // Asked in every pass, so a swipe that began on the tracks is known to be theirs.
     let list_takes = crate::mix_window::list_takes_wheel(ui);
     // The view stands still in the frame of a press, so what was seen under the pointer is what gets pressed.
     let still = ui.input(|i| i.pointer.any_pressed());
-    let Some(p) = pointer.filter(|_| !still && tl.is_positive() && ui.rect_contains_pointer(area)) else { return };
+    let Some(p) = pointer.filter(|_| !still && tl.is_positive() && ui.rect_contains_pointer(area)) else {
+        if coarse && (wheel.started || wheel.ended) {
+            app.finish_horizontal_scroll();
+        }
+        if coarse_zoom && zoom_events.iter().any(|event| matches!(event, ZoomInput::Begin | ZoomInput::End)) {
+            app.finish_stepped_zoom();
+        }
+        return;
+    };
+    if !zoom_events.is_empty() {
+        let id = ui.scope_id().with("coarse_zoom_frame");
+        let frame = ui.ctx().cumulative_frame_nr();
+        let first_pass = ui.data_mut(|data| {
+            let previous = data.get_temp::<u64>(id);
+            data.insert_temp(id, frame);
+            previous != Some(frame)
+        });
+        if first_pass {
+            let x = p.x.clamp(tl.min.x, tl.max.x) - tl.min.x;
+            for event in zoom_events {
+                let params = match event {
+                    ZoomInput::Begin | ZoomInput::End => {
+                        app.finish_stepped_zoom();
+                        continue;
+                    }
+                    ZoomInput::Playhead(factor) => json!({"factor": factor, "width_px": tl.width(), "locator_at": app.centred_locator()}),
+                    ZoomInput::Pointer(factor) => json!({"factor": factor, "x": x}),
+                };
+                let _ = app.execute_with_zoom_granularity("view.zoom_by", &params);
+            }
+        }
+    }
     if wheel_zoom != WheelZoom::None {
+        if coarse && (wheel.started || wheel.ended) {
+            app.finish_horizontal_scroll();
+        }
         // The zoom owns this frame's wheel movement: the insert list under the pointer, drawn after this, moves with
         // every key-less wheel event, and so would scroll once Option is let go mid-swipe or during the inertia.
         ui.input_mut(|i| {
             i.events.retain(|e| !matches!(e, egui::Event::MouseWheel { .. }));
             i.smooth_scroll_delta = egui::Vec2::ZERO;
         });
-        // In f64 and bounded, so one large frame is a large finite step the engine clamps, not an infinite one.
-        let exp_factor = |axis: f32| f64::from(zoom_speed * axis).clamp(-50.0, 50.0).exp();
         match wheel_zoom {
-            WheelZoom::Horizontal if delta.y != 0.0 => {
+            WheelZoom::Horizontal if !coarse_zoom && delta.y != 0.0 => {
                 let factor = exp_factor(delta.y);
                 let locator_at = app.centred_locator();
-                let _ = app.engine.execute("view.zoom_by", &json!({"factor": factor, "width_px": tl.width(), "locator_at": locator_at}));
+                let _ =
+                    app.execute_with_zoom_granularity("view.zoom_by", &json!({"factor": factor, "width_px": tl.width(), "locator_at": locator_at}));
             }
             WheelZoom::Waveform => {
                 // macOS transposes physical Shift+wheel Y deltas into X; fall back to X when Y is zero.
@@ -422,12 +533,38 @@ pub(super) fn scroll_and_zoom(app: &mut SoundApp, ui: &Ui, area: Rect, tl: Rect)
         }
         return;
     }
-    if zoom != 1.0 {
-        let _ = app.engine.execute("view.zoom_by", &json!({"factor": zoom, "x": p.x.clamp(tl.min.x, tl.max.x) - tl.min.x}));
+    if !coarse_zoom && zoom != 1.0 {
+        let _ = app.execute_with_zoom_granularity("view.zoom_by", &json!({"factor": zoom, "x": p.x.clamp(tl.min.x, tl.max.x) - tl.min.x}));
     }
     // A Shift pan latched mid-gesture turns the movement sideways, whatever axis the swipe settled on.
     let horizontal = shift_pan || swipe.x > swipe.y;
-    if horizontal && delta.x != 0.0 {
+    if coarse {
+        if !wheel.coarse_events.is_empty() {
+            let id = ui.scope_id().with("coarse_scroll_frame");
+            let frame = ui.ctx().cumulative_frame_nr();
+            let first_pass = ui.data_mut(|data| {
+                let previous = data.get_temp::<u64>(id);
+                data.insert_temp(id, frame);
+                previous != Some(frame)
+            });
+            if first_pass {
+                for (phase, delta) in wheel.coarse_events {
+                    if phase == egui::TouchPhase::Start {
+                        app.finish_horizontal_scroll();
+                    }
+                    if horizontal && zoom == 1.0 && phase != egui::TouchPhase::Cancel {
+                        let x = if shift_pan { delta.x + delta.y } else { delta.x };
+                        if x.is_finite() && x != 0.0 {
+                            pan(app, -f64::from(x));
+                        }
+                    }
+                    if matches!(phase, egui::TouchPhase::End | egui::TouchPhase::Cancel) {
+                        app.finish_horizontal_scroll();
+                    }
+                }
+            }
+        }
+    } else if horizontal && delta.x != 0.0 {
         pan(app, -f64::from(delta.x));
     }
     if !horizontal && delta.y != 0.0 {
@@ -435,12 +572,23 @@ pub(super) fn scroll_and_zoom(app: &mut SoundApp, ui: &Ui, area: Rect, tl: Rect)
             // Nor does the scroll area around a low window scroll.
             ui.input_mut(|i| i.smooth_scroll_delta.y = 0.0);
         } else {
-            app.edit_layout.scroll_by(-delta.y, tl.height());
+            pan_vertical(app, -delta.y, tl.height());
         }
     }
 }
 
+pub(super) fn pan_vertical(app: &mut SoundApp, dy: f32, height: f32) {
+    let dy = app.manual_scroll_delta(true, f64::from(dy)) as f32;
+    if dy != 0.0 {
+        app.edit_layout.scroll_by(dy, height);
+    }
+}
+
 fn pan(app: &mut SoundApp, px: f64) {
+    let px = app.manual_scroll_delta(false, px);
+    if px == 0.0 {
+        return;
+    }
     let z = app.engine.session().edit.zoom;
     let want = (z.scroll as f64 + app.edit_layout.scroll_carry + px * z.samples_per_px).clamp(0.0, soundcraft_engine::cmd::MAX_POSITION as f64);
     if want.is_nan() {
@@ -496,7 +644,7 @@ pub fn zoom_toggle(app: &mut SoundApp) {
 pub fn zoom_toggle_to_track_area(app: &mut SoundApp) {
     let l = &app.edit_layout;
     let [x0, y0, x1, y1] = if l.body != [0.0; 4] {
-        let tl = super::track_area(app.engine.session(), rect(l.body));
+        let tl = super::track_area(app, rect(l.body));
         [tl.min.x, tl.min.y, tl.max.x, tl.max.y]
     } else if l.timeline != [0.0; 4] {
         l.timeline
@@ -515,10 +663,10 @@ pub fn zoom_toggle_to_track_area(app: &mut SoundApp) {
 /// channel) gets the selection inside the height it asked for, as long as that height leaves each
 /// selected track at least the engine's smallest fitted height: below that the engine still fits
 /// each track at its minimum, and the selection runs past the height asked for.
-pub(crate) fn leave_room_for_gutters(e: &soundcraft_engine::Engine, params: &mut serde_json::Value) {
+pub(crate) fn leave_room_for_gutters(e: &soundcraft_engine::Engine, folder_spacing: bool, params: &mut serde_json::Value) {
     let Some(height) = params.get("height_px").and_then(serde_json::Value::as_f64) else { return };
     let s = e.session();
-    let (rows, _) = content_rows(e);
+    let (rows, _) = content_rows(e, folder_spacing);
     let selected = |t: &Track| s.edit.selected_tracks.contains(&t.id);
     let (Some(first), Some(last)) = (rows.iter().position(|(t, ..)| selected(t)), rows.iter().rposition(|(t, ..)| selected(t))) else { return };
     let between = &rows[first..last];
@@ -541,14 +689,14 @@ pub(super) fn follow_zoom_toggle(app: &mut SoundApp) {
             // last frame drew under rulers a queued command may since have changed. A toggle set on
             // the document directly may list the fitted tracks in `heights`.
             let fitted = |id: TrackId| app.engine.zoom_toggle_tracks().iter().chain(z.heights.iter().map(|(t, _)| t)).any(|t| *t == id);
-            let (rows, _) = content_rows(&app.engine);
+            let (rows, _) = content_rows(&app.engine, app.ui.theme_adjustments.folder_indentation_and_spacing);
             if let Some((_, top, _)) = rows.iter().find(|(t, ..)| fitted(t.id)) {
                 l.scroll_y = *top;
             }
         }
         (None, Some(y)) => {
             // The tracks may have changed since (another session opened), so stay within them.
-            let (_, content) = content_rows(&app.engine);
+            let (_, content) = content_rows(&app.engine, app.ui.theme_adjustments.folder_indentation_and_spacing);
             let view_h = l.timeline[3] - l.timeline[1];
             (l.scroll_y, l.zoom_back) = (y.clamp(0.0, (content - view_h + 40.0).max(0.0)), None);
         }

@@ -144,6 +144,7 @@ pub const UI_COMMANDS: &[(&str, &str, &str, Option<&str>)] = &[
     ("ui.interface_scale", "Interface Scale", "", None),
     ("ui.theme.colors", "Custom Colors", "", None),
     ("ui.theme.color", "Set Custom Color", "", None),
+    ("ui.theme.adjust", "Adjust Theme", "", None),
     ("ui.theme.reset", "Reset Custom Colors", "", None),
     ("ui.theme.export", "Export Look", "", None),
     ("ui.theme.import", "Import Look", "", None),
@@ -938,8 +939,12 @@ pub fn invoke_menu(app: &mut SoundApp, id: &str, path: &str) {
                 .to_owned();
         return;
     }
-    // A caller with no menu path (Search, for the UI rows) opens a window by its own id, and an open one stays open. A
-    // real menu item keeps its own behaviour: Window › UI Customization, a path of no `MENU_WINDOWS` entry, toggles.
+    // Re-selecting Appearance raises an obscured window instead of closing it.
+    if id == "window.ui_customization" {
+        let _ = app.run(id, json!({"value": true}));
+        return;
+    }
+    // Search has no menu path, so it matches a mapped window by command id.
     if let Some((_, w)) =
         MENU_WINDOWS.iter().find(|(p, _)| *p == path).or_else(|| path.is_empty().then(|| MENU_WINDOWS.iter().find(|(_, w)| *w == id)).flatten())
         && w.starts_with("window.")

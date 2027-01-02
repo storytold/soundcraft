@@ -158,8 +158,10 @@ pub fn specs() -> Vec<CommandSpec> {
     ]
 }
 
-pub(crate) const MIN_SPP: f64 = 0.25;
-pub(crate) const MAX_SPP: f64 = 1_000_000.0;
+/// Smallest timeline scale in samples per point.
+pub const MIN_SPP: f64 = 0.25;
+/// Largest timeline scale in samples per point.
+pub const MAX_SPP: f64 = 1_000_000.0;
 pub(crate) const MIN_WAVEFORM_ZOOM: f32 = 0.25;
 pub(crate) const MAX_WAVEFORM_ZOOM: f32 = 64.0;
 /// The flags that show the second counter in the toolbar, where the pointer's position is without it, and put it away.

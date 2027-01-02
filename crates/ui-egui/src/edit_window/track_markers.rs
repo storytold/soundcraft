@@ -1,6 +1,7 @@
 //! Track markers: memory locations that belong to one track, drawn in a thin lane under that
 //! track's main playlist while View > Marker Displays > Track Lane is on. The lane is for the
 //! pointer; Memory Locations lists every track marker with its track for the keyboard.
+use super::clips::GridLines;
 use super::input::snap;
 use super::layout::{sample_at, x_of};
 use super::{Color32, Rect, Sense, Session, SoundApp, Stroke, Tokens, Track, TrackKind, Ui, json, pos2, regular, rgb};
@@ -91,18 +92,23 @@ fn marker_colour(m: &MemoryLocation) -> Color32 {
 /// marker's: a click recalls it (Alt deletes it) and a double-click edits it. Markers that share a
 /// spot share a band, and a click there offers a menu to pick one. A double-click before the first
 /// marker, or anywhere with Shift, adds a marker on this track at that time.
-pub(super) fn marker_lane(app: &mut SoundApp, ui: &mut Ui, track: &Track, lane: Rect, tl: Rect) {
+pub(super) fn marker_lane(app: &mut SoundApp, ui: &mut Ui, track: &Track, lane: Rect, tl: Rect, grid: &GridLines) {
     let t = Tokens::current();
     let s = app.engine.session_arc();
     let index = marker_index(app, ui);
     let markers: &[MemoryLocation] = index.get(&track.id).map_or(&[], Vec::as_slice);
     let visible = lane.intersect(ui.clip_rect());
     let painter = ui.painter().with_clip_rect(visible);
+    let values = app.ui.waveform_appearance.appearance();
     let mut bg = t.marker_ruler;
-    if s.edit.flag("view.marker.track_lane_color") {
+    if !values.is_some_and(|values| values.folder_tint_only()) && s.edit.flag("view.marker.track_lane_color") {
         bg = bg.lerp_to_gamma(rgb(track.color), 0.3);
     }
+    let bg = app.ui.waveform_appearance.track_timeline_background(bg, None, super::tracks::timeline_folder_color(&s, track));
     painter.rect_filled(lane, 0.0, bg);
+    if let Some(values) = values {
+        grid.draw(&painter, lane, &[], Some(values.grid(crate::look::uses_preset_grid(app))), bg, 1.0);
+    }
     painter.hline(lane.x_range(), lane.min.y + 0.5, Stroke::new(1.0, t.border));
     // The ruler markers' lines cross this lane too, under its own marker bands.
     app.edit_layout.marker_lines.draw(&painter, lane);

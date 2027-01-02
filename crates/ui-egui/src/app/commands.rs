@@ -829,7 +829,7 @@ impl SoundApp {
         };
         let mut params = self.ready_to_freeze(id, params)?;
         if id == "view.zoom_toggle" {
-            crate::edit_window::leave_room_for_gutters(&self.engine, &mut params);
+            crate::edit_window::leave_room_for_gutters(&self.engine, self.ui.theme_adjustments.folder_indentation_and_spacing, &mut params);
         }
         // The plan of a take still waiting to be placed: it goes with the open session, so it stays when that one does.
         let waiting_take = replacing.then(|| self.take_plan.clone()).flatten();
@@ -872,7 +872,12 @@ impl SoundApp {
         // Other settings for the same plugin (a preset, or a state given for it): its knobs' rides go on.
         let rides_in_place = self.rides_given_settings(id);
         let committed = (id == "track.commit").then(|| soundcraft_engine::cmd::tracks_required(&self.engine, id, &params).ok()).flatten();
-        match self.engine.execute(id, &params) {
+        let result = if self.remote_request && id == "view.zoom_by" {
+            self.engine.execute(id, &params)
+        } else {
+            self.execute_with_zoom_granularity(id, &params)
+        };
+        match result {
             Ok(mut v) => {
                 self.clear_command_error(id);
                 self.keep_rides_given_settings(rides_in_place);

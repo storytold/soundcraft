@@ -2,6 +2,7 @@
 
 use crate::controls::EditorUi as _;
 use crate::keymap::{given_away, tip, tip_of_keys, tip_with};
+use crate::look::DisplayPalette;
 use crate::theme::{Tokens, bold, numerals, regular};
 use crate::widgets::{expose_menu_button, expose_toggle, show_focus, show_focus_round};
 use crate::{SoundApp, icons};
@@ -19,8 +20,8 @@ pub(crate) mod keys;
 
 use counters::counters;
 use keys::{
-    LARGE_CORNER, SMALL_CORNER, face, frame_face, green_face, horizontal_zoom_key, icon_key, joined, lit_fill, off_fill, paint_text, preset_key,
-    readout_key, text_key, vertical_rocker,
+    LARGE_CORNER, SMALL_CORNER, face, frame_face, horizontal_zoom_key, icon_key, joined, lit_fill, off_fill, paint_text, preset_key, readout_key,
+    text_key, vertical_rocker,
 };
 
 pub const HEIGHT: f32 = 85.0;
@@ -58,6 +59,17 @@ fn readout(ui: &Ui, r: Rect, y: f32, h: f32, fill: Color32, border: Color32) -> 
     r
 }
 
+fn group_readout_tokens(palette: DisplayPalette) -> Tokens {
+    let mut t = Tokens::current();
+    let (ink, fill) = palette.pair(t.group_text, t.toolbar_group);
+    t.toolbar_group = fill;
+    t.group_text = ink;
+    t.group_label = palette.ink_on(t.group_label, fill);
+    t.counter_rule = palette.detail(t.counter_rule);
+    t.group_border = palette.detail(t.group_border);
+    t
+}
+
 /// The sizes a value beside a label comes in, largest first: a timecode with subframes needs more room than a bar.
 const VALUE: [f32; 4] = [13.0, 12.0, 11.0, 9.5];
 /// The same for the small print of the main display.
@@ -85,8 +97,7 @@ fn paint_fitted(p: &Painter, at: egui::Pos2, text: &str, sizes: [f32; 4], room: 
 
 /// Paints the word `text`, translated, beside a value: from `at`, its left edge and vertical centre, and at most `room`
 /// wide. Returns where it is.
-fn paint_label(p: &Painter, at: egui::Pos2, text: &str, size: f32, room: f32) -> Rect {
-    let ink = Tokens::current().group_label;
+fn paint_label(p: &Painter, at: egui::Pos2, text: &str, size: f32, room: f32, ink: Color32) -> Rect {
     let galley = keys::word(p, crate::localization::text(text), regular, size, room, ink);
     let place = Align2::LEFT_CENTER.anchor_size(at, galley.size());
     p.galley(place.min, galley, ink);
@@ -96,7 +107,7 @@ fn paint_label(p: &Painter, at: egui::Pos2, text: &str, size: f32, room: f32) ->
 pub fn show(app: &mut SoundApp, ui: &mut Ui) {
     let t = Tokens::current();
     let full = ui.max_rect();
-    ui.painter().rect_filled(full, 0.0, t.toolbar_bg);
+    ui.painter().rect_filled(full, 0.0, crate::look::shade_surface(t.toolbar_bg, app.surface_brightness().toolbar));
     // craft-ui's tool bar: the toolbar role and name, and a row too long for the window scrolls under an overlay bar.
     use craft_ui::bars::{Bar, BarKind};
     use craft_ui::contract::ShowContainer as _;
@@ -155,17 +166,18 @@ fn draw_mode_cell(
     resp: &egui::Response,
     t: &Tokens,
     m: EditMode,
-    state: &ModeCellState,
+    (state, palette): (&ModeCellState, DisplayPalette),
     label: &str,
 ) {
     let on = state.cur == m || (m == EditMode::Grid && state.cur == EditMode::GridRelative);
     // `on` means `cur == m`, or Grid showing Relative Grid: the active colour is always cur's.
-    green_face(p, cell, resp, if on { t.edit_mode_on(state.cur) } else { t.mode_off }, corners);
-    let fg = if on { t.mode_on_text } else { t.mode_off_text };
+    let colors = if on { (t.mode_on_text, t.edit_mode_on(state.cur)) } else { (t.mode_off_text, t.mode_off) };
+    let palette = if on { palette.active_mode_key() } else { palette };
+    let fg = keys::palette_face(p, cell, resp, corners, colors, (on, palette));
     if m == EditMode::Grid && state.snap {
         // The Snap to Grid outline wears the Grid colour, so it never reads as the green of Slip.
         let grid = t.edit_mode_on(if state.cur.is_grid() { state.cur } else { EditMode::Grid });
-        p.rect_stroke(cell, corners, Stroke::new(1.5, grid), StrokeKind::Inside);
+        p.rect_stroke(cell, corners, Stroke::new(1.5, palette.color(grid)), StrokeKind::Inside);
     }
     if m == EditMode::Shuffle && state.locked {
         icons::draw(p, Rect::from_center_size(cell.center(), vec2(15.0, 15.0)), "lock", fg);
@@ -182,6 +194,7 @@ fn mode_text(m: EditMode, cur: EditMode, label: &str) -> &str {
 /// The Shuffle, Spot, Slip and Grid mode selector with its keyboard hints and relative-grid state.
 fn edit_modes(app: &mut SoundApp, ui: &mut Ui) {
     let t = Tokens::current();
+    let palette = app.ui.theme_adjustments.toolbar_palette();
     let ed = &app.engine.session().edit;
     let state = ModeCellState { cur: ed.edit_mode, snap: ed.flag(SNAP_TO_GRID), locked: ed.flag(SHUFFLE_LOCK) };
     let cmd = crate::shortcuts::shortcut_label("Cmd", ui.ctx().os() == egui::os::OperatingSystem::Mac);
@@ -222,7 +235,7 @@ fn edit_modes(app: &mut SoundApp, ui: &mut Ui) {
             let name = crate::localization::text(mode_text(m, state.cur, label));
             let button = keys::button(ui.scope_id().with(("mode", label)), name).selected(on).tooltip(edit_mode_tooltip(m, state.locked, &cmd, key));
             let resp = button.show_at(ui, cell).response;
-            draw_mode_cell(ui.painter(), (cell, corners), &resp, &t, m, &state, label);
+            draw_mode_cell(ui.painter(), (cell, corners), &resp, &t, m, (&state, palette), label);
             // One of four, where craft-ui's button is a switch.
             resp.widget_info(|| egui::WidgetInfo::selected(egui::Role::RadioButton, true, on, name));
             if resp.clicked() {
@@ -572,7 +585,8 @@ fn solo_mode_items(app: &mut SoundApp, ui: &mut Ui) {
 
 /// Draws the compact Grid and Nudge readouts and their scale menus.
 fn grid_nudge(app: &mut SoundApp, ui: &mut Ui) {
-    let t = Tokens::current();
+    let palette = app.toolbar_display_palette();
+    let t = group_readout_tokens(palette);
     let (grid, nudge, lines, grid_follow, nudge_follow, clips_markers) = {
         let e = &app.engine.session().edit;
         (e.grid, e.nudge, e.grid_lines, e.grid_follow_main, e.nudge_follow_main, e.grid_clips_markers)
@@ -584,7 +598,7 @@ fn grid_nudge(app: &mut SoundApp, ui: &mut Ui) {
         let key = Rect::from_min_size(r.min + vec2(6.0, 8.0), vec2(44.0, 20.0));
         let name = crate::localization::text("Grid");
         let button = keys::button(ui.scope_id().with("grid_lines"), name).tooltip(crate::localization::text("Show grid lines"));
-        if readout_key(ui, button, key, name, lines).clicked() {
+        if readout_key(ui, button, key, name, (lines, palette)).clicked() {
             let _ = app.run("view.grid_lines", json!({}));
         }
         let grid_text = if clips_markers {
@@ -593,21 +607,20 @@ fn grid_nudge(app: &mut SoundApp, ui: &mut Ui) {
             compact_grid_label(app.engine.session(), grid)
         };
         let place = Rect::from_min_max(pos2(key.max.x + 2.0, r.min.y + 4.0), pos2(r.max.x - 3.0, middle - 3.0));
-        let resp = increment(ui, "grid_value", place, (!clips_markers).then_some(grid), &grid_text, "Grid Value");
+        let resp = increment(ui, "grid_value", place, (!clips_markers).then_some(grid), &grid_text, "Grid Value", &t);
         value_menu(app, &resp, "view.grid", grid, grid_follow, clips_markers, true);
 
         let place = place.translate(vec2(0.0, middle - r.min.y - 0.5));
-        let label = paint_label(ui.painter(), pos2(r.min.x + 9.0, place.center().y), "Nudge", 12.5, 60.0);
+        let label = paint_label(ui.painter(), pos2(r.min.x + 9.0, place.center().y), "Nudge", 12.5, 60.0, t.group_label);
         let place = Rect::from_min_max(pos2(place.min.x.max(label.max.x + 2.0), place.min.y), place.max);
         let nudge_text = compact_grid_label(app.engine.session(), nudge);
-        let resp = increment(ui, "nudge_value", place, Some(nudge), &nudge_text, "Nudge Value");
+        let resp = increment(ui, "nudge_value", place, Some(nudge), &nudge_text, "Nudge Value", &t);
         value_menu(app, &resp, "view.nudge", nudge, nudge_follow, false, false);
     });
 }
 
 /// The Grid or Nudge value in `r`, with the note it stands for, as the button `name` that opens a menu.
-fn increment(ui: &Ui, id: &str, r: Rect, note: Option<GridValue>, text: &str, name: &str) -> egui::Response {
-    let t = Tokens::current();
+fn increment(ui: &Ui, id: &str, r: Rect, note: Option<GridValue>, text: &str, name: &str, t: &Tokens) -> egui::Response {
     let mut left = r.min.x;
     if let Some(value @ GridValue::Note { .. }) = note {
         draw_compact_note_icon(ui.painter(), r, value, t.group_text);
@@ -1119,7 +1132,8 @@ const NEAR: f32 = 4.0;
 /// The count-off's length and the tempo, over the keys that belong to them. The tempo value edits the event at or before
 /// the playhead.
 fn tempo(app: &mut SoundApp, ui: &mut Ui) {
-    let t = Tokens::current();
+    let palette = app.toolbar_display_palette();
+    let t = group_readout_tokens(palette);
     let (bpm, countoff, click, bars) = {
         let s = app.engine.session();
         let tick = s.tempo.samples_to_ticks(app.position(), s.sample_rate);
@@ -1129,15 +1143,16 @@ fn tempo(app: &mut SoundApp, ui: &mut Ui) {
         let r = readout(ui, r, 0.0, SECTION, t.toolbar_group, t.group_border);
         let (count_y, tempo_y, rule) = (r.min.y + 16.0, r.min.y + 34.0, r.min.y + 48.5);
         let right = r.max.x - 8.0;
-        paint_label(ui.painter(), pos2(r.min.x + 8.0, count_y), "Count", 11.5, 50.0);
+        paint_label(ui.painter(), pos2(r.min.x + 8.0, count_y), "Count", 11.5, 50.0, t.group_label);
         ui.painter().hline(r.min.x + 6.0..=r.max.x - 6.0, rule, Stroke::new(1.0, t.counter_rule));
         countoff_bars(app, ui, Rect::from_min_max(pos2(r.min.x + 60.0, r.min.y + 5.0), pos2(r.max.x - 3.0, r.min.y + 24.5)), right, bars);
         tempo_value(app, ui, [r.min.x + 8.0, right], tempo_y, bpm);
 
         let row = Rect::from_min_size(r.min + vec2(6.0, 52.0), vec2(146.0, 16.0));
-        let [metronome, quantize, tap, wait, count] = keys::panel_row(ui.painter(), row, [24.0, 24.0, 29.0, 24.0, 39.0]);
+        let [metronome, quantize, tap, wait, count] =
+            keys::panel_row(ui.painter(), row, [24.0, 24.0, 29.0, 24.0, 39.0], palette.color(t.panel_keys.line));
         let corners = |i| joined(SMALL_CORNER, i, 5);
-        let colours = |on: bool| if on { t.panel_keys.on } else { t.panel_keys.off };
+        let colours = |on: bool| if on { t.panel_keys.on } else { palette.key(t.panel_keys.off) };
 
         let resp = keys::show_unpainted(ui, keys::button(ui.scope_id().with("click"), crate::localization::text("Click")).selected(click), metronome);
         let ink = keys::panel_face(ui.painter(), metronome, &resp, corners(0), colours(click));
@@ -1167,7 +1182,7 @@ fn tempo(app: &mut SoundApp, ui: &mut Ui) {
 
 /// How many bars are counted off, ending at `right`, and the menu to change it.
 fn countoff_bars(app: &mut SoundApp, ui: &Ui, r: Rect, right: f32, bars: u32) {
-    let t = Tokens::current();
+    let t = group_readout_tokens(app.toolbar_display_palette());
     let label =
         |bars: u32| if bars == 1 { crate::localization::text("1 bar").to_owned() } else { crate::localized_format!("{bars} bars", bars = bars) };
     let text = label(bars);
@@ -1209,14 +1224,15 @@ const TEMPO_SIZE: f32 = 12.5;
 /// The label at `left` and the tempo in effect at the playhead, right-aligned at `right`: drag it (Shift for fine
 /// steps), or click and type.
 fn tempo_value(app: &mut SoundApp, ui: &mut Ui, [left, right]: [f32; 2], y: f32, bpm: f64) {
-    let t = Tokens::current();
+    let palette = app.toolbar_display_palette();
+    let t = group_readout_tokens(palette);
     // Measured with every digit a 4, Inter's widest: the box must not change width as the digits do.
     let widest = format!("{bpm:.4}").replace(|c: char| c.is_ascii_digit(), "4");
     let w = ui.painter().layout_no_wrap(widest, regular(TEMPO_SIZE), t.group_text).size().x;
     // Up to the group's edge: craft-ui's bar takes a press just beside a field, which egui alone would give to the field,
     // and a selection often starts right of the last digit.
     let rect = Rect::from_min_max(pos2(right - w - 5.0, y - 9.5), pos2(right + 8.0, y + 9.5));
-    let label = paint_label(ui.painter(), pos2(left, y), "Tempo", 11.5, rect.min.x - 2.0 - left);
+    let label = paint_label(ui.painter(), pos2(left, y), "Tempo", 11.5, rect.min.x - 2.0 - left, t.group_label);
     let note = Rect::from_center_size(pos2(right - w - 12.0, y), vec2(12.0, 12.0));
     // A longer word takes the note's place.
     if label.max.x <= note.min.x {
@@ -1229,7 +1245,10 @@ fn tempo_value(app: &mut SoundApp, ui: &mut Ui, [left, right]: [f32; 2], y: f32,
     c.style_mut().override_font_id = Some(regular(TEMPO_SIZE));
     let v = c.visuals_mut();
     v.override_text_color = Some(t.group_text);
-    let field = crate::theme::group_field(&t);
+    let field = palette.color(crate::theme::group_field(&Tokens::current()));
+    if palette != DisplayPalette::default() {
+        v.override_text_color = Some(crate::waveform_appearance::ensure_contrast(t.group_text, field));
+    }
     v.text_edit_bg_color = Some(field);
     // The outline only has to show on the field, not on the panels, whose colour is picked apart from the toolbars'.
     [v.panel_fill, v.window_fill, v.extreme_bg_color] = [field; 3];
@@ -1268,6 +1287,7 @@ fn tap_key(app: &mut SoundApp, ui: &mut Ui, rect: Rect) {
     let resp = keys::show_unpainted(ui, button.tooltip(crate::localization::text("Click on the beat to set the tempo")), hit).response;
     // Bright while a tap is down, as a lit key.
     let colours = if resp.is_pointer_button_down_on() { t.panel_keys.on } else { t.panel_keys.off };
+    let colours = app.toolbar_display_palette().key(colours);
     let ink = keys::panel_face(ui.painter(), rect, &resp, CornerRadius::ZERO, colours);
     keys::panel_text(ui.painter(), rect, crate::localization::text("Tap"), ink);
     // A mouse tap counts when the button goes down, on the beat, however long it is held; a keyboard or

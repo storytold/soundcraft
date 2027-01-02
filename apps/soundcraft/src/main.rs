@@ -793,6 +793,10 @@ fn main() -> eframe::Result {
     let plugin_activity_dir = env.config_dir.as_ref().filter(|_| env.prefs_enabled()).map(|d| d.join("plugin-activity"));
     let create_app = move |cc: &eframe::CreationContext<'_>| -> Result<Box<dyn eframe::App>, Box<dyn std::error::Error + Send + Sync>> {
         soundcraft_ui_egui::framework::install(&cc.egui_ctx, forced_x11)?;
+        #[cfg(all(feature = "waveform-gpu", not(target_arch = "wasm32")))]
+        if let Some(state) = &cc.wgpu_render_state {
+            soundcraft_ui_egui::waveform::install_gpu_coverage(&cc.egui_ctx, state);
+        }
         #[cfg(all(unix, not(target_os = "macos")))]
         x11_errors::ignore_other_connections(cc);
         // Before anything loads a plugin, and only once there is a window to say it in.

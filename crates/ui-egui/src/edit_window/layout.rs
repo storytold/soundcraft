@@ -1,7 +1,7 @@
 use super::{Arc, Pos2, Rect, Samples, Session, Track, Ui, pos2};
 use soundcraft_engine::Engine;
 use soundcraft_engine::cmd::INSERT_SECTIONS;
-use soundcraft_model::ZoomState;
+use soundcraft_model::{TrackId, ZoomState};
 
 pub const HEADER_W: f32 = 136.0;
 
@@ -63,8 +63,12 @@ pub fn meter_channels(s: &Session, t: &Track) -> usize {
 /// The width of the track headers (without the optional columns). Like Pro Tools, it widens to fit
 /// the widest meter of the tracks shown, and the deepest nested one, so a track in folders has as much room as any other.
 pub fn track_header_width(s: &Session) -> f32 {
+    track_header_width_with_folders(s, true)
+}
+
+pub(super) fn track_header_width_with_folders(s: &Session, folder_spacing: bool) -> f32 {
     let shown = s.tracks.iter().filter(|t| super::tracks::in_edit_window(s, t));
-    let extra = shown.map(|t| super::tracks::nest_inset(s, t) + meter_width(meter_channels(s, t)) - METER_W);
+    let extra = shown.map(|t| super::tracks::nest_inset(s, t, folder_spacing) + meter_width(meter_channels(s, t)) - METER_W);
     HEADER_W + extra.fold(0.0, f32::max)
 }
 
@@ -147,6 +151,9 @@ pub struct EditLayout {
     /// Between the `Start` and `End` of a wheel/trackpad gesture (a mouse wheel has neither).
     #[serde(skip)]
     pub(super) in_touch: bool,
+    /// The normalized command zoom modifier held by a live wheel gesture.
+    #[serde(skip)]
+    pub(super) coarse_zoom_command: bool,
     /// Whether the active scroll gesture switched to Shift horizontal panning mid-gesture.
     #[serde(skip)]
     pub(super) shift_pan: bool,
@@ -236,8 +243,11 @@ pub(super) const FOLDER_GUTTER: f32 = 7.0;
 /// The gutters of `rows` (the tracks the Edit window shows, top to bottom): the one above the first row, then the one
 /// below each row. A gutter is [`FOLDER_GUTTER`] where an outermost folder's block starts or ends, and [`GUTTER`]
 /// between other rows, those inside one block included. Nothing goes above a first row outside folders.
-pub(super) fn gutters(s: &Session, rows: &[&Track]) -> (f32, Vec<f32>) {
+pub(super) fn gutters(s: &Session, rows: &[&Track], folder_spacing: bool) -> (f32, Vec<f32>) {
     let parents: std::collections::HashMap<_, _> = s.tracks.iter().map(|t| (t.id, t.folder)).collect();
+    if !folder_spacing {
+        return legacy_gutters(s, rows, &parents);
+    }
     // The outermost folder a track is or sits in. Bounded by the track count, so a folder chain that loops can't hang
     // the frame.
     let block = |t: &Track| {
@@ -257,6 +267,37 @@ pub(super) fn gutters(s: &Session, rows: &[&Track]) -> (f32, Vec<f32>) {
     for after in rows.iter().skip(1).map(|t| block(t)).chain([None]) {
         below.push(if this == after { GUTTER } else { FOLDER_GUTTER });
         this = after;
+    }
+    (above, below)
+}
+
+/// The pre-#4455 layout marked the entrance and exit of every folder, including nested folders.
+fn legacy_gutters(s: &Session, rows: &[&Track], parents: &std::collections::HashMap<TrackId, Option<TrackId>>) -> (f32, Vec<f32>) {
+    let folders = |t: &Track, chain: &mut Vec<TrackId>| {
+        chain.clear();
+        chain.extend(t.is_folder().then_some(t.id));
+        let mut current = t.folder;
+        while let Some(f) = current.filter(|f| chain.len() <= s.tracks.len() && parents.contains_key(f)) {
+            chain.push(f);
+            current = parents.get(&f).copied().flatten();
+        }
+    };
+    let (mut this, mut next) = (Vec::new(), Vec::new());
+    let Some(first) = rows.first() else { return (0.0, Vec::new()) };
+    folders(first, &mut this);
+    let above = if this.is_empty() { 0.0 } else { FOLDER_GUTTER };
+    let mut below = Vec::with_capacity(rows.len());
+    for after in rows.iter().skip(1).map(Some).chain([None]) {
+        below.push(match after {
+            Some(after) => {
+                folders(after, &mut next);
+                let wide = after.is_folder() || this.iter().any(|f| !next.contains(f)) || next.iter().any(|f| !this.contains(f));
+                std::mem::swap(&mut this, &mut next);
+                if wide { FOLDER_GUTTER } else { GUTTER }
+            }
+            None if this.is_empty() => GUTTER,
+            None => FOLDER_GUTTER,
+        });
     }
     (above, below)
 }

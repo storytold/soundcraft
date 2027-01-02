@@ -241,6 +241,56 @@ fn inertia_after_a_swipe_keeps_what_the_swipe_did_whatever_option_does_then() {
 }
 
 #[test]
+fn stepped_zoom_applies_the_real_end_delta_and_ignores_wheel_momentum() {
+    use egui::{
+        MouseWheelSource::{Momentum, Trackpad},
+        TouchPhase::{End, Move, Start},
+    };
+    let (mut r, _, scroll_y) = zoomable();
+    r.app.run("ui.theme.adjust", json!({"setting": "zoom_granularity", "value": "stepped"})).unwrap();
+    let speed = r.ctx.options(|o| o.input_options.scroll_zoom_speed);
+    let step = 1.2_f32.ln() / speed;
+    let before = r.view();
+    r.frame(vec![wheel(Start, Trackpad, 0.0, Modifiers::ALT)]);
+    r.frame(vec![wheel(Move, Trackpad, 0.6 * step, Modifiers::ALT)]);
+    assert_eq!(r.view(), before);
+    r.frame(vec![wheel(End, Trackpad, 0.6 * step, Modifiers::NONE)]);
+    let end = r.view();
+    assert!(end.0 < before.0);
+
+    r.frame(vec![wheel(Start, Momentum, 0.0, Modifiers::NONE), wheel(Move, Momentum, 3.0 * step, Modifiers::NONE)]);
+    r.frame(vec![wheel(End, Momentum, 0.0, Modifiers::NONE)]);
+    r.frames(12);
+    assert_eq!(r.view(), end);
+    assert_eq!(r.app.edit_layout.scroll_y, scroll_y);
+    r.frame(vec![wheel(Start, Trackpad, 0.9 * step, Modifiers::ALT)]);
+    assert_eq!(r.view(), end, "the next gesture starts with no leftover magnification");
+}
+
+#[test]
+fn a_stepped_command_wheel_notch_moves_immediately_and_keeps_the_pointer_anchor() {
+    let (mut r, at, _) = zoomable();
+    r.app.run("ui.theme.adjust", json!({"setting": "zoom_granularity", "value": "stepped"})).unwrap();
+    let tl = r.timeline();
+    let (speed, lines) = r.ctx.options(|o| (o.input_options.scroll_zoom_speed, o.input_options.line_scroll_speed));
+    let x = f64::from(at.x - tl.min.x);
+    let under_pointer = |(spp, scroll): (f64, i64)| scroll as f64 + x * spp;
+    let before = r.view();
+    r.frame(vec![Event::MouseWheel {
+        unit: egui::MouseWheelUnit::Line,
+        delta: vec2(0.0, 2.1 * 1.2_f32.ln() / (speed * lines)),
+        phase: egui::TouchPhase::Move,
+        source: egui::MouseWheelSource::Wheel,
+        modifiers: Modifiers::COMMAND,
+    }]);
+    let after = r.view();
+    assert!((before.0 / after.0 - 1.2_f64.powi(2)).abs() < 0.001);
+    assert!((under_pointer(before) - under_pointer(after)).abs() <= 1.0);
+    r.frames(20);
+    assert_eq!(r.view(), after);
+}
+
+#[test]
 fn a_plain_wheel_notch_after_releasing_option_scrolls_the_tracks() {
     use egui::{MouseWheelSource::Wheel, TouchPhase::Move};
     let (mut r, _, scroll_y) = zoomable();

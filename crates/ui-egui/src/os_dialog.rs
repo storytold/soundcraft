@@ -106,6 +106,8 @@ pub(crate) fn show(ctx: &Context, window: egui::Window<'_>, title: &str, modal: 
         return false;
     }
     let viewport = ViewportId::from_hash_of(("soundcraft.dialog", title));
+    let appearance = title == "Appearance";
+    let pinned = appearance && ctx.data(|d| d.get_temp::<bool>(Id::unique("appearance-pinned")).unwrap_or(false));
     let title = crate::localization::text(title);
     if modal {
         note_modal(ctx, viewport);
@@ -136,7 +138,7 @@ pub(crate) fn show(ctx: &Context, window: egui::Window<'_>, title: &str, modal: 
     // away it is an ordinary window, behind the other app's.
     let active = ctx.input(|input| input.raw.viewports.values().any(|info| info.focused == Some(true)));
     // A tool window stands level with the plugin windows while those are over the main window, so the one used last is in front.
-    let above = active && (modal || windows_in_front(ctx));
+    let above = active && (modal || if appearance { pinned } else { windows_in_front(ctx) });
     builder = builder.with_window_level(if above { egui::WindowLevel::AlwaysOnTop } else { egui::WindowLevel::Normal });
     if let Size::Free(_, min) = size {
         builder = builder.with_min_inner_size(min);

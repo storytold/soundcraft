@@ -7039,6 +7039,7 @@ dependencies = [
 name = "soundcraft-ui-egui"
 version = "0.21.0"
 dependencies = [
+ "bytemuck",
  "chrono",
  "craft-aaf",
  "craft-atomic",
@@ -7058,6 +7059,7 @@ dependencies = [
  "craft-update",
  "craft-window",
  "egui",
+ "egui-wgpu",
  "egui_extras",
  "egui_kittest",
  "image",

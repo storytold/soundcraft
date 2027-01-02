@@ -1,7 +1,17 @@
 //! Clip waveforms, drawn per physical pixel, or as a line through the samples at the sample level.
 
+#[cfg(all(feature = "waveform-gpu", not(target_arch = "wasm32")))]
+use crate::waveform_appearance::gpu_coverage;
+#[cfg(all(feature = "waveform-gpu", not(target_arch = "wasm32")))]
+pub use crate::waveform_appearance::gpu_coverage::install as install_gpu_coverage;
+use crate::waveform_appearance::{
+    WaveformStyle,
+    peak_smoothing::{self, Span},
+    pixel_coverage::{self, Edge, Segment},
+};
 use craft_audio::peaks::Peaks;
-use egui::{Color32, Mesh, Painter, Rect, Shape, Stroke, pos2, vec2};
+use egui::{Color32, Mesh, Painter, Pos2, Rect, Shape, Stroke, pos2, vec2};
+
 use soundcraft_model::{Clip, Session, SourceAudio};
 use soundcraft_time::Samples;
 use std::sync::Arc;
@@ -20,14 +30,29 @@ pub struct Canvas<'a> {
 
 /// Draw a clip's audio across `body`, one band per channel, `channels` of them at most.
 pub fn draw(canvas: Canvas<'_>, clip: &Clip, audio: &SourceAudio, channels: usize, body: Rect, wave: Color32) {
+    draw_with_paint(canvas, clip, audio, channels, body, WavePaint { color: wave, style: None });
+}
+
+pub(crate) struct WavePaint {
+    pub color: Color32,
+    pub style: Option<WaveformStyle>,
+}
+
+impl WavePaint {
+    fn mesh(&mut self, painter: &Painter, mesh: Mesh) {
+        painter.add(Shape::mesh(mesh));
+    }
+}
+
+pub(crate) fn draw_with_paint(canvas: Canvas<'_>, clip: &Clip, audio: &SourceAudio, channels: usize, body: Rect, mut paint: WavePaint) {
     let plain = soundcraft_mix::without_bypassed_gain(canvas.s, clip);
     let clip = plain.as_ref().unwrap_or(clip);
     if let Some(st) = soundcraft_mix::streamed(audio) {
-        streamed(canvas, clip, &st, channels, body, wave);
+        streamed(canvas, clip, &st, channels, body, &mut paint);
         return;
     }
     for (ch, band) in bands(body, channels.min(audio.peaks.len()).max(1)).enumerate() {
-        channel(canvas, clip, audio, ch, band, wave);
+        channel(canvas, clip, audio, ch, band, &mut paint);
     }
 }
 
@@ -212,27 +237,40 @@ impl Timing {
     }
 }
 
+fn peak_columns(timing: Timing, g: &Grid, style: Option<WaveformStyle>, power: bool) -> (f64, Columns) {
+    let mut cols = timing.columns(g);
+    let window = g.peak_window(style, power);
+    cols.overlap = (window - g.step) / timing.stretch;
+    (timing.frame((g.k0 + 0.5) * g.step - window * 0.5), cols)
+}
 /// Draw audio played from disk: from the detail read for the part on screen where there is some,
 /// else from the overview.
-fn streamed(canvas: Canvas<'_>, clip: &Clip, st: &Arc<soundcraft_mix::StreamedAudio>, channels: usize, body: Rect, wave: Color32) {
+fn streamed(canvas: Canvas<'_>, clip: &Clip, st: &Arc<soundcraft_mix::StreamedAudio>, channels: usize, body: Rect, paint: &mut WavePaint) {
     let Canvas { painter, s, tl } = canvas;
-    let Some(g) = Grid::new(painter, s, tl, body) else { return };
+    let Some(g) = Grid::for_wave(painter, s, tl, body, paint.style) else { return };
     let timing = Timing::of(clip);
-    // A sample more each way, for the line at the sample level.
-    let (from, to) = (timing.frame(g.start()) - 1.0, timing.frame(g.start() + g.cols as f64 * g.step + g.overlap()) + 2.0);
+    let (start, cols) = peak_columns(timing, &g, paint.style, s.edit.flag("waveform.power"));
+    let (from, to) = (start.floor(), (start + cols.count as f64 * cols.step + cols.overlap).ceil());
+    // The sample-level line also draws one neighbour past each visible edge.
+    let (from, to) = if cols.step <= 1.0 {
+        let (first, last) = timing.on_screen(&g);
+        (from.min(first as f64), to.max(last as f64))
+    } else {
+        (from, to)
+    };
     let detail = detail::Detail::gather(painter.ctx(), st, g.spp / timing.stretch, from, to);
     let overviews = st.overview().iter().zip(st.power());
     for (ch, ((ranges, power), band)) in overviews.zip(bands(body, channels.min(st.channels()).max(1))).enumerate() {
-        let Some(g) = Grid::new(painter, s, tl, band) else { continue };
+        let Some(g) = Grid::for_wave(painter, s, tl, band, paint.style) else { continue };
         let runs = Runs { ranges, power, len: soundcraft_mix::OVERVIEW_FRAMES, frames: st.frames() };
-        streamed_channel(canvas, clip, &g, ch, runs, &detail, wave);
+        streamed_channel(canvas, clip, &g, ch, runs, &detail, paint);
     }
 }
 
-fn streamed_channel(canvas: Canvas<'_>, clip: &Clip, g: &Grid, ch: usize, overview: Runs<'_>, detail: &detail::Detail, wave: Color32) {
+fn streamed_channel(canvas: Canvas<'_>, clip: &Clip, g: &Grid, ch: usize, overview: Runs<'_>, detail: &detail::Detail, paint: &mut WavePaint) {
     let show_power = canvas.s.edit.flag("waveform.power");
     let timing = Timing::of(clip);
-    let (start, all) = (timing.frame(g.start()), timing.columns(g));
+    let (start, all) = peak_columns(timing, g, paint.style, show_power);
     let line = all.step <= 1.0;
     let mut spans = Vec::with_capacity(g.cols);
     while spans.len() < g.cols {
@@ -251,7 +289,7 @@ fn streamed_channel(canvas: Canvas<'_>, clip: &Clip, g: &Grid, ch: usize, overvi
         }
     }
     if spans.iter().any(Option::is_some) {
-        paint_spans(canvas, clip, g, &spans, wave);
+        paint_spans(canvas, clip, g, &spans, paint);
     }
     if line {
         let (first, last) = timing.on_screen(g);
@@ -263,10 +301,10 @@ fn streamed_channel(canvas: Canvas<'_>, clip: &Clip, g: &Grid, ch: usize, overvi
                     let (a, b) = (first.max(from) - start, (last.min(from + detail::BLOCK as usize) - start).min(samples.len()));
                     points.extend(samples.get(a..b).unwrap_or_default().iter().zip(start + a..).map(|(&v, i)| (i, v)));
                 }
-                None => sample_line(canvas, clip, g, std::mem::take(&mut points), wave),
+                None => sample_line(canvas, clip, g, std::mem::take(&mut points), paint),
             }
         }
-        sample_line(canvas, clip, g, points, wave);
+        sample_line(canvas, clip, g, points, paint);
     }
 }
 
@@ -276,7 +314,7 @@ fn gain(s: &Session, clip: &Clip, pos: f64) -> f32 {
 }
 
 /// Draw `points`, (sample, value) pairs in order, as a line.
-fn sample_line(canvas: Canvas<'_>, clip: &Clip, g: &Grid, points: impl IntoIterator<Item = (usize, f32)>, wave: Color32) {
+fn sample_line(canvas: Canvas<'_>, clip: &Clip, g: &Grid, points: impl IntoIterator<Item = (usize, f32)>, paint: &mut WavePaint) {
     let timing = Timing::of(clip);
     let points: Vec<_> = points
         .into_iter()
@@ -286,16 +324,25 @@ fn sample_line(canvas: Canvas<'_>, clip: &Clip, g: &Grid, points: impl IntoItera
         })
         .collect();
     if !points.is_empty() {
-        canvas.painter.add(Shape::line(points, Stroke::new(g.weight, wave)));
+        let painter = canvas.painter;
+        let sample_ink = paint.color;
+        if let Some(style) = paint.style {
+            let mut mesh = Mesh::default();
+            let feather = if style.pixel_coverage { g.px } else { 0.0 };
+            stroke_path(&mut mesh, &points, Stroke::new(g.weight, sample_ink), feather);
+            paint.mesh(&painter.with_clip_rect(g.vis), mesh);
+        } else {
+            painter.add(Shape::line(points, Stroke::new(g.weight, sample_ink)));
+        }
     }
 }
 
 /// Draw the (low, high) of each of the grid's columns.
-fn paint_spans(canvas: Canvas<'_>, clip: &Clip, g: &Grid, spans: &[Option<(f32, f32)>], wave: Color32) {
+fn paint_spans(canvas: Canvas<'_>, clip: &Clip, g: &Grid, spans: &[Option<(f32, f32)>], paint: &mut WavePaint) {
     let Canvas { painter, s, .. } = canvas;
     let (rectified, outlines) = (s.edit.flag("waveform.rectified"), s.edit.flag("waveform.outlines"));
     let base = g.cy + g.half;
-    let ys: Vec<Option<(f32, f32)>> = spans
+    let ys: Vec<Span> = spans
         .iter()
         .enumerate()
         .map(|(c, span)| {
@@ -308,7 +355,7 @@ fn paint_spans(canvas: Canvas<'_>, clip: &Clip, g: &Grid, spans: &[Option<(f32, 
             })
         })
         .collect();
-    g.paint(painter, &ys, wave, outlines, rectified);
+    g.paint_wave(painter, &ys, outlines, rectified, paint.color, paint);
 }
 
 fn bands(body: Rect, n: usize) -> impl Iterator<Item = Rect> {
@@ -316,18 +363,20 @@ fn bands(body: Rect, n: usize) -> impl Iterator<Item = Rect> {
     (0..n).map(move |k| Rect::from_min_size(pos2(body.min.x, body.min.y + h * k as f32), vec2(body.width(), h)))
 }
 
-fn channel(canvas: Canvas<'_>, clip: &Clip, audio: &SourceAudio, ch: usize, band: Rect, wave: Color32) {
+fn channel(canvas: Canvas<'_>, clip: &Clip, audio: &SourceAudio, ch: usize, band: Rect, paint: &mut WavePaint) {
     let Canvas { painter, s, tl } = canvas;
     let (Some(samples), Some(peaks)) = (audio.channel(ch), audio.peaks.get(ch)) else { return };
-    let Some(g) = Grid::new(painter, s, tl, band) else { return };
+    let Some(g) = Grid::for_wave(painter, s, tl, band, paint.style) else { return };
     let timing = Timing::of(clip);
-    let cols = timing.columns(&g);
+    let power = s.edit.flag("waveform.power");
+    let (start, cols) = peak_columns(timing, &g, paint.style, power);
     if cols.step <= 1.0 {
         let (from, to) = timing.on_screen(&g);
-        sample_line(canvas, clip, &g, samples.get(from..samples.len().min(to)).unwrap_or_default().iter().zip(from..).map(|(&v, i)| (i, v)), wave);
+        sample_line(canvas, clip, &g, samples.get(from..samples.len().min(to)).unwrap_or_default().iter().zip(from..).map(|(&v, i)| (i, v)), paint);
         return;
     }
-    paint_spans(canvas, clip, &g, &sample_spans(samples, peaks, timing.frame(g.start()), cols, s.edit.flag("waveform.power")), wave);
+    let spans = sample_spans(samples, peaks, start, cols, power);
+    paint_spans(canvas, clip, &g, &spans, paint);
 }
 
 /// Draw a take while it records across `body`, one band per channel: `blocks` holds each channel's
@@ -355,6 +404,20 @@ fn level(v: f32) -> f32 {
     if v.is_finite() { v.clamp(-1.0, 1.0) } else { 0.0 }
 }
 
+fn stroke_path(mesh: &mut Mesh, points: &[Pos2], stroke: Stroke, feather: f32) {
+    if points.len() >= 2 && !stroke.is_empty() {
+        let mut path = egui::epaint::tessellator::Path::default();
+        path.add_open_points(points);
+        path.stroke_open(feather, &stroke.into(), mesh);
+    }
+}
+
+#[derive(Clone, Copy)]
+enum Feather {
+    Legacy,
+    Off,
+}
+
 /// One column per physical pixel across the visible part of a channel's band, and two more on
 /// each side within the band (see `Grid::new`), each summing up a one-point window of timeline
 /// samples anchored to absolute positions, so scrolling doesn't change what a column shows.
@@ -374,29 +437,49 @@ struct Grid {
     p0: f32,
     k0: f64,
     cols: usize,
+    timeline_columns: bool,
 }
 
 impl Grid {
     fn new(painter: &Painter, s: &Session, tl: Rect, band: Rect) -> Option<Grid> {
+        Self::for_wave(painter, s, tl, band, None)
+    }
+
+    fn for_wave(painter: &Painter, s: &Session, tl: Rect, band: Rect, style: Option<WaveformStyle>) -> Option<Grid> {
         let vis = painter.clip_rect().intersect(band);
         if !vis.is_positive() {
             return None;
         }
         let ppp = painter.pixels_per_point();
         let px = 1.0 / ppp;
-        let weight = ppp.round().max(1.0) * px;
+        let weight = ppp.round().max(1.0) * px * style.map_or(1.0, |options| options.thickness_scale);
         let spp = s.edit.zoom.samples_per_px.max(0.01);
         let step = spp * f64::from(px);
         let scroll = s.edit.zoom.scroll as f64;
         // The columns reach two pixels past what is painted, within the band, where a clip is
-        // painted in parts: the outline between the edge column and the one past it is shaped by
-        // that one's own neighbour too, so both keep their true neighbours.
-        let reach = vis.expand2(vec2(2.0 * px, 0.0)).intersect(band);
+        // painted in parts. The calibrated renderer also needs a neighbouring peak for smoothing,
+        // so the contour is identical on both sides of a selection boundary.
+        let reach_pixels = if style.is_some() { 3.0 } else { 2.0 };
+        let reach = vis.expand2(vec2(reach_pixels * px, 0.0)).intersect(band);
         let p0 = (reach.min.x * ppp).floor();
         let k0 = ((scroll + f64::from((p0 + 0.5) * px - tl.min.x) * spp) / step).floor();
         let cy = ((band.center().y - weight * 0.5) * ppp).round() * px + weight * 0.5;
         let cols = ((reach.max.x * ppp).ceil() - p0).max(0.0) as usize;
-        Some(Grid { vis, tl_x: tl.min.x, scroll, spp, step, px, weight, cy, half: band.height() * 0.46, p0, k0, cols })
+        Some(Grid {
+            vis,
+            tl_x: tl.min.x,
+            scroll,
+            spp,
+            step,
+            px,
+            weight,
+            cy,
+            half: band.height() * 0.46,
+            p0,
+            k0,
+            cols,
+            timeline_columns: style.is_some(),
+        })
     }
 
     fn pos_at(&self, x: f32) -> f64 {
@@ -418,20 +501,81 @@ impl Grid {
         self.k0 * self.step - self.overlap() * 0.5
     }
 
-    /// Fill the columns' (top, bottom) spans; with `outlines`, edge them in `wave` around a lighter
-    /// fill, along the top only when `rectified`.
+    fn peak_window(&self, style: Option<WaveformStyle>, power: bool) -> f64 {
+        let ordinary = self.step + self.overlap();
+        if let Some(style) = style.filter(|_| !power) { peak_smoothing::peak_window(self.step, ordinary, style.peak_window_pixels) } else { ordinary }
+    }
+
+    fn paint_wave(&self, painter: &Painter, ys: &[Span], outlines: bool, rectified: bool, color: Color32, paint: &mut WavePaint) {
+        let Some(style) = paint.style.filter(|_| !outlines) else {
+            paint.mesh(painter, self.legacy_mesh(ys, color, outlines, rectified));
+            return;
+        };
+        let painter = painter.with_clip_rect(self.vis);
+        if style.pixel_coverage {
+            let segments = self.coverage_segments(ys);
+            if style.gpu_coverage {
+                #[cfg(all(feature = "waveform-gpu", not(target_arch = "wasm32")))]
+                if gpu_coverage::paint(&painter, &segments, color) {
+                    return;
+                }
+            }
+            paint.mesh(&painter, pixel_coverage::mesh(&segments, self.vis, 1.0 / self.px, color));
+        } else {
+            let mut mesh = Mesh::default();
+            self.strip(&mut mesh, ys, color, Feather::Off);
+            paint.mesh(&painter, mesh);
+        }
+    }
+
+    fn coverage_segments(&self, spans: &[Span]) -> Vec<Segment> {
+        let mut segments = Vec::with_capacity(spans.len() + 2);
+        let mut previous = None;
+        // The same centers, minimum thickness and half-column caps used by strip().
+        for (column, span) in spans.iter().enumerate() {
+            let Some(span) = span else {
+                previous = None;
+                continue;
+            };
+            let (top, bottom) = self.thick(*span);
+            let edge = Edge { x: self.x(column) / self.px, top: top / self.px, bottom: bottom / self.px };
+            let first = previous.unwrap_or(Edge { x: edge.x - 0.5, ..edge });
+            segments.push(Segment { first, last: edge });
+            if spans.get(column + 1).is_none_or(Option::is_none) {
+                segments.push(Segment { first: edge, last: Edge { x: edge.x + 0.5, ..edge } });
+            }
+            previous = Some(edge);
+        }
+        segments
+    }
+
     fn paint(&self, painter: &Painter, ys: &[Option<(f32, f32)>], wave: Color32, outlines: bool, rectified: bool) {
+        painter.add(Shape::mesh(self.legacy_mesh(ys, wave, outlines, rectified)));
+    }
+
+    /// The original fill and outline for recording and A/B.
+    fn legacy_mesh(&self, ys: &[Option<(f32, f32)>], wave: Color32, outlines: bool, rectified: bool) -> Mesh {
         let mut mesh = Mesh::default();
-        self.strip(&mut mesh, ys, if outlines { wave.gamma_multiply(0.55) } else { wave });
+        self.strip(&mut mesh, ys, if outlines { wave.gamma_multiply(0.55) } else { wave }, Feather::Legacy);
         let edges: &[fn((f32, f32)) -> f32] = match (outlines, rectified) {
             (false, _) => &[],
             (true, true) => &[|y| y.0],
             (true, false) => &[|y| y.0, |y| y.1],
         };
         for edge in edges {
-            self.strip(&mut mesh, &self.outline(ys, *edge), wave);
+            self.strip(&mut mesh, &self.outline(ys, *edge), wave, Feather::Legacy);
         }
-        painter.add(Shape::mesh(mesh));
+        mesh
+    }
+
+    fn x(&self, column: usize) -> f32 {
+        if self.timeline_columns {
+            // Place each peak at the actual center of its time window. A fractional-pixel pan
+            // moves the same peak instead of swapping it abruptly into the next screen column.
+            self.x_at((self.k0 + column as f64 + 0.5) * self.step)
+        } else {
+            (self.p0 + column as f32 + 0.5) * self.px
+        }
     }
 
     /// Each column's outline span along one `edge`, reaching halfway to its neighbours' edges.
@@ -447,44 +591,56 @@ impl Grid {
             .collect()
     }
 
+    fn thick(&self, (top, bottom): (f32, f32)) -> (f32, f32) {
+        if bottom - top < self.weight { ((top + bottom - self.weight) * 0.5, (top + bottom + self.weight) * 0.5) } else { (top, bottom) }
+    }
+
     /// Fill each column's (top, bottom) span, at least `weight` tall, joined to its neighbours in
     /// one triangle strip and anti-aliased at both ends. Runs of equal spans share vertices.
-    fn strip(&self, mesh: &mut Mesh, spans: &[Option<(f32, f32)>], color: Color32) {
+    fn strip(&self, mesh: &mut Mesh, spans: &[Option<(f32, f32)>], color: Color32, feather: Feather) {
         let half = self.px * 0.5;
-        let thick = |(top, bot): (f32, f32)| {
-            if bot - top < self.weight { ((top + bot - self.weight) * 0.5, (top + bot + self.weight) * 0.5) } else { (top, bot) }
-        };
-        let push = |mesh: &mut Mesh, prev: &mut Option<u32>, x: f32, (top, bot): (f32, f32)| {
+        let feathered = !matches!(feather, Feather::Off);
+        let push = |mesh: &mut Mesh, prev: &mut Option<u32>, x: f32, (top, bot): (f32, f32), edge: (f32, f32)| {
             let i = mesh.vertices.len() as u32;
-            mesh.colored_vertex(pos2(x, top - half), Color32::TRANSPARENT);
-            mesh.colored_vertex(pos2(x, top + half), color);
-            mesh.colored_vertex(pos2(x, bot - half), color);
-            mesh.colored_vertex(pos2(x, bot + half), Color32::TRANSPARENT);
+            if feathered {
+                let inner = (bot - top) * 0.5;
+                mesh.colored_vertex(pos2(x, top - edge.0), Color32::TRANSPARENT);
+                mesh.colored_vertex(pos2(x, top + edge.0.min(inner)), color);
+                mesh.colored_vertex(pos2(x, bot - edge.1.min(inner)), color);
+                mesh.colored_vertex(pos2(x, bot + edge.1), Color32::TRANSPARENT);
+            } else {
+                mesh.colored_vertex(pos2(x, top), color);
+                mesh.colored_vertex(pos2(x, bot), color);
+            }
             if let Some(j) = *prev {
-                for k in 0..3 {
+                for k in 0..if feathered { 3 } else { 1 } {
                     mesh.add_triangle(j + k, j + k + 1, i + k);
                     mesh.add_triangle(j + k + 1, i + k + 1, i + k);
                 }
             }
             *prev = Some(i);
         };
-        let at = |c: Option<usize>| c.and_then(|c| spans.get(c).copied().flatten()).map(thick);
+        let at = |c: Option<usize>| c.and_then(|c| spans.get(c).copied().flatten()).map(|span| self.thick(span));
         let mut prev = None;
         for c in 0..spans.len() {
             let Some(span) = at(Some(c)) else {
                 prev = None;
                 continue;
             };
-            let x = (self.p0 + c as f32 + 0.5) * self.px;
+            let x = self.x(c);
             let (before, after) = (at(c.checked_sub(1)), at(Some(c + 1)));
+            let edge = match feather {
+                Feather::Legacy => (half, half),
+                Feather::Off => (0.0, 0.0),
+            };
             if before.is_none() {
-                push(mesh, &mut prev, x - half, span);
+                push(mesh, &mut prev, x - half, span, edge);
             }
             if before != Some(span) || after != Some(span) {
-                push(mesh, &mut prev, x, span);
+                push(mesh, &mut prev, x, span, edge);
             }
             if after.is_none() {
-                push(mesh, &mut prev, x + half, span);
+                push(mesh, &mut prev, x + half, span, edge);
             }
         }
     }
@@ -495,6 +651,36 @@ mod tests {
     use super::{Grid, Runs};
     use egui::{Painter, Rect, pos2};
     use soundcraft_mix::OVERVIEW_FRAMES;
+
+    #[test]
+    fn envelope_columns_follow_fractional_pixel_scroll() {
+        let mut s = soundcraft_model::Session::default();
+        s.edit.zoom.samples_per_px = 32.0;
+        let ctx = egui::Context::default();
+        let tl = Rect::from_min_max(pos2(0.0, 0.0), pos2(400.0, 50.0));
+        let painter = Painter::new(ctx, egui::LayerId::background(), tl);
+        let style = super::WaveformStyle { peak_window_pixels: 4.0, pixel_coverage: false, gpu_coverage: false, thickness_scale: 1.0 };
+        let before = Grid::for_wave(&painter, &s, tl, tl, Some(style)).unwrap();
+        s.edit.zoom.scroll += 8;
+        let after = Grid::for_wave(&painter, &s, tl, tl, Some(style)).unwrap();
+        let after_column = (before.k0 + 10.0 - after.k0) as usize;
+        assert!(after.x(after_column) < before.x(10));
+        assert!(before.x(10) - after.x(after_column) < before.px);
+    }
+
+    #[test]
+    fn thickness_adjusts_flat_segments_without_expanding_existing_peaks() {
+        let session = soundcraft_model::Session::default();
+        let ctx = egui::Context::default();
+        let tl = Rect::from_min_max(pos2(0.0, 0.0), pos2(400.0, 50.0));
+        let painter = Painter::new(ctx, egui::LayerId::background(), tl);
+        let style = super::WaveformStyle { thickness_scale: 2.0, peak_window_pixels: 2.0, pixel_coverage: true, gpu_coverage: false };
+        let original = Grid::for_wave(&painter, &session, tl, tl, None).unwrap();
+        let thicker = Grid::for_wave(&painter, &session, tl, tl, Some(style)).unwrap();
+        let height = |(top, bottom)| bottom - top;
+        assert!(height(thicker.thick((20.0, 20.0))) > height(original.thick((20.0, 20.0))));
+        assert_eq!(thicker.thick((10.0, 30.0)), original.thick((10.0, 30.0)));
+    }
 
     /// A clip a selection covers in part is painted in parts, each through its own clip rect. Each
     /// part's columns reach past it, so an outline at the part's edge is shaped by its

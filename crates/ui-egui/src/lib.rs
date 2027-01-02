@@ -102,6 +102,7 @@ mod services;
 mod solo_mute;
 mod state;
 mod track_reorder;
+mod waveform_appearance;
 
 #[cfg(test)]
 mod exit_hook_tests;
@@ -173,6 +174,11 @@ pub struct UiState {
     pub mix_views: Vec<String>,
     /// Edit window track-header columns: io, inserts_ae, sends_ae, comments, color.
     pub edit_views: Vec<String>,
+    /// How strongly Edit window tracks take on their colour, 0..1 (0: only the colour strip).
+    pub track_tint: f32,
+    pub pin_appearance: bool,
+    pub waveform_appearance: waveform_appearance::WaveformAppearance,
+    pub theme_adjustments: look::ThemeAdjustments,
     /// Open plugin windows (track, slot), kept and reusable alike.
     pub plugin_windows: Vec<(TrackId, usize)>,
     /// Which of `plugin_windows` is the reusable one: a plain click on another insert shows that
@@ -427,6 +433,10 @@ impl Default for UiState {
             narrow_mix: false,
             mix_views: vec!["inserts_ae".into(), "sends_ae".into(), "io".into(), "color".into()],
             edit_views: vec!["color".into()],
+            track_tint: theme::DEFAULT_TRACK_TINT,
+            pin_appearance: false,
+            waveform_appearance: Default::default(),
+            theme_adjustments: Default::default(),
             plugin_windows: Vec::new(),
             reusable_plugin_window: None,
             plugin_window_focus: plugin_windows::FocusRequests::default(),

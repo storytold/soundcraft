@@ -74,6 +74,39 @@ pub(super) fn green_face(p: &Painter, r: Rect, resp: &Response, fill: Color32, c
     raised(p, r, resp, fill, corners, Tokens::current().group_border);
 }
 
+/// Apply a readout palette while keeping the interaction states distinct at either brightness limit.
+pub(super) fn palette_face(
+    p: &Painter,
+    r: Rect,
+    resp: &Response,
+    corners: CornerRadius,
+    (ink, fill): (Color32, Color32),
+    (selected, palette): (bool, crate::look::DisplayPalette),
+) -> Color32 {
+    if palette == crate::look::DisplayPalette::default() {
+        green_face(p, r, resp, fill, corners);
+        return ink;
+    }
+    let fill = palette.color(fill);
+    let toward = if crate::theme::contrast_ratio(Color32::BLACK, fill) >= crate::theme::contrast_ratio(Color32::WHITE, fill) {
+        Color32::BLACK
+    } else {
+        Color32::WHITE
+    };
+    let shift = if resp.is_pointer_button_down_on() {
+        0.24
+    } else if resp.hovered() {
+        0.12
+    } else {
+        0.0
+    };
+    let fill = fill.lerp_to_gamma(toward, shift);
+    let ink = palette.ink_on(ink, fill);
+    let border = if selected { Stroke::new(2.0, ink) } else { Stroke::new(1.0, Tokens::current().group_border) };
+    p.rect(r, corners, fill, border, StrokeKind::Inside);
+    ink
+}
+
 fn raised(p: &Painter, r: Rect, resp: &Response, fill: Color32, corners: CornerRadius, border: Color32) {
     let pressed = resp.is_pointer_button_down_on();
     let fill = if pressed { shade(fill, PRESSED_SHADE[0]) } else { fill };
@@ -87,8 +120,8 @@ fn raised(p: &Painter, r: Rect, resp: &Response, fill: Color32, corners: CornerR
 }
 
 /// The place of each key in a joined row of small keys in a counter panel, one point apart, on the row's backdrop in `r`.
-pub(super) fn panel_row<const N: usize>(p: &Painter, r: Rect, widths: [f32; N]) -> [Rect; N] {
-    p.rect_filled(r, SMALL_CORNER, Tokens::current().panel_keys.line);
+pub(super) fn panel_row<const N: usize>(p: &Painter, r: Rect, widths: [f32; N], fill: Color32) -> [Rect; N] {
+    p.rect_filled(r, SMALL_CORNER, fill);
     let mut x = r.min.x;
     widths.map(|w| {
         x += 1.0 + w;
@@ -97,20 +130,20 @@ pub(super) fn panel_row<const N: usize>(p: &Painter, r: Rect, widths: [f32; N]) 
 }
 
 /// The face of a key of a [`panel_row`], and its focus. `[face, ink]` are its colours. Returns the ink.
-pub(crate) fn panel_face(p: &Painter, r: Rect, resp: &Response, corners: CornerRadius, [fill, ink]: [Color32; 2]) -> Color32 {
+pub(crate) fn panel_face(p: &Painter, r: Rect, resp: &Response, corners: CornerRadius, [base, ink]: [Color32; 2]) -> Color32 {
     let fill = if resp.is_pointer_button_down_on() {
-        shade(fill, PRESSED_SHADE[0])
+        shade(base, PRESSED_SHADE[0])
     } else if resp.hovered() {
-        shade(fill, 0.06)
+        shade(base, 0.06)
     } else {
-        fill
+        base
     };
     let corners = inside(corners);
     p.rect_filled(r, corners, fill);
     let light = r.min.x + f32::from(corners.nw)..=r.max.x - f32::from(corners.ne);
     p.hline(light, r.min.y + 0.5, Stroke::new(1.0, Color32::from_white_alpha(20)));
     show_focus_round(p, r, corners, resp);
-    ink
+    if fill == base { ink } else { crate::waveform_appearance::ensure_contrast(ink, fill) }
 }
 
 /// What a key of a [`panel_row`] says.
@@ -225,11 +258,17 @@ pub(super) fn show_unpainted(ui: &mut Ui, button: IconButton<'_>, hit: Rect) -> 
 }
 
 /// The green key of a readout, showing its name at `r`. `button` is its craft-ui button.
-pub(super) fn readout_key(ui: &mut Ui, button: IconButton<'_>, r: Rect, name: &str, on: bool) -> ButtonOutput {
+pub(super) fn readout_key(
+    ui: &mut Ui,
+    button: IconButton<'_>,
+    r: Rect,
+    name: &str,
+    (on, palette): (bool, crate::look::DisplayPalette),
+) -> ButtonOutput {
     let resp = show_unpainted(ui, button.selected(on), r);
     let t = Tokens::current();
     let (fill, ink) = if on { (t.mode_on, t.mode_on_text) } else { (t.counter_off, t.mode_off_text) };
-    green_face(ui.painter(), r, &resp, fill, SMALL_CORNER.into());
+    let ink = palette_face(ui.painter(), r, &resp, SMALL_CORNER.into(), (ink, fill), (on, palette));
     centred(ui.painter(), r, name, 12.0, ink);
     show_focus_round(ui.painter(), r, SMALL_CORNER.into(), &resp);
     resp

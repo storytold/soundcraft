@@ -15,9 +15,9 @@ use std::sync::{Arc, Mutex, MutexGuard, PoisonError, Weak};
 pub(super) const BLOCK: u64 = 1 << 15;
 /// Frames summed up by one run of [`Level::Runs`].
 const RUN: usize = 32;
-/// Frames a chunk holds past its end, so a column that starts in it is drawn from it alone. More
-/// than a point covers at any zoom that uses detail.
+/// Frames a chunk holds past its end, so the full window of a column starting in it uses one chunk.
 const GUARD: u64 = 1024;
+const WIDE_GUARD: u64 = (crate::waveform_appearance::MAX_PEAK_WINDOW_PIXELS * crate::waveform_appearance::peak_smoothing::WIDE_WINDOW_END) as u64 + 1;
 /// Most bytes of detail kept in memory.
 const LIMIT: usize = 128 << 20;
 /// How long the reading thread waits before it looks again whether playback is still reading.
@@ -132,7 +132,11 @@ impl Chunk {
 fn extent(st: &StreamedAudio, level: Level, index: u64) -> Option<(u64, u64)> {
     let len = level.blocks() * BLOCK;
     let start = index.checked_mul(len).filter(|&s| s < st.frames())?;
-    Some((start, (len + GUARD).min(st.frames() - start)))
+    let guard = match level {
+        Level::Runs => WIDE_GUARD,
+        Level::Samples => GUARD,
+    };
+    Some((start, (len + guard).min(st.frames() - start)))
 }
 
 /// The stream by its address, which [`Entry::stream`] keeps from being used again.
@@ -396,6 +400,21 @@ mod tests {
         let audio = soundcraft_mix::open_streamed_mono("t".as_ref(), 48_000, blocks * BLOCK, |_, n| Ok(vec![0.0; n]), None).unwrap();
         let st = soundcraft_mix::streamed(&audio).unwrap();
         (audio, st)
+    }
+
+    #[test]
+    fn an_expanded_peak_window_fits_across_a_chunk_boundary() {
+        let count = Level::Runs.blocks();
+        let (_audio, st) = stream(count + 1);
+        let (start, len) = extent(&st, Level::Runs, 0).unwrap();
+        let boundary = count * BLOCK;
+        for step in [128.0, 192.0, 256.0, 320.0, 384.0] {
+            let window =
+                crate::waveform_appearance::peak_smoothing::peak_window(step, step, crate::waveform_appearance::MAX_PEAK_WINDOW_PIXELS as f32);
+            assert!(start + len >= boundary + window.ceil() as u64);
+        }
+        let (start, len) = extent(&st, Level::Runs, 1).unwrap();
+        assert_eq!(start + len, st.frames());
     }
 
     /// Asks for `wanted` in a new pass, then reads all that is queued.

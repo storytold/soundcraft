@@ -3,7 +3,8 @@ use egui::emath::GuiRounding as _;
 
 use super::layout::{HEADER_W, METER_W, meter_channels, meter_width};
 use super::tracks::{
-    FOLDER_TAB_LIGHTEN, click_track, height_menu, height_targets, in_edit_window, own_head, strip_rect, track_context_menu, view_label, view_menu,
+    FOLDER_TAB_LIGHTEN, click_track, height_menu, height_targets, in_edit_window, legacy_name_inset, own_head, strip_rect, track_context_menu,
+    view_label, view_menu,
 };
 use super::{
     Align2, Color32, Pos2, Rect, Sense, Shape, SoundApp, Stroke, StrokeKind, Tokens, Track, TrackHeight, TrackId, TrackKind, Ui, bold, groove, json,
@@ -26,12 +27,13 @@ pub(super) fn track_header(app: &mut SoundApp, ui: &mut Ui, track: &Track, head:
     bg.context_menu(|ui| track_context_menu(app, ui, id, name));
     // A nested track's strip and controls sit right of its folder lines; the background above and the resize edge span both.
     let row_head = head;
-    let head = own_head(app.engine.session(), track, head);
-    let strip = strip_rect(app.engine.session(), track, row_head);
+    let folder_spacing = app.ui.theme_adjustments.folder_indentation_and_spacing;
+    let head = own_head(app.engine.session(), track, head, folder_spacing);
+    let strip = strip_rect(app.engine.session(), track, row_head, folder_spacing);
     color_strip(app, ui, id, strip);
     resize_edge(app, ui, track, row_head);
     strip_buttons(app, ui, track, strip);
-    let cells = header_cells(track, head, omitted_rows);
+    let cells = header_cells(track, head, omitted_rows, strip.min.x - head.min.x);
     name_plate(app, ui, track, head, &cells, selected, head_bg);
     // A folder holds no clips, so it has no playlists to pick; leaving the menu off also keeps the
     // cut corner right of its tab in view.
@@ -131,11 +133,11 @@ const SHORT_LABEL_W: f32 = 36.0;
 /// The width of one segment where the four keys are joined into one button, inside its 1-point rim.
 const JOINED_KEY_W: f32 = 11.0;
 
-fn header_cells(track: &Track, head: Rect, omitted_rows: usize) -> HeaderCells {
+fn header_cells(track: &Track, head: Rect, omitted_rows: usize, strip_inset: f32) -> HeaderCells {
     let h = head.height();
     let at = |x: f32, y: f32, w: f32, h: f32| Rect::from_min_size(pos2(head.min.x + x, head.min.y + y), vec2(w, h));
     let rows = HeaderRows::of(h);
-    let (left, right) = (17.0, 122.0);
+    let (left, right) = (17.0 + strip_inset, 122.0);
     let is_master = track.kind == TrackKind::Master;
     // A basic folder has no audio path yet, so it has nothing to solo or mute and no view or mode to pick.
     let mixes = track.kind != TrackKind::BasicFolder;
@@ -213,12 +215,13 @@ fn header_cells(track: &Track, head: Rect, omitted_rows: usize) -> HeaderCells {
             } else if mixes {
                 cells.view = Some(at(left, 39.0, right - left, 17.0));
                 cells.freeze = freezes.then(|| at(left, 57.0, 13.0, 17.0));
-                cells.voice = (!matches!(track.kind, TrackKind::Vca | TrackKind::Folder)).then(|| at(31.0, 57.0, 31.0, 17.0));
+                cells.voice =
+                    (!matches!(track.kind, TrackKind::Vca | TrackKind::Folder)).then(|| at(31.0 + strip_inset, 57.0, 31.0 - strip_inset, 17.0));
                 cells.automation = Some(at(63.0, 57.0, 59.0, 17.0));
             }
             if h >= 94.0 {
                 cells.timebase = records.then(|| at(left, 75.0, 13.0, 17.0));
-                cells.field = has_field.then(|| at(30.0, 75.0, 92.0, 17.0));
+                cells.field = has_field.then(|| at(30.0 + strip_inset, 75.0, 92.0 - strip_inset, 17.0));
             }
         }
     }
@@ -412,10 +415,17 @@ fn name_plate(app: &mut SoundApp, ui: &mut Ui, track: &Track, head: Rect, cells:
     let at = |x: f32, y: f32, w: f32, h: f32| Rect::from_min_size(pos2(head.min.x + x, head.min.y + y), vec2(w, h));
     // A folder's name starts after its folder button.
     let button = if track.is_folder() { FOLDER_BUTTON_W } else { 0.0 };
+    let indent = if app.ui.theme_adjustments.folder_indentation_and_spacing {
+        0.0
+    } else {
+        // The short header shares this row with #4455's keys; leave a usable name plate beside them.
+        legacy_name_inset(app.engine.session(), track).min(cells.name_end - 16.0 - button - 14.0)
+    };
+    let left = 16.0 + indent;
     if track.is_folder() {
-        folder_button(app, ui, track, at(16.0, cells.name_y, FOLDER_BUTTON_W - 1.0, 15.0), head_bg);
+        folder_button(app, ui, track, at(left, cells.name_y, FOLDER_BUTTON_W - 1.0, 15.0), head_bg);
     }
-    let name_r = at(16.0 + button, cells.name_y, cells.name_end - 16.0 - button, 15.0);
+    let name_r = at(left + button, cells.name_y, cells.name_end - left - button, 15.0);
     // A folder's name sits on its tab instead of a bar.
     let bar = !track.is_folder() && t.name_bar != head_bg;
     if bar {
@@ -446,6 +456,12 @@ fn name_plate(app: &mut SoundApp, ui: &mut Ui, track: &Track, head: Rect, cells:
         (false, true) if bar => t.name_bar_text.lerp_to_gamma(t.name_bar, 0.35),
         (false, true) => t.text_dim,
         _ => name_color,
+    };
+    let name_color = if !selected && !bar && app.surface_brightness().tcp != 0 {
+        let background = if track.is_folder() { shade(head_bg, FOLDER_TAB_LIGHTEN) } else { head_bg };
+        crate::waveform_appearance::ensure_contrast(name_color, background)
+    } else {
+        name_color
     };
     // Measures the number and fits the name to the plate; the italic galley below is laid out at this size.
     let font = bold(12.5);
@@ -541,7 +557,7 @@ fn toggle_keys(app: &mut SoundApp, ui: &mut Ui, track: &Track, cells: &HeaderCel
             (.., true) => KeyLook::Implied,
             _ => KeyLook::Off,
         };
-        let resp = header_toggle(ui, cell, track, key, look, ends);
+        let resp = header_toggle(ui, cell, track, key, look, ends, app.tcp_control_brightness());
         let video = track.kind == TrackKind::Video;
         let resp = match key {
             HeaderKey::Rec => resp.on_hover_text(crate::solo_mute::record_hint(video, safe)),
@@ -579,11 +595,11 @@ fn view_selector(app: &mut SoundApp, ui: &mut Ui, track: &Track, cells: &HeaderC
             "volume" if r.width() < SHORT_LABEL_W => crate::localization::text("vol"),
             _ => shown,
         };
-        let resp = header_selector_frame(ui, r, id, shown, false, &name);
-        small_label(ui.painter(), r, short, ink);
+        let (resp, fill) = header_selector_frame(ui, r, id, shown, false, &name, app.tcp_control_brightness());
+        small_label(ui.painter(), r, short, tcp_ink(ink, fill, app.tcp_control_brightness()));
         resp.on_hover_text(shown)
     } else {
-        header_selector(ui, r, id, shown, ink, true, &name)
+        header_selector(ui, r, id, shown, ink, true, &name, app.tcp_control_brightness())
     };
     egui::Popup::menu(&resp).show(|ui| view_menu(app, ui, track));
 }
@@ -598,8 +614,10 @@ fn freeze_key(app: &mut SoundApp, ui: &mut Ui, track: &Track, cells: &HeaderCell
     let frozen = soundcraft_mix::has_render(app.engine.session(), track);
     resp.widget_info(|| egui::WidgetInfo::selected(egui::Role::Button, ui.is_enabled(), frozen, &name));
     // Lit like the selected tools in the toolbar.
+    let brightness = if frozen { 0 } else { app.tcp_control_brightness() };
     let (faces, ink) = if frozen { ([shade(t.accent, 0.10), shade(t.accent, -0.12)], Color32::WHITE) } else { (t.slot_face, t.text) };
-    raised_key(ui.painter(), r, faces, resp.hovered());
+    let fill = tcp_face(ui, r, faces, resp.hovered(), brightness);
+    let ink = tcp_ink(ink, fill, brightness);
     show_focus(ui.painter(), r, &resp);
     for a in [0.0f32, 60.0, 120.0] {
         let d = vec2(a.to_radians().sin(), a.to_radians().cos()) * 3.5;
@@ -617,7 +635,16 @@ fn voice_row(app: &mut SoundApp, ui: &mut Ui, track: &Track, cells: &HeaderCells
     if let Some(r) = cells.voice {
         let (voice, color) = if track.inactive { ("off", t.text_dim) } else { ("dyn", t.text) };
         let voice_name = crate::localized_format!("Voice for {}", track.name);
-        let resp = header_selector(ui, r, ui.scope_id().with(("voice", id.0)), crate::localization::text(voice), color, false, &voice_name);
+        let resp = header_selector(
+            ui,
+            r,
+            ui.scope_id().with(("voice", id.0)),
+            crate::localization::text(voice),
+            color,
+            false,
+            &voice_name,
+            app.tcp_control_brightness(),
+        );
         egui::Popup::menu(&resp.on_hover_text(crate::localization::text("Voice: dyn plays the track, off makes it inactive"))).show(|ui| {
             for (label, inactive) in [("dyn", false), ("off", true)] {
                 if ui.choice(track.inactive == inactive, crate::localization::text(label)).clicked() {
@@ -631,8 +658,9 @@ fn voice_row(app: &mut SoundApp, ui: &mut Ui, track: &Track, cells: &HeaderCells
         let mode_name = crate::localized_format!("Automation mode for {}", track.name);
         let shown = crate::localization::text(mode.label());
         let small = cells.small_selectors(track);
-        let mut resp = header_selector_frame(ui, r, ui.scope_id().with(("auto_mode", id.0)), shown, !small, &mode_name);
-        let ink = automation_ink(&t, mode, resp.hovered());
+        let brightness = app.tcp_control_brightness();
+        let (mut resp, fill) = header_selector_frame(ui, r, ui.scope_id().with(("auto_mode", id.0)), shown, !small, &mode_name, brightness);
+        let ink = tcp_ink(automation_ink(&t, mode, resp.hovered()), fill, brightness);
         // Too long for the key: a short form, with the whole name on hover and for screen readers.
         let short = match mode {
             soundcraft_model::AutomationMode::TouchLatch if track.kind != TrackKind::Master => Some(crate::localization::text("t/l")),
@@ -664,7 +692,9 @@ fn timebase_key(app: &mut SoundApp, ui: &mut Ui, track: &Track, cells: &HeaderCe
     let t = Tokens::current();
     let id = track.id;
     let resp = ui.interact(r, ui.scope_id().with(("timebase", id.0)), Sense::click());
-    raised_key(ui.painter(), r, t.slot_face, resp.hovered());
+    let brightness = app.tcp_control_brightness();
+    let fill = tcp_face(ui, r, t.slot_face, resp.hovered(), brightness);
+    let ink = tcp_ink(t.text, fill, brightness);
     show_focus(ui.painter(), r, &resp);
     let c = r.center();
     if track.ticks_timebase {
@@ -674,7 +704,7 @@ fn timebase_key(app: &mut SoundApp, ui: &mut Ui, track: &Track, cells: &HeaderCe
             green,
             Stroke::NONE,
         ));
-        ui.painter().line_segment([c + vec2(0.0, 2.0), c + vec2(2.0, -3.0)], Stroke::new(1.0, t.text));
+        ui.painter().line_segment([c + vec2(0.0, 2.0), c + vec2(2.0, -3.0)], Stroke::new(1.0, ink));
     } else {
         ui.painter().circle_filled(c, 3.25, t.readouts.samples);
         ui.painter().line_segment([c, c + vec2(0.0, -3.25)], Stroke::new(1.0, t.slot_face[1]));
@@ -702,7 +732,9 @@ fn field(app: &mut SoundApp, ui: &mut Ui, track: &Track, cells: &HeaderCells) {
         let disabled = track.kind == TrackKind::Instrument && (track.inactive || !ui.is_enabled());
         let sense = if disabled { Sense::hover() } else { Sense::click() };
         let resp = ui.interact(field, ui.scope_id().with(("field", id.0)), sense);
-        raised_key(ui.painter(), field, t.slot_face, !disabled && resp.hovered());
+        let brightness = if disabled { 0 } else { app.tcp_control_brightness() };
+        let fill = tcp_face(ui, field, t.slot_face, !disabled && resp.hovered(), brightness);
+        let ink = tcp_ink(t.text, fill, brightness);
         show_focus(ui.painter(), field, &resp);
         // The field takes the pointer from the header beneath it, so it takes a dropped plugin too: on an instrument
         // track's Instrument field as its instrument, elsewhere as a drop on the track. An inactive track takes none.
@@ -720,7 +752,7 @@ fn field(app: &mut SoundApp, ui: &mut Ui, track: &Track, cells: &HeaderCells) {
             let held = instrument.and_then(|i| crate::mix_window::held_name(&i.plugin));
             let shown = held.as_deref().or_else(|| instrument.map(crate::mix_window::shown_name));
             let name = shown.unwrap_or_else(|| crate::localization::text("no instrument"));
-            let color = if disabled { t.text_dim } else { t.text };
+            let color = if disabled { t.text_dim } else { ink };
             if small {
                 small_label(ui.painter(), field, name, color);
             } else {
@@ -738,8 +770,8 @@ fn field(app: &mut SoundApp, ui: &mut Ui, track: &Track, cells: &HeaderCells) {
                 .show(|ui| crate::mix_window::instrument_menu(app, ui, id));
         } else {
             let c = pos2(if small { field.center().x } else { field.min.x + 7.0 }, field.center().y);
-            ui.painter().line_segment([c + vec2(0.0, -3.5), c + vec2(0.0, 1.0)], Stroke::new(1.0, t.text));
-            ui.painter().add(Shape::convex_polygon(vec![c + vec2(0.0, 0.5), c + vec2(3.0, 3.5), c + vec2(-3.0, 3.5)], t.text, Stroke::NONE));
+            ui.painter().line_segment([c + vec2(0.0, -3.5), c + vec2(0.0, 1.0)], Stroke::new(1.0, ink));
+            ui.painter().add(Shape::convex_polygon(vec![c + vec2(0.0, 0.5), c + vec2(3.0, 3.5), c + vec2(-3.0, 3.5)], ink, Stroke::NONE));
             let mut tip = crate::localization::text("Elastic Audio").to_owned();
             if small {
                 if let Some(alg) = &track.elastic {
@@ -751,7 +783,7 @@ fn field(app: &mut SoundApp, ui: &mut Ui, track: &Track, cells: &HeaderCells) {
                     Align2::LEFT_CENTER,
                     soundcraft_engine::feature_names::display_label(alg),
                     bold(10.0),
-                    t.text,
+                    ink,
                 );
             }
             egui::Popup::menu(&resp.on_hover_text(tip)).show(|ui| {
@@ -871,9 +903,9 @@ pub(crate) fn arrow(p: &egui::Painter, c: Pos2, down: bool, color: Color32) {
 /// A header selector (track view, automation mode…): the value centred, and for menus an arrow
 /// in the top-right corner. `name` is the accessible meaning of the value (for example
 /// "Automation mode"), not the short text painted inside the slot.
-pub(super) fn header_selector(ui: &Ui, r: Rect, id: egui::Id, text: &str, color: Color32, menu: bool, name: &str) -> egui::Response {
-    let resp = header_selector_frame(ui, r, id, text, menu, name);
-    header_selector_text(ui, r, text, color, menu);
+pub(super) fn header_selector(ui: &Ui, r: Rect, id: egui::Id, text: &str, color: Color32, menu: bool, name: &str, brightness: i8) -> egui::Response {
+    let (resp, fill) = header_selector_frame(ui, r, id, text, menu, name, brightness);
+    header_selector_text(ui, r, text, tcp_ink(color, fill, brightness), menu);
     resp
 }
 
@@ -902,7 +934,7 @@ fn header_selector_text(ui: &Ui, r: Rect, text: &str, color: Color32, menu: bool
 }
 
 /// Register and draw the selector itself, so compact I/O can fit its own label.
-fn header_selector_frame(ui: &Ui, r: Rect, id: egui::Id, text: &str, menu: bool, name: &str) -> egui::Response {
+fn header_selector_frame(ui: &Ui, r: Rect, id: egui::Id, text: &str, menu: bool, name: &str, brightness: i8) -> (egui::Response, Color32) {
     let resp = ui.interact(r, id, Sense::click());
     resp.widget_info(|| {
         let mut info = egui::WidgetInfo::labeled(egui::accesskit::Role::ComboBox, ui.is_enabled(), name);
@@ -910,12 +942,30 @@ fn header_selector_frame(ui: &Ui, r: Rect, id: egui::Id, text: &str, menu: bool,
         info.current_text_value = Some(text.to_string());
         info
     });
-    raised_key(ui.painter(), r, Tokens::current().slot_face, resp.hovered());
+    let t = Tokens::current();
+    let fill = tcp_face(ui, r, t.slot_face, resp.hovered(), brightness);
     show_focus(ui.painter(), r, &resp);
     if menu {
-        arrow(ui.painter(), pos2(r.max.x - 5.5, r.min.y + 5.75), true, Tokens::current().text);
+        arrow(ui.painter(), pos2(r.max.x - 5.5, r.min.y + 5.75), true, tcp_ink(t.text, fill, brightness));
     }
-    resp
+    (resp, fill)
+}
+
+fn tcp_face(ui: &Ui, r: Rect, faces: [Color32; 2], hovered: bool, brightness: i8) -> Color32 {
+    let faces = faces.map(|fill| crate::look::shade_surface(fill, brightness));
+    let fill = faces[0].lerp_to_gamma(faces[1], 0.5);
+    let fill = if hovered { shade(fill, 0.06) } else { fill };
+    let mut rim = shade(Tokens::current().slot_well, -0.3);
+    if crate::theme::is_light() {
+        let weight = (f32::from(brightness).min(0.0) / -45.0).min(1.0);
+        rim = rim.lerp_to_gamma(shade(fill, -0.18), weight);
+    }
+    crate::widgets::raised_key_with_rim(ui.painter(), r, faces, hovered, rim);
+    fill
+}
+
+fn tcp_ink(ink: Color32, fill: Color32, brightness: i8) -> Color32 {
+    if brightness == 0 { ink } else { crate::look::tcp_control_ink(ink, fill) }
 }
 
 #[derive(Clone, Copy, PartialEq)]
@@ -939,7 +989,7 @@ enum KeyLook {
 /// Record, input, solo or mute. Record keys stay dark red when off, as in Pro Tools. A key of an inactive track
 /// cannot be used: it keeps its lit or implied state, dimmed. `segment` says whether the key is the first and the last
 /// of one joined button; `None` draws it on its own.
-fn header_toggle(ui: &Ui, r: Rect, track: &Track, key: HeaderKey, look: KeyLook, segment: Option<[bool; 2]>) -> egui::Response {
+fn header_toggle(ui: &Ui, r: Rect, track: &Track, key: HeaderKey, look: KeyLook, segment: Option<[bool; 2]>, brightness: i8) -> egui::Response {
     let t = Tokens::current();
     let (source_label, color) = match key {
         HeaderKey::Rec => ("Record enable", t.rec),
@@ -971,7 +1021,8 @@ fn header_toggle(ui: &Ui, r: Rect, track: &Track, key: HeaderKey, look: KeyLook,
     // A key that cannot be used keeps its lit or implied state, dimmed toward the flat empty face.
     let dim = |c: Color32, to: Color32| if enabled { c } else { c.lerp_to_gamma(to, 0.55) };
     let [top, bottom] = t.slot_face.map(|f| f.lerp_to_gamma(tint, k));
-    let faces = [shade(top, 0.08), shade(bottom, -0.12)].map(|f| dim(f, t.slot_empty));
+    let brightness = if enabled && look == KeyLook::Off && !rec { brightness } else { 0 };
+    let faces = [shade(top, 0.08), shade(bottom, -0.12)].map(|f| crate::look::shade_surface(dim(f, t.slot_empty), brightness));
     let hovered = enabled && resp.hovered();
     match segment {
         Some(ends) => key_segment(ui.painter(), r, faces, hovered, ends),
@@ -985,6 +1036,9 @@ fn header_toggle(ui: &Ui, r: Rect, track: &Track, key: HeaderKey, look: KeyLook,
         KeyLook::Implied => t.text.lerp_to_gamma(color, 0.3),
         KeyLook::Off | KeyLook::Safe => t.text,
     };
+    let fill = faces[0].lerp_to_gamma(faces[1], 0.5);
+    let fill = if hovered { shade(fill, 0.06) } else { fill };
+    let ink = tcp_ink(ink, fill, brightness);
     if look == KeyLook::Safe {
         crate::solo_mute::paint_record_safe(ui.painter(), r.center(), 4.5);
         crate::solo_mute::describe_record_safe(&resp);
@@ -1028,8 +1082,8 @@ fn header_meter(ui: &Ui, r: Rect, md: &crate::MeterDisplay, channels: usize) {
 }
 
 /// A header column's own Ui, so its slots' ids can't collide with the track header's.
-fn column_ui(ui: &mut Ui, col: &str, r: Rect) -> Ui {
-    ui.new_child(egui::UiBuilder::new().id_salt(("edit_column", col)).max_rect(r).ui_stack_info(crate::mix_window::edit_column_info()))
+fn column_ui(ui: &mut Ui, col: &str, r: Rect, tint: Option<(Color32, f32)>) -> Ui {
+    ui.new_child(egui::UiBuilder::new().id_salt(("edit_column", col)).max_rect(r).ui_stack_info(crate::mix_window::edit_column_info(tint)))
 }
 
 /// One optional Edit-window column for a track (I/O, inserts, sends, comments).
@@ -1094,8 +1148,10 @@ fn comments_column(app: &mut SoundApp, ui: &mut Ui, track: &Track, r: Rect) {
 fn io_column(app: &mut SoundApp, ui: &mut Ui, track: &Track, r: Rect) {
     let t = Tokens::current();
     let id = track.id;
-    ui.painter().rect_filled(r, 0.0, t.column_bg);
-    let ui = column_ui(ui, "io", r);
+    let fill = crate::look::shade_surface(t.column_bg, app.surface_brightness().tcp);
+    ui.painter().rect_filled(r, 0.0, fill);
+    let ui = column_ui(ui, "io", r, None);
+    let brightness = app.tcp_control_brightness();
     // Screen coordinates can measure slightly short during fractional scrolling.
     let height = super::layout::track_height(&app.engine, track);
     let row = |y: f32, h: f32| (height >= y + h + 1.0).then_some(Rect::from_min_size(r.min + vec2(7.0, y), vec2(r.width() - 14.0, h)));
@@ -1123,13 +1179,13 @@ fn io_column(app: &mut SoundApp, ui: &mut Ui, track: &Track, r: Rect) {
         let name = crate::localized_format!("Input for {}", track.name);
         let input_id = ui.scope_id().with(("in", id.0));
         let resp = if split_routes {
-            let resp = header_selector_frame(&ui, input, input_id, &input_name, true, &name);
-            compact_route_label(ui.painter(), input.with_max_x(input.max.x - 7.0), &input_name, t.text);
+            let (resp, fill) = header_selector_frame(&ui, input, input_id, &input_name, true, &name, brightness);
+            compact_route_label(ui.painter(), input.with_max_x(input.max.x - 7.0), &input_name, tcp_ink(t.text, fill, brightness));
             let tooltip = crate::mix_window::selector_tooltip(app, &ui, input, track, true, &input_name);
             resp.on_hover_text(tooltip)
         } else {
             let tooltip = crate::mix_window::selector_tooltip(app, &ui, input, track, true, crate::localization::text("Input"));
-            header_selector(&ui, input, input_id, &input_name, t.text, true, &name).on_hover_text(tooltip)
+            header_selector(&ui, input, input_id, &input_name, t.text, true, &name, brightness).on_hover_text(tooltip)
         };
         crate::mix_window::route_popup(app, &resp, id, true);
         crate::mix_window::path_context_menu(app, &resp, id, true);
@@ -1148,17 +1204,18 @@ fn io_column(app: &mut SoundApp, ui: &mut Ui, track: &Track, r: Rect) {
         fresp.widget_info(|| {
             egui::WidgetInfo::selected(egui::accesskit::Role::Button, ui.is_enabled(), shown, format!("Output window for {}", track.name))
         });
-        raised_key(ui.painter(), out, t.slot_face, resp.hovered() || fresp.hovered());
-        groove(ui.painter(), fader.min.x - 0.5, out.min.y + 1.0..=out.max.y - 1.0, t.slot_face[0]);
+        let fill = tcp_face(&ui, out, t.slot_face, resp.hovered() || fresp.hovered(), brightness);
+        let ink = tcp_ink(t.text, fill, brightness);
+        groove(ui.painter(), fader.min.x - 0.5, out.min.y + 1.0..=out.max.y - 1.0, crate::look::shade_surface(t.slot_face[0], brightness));
         show_focus(ui.painter(), sel, &resp);
         if split_routes {
-            compact_route_label(ui.painter(), sel, &output_name, t.text);
+            compact_route_label(ui.painter(), sel, &output_name, ink);
         } else {
-            ui.painter().with_clip_rect(sel.shrink(1.0)).text(sel.center(), Align2::CENTER_CENTER, &output_name, bold(10.0), t.text);
+            ui.painter().with_clip_rect(sel.shrink(1.0)).text(sel.center(), Align2::CENTER_CENTER, &output_name, bold(10.0), ink);
         }
         let c = fader.center() + vec2(0.5, 0.0);
-        ui.painter().vline(c.x, c.y - 5.0..=c.y + 5.0, Stroke::new(1.0, t.text));
-        ui.painter().rect_filled(Rect::from_center_size(c + vec2(0.0, -1.5), vec2(5.0, 2.5)), 0.5, t.text);
+        ui.painter().vline(c.x, c.y - 5.0..=c.y + 5.0, Stroke::new(1.0, ink));
+        ui.painter().rect_filled(Rect::from_center_size(c + vec2(0.0, -1.5), vec2(5.0, 2.5)), 0.5, ink);
         if shown {
             ui.painter().rect_stroke(fader.shrink(0.5), 1.0, Stroke::new(1.5, t.accent), StrokeKind::Inside);
         }
@@ -1188,18 +1245,19 @@ fn io_column(app: &mut SoundApp, ui: &mut Ui, track: &Track, r: Rect) {
         let output = crate::mix_window::midi_output_selector(app, track);
         let name = crate::localized_format!("MIDI output for {}", track.name);
         let color = if output.missing { ui.visuals().warn_fg_color } else { t.text };
-        let resp = header_selector(&ui, mo, ui.scope_id().with(("midi_out", id.0)), &output.text, color, true, &name);
+        let resp = header_selector(&ui, mo, ui.scope_id().with(("midi_out", id.0)), &output.text, color, true, &name, brightness);
         crate::mix_window::midi_output_popup(app, &resp.on_hover_text(&output.tooltip), id);
     }
     let readouts = if midi && !compact { row(57.0, 30.0) } else { stacked_readouts.or(compact_readouts) };
     if let Some(vr) = readouts.map(|vr| vr.shrink2(vec2(1.0, 0.0))) {
         ui.painter().rect_filled(vr, 2.0, t.readouts.edge);
-        ui.painter().rect_filled(vr.shrink(1.5), 1.5, t.readouts.ground);
+        let palette = app.ui.theme_adjustments.track_palette();
+        let (ink, fill) = palette.pair(t.readouts.text, t.readouts.ground);
+        ui.painter().rect_filled(vr.shrink(1.5), 1.5, fill);
         let m = &track.mixer;
         let has_pan = !m.pan.is_empty() && soundcraft_mix::has_pan_and_sends(track.kind);
         let pans: Vec<String> = m.pan.iter().filter(|_| has_pan).take(2).map(|p| crate::widgets::pan_text(*p)).collect();
         let pan = if pans.is_empty() { "-".into() } else { pans.join(" ") };
-        let ink = t.readouts.text;
         // Hold volume for a fader, drag to adjust, or double-click for the editable popup. Click pan for sliders. Alt-click resets either.
         // The Mix window's strip has no stereo pan for a master, a VCA or a track on a multichannel output (it shows a surround panner), so the pan stays text.
         // ponytail: surround-panned tracks are placed in the Mix window. Upgrade: `widgets::surround_panner` in the pan popup.
@@ -1215,6 +1273,7 @@ fn io_column(app: &mut SoundApp, ui: &mut Ui, track: &Track, r: Rect) {
             &format!("{} volume", track.name),
             &vol_text,
             crate::localization::text("Volume: hold for a fader, drag to adjust, double-click for the value popup, Alt-click for 0 dB"),
+            palette.color(t.readouts.hover),
         );
         let pan_resp = pannable.then(|| {
             readout_button(
@@ -1224,13 +1283,14 @@ fn io_column(app: &mut SoundApp, ui: &mut Ui, track: &Track, r: Rect) {
                 &format!("{} pan", track.name),
                 &pan,
                 "Pan: click for sliders, Alt-click to reset",
+                palette.color(t.readouts.hover),
             )
         });
         let alt = ui.input(|i| i.modifiers.alt);
-        if vol.clicked() && alt && (display_db.abs() > f32::EPSILON || m.volume_db.abs() > f32::EPSILON) {
+        if vol.0.clicked() && alt && (display_db.abs() > f32::EPSILON || m.volume_db.abs() > f32::EPSILON) {
             crate::mix_window::commit_volume(app, id, 0.0);
         }
-        if let Some(resp) = &pan_resp
+        if let Some((resp, _)) = &pan_resp
             && resp.clicked()
             && alt
         {
@@ -1243,13 +1303,24 @@ fn io_column(app: &mut SoundApp, ui: &mut Ui, track: &Track, r: Rect) {
         } else {
             ("pan", pan.as_str())
         };
-        for (y, (left, right)) in [(7.5, ("vol", vol_text.as_str())), (22.0_f32.min(vr.height() - 6.0), pan_texts)] {
+        let readout_ink = |highlighted| {
+            if highlighted && palette != crate::look::DisplayPalette::default() {
+                palette.ink_on(t.readouts.text, palette.color(t.readouts.hover))
+            } else {
+                ink
+            }
+        };
+        for (y, (left, right), highlighted) in [
+            (7.5, ("vol", vol_text.as_str()), vol.1),
+            (22.0_f32.min(vr.height() - 6.0), pan_texts, pan_resp.as_ref().is_some_and(|(_, highlighted)| *highlighted)),
+        ] {
+            let ink = readout_ink(highlighted);
             ui.painter().text(pos2(vr.min.x + 7.0, vr.min.y + y), Align2::LEFT_CENTER, left, bold(10.0), ink);
             ui.painter().text(pos2(vr.max.x - 6.5, vr.min.y + y), Align2::RIGHT_CENTER, right, bold(10.0), ink);
         }
         ui.painter().hline(vr.min.x + 7.0..=vr.max.x - 6.0, vr.min.y + 14.5, Stroke::new(1.0, t.readouts.rule));
-        volume_readout_fader(app, &ui, &vol, track, alt);
-        if let Some(resp) = &pan_resp {
+        volume_readout_fader(app, &ui, &vol.0, track, alt);
+        if let Some((resp, _)) = &pan_resp {
             readout_popup(resp, !alt).show(|ui| pan_sliders(app, ui, track));
         }
     }
@@ -1329,14 +1400,18 @@ fn a_route_name_that_fits_its_box_is_painted_whole() {
 
 /// A readout row of the I/O column as a button, named `name` (the track's, so two tracks showing the same value differ) and its value. It lights up under the pointer, with the keyboard focus or while its popup is open,
 /// and paints nothing otherwise, so an untouched column looks the same as before.
-fn readout_button(ui: &Ui, r: Rect, id: egui::Id, name: &str, value: &str, tip: &str) -> egui::Response {
+fn readout_button(ui: &Ui, r: Rect, id: egui::Id, name: &str, value: &str, tip: &str, hover: Color32) -> (egui::Response, bool) {
     let resp = ui.interact(r, id, Sense::click()).on_hover_text(tip).on_hover_cursor(egui::CursorIcon::PointingHand);
     resp.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, true, format!("{name} {value}")));
-    if resp.hovered() || resp.has_focus() || egui::Popup::is_id_open(ui.ctx(), egui::Popup::default_response_id(&resp)) {
-        ui.painter().rect_filled(r, 1.5, Tokens::current().readouts.hover);
+    let highlighted = resp.hovered()
+        || resp.has_focus()
+        || resp.is_pointer_button_down_on()
+        || egui::Popup::is_id_open(ui.ctx(), egui::Popup::default_response_id(&resp));
+    if highlighted {
+        ui.painter().rect_filled(r, 1.5, hover);
     }
     show_focus(ui.painter(), r, &resp);
-    resp
+    (resp, highlighted)
 }
 
 /// The popup of a readout button, to its right so it doesn't hide the tracks below. An Alt-click
@@ -1614,7 +1689,10 @@ fn slot_rows(height: f32) -> usize {
 /// squares, again no more than the columns need.
 pub(super) fn insert_list_columns(app: &mut SoundApp, ui: &mut Ui, track: &Track, cols: usize, r: Rect) {
     let t = Tokens::current();
-    ui.painter().rect_filled(r, 0.0, t.column_bg);
+    let tint = app.insert_send_tint(rgb(track.color));
+    let fill = crate::look::insert_send_surface(t.column_bg, tint, app.surface_brightness().inserts);
+    let background = (fill != t.column_bg).then_some(fill);
+    ui.painter().rect_filled(r, 0.0, fill);
     // What the height allows decides between cells and squares; the cap on the rows comes after.
     let fit = slot_rows(r.height());
     let short = fit < 3;
@@ -1632,19 +1710,25 @@ pub(super) fn insert_list_columns(app: &mut SoundApp, ui: &mut Ui, track: &Track
     let cells = |col: isize, row: isize| Rect::from_min_size(at(col, row), vec2(w - 8.0, 15.0));
     let area = r.with_max_y((r.min.y + rows as f32 * 18.0).min(r.max.y));
     let bar = Rect::from_min_max(pos2(r.max.x - 2.5, area.min.y), pos2(r.max.x - 0.5, area.max.y));
-    let place = ListPlace { area, cols, per: if short { rows * 5 } else { rows }, cell: if short { &squares } else { &cells }, bar };
-    insert_list(app, &mut column_ui(ui, "insert_list", r), track, &place);
+    let place = ListPlace { area, cols, per: if short { rows * 5 } else { rows }, cell: if short { &squares } else { &cells }, bar, background };
+    insert_list(app, &mut column_ui(ui, "insert_list", r, tint), track, &place);
 }
 
 /// Inserts, sends or the instrument, laid out as Pro Tools does: 15-point cells every 18 points
 /// on a neutral well, or on tracks too short for three of them, a row of squares.
 fn plugin_column(app: &mut SoundApp, ui: &mut Ui, track: &Track, col: &str, r: Rect) {
     let t = Tokens::current();
-    ui.painter().rect_filled(r, 0.0, t.column_bg);
+    let (tint, brightness) = if col == "instruments" {
+        (None, app.surface_brightness().tcp)
+    } else {
+        (app.insert_send_tint(rgb(track.color)), app.surface_brightness().inserts)
+    };
+    let fill = crate::look::insert_send_surface(t.column_bg, tint, brightness);
+    ui.painter().rect_filled(r, 0.0, fill);
     let rows = slot_rows(r.height());
     let cell = |row: usize| Rect::from_min_size(pos2(r.min.x + 4.0, r.min.y + 1.0 + row as f32 * 18.0), vec2(r.width() - 8.0, 15.0));
     let square = |i: usize, row: usize| Rect::from_min_size(cell(row).min + vec2(i as f32 * 14.0, 0.0), vec2(10.0, 15.0));
-    let mut ui = column_ui(ui, col, r);
+    let mut ui = column_ui(ui, col, r, tint);
     if col == "instruments" {
         if rows > 0 {
             crate::mix_window::instrument_row(app, &mut ui, track, cell(0));
@@ -1653,8 +1737,9 @@ fn plugin_column(app: &mut SoundApp, ui: &mut Ui, track: &Track, col: &str, r: R
         if rows > 1 && track.kind.is_midi() {
             let (r, input) = (cell(1), crate::mix_window::input_name(app, track));
             let name = crate::localized_format!("MIDI input for {}", track.name);
-            let resp = header_selector_frame(&ui, r, ui.scope_id().with(("instrument_midi_in", track.id.0)), &input, true, &name);
-            compact_route_label(ui.painter(), r.with_max_x(r.max.x - 7.0), &input, t.text);
+            let brightness = app.tcp_control_brightness();
+            let (resp, fill) = header_selector_frame(&ui, r, ui.scope_id().with(("instrument_midi_in", track.id.0)), &input, true, &name, brightness);
+            compact_route_label(ui.painter(), r.with_max_x(r.max.x - 7.0), &input, tcp_ink(t.text, fill, brightness));
             crate::mix_window::route_popup(app, &resp.on_hover_text(input), track.id, true);
         }
         // And under that, an instrument track's MIDI output; the I/O column keeps its own.
@@ -1662,7 +1747,16 @@ fn plugin_column(app: &mut SoundApp, ui: &mut Ui, track: &Track, col: &str, r: R
             let output = crate::mix_window::midi_output_selector(app, track);
             let name = crate::localized_format!("MIDI output for {}", track.name);
             let color = if output.missing { ui.visuals().warn_fg_color } else { t.text };
-            let resp = header_selector(&ui, cell(2), ui.scope_id().with(("inst_midi_out", track.id.0)), &output.text, color, true, &name);
+            let resp = header_selector(
+                &ui,
+                cell(2),
+                ui.scope_id().with(("inst_midi_out", track.id.0)),
+                &output.text,
+                color,
+                true,
+                &name,
+                app.tcp_control_brightness(),
+            );
             crate::mix_window::midi_output_popup(app, &resp.on_hover_text(&output.tooltip), track.id);
         }
         return;
@@ -1683,7 +1777,7 @@ fn plugin_column(app: &mut SoundApp, ui: &mut Ui, track: &Track, col: &str, r: R
     }
     if rows == 2 {
         for i in 0..5 {
-            ui.painter().rect_filled(square(i, 1), 1.5, t.column_slot);
+            ui.painter().rect_filled(square(i, 1), 1.5, crate::look::insert_send_surface(t.column_slot, tint, app.surface_brightness().empty_slots));
         }
     }
 }
