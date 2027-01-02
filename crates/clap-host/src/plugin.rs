@@ -581,6 +581,23 @@ impl Plugin for ClapPlugin {
         self.clear_sysex();
     }
 
+    /// Answers a pending `request_flush` with `params.flush`, at most once per request. Does not
+    /// call the plugin while it is inactive (the request is kept until activation) or when none is
+    /// pending. Either way, edits an earlier call could not hand to the UI are handed over.
+    fn flush(&mut self) {
+        self.inst.publish_out_params();
+        // The main thread is restarting the plugin: the request is kept for the next call.
+        let Some(turn) = self.inst.turn() else { return };
+        // Inactive: keep the request until the plugin is activated.
+        if !self.inst.is_active() {
+            return;
+        }
+        // Consume before calling, so a request made by the plugin during the flush is kept.
+        if self.inst.take_flush_request() {
+            self.inst.flush(&turn);
+        }
+    }
+
     fn latency(&self) -> usize {
         self.latency
     }

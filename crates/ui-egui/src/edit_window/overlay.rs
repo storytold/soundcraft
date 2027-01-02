@@ -182,7 +182,7 @@ pub(super) fn overlay(app: &mut SoundApp, ui: &mut Ui, tl: Rect, area: Rect) {
     }
     if matches!(app.gesture, Some(Gesture::Fade { .. })) {
         ui.ctx().set_cursor_icon(egui::CursorIcon::ResizeNwSe);
-    } else if matches!(app.gesture, Some(Gesture::FadeCurve { .. })) {
+    } else if matches!(app.gesture, Some(Gesture::FadeCurve { .. } | Gesture::TrimAutomation { .. })) {
         ui.ctx().set_cursor_icon(egui::CursorIcon::ResizeVertical);
     }
 }

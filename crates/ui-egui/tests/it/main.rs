@@ -164,6 +164,7 @@ mod session_plugin_states;
 mod session_view_focus;
 mod setup_forms;
 mod shared_controls;
+mod shortcut_sets;
 mod shortcuts;
 mod side_lists_access;
 mod side_lists_text;

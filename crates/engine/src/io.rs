@@ -4025,7 +4025,8 @@ pub fn replaces(e: &Engine, command: &str, file: &Path) -> bool {
         | "file.print_score"
         | "file.export_clip_groups"
         | "file.export_aaf"
-        | "track.save_preset" => file.is_file(),
+        | "track.save_preset"
+        | "ui.shortcut_set" => file.is_file(),
         _ => false,
     }
 }
@@ -6081,7 +6082,7 @@ pub fn records_audio(e: &Engine) -> bool {
 /// The zero-based input channel the take of `t` starts at: the one its hardware input route names, else 0.
 fn input_start(t: &soundcraft_model::Track) -> usize {
     match &t.mixer.input {
-        soundcraft_model::Route::Hardware(h) => crate::no_input::hardware_input_start(h).unwrap_or(0),
+        soundcraft_model::Route::Hardware(h) => crate::no_input::recorded_input_start(h),
         _ => 0,
     }
 }

@@ -35,7 +35,7 @@ pub use midi_moved::MidiMoved;
 pub use offline::FadeShape;
 pub use osc::Waveform;
 pub use plugins::cleanq::{cleanq_band_response, cleanq_response};
-pub use plugins::dynamics::{compressed_level_db, de_essed_db, gated_level_db};
+pub use plugins::dynamics::{CLIP_COMP_INFO, Compressor, compressed_level_db, de_essed_db, gated_level_db};
 pub use plugins::eq::{eq1_response, eq7_response};
 pub use plugins::modulation::{linked_side_pairs, linked_sides, mod_delay_times};
 pub use sysex::{SysExQueue, SysExSpan};
@@ -408,6 +408,14 @@ pub trait Plugin: Send {
     }
     /// In-place processing of `channels` planar buffers each `frames` long.
     fn process(&mut self, io: &mut [Vec<f32>], frames: usize);
+    /// Lets a hosted plugin apply and report parameter changes it asked for (CLAP
+    /// `host.params.request_flush`: typically an edit in its own editor) when it is not being
+    /// processed: the transport is stopped, or the plugin is bypassed or inactive. The host does
+    /// not call it after `process` in the same audio callback. Audio thread only, at most once per
+    /// audio callback; must not allocate, block or produce audio. A hosted plugin that did not ask
+    /// for anything is not called. The default does nothing (built-ins have no editor edits to
+    /// flush).
+    fn flush(&mut self) {}
     /// Processing latency in samples (for delay compensation).
     fn latency(&self) -> usize {
         0

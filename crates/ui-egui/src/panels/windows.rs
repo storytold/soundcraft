@@ -523,7 +523,7 @@ fn keyboard_key_rect(r: egui::Rect, note: u8) -> egui::Rect {
 fn plays_after_queue(e: &soundcraft_engine::Engine) -> bool {
     use soundcraft_engine::TransportRequest as R;
     e.transport_requests.iter().fold(e.transport.playing, |playing, r| match r {
-        R::Play | R::PlayFrom(_) | R::PlaySelection | R::PlayRange(_) | R::HalfSpeed | R::Record | R::RecordInto(_) => true,
+        R::Play | R::PlayFrom(_) | R::PlaySelection | R::PlayRange(_) | R::AuditionRange(_) | R::HalfSpeed | R::Record | R::RecordInto(_) => true,
         R::Stop | R::CancelTake | R::Pause | R::ResetSession => false,
         R::TogglePlay => !playing,
         _ => playing,
@@ -979,6 +979,7 @@ pub fn recall_configuration(app: &mut SoundApp, saved: &Value) -> Result<(), Str
     st.record_offset = app.ui.record_offset;
     st.input_offsets = app.ui.input_offsets.clone();
     st.sends_default = app.ui.sends_default;
+    st.link_record_play_faders = app.ui.link_record_play_faders;
     st.src_quality = app.ui.src_quality.clone();
     // The audio device choice is a per-machine preference, and the device open now stays open.
     st.audio = app.ui.audio.clone();
@@ -1002,6 +1003,7 @@ pub fn recall_configuration(app: &mut SoundApp, saved: &Value) -> Result<(), Str
     // The person's shortcuts are a preference like the theme, and an open Keyboard Shortcuts dialog stays open with
     // what Cancel goes back to.
     st.shortcuts = app.ui.shortcuts.clone();
+    st.shortcut_sets = app.ui.shortcut_sets.clone();
     st.shortcut_edit = app.ui.shortcut_edit.clone();
     st.show_shortcuts = app.ui.show_shortcuts;
     #[cfg(any(unix, windows))]
@@ -1609,8 +1611,12 @@ pub fn audio_load_command(app: &mut SoundApp, p: &serde_json::Value) -> Result<s
 /// further output devices (WASAPI): each plays `channels` hardware outputs from `first` (from 0) on;
 /// the open device's `extra_outputs` says how each is doing, and its `outputs` counts all hardware
 /// outputs (`channels`: its own). Always returns the choice, the open device (with its `id`, the
-/// driver's `buffer_range`, null when it reports none, and `buffer_running`, the size the stream
-/// reports it runs at), a `buffer_note` when the device does not run at the chosen buffer size
+/// driver's `buffer_range`, null when it reports none, `buffer_running`, the size the stream
+/// reports it runs at, and `output_channel_names` and `input_channel_names`, which Core Audio
+/// provides when available: the output's are empty once the stream has moved to a new default
+/// output; the input's are the open input's, else those last read of the device it would open,
+/// empty until a first read has answered (the call starts a read and does not wait for it)), a
+/// `buffer_note` when the device does not run at the chosen buffer size
 /// (`input_buffer_note` for the open input), the `latency` the backend reports for the output
 /// and input (`{samples, ms}` each, the typical full-period report of the last half to one second;
 /// null when nothing was reported, the report was zero, or the stream was lost), the
@@ -1656,9 +1662,18 @@ pub fn audio_device_command(app: &mut SoundApp, p: &serde_json::Value) -> Result
     if changed {
         app.apply_audio_config(cfg)?;
     }
+    // Without waiting for the driver: the input's names already read, with a read started for
+    // the next call.
+    app.read_input_names(true);
+    let input_names = app.available_input_channel_names();
     let device = app.player().map(|pl| {
         let range = pl.device_buffer_range.map(|(min, max)| json!({"min": min, "max": max}));
-        json!({"name": pl.device_name, "id": pl.device_id, "sample_rate": pl.device_rate, "channels": pl.main_device_channels, "outputs": pl.device_channels, "buffer_size": pl.device_buffer, "buffer_range": range, "buffer_running": pl.device_buffer_running, "silent": pl.silent, "lost": pl.lost(), "pending": pl.output_pending(), "extra_outputs": pl.extra_outputs()})
+        json!({
+            "name": pl.device_name, "id": pl.device_id, "sample_rate": pl.device_rate, "channels": pl.main_device_channels,
+            "outputs": pl.device_channels, "buffer_size": pl.device_buffer, "buffer_range": range, "buffer_running": pl.device_buffer_running,
+            "silent": pl.silent, "lost": pl.lost(), "pending": pl.output_pending(), "extra_outputs": pl.extra_outputs(),
+            "output_channel_names": pl.device_channel_names(), "input_channel_names": input_names,
+        })
     });
     if let Some(offset) = record_offset {
         app.ui.record_offset = offset;
@@ -1977,6 +1992,7 @@ fn bus_rows(app: &mut SoundApp, ui: &mut egui::Ui) {
 fn output_paths(app: &mut SoundApp, ui: &mut egui::Ui, channels: usize) {
     use soundcraft_model::ChannelFormat;
     let paths = app.engine.session().outputs.clone();
+    let names = app.player.as_ref().map(|player| player.device_channel_names().to_vec()).unwrap_or_default();
     let (new_output, default) = ui
         .horizontal(|ui| {
             let new_output = ui.action(crate::localization::text("New Output")).clicked();
@@ -2058,10 +2074,21 @@ fn output_paths(app: &mut SoundApp, ui: &mut egui::Ui, channels: usize) {
                 let channels = if index == 0 { main } else { channels };
                 let max_first = if channels == 0 { 1024 } else { channels.saturating_sub(format.channels()).saturating_add(1) };
                 let upper = max_first.max(first);
-                let channel = crate::widgets::named_text_field(
-                    ui.add(crate::widgets::value_box(egui::DragValue::new(&mut first)).range(1..=upper).update_while_editing(false)),
-                    &crate::localized_format!("First channel: {name}", name = path.name),
-                );
+                let channel = ui
+                    .horizontal(|ui| {
+                        let channel = crate::widgets::named_text_field(
+                            ui.add(crate::widgets::value_box(egui::DragValue::new(&mut first)).range(1..=upper).update_while_editing(false)),
+                            &crate::localized_format!("First channel: {name}", name = path.name),
+                        );
+                        // The interface's own name for the path's channels, when it gives one.
+                        // For the main path, of the channels it plays on.
+                        let (from, width) = if index == 0 { crate::mix_window::main_span(app) } else { (first.saturating_sub(1), format.channels()) };
+                        if let Some(name) = crate::mix_window::channel_span(&names, from, width) {
+                            ui.label(egui::RichText::new(name).small());
+                        }
+                        channel
+                    })
+                    .inner;
                 if (channel.changed() || (index != 0 && format != path.format)) && first > 0 {
                     let mut args = json!({"action": "set_output", "name": row_name, "first_channel": first - 1});
                     if index != 0 {
@@ -2253,9 +2280,12 @@ pub fn clip_effects(app: &mut SoundApp, ctx: &egui::Context) {
         let get = |app: &SoundApp, k: &str, d: f32| app.engine.session().edit.values.get(&format!("clip_fx.{}.{k}", cid.0)).map_or(d, |v| *v as f32);
         egui::ScrollArea::vertical().show(ui, |ui| {
             ui.columns(2, |cols| {
-                for (col, (title, plugin, prefix)) in cols.iter_mut().zip([("EQ", "eq_7band", "eq."), ("Dynamics", "compressor", "comp.")]) {
+                for (col, (title, info, prefix)) in cols
+                    .iter_mut()
+                    .zip([("EQ", soundcraft_dsp::plugin_info("eq_7band"), "eq."), ("Dynamics", Some(&soundcraft_dsp::CLIP_COMP_INFO), "comp.")])
+                {
                     col.label(egui::RichText::new(title).strong());
-                    let Some(info) = soundcraft_dsp::plugin_info(plugin) else { continue };
+                    let Some(info) = info else { continue };
                     for p in info.params {
                         let key = format!("{prefix}{}", p.id);
                         let mut v = get(app, &key, p.default);

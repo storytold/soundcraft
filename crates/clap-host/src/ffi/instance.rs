@@ -13,6 +13,7 @@ use super::{CLAP_RENDER_OFFLINE, CLAP_RENDER_REALTIME, clap_plugin_render};
 use clap_sys::id::CLAP_INVALID_ID;
 use soundcraft_dsp::SysExQueue;
 use std::mem::ManuallyDrop;
+use std::sync::TryLockError;
 
 // ---- audio buffers -------------------------------------------------------------------------
 
@@ -148,6 +149,27 @@ pub(crate) struct NotePort {
     pub preferred: u32,
 }
 
+/// Moves the reported parameter values into the UI's queue. Never blocks or grows. A full queue
+/// drops what does not fit; while the UI is reading the queue they stay in `reported`, for the
+/// next call.
+pub(super) fn publish_edits(reported: &mut Vec<(u32, f64)>, queue: &Mutex<Vec<(u32, f64)>>) {
+    if reported.is_empty() {
+        return;
+    }
+    let mut edits = match queue.try_lock() {
+        Ok(edits) => edits,
+        // As the reader does: a panic elsewhere does not end the editor's edits.
+        Err(TryLockError::Poisoned(e)) => e.into_inner(),
+        Err(TryLockError::WouldBlock) => return,
+    };
+    for &e in reported.iter() {
+        if edits.len() < edits.capacity() {
+            edits.push(e);
+        }
+    }
+    reported.clear();
+}
+
 /// A live plugin instance plus the host struct it was created with.
 pub(crate) struct Instance {
     pub(super) plugin: *const clap_plugin,
@@ -159,7 +181,8 @@ pub(crate) struct Instance {
     pub(super) render: *const clap_plugin_render,
     pub(super) gui: Arc<GuiLink>,
     pub(super) raw: Vec<RawEvent>,
-    /// Parameter values the plugin reported through output events in the current `process`.
+    /// Parameter values the plugin reported through output events (`process`, `params.flush`)
+    /// that are not yet in the UI queue.
     pub(super) out_params: Vec<(u32, f64)>,
     pub(super) max_frames: usize,
     pub(super) created: bool,
@@ -391,7 +414,8 @@ impl Instance {
         unsafe { turn.deactivate(self.plugin) };
     }
 
-    /// `clap_plugin.reset`. While the plugin is being restarted it waits for the next block.
+    /// Calls the plugin's `clap_plugin.reset` (clears its audio state). Does nothing for a
+    /// plugin without `reset`. While the plugin is being restarted it waits for the next block.
     pub fn reset(&mut self) {
         let turn = self.turn();
         self.state.activation.reset_wanted.store(turn.is_none(), Ordering::Relaxed);
@@ -410,6 +434,67 @@ impl Instance {
         }
     }
 
+    /// Hands the parameter changes the plugin reported to the UI queue (see [`publish_edits`]).
+    pub fn publish_out_params(&mut self) {
+        publish_edits(&mut self.out_params, &self.state.edits);
+    }
+
+    /// Forgets a pending `request_flush`: the `process` call that follows applies the plugin's
+    /// changes itself.
+    pub fn clear_flush_request(&self) {
+        // A swap that acquires, so that `process` sees the edit whose request it clears.
+        self.state.flush.swap(false, Ordering::AcqRel);
+    }
+
+    /// True once per `request_flush`: consumes the flag, so a request made while the flush runs
+    /// arms the next one.
+    pub fn take_flush_request(&self) -> bool {
+        self.state.flush.swap(false, Ordering::AcqRel)
+    }
+
+    /// Takes a plugin that is still in the started-processing state out of it (`stop_processing`).
+    /// The next `process` starts it again.
+    fn stop_processing(&mut self, _turn: &Turn) {
+        if self.state.activation.processing.swap(false, Ordering::Relaxed)
+            && let Some(f) = self.vt().stop_processing
+        {
+            // SAFETY: valid, active instance in the processing state; the turn makes this thread the
+            // only one calling the plugin's processing functions.
+            unsafe { f(self.plugin) };
+        }
+    }
+
+    /// `clap_plugin_params.flush` with no input events: lets a plugin that is not being processed
+    /// apply its pending (editor) parameter changes and report them as output events, which go to
+    /// the UI like `process` ones. Audio thread; no audio is touched. `params.flush` is meant for
+    /// an active plugin that is not processing (while processing, `process` applies the changes),
+    /// so a plugin that is no longer processed (a stop, a bypass) but is still in the
+    /// started-processing state is moved out of it first; the next `process` starts it again.
+    /// Does nothing on an inactive instance or without `clap.params.flush`.
+    pub fn flush(&mut self, turn: &Turn) {
+        if !self.is_active() {
+            return;
+        }
+        // SAFETY: the extension pointer, when non-null, points to a static vtable in the plugin.
+        let Some(flush) = (unsafe { self.params.as_ref() }).and_then(|p| p.flush) else { return };
+        self.stop_processing(turn);
+        self.raw.clear();
+        // Not clearing `out_params`: what it still holds could not be published yet.
+        self.publish_out_params();
+        let in_events = clap_input_events {
+            ctx: (&self.raw as *const Vec<RawEvent>).cast_mut().cast::<c_void>(),
+            size: Some(in_events_size),
+            get: Some(in_events_get),
+        };
+        let out_events =
+            clap_output_events { ctx: (&mut self.out_params as *mut Vec<(u32, f64)>).cast::<c_void>(), try_push: Some(out_events_try_push) };
+        // SAFETY: valid, active instance; `&mut self` rules out a concurrent `process`. The event
+        // lists and their contexts live on this stack frame / in `self.raw` and `self.out_params`,
+        // untouched until the call returns.
+        unsafe { flush(self.plugin, &in_events, &out_events) };
+        self.publish_out_params();
+    }
+
     /// Reserve the same bounded input-event capacity as the offline host queue before prepare.
     pub(crate) fn reserve_input_events(&mut self, capacity: usize) {
         self.raw.reserve_exact(capacity.saturating_sub(self.raw.len()));
@@ -419,6 +504,8 @@ impl Instance {
     /// times are made relative to `offset`. Returns the CLAP process status.
     pub fn process(&mut self, _turn: &Turn, input: ProcessInput<'_>) -> Result<i32, ClapError> {
         let ProcessInput { frames, steady_time, inputs, outputs, events, sysex, offset, transport } = input;
+        // What an earlier call reported while the UI held the queue goes out first.
+        self.publish_out_params();
         if !self.is_active() {
             return Err(ClapError::Process("not active".into()));
         }
@@ -440,6 +527,9 @@ impl Instance {
             self.state.activation.processing.store(true, Ordering::Relaxed);
         }
         let process = self.vt().process.ok_or_else(|| ClapError::Process("plugin has no process".into()))?;
+        // This call applies whatever the plugin asked to flush (cleared only once it really runs,
+        // so a rejected block does not lose the request).
+        self.clear_flush_request();
         self.raw.clear();
         for e in events.iter().take(self.raw.capacity()) {
             self.raw.push(RawEvent::from_event(e, sysex, offset));
@@ -451,7 +541,6 @@ impl Instance {
             size: Some(in_events_size),
             get: Some(in_events_get),
         };
-        self.out_params.clear();
         let out_events =
             clap_output_events { ctx: (&mut self.out_params as *mut Vec<(u32, f64)>).cast::<c_void>(), try_push: Some(out_events_try_push) };
         let transport = transport.map(transport_event);
@@ -471,17 +560,7 @@ impl Instance {
         // lists and their contexts and the transport live on this stack frame / in `self.raw`, and the
         // SysEx bytes in `sysex`, borrowed for the whole call: untouched until the call returns.
         let status = unsafe { process(self.plugin, &p) };
-        if !self.out_params.is_empty()
-            && let Ok(mut edits) = self.state.edits.try_lock()
-        {
-            // Never blocks or grows: a busy UI or a full queue drops the edits.
-            for &e in &self.out_params {
-                if edits.len() < edits.capacity() {
-                    edits.push(e);
-                }
-            }
-        }
-        self.out_params.clear();
+        self.publish_out_params();
         // Counted once its reports can be read.
         self.state.blocks.fetch_add(1, Ordering::Release);
         if status == CLAP_PROCESS_ERROR { Err(ClapError::Process("plugin reported a processing error".into())) } else { Ok(status) }

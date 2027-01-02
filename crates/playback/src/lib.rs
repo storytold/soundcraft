@@ -37,14 +37,28 @@ pub fn loops(range: Range) -> bool {
     range.len() > 64
 }
 
-/// Input width at the selected rate without opening a recording stream: the width the
-/// recorder would open, for the routing menus and new-track defaults.
-pub fn input_channels(cfg: &AudioConfig) -> usize {
-    devices::candidates(cfg, false)
-        .0
-        .into_iter()
-        .find_map(|device| record::input_config(&device, cfg).ok())
-        .map_or(0, |config| usize::from(config.channels()))
+/// The width of the input the recorder would open at the selected rate, and the names of its
+/// channels (see [`Player::device_channel_names`]), both of one device and configuration, without
+/// opening a recording stream: for new-track defaults, the input menu and the selectors' tooltips.
+/// This asks the audio driver, which may never answer: call it off the UI thread. Names are read
+/// only where [`names_channels`] says so.
+pub fn input_layout(cfg: &AudioConfig) -> (usize, Vec<String>) {
+    let Some((device, config)) = configured_input(cfg) else { return (0, Vec::new()) };
+    let channels = usize::from(config.channels());
+    let names =
+        devices::names_where_given(std::env::consts::OS, || devices::host(cfg).id().name(), || devices::channel_names(&device, true, channels));
+    (channels, names)
+}
+
+/// Whether the audio system `cfg` chooses names the channels of its devices (only Core Audio on
+/// macOS does). No device is asked.
+pub fn names_channels(cfg: &AudioConfig) -> bool {
+    devices::gives_names(std::env::consts::OS, || devices::host(cfg).id().name())
+}
+
+/// The first input candidate with a usable configuration, without opening a stream.
+fn configured_input(cfg: &AudioConfig) -> Option<(cpal::Device, cpal::SupportedStreamConfig)> {
+    devices::candidates(cfg, false).0.find_map(|device| record::input_config(&device, cfg).ok().map(|config| (device, config)))
 }
 
 mod asked;
@@ -387,6 +401,9 @@ struct Shared {
     /// Core Audio has moved the stream to a new default output, which leaves [`Player::device_id`] as it was, and
     /// not where one id stands for several devices ([`devices::one_device`]).
     one_device: AtomicBool,
+    /// Core Audio has moved the stream to a new default output: what was read of the device it
+    /// opened on ([`Player::device_channel_names`]) no longer says what it plays on.
+    moved: AtomicBool,
     /// When session samples are heard, from the output callbacks (see [`Player::heard_at`]).
     heard: latency::HeardStamps,
     /// Notes the editor auditions, for the callback ([`Player::audition`]).
@@ -410,6 +427,7 @@ impl Shared {
             output_latency: latency::ReportedLatency::default(),
             probe: Arc::default(),
             one_device: AtomicBool::new(true),
+            moved: AtomicBool::new(false),
             heard: latency::HeardStamps::default(),
             audition: audition::AuditionQueue::default(),
             preview: Arc::default(),
@@ -503,6 +521,8 @@ pub struct Player {
     /// Hardware outputs: the channels the device was opened with, and those of the further devices
     /// (0 for the silent clock).
     pub device_channels: u16,
+    /// The names read when the device opened (see [`Player::device_channel_names`]).
+    channel_names: Vec<String>,
     /// The buffer in frames the device was opened with when one was chosen, which is longer than a
     /// choice too short to run (`None`: the device default, also when the chosen size was refused or
     /// the default had to be asked for by size).
@@ -606,6 +626,7 @@ struct OpenOutput {
     /// For [`Player::device_id`].
     id: String,
     config: cpal::StreamConfig,
+    channel_names: Vec<String>,
     extras: extra::Extras,
     buffer_range: Option<(u32, u32)>,
     running: Option<u32>,
@@ -698,6 +719,13 @@ impl Player {
         self
     }
 
+    /// The names the main device gives its output channels ("Analog 1", "ADAT 3"), an empty
+    /// string for a channel without one; empty when the audio system names none (only Core Audio
+    /// does), and once the stream has moved to a new default output, whose names were not read.
+    pub fn device_channel_names(&self) -> &[String] {
+        if self.shared.moved.load(Ordering::Relaxed) { &[] } else { &self.channel_names }
+    }
+
     /// The values the plugins had of their own before any stored one was sent to them. The plugins of
     /// the next player are made from settings that hold the stored ones, so they can't tell, and
     /// Undo of a knob's first move goes back to them.
@@ -705,14 +733,8 @@ impl Player {
         self.side().own_values()
     }
 
-    /// Input width at the selected rate without opening a recording stream: the width the
-    /// recorder would open, for the routing menus.
-    pub fn input_channels(&self, cfg: &AudioConfig) -> usize {
-        self.shared_input_channels(cfg).unwrap_or_else(|| input_channels(cfg))
-    }
-
     /// The input width when the input `cfg` chooses opens on the open ASIO output device
-    /// ([`Player::open_input`]), read from that driver: listing the drivers, as [`input_channels`]
+    /// ([`Player::open_input`]), read from that driver: listing the drivers, as [`input_layout`]
     /// does, finds nothing while one is loaded. `None` when the input is not shared that way.
     pub fn shared_input_channels(&self, cfg: &AudioConfig) -> Option<usize> {
         #[cfg(all(windows, feature = "asio"))]
@@ -1029,6 +1051,7 @@ impl Player {
                 audio_system: None,
                 id,
                 config,
+                channel_names: Vec::new(),
                 extras: extra::Extras::default(),
                 buffer_range: None,
                 running: None,
@@ -1143,6 +1166,7 @@ impl Player {
                     audio_system,
                     id,
                     config,
+                    channel_names,
                     extras,
                     buffer_range,
                     running,
@@ -1183,6 +1207,7 @@ impl Player {
                     device_channels: u16::try_from(extras.width(usize::from(config.channels))).unwrap_or(config.channels),
                     extras,
                     main_device_channels: config.channels,
+                    channel_names,
                     device_buffer: match config.buffer_size {
                         cpal::BufferSize::Fixed(n) => Some(n),
                         cpal::BufferSize::Default => None,
@@ -1292,6 +1317,7 @@ impl Player {
             device_id: String::new(),
             device_rate: rate,
             device_channels: 0,
+            channel_names: Vec::new(),
             extras: extra::Extras::default(),
             main_device_channels: 0,
             device_buffer: None,
@@ -1328,6 +1354,7 @@ impl Player {
             device_id: String::new(),
             device_rate: session.sample_rate.hz(),
             device_channels: 0,
+            channel_names: Vec::new(),
             extras: extra::Extras::default(),
             main_device_channels: 0,
             device_buffer: None,
@@ -2436,6 +2463,7 @@ fn try_output(session: &Arc<Session>, cfg: &AudioConfig, keep_device_rate: bool)
         shared.one_device.store(false, Ordering::Relaxed);
     }
     extras.open(cfg, config.sample_rate, id.clone());
+    let channel_names = devices::channel_names(&device, false, usize::from(config.channels));
     #[cfg(all(windows, feature = "asio"))]
     let asio_device = asio_recovery::native::asio_id(&device).map(|_| device);
     Tried::Opened(Box::new(OpenOutput {
@@ -2450,6 +2478,7 @@ fn try_output(session: &Arc<Session>, cfg: &AudioConfig, keep_device_rate: bool)
         audio_system,
         id,
         config,
+        channel_names,
         extras,
         buffer_range,
         running,

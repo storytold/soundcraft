@@ -11685,6 +11685,313 @@ fn undo_while_a_tempo_change_is_held_ends_the_drag() {
     assert!(!h.state().ui.status.contains("tempo_move"), "{}", h.state().ui.status);
 }
 
+/// #1261: near the top of a lane that shows automation, a Smart Tool drag moves the line up and down: all of it, or
+/// what is selected when the press is inside the selection.
+#[test]
+fn the_smart_tool_trims_automation_from_the_top_of_its_lane() {
+    for part in [false, true] {
+        let (mut h, kick, _) = pencil_over_breakpoints();
+        h.state_mut().engine.execute("edit.tool", &json!({"tool": "smart"})).unwrap();
+        let tl = timeline(&h);
+        let s = h.state().engine.session_arc();
+        let i = h.state().edit_layout.rows.iter().position(|(id, _)| *id == kick.0).unwrap();
+        let lane = lane_rect(&s, s.track(kick).unwrap(), row(&h, i), tl);
+        let (a, b) = (sample_at(&s, tl, tl.min.x + 105.0), sample_at(&s, tl, tl.min.x + 205.0));
+        // Selected on the track: a press outside it still takes the whole line.
+        h.state_mut().engine.execute("edit.select", &json!({"tracks": [kick.0], "start": a, "end": b})).unwrap();
+        h.step();
+        let selection = h.state().engine.session().edit.selection;
+        let before = volume_points(&h, kick);
+        let undo = h.state().engine.undo_history().len();
+        let from = pos2(tl.min.x + if part { 152.0 } else { 302.0 }, lane.min.y + 6.0);
+        h.hover_at(from);
+        h.step();
+        assert_eq!(h.output().platform_output.cursor_icon, egui::CursorIcon::ResizeVertical);
+        h.drag_at(from);
+        h.hover_at(from - vec2(0.0, 10.0));
+        h.run_steps(2);
+        assert!(matches!(h.state().gesture, Some(crate::Gesture::TrimAutomation { .. })), "{:?}", h.state().gesture);
+        assert_eq!(volume_points(&h, kick), before, "nothing is written before the release");
+        assert_eq!(h.state().engine.session().edit.selection, selection, "the press keeps the selection");
+        fade_shot(&mut h, if part { "trim-part" } else { "trim-all" });
+        h.drop_at(from - vec2(0.0, 10.0));
+        h.step();
+        let after = h.state().engine.session().track(kick).unwrap().lane(&AutoParam::Volume).unwrap().clone();
+        let up = 10.0 * 72.0 / (lane.height() - 8.0);
+        for (at, value) in &before {
+            let moves = !part || (selection.start..=selection.end).contains(at);
+            let want = value + if moves { up } else { 0.0 };
+            assert!((after.value_at(*at, 0.0) - want).abs() < 0.01, "part {part}, at {at}: {} not {want}", after.value_at(*at, 0.0));
+        }
+        if part {
+            // Between the breakpoints too: the rest of the line stays, right up to the edges.
+            let old = s.track(kick).unwrap().lane(&AutoParam::Volume).unwrap();
+            let end = before.last().unwrap().0;
+            for at in (0..selection.start).chain(selection.end + 1..end).step_by(997).chain([selection.start - 1, selection.end + 1]) {
+                assert!((after.value_at(at, 0.0) - old.value_at(at, 0.0)).abs() < 0.01, "at {at}, outside the selection");
+            }
+            for at in [selection.start - 1, selection.start, selection.end, selection.end + 1] {
+                assert!(after.points.iter().any(|p| p.at == at), "a breakpoint at {at}");
+            }
+        }
+        assert_eq!(after.points.len(), before.len() + if part { 4 } else { 0 });
+        assert_eq!(h.state().engine.undo_history().len(), undo + 1);
+        assert!(h.state_mut().engine.undo());
+        assert_eq!(volume_points(&h, kick), before);
+    }
+}
+
+/// A clip's fade handle at the top of the lane keeps its drag, and the pointer says so.
+#[test]
+fn a_fade_handle_over_an_automation_lane_goes_before_the_trim() {
+    let (mut h, kick, _) = pencil_over_breakpoints();
+    h.state_mut().engine.execute("edit.tool", &json!({"tool": "smart"})).unwrap();
+    let tl = timeline(&h);
+    let s = h.state().engine.session_arc();
+    let i = h.state().edit_layout.rows.iter().position(|(id, _)| *id == kick.0).unwrap();
+    let lane = lane_rect(&s, s.track(kick).unwrap(), row(&h, i), tl);
+    let (mut fades, mut trims) = (0, 0);
+    let steps = h.state().engine.undo_history().len();
+    for x in (0..tl.width() as i32).step_by(5) {
+        let at = pos2(tl.min.x + x as f32, lane.min.y + 6.0);
+        h.hover_at(at);
+        h.step();
+        let trim = h.output().platform_output.cursor_icon == egui::CursorIcon::ResizeVertical;
+        h.drag_at(at);
+        h.hover_at(at + vec2(12.0, 3.0));
+        h.run_steps(2);
+        let trimming = matches!(h.state().gesture, Some(crate::Gesture::TrimAutomation { .. }));
+        assert_eq!(trim, trimming, "at {x}: {:?}", h.state().gesture);
+        fades += i32::from(matches!(h.state().gesture, Some(crate::Gesture::Fade { .. })));
+        trims += i32::from(trimming);
+        h.key_press(egui::Key::Escape);
+        h.drop_at(at);
+        h.run_steps(2);
+        h.state_mut().gesture = None;
+        while h.state().engine.undo_history().len() > steps {
+            assert!(h.state_mut().engine.undo());
+        }
+    }
+    assert!(fades > 0 && trims > 0, "{fades} fades, {trims} trims");
+}
+
+/// A clip's edge is trimmed and Shift extends the selection there too, as in the rest of the lane.
+#[test]
+fn a_clip_edge_and_shift_go_before_the_automation_trim() {
+    for shift in [false, true] {
+        let (mut h, kick, _) = pencil_over_breakpoints();
+        h.state_mut().engine.execute("edit.tool", &json!({"tool": "smart"})).unwrap();
+        let tl = timeline(&h);
+        let first = h.state().engine.session().track(kick).unwrap().clips()[0].clone();
+        let middle = (first.start + first.end()) / 2;
+        // The clip begins where the lane has room to its left.
+        h.state_mut().engine.execute("edit.select", &json!({"tracks": [kick.0], "start": first.start, "end": middle})).unwrap();
+        h.state_mut().engine.execute("edit.clear", &json!({})).unwrap();
+        h.run_steps(2);
+        let s = h.state().engine.session_arc();
+        let start = |h: &Harness<'static, SoundApp>| h.state().engine.session().track(kick).unwrap().clips()[0].start;
+        let was = start(&h);
+        assert_eq!(was, middle);
+        let i = h.state().edit_layout.rows.iter().position(|(id, _)| *id == kick.0).unwrap();
+        let top = lane_rect(&s, s.track(kick).unwrap(), row(&h, i), tl).min.y + 6.0;
+        let from = pos2(x_of(&s, tl, was) + if shift { 60.0 } else { 0.0 }, top);
+        let before = volume_points(&h, kick);
+        let selection = h.state().engine.session().edit.selection;
+        let modifiers = if shift { egui::Modifiers::SHIFT } else { egui::Modifiers::NONE };
+        drag_with(&mut h, from, from + vec2(30.0, 12.0), modifiers);
+        assert_eq!(volume_points(&h, kick), before, "Shift {shift}: the line stays");
+        assert_eq!(start(&h) != was, !shift, "Shift {shift}: the clip's edge");
+        assert_eq!(h.state().engine.session().edit.selection != selection, shift, "Shift {shift}: the selection");
+    }
+}
+
+/// What is under a held trim may be gone after an undo or in another document: the trim is dropped, not written on what
+/// is there now. A change elsewhere, as when another track writes automation, leaves it alone.
+#[test]
+fn an_automation_trim_ends_when_its_lane_changes_and_only_then() {
+    type Change = fn(&mut SoundApp);
+    let changes: [(&str, bool, Change); 5] = [
+        ("another view", true, |app| {
+            let kick = app.engine.session().track_by_name("Kick").unwrap().id;
+            app.engine.execute("track.view", &json!({"track": kick.0, "view": "pan"})).unwrap();
+        }),
+        ("the track hidden", true, |app| {
+            let kick = app.engine.session().track_by_name("Kick").unwrap().id;
+            app.engine.execute("track.hide", &json!({"tracks": [kick.0]})).unwrap();
+        }),
+        ("undo", true, |app| assert!(app.engine.undo())),
+        ("another document", true, |app| app.document_replaced()),
+        ("automation written on another track", false, |app| {
+            let snare = app.engine.session().track_by_name("Snare").unwrap().id;
+            app.engine.execute("automation.set_point", &json!({"track": snare.0, "param": "volume", "at": 1_000, "value": -9.0})).unwrap();
+        }),
+    ];
+    for (what, drops, change) in changes {
+        let (mut h, kick, _) = pencil_over_breakpoints();
+        h.state_mut().engine.execute("edit.tool", &json!({"tool": "smart"})).unwrap();
+        let tl = timeline(&h);
+        let s = h.state().engine.session_arc();
+        let i = h.state().edit_layout.rows.iter().position(|(id, _)| *id == kick.0).unwrap();
+        let at = pos2(tl.min.x + 302.0, lane_rect(&s, s.track(kick).unwrap(), row(&h, i), tl).min.y + 6.0);
+        h.hover_at(at);
+        h.drag_at(at);
+        h.hover_at(at + vec2(0.0, 12.0));
+        h.run_steps(2);
+        assert!(matches!(h.state().gesture, Some(crate::Gesture::TrimAutomation { .. })), "{what}");
+        let revision = h.state().engine.revision;
+        change(h.state_mut());
+        assert!(h.state().engine.revision != revision || what == "another document", "{what}");
+        let changed = volume_points(&h, kick);
+        h.hover_at(at + vec2(0.0, 14.0));
+        h.run_steps(2);
+        assert_eq!(h.state().gesture.is_none(), drops, "{what}: {:?}", h.state().gesture);
+        h.drop_at(at + vec2(0.0, 14.0));
+        h.run_steps(2);
+        assert_eq!(volume_points(&h, kick) == changed, drops, "{what}");
+    }
+}
+
+/// A send or a plugin without automation has no lane to compare: where the send plays and which plugin it is count too.
+#[test]
+fn another_send_or_plugin_in_the_slot_is_another_thing_to_trim() {
+    use soundcraft_model::AutoParam;
+    let mut app = SoundApp::new(soundcraft_engine::demo::demo_engine(), None, crate::Services::default());
+    let kick = app.engine.session().track_by_name("Kick").unwrap().id;
+    app.engine.execute("mix.new_bus", &json!({"name": "Other"})).unwrap();
+    let busses: Vec<String> = app.engine.session().busses.iter().take(2).map(|b| b.name.clone()).collect();
+    let mut seen = Vec::new();
+    for (bus, plugin) in busses.iter().zip(["gain", "compressor"]) {
+        app.engine.execute("mix.send", &json!({"track": kick.0, "slot": 5, "bus": bus})).unwrap();
+        app.engine.execute("mix.insert", &json!({"track": kick.0, "slot": 5, "plugin": plugin})).unwrap();
+        let of = |param| super::drag::trim_source(&app, kick, &param).unwrap();
+        seen.push((of(AutoParam::SendLevel(5)), of(AutoParam::Plugin { slot: 5, param: "0".into() }), of(AutoParam::Volume)));
+    }
+    assert_ne!(seen[0].0, seen[1].0);
+    assert_ne!(seen[0].1, seen[1].1);
+    assert_eq!(seen[0].2, seen[1].2);
+}
+
+/// Undo can take a track away, and the next new one gets its number with a lane that reads the same: a held trim is
+/// dropped, even when no pass sees the track gone.
+#[test]
+fn an_automation_trim_does_not_pass_to_a_track_that_takes_its_number() {
+    let mut h = harness_with(soundcraft_engine::demo::demo_engine());
+    h.state_mut().engine.execute("edit.tool", &json!({"tool": "smart"})).unwrap();
+    let aux = |app: &mut SoundApp| {
+        app.run("track.new", json!({"kind": "aux", "name": "Held"})).unwrap();
+        app.engine.session().track_by_name("Held").unwrap().id
+    };
+    let first = aux(h.state_mut());
+    h.run_steps(2);
+    let tl = timeline(&h);
+    let s = h.state().engine.session_arc();
+    let i = h.state().edit_layout.rows.iter().position(|(id, _)| *id == first.0).unwrap();
+    let at = pos2(tl.min.x + 302.0, lane_rect(&s, s.track(first).unwrap(), row(&h, i), tl).min.y + 6.0);
+    h.hover_at(at);
+    h.drag_at(at);
+    h.hover_at(at + vec2(0.0, 12.0));
+    h.run_steps(2);
+    assert!(matches!(h.state().gesture, Some(crate::Gesture::TrimAutomation { .. })), "{:?}", h.state().gesture);
+    h.state_mut().run("edit.undo", json!({})).unwrap();
+    assert_eq!(aux(h.state_mut()), first);
+    h.run_steps(2);
+    h.drop_at(at + vec2(0.0, 12.0));
+    h.run_steps(2);
+    assert!(h.state().engine.session().track(first).unwrap().lane(&AutoParam::Volume).is_none_or(|l| l.points.is_empty()));
+}
+
+/// A send or a plugin set just like the one pressed, put in its slot, is another one.
+#[test]
+fn a_send_or_plugin_set_alike_is_another_thing_to_trim() {
+    use soundcraft_model::AutoParam;
+    let mut app = SoundApp::new(soundcraft_engine::demo::demo_engine(), None, crate::Services::default());
+    let kick = app.engine.session().track_by_name("Kick").unwrap().id;
+    let bus = app.engine.session().busses[0].name.clone();
+    for slot in [5, 6] {
+        app.engine.execute("mix.send", &json!({"track": kick.0, "slot": slot, "bus": bus})).unwrap();
+        app.engine.execute("mix.insert", &json!({"track": kick.0, "slot": slot, "plugin": "gain"})).unwrap();
+    }
+    let params = [AutoParam::SendLevel(5), AutoParam::Plugin { slot: 5, param: "0".into() }];
+    let seen = |app: &SoundApp| params.clone().map(|p| super::drag::trim_source(app, kick, &p).unwrap());
+    let before = seen(&app);
+    app.engine.execute("mix.send_transfer", &json!({"track": kick.0, "slot": 6, "to_slot": 5})).unwrap();
+    app.engine.execute("mix.insert_transfer", &json!({"track": kick.0, "slot": 6, "to_slot": 5})).unwrap();
+    for ((was, now), param) in before.iter().zip(seen(&app)).zip(&params) {
+        assert_ne!(*was, now, "{param:?}");
+    }
+}
+
+/// A lane without breakpoints is drawn at what its control is set to, so another setting is another line; once it has
+/// breakpoints the setting no longer counts.
+#[test]
+fn a_control_set_anew_moves_the_line_of_a_lane_without_breakpoints() {
+    use soundcraft_model::AutoParam;
+    let mut app = SoundApp::new(soundcraft_engine::demo::demo_engine(), None, crate::Services::default());
+    let kick = app.engine.session().track_by_name("Kick").unwrap().id;
+    let bus = app.engine.session().busses[0].name.clone();
+    app.engine.execute("mix.send", &json!({"track": kick.0, "slot": 5, "bus": bus})).unwrap();
+    app.engine.execute("mix.insert", &json!({"track": kick.0, "slot": 5, "plugin": "gain"})).unwrap();
+    let gain = soundcraft_dsp::plugin_info("gain").unwrap().params[0].id.to_string();
+    let params =
+        [AutoParam::Volume, AutoParam::Pan(0), AutoParam::SendLevel(5), AutoParam::SendPan(5), AutoParam::Plugin { slot: 5, param: gain.clone() }];
+    for param in &params {
+        app.engine.session_mut().track_mut(kick).unwrap().automation.retain(|l| l.param != *param);
+    }
+    let seen = |app: &SoundApp| params.clone().map(|p| super::drag::trim_source(app, kick, &p).unwrap());
+    let set = |app: &mut SoundApp, to: f32| {
+        let t = app.engine.session_mut().track_mut(kick).unwrap();
+        t.mixer.volume_db = to;
+        t.mixer.pan[0] = to / 100.0;
+        let send = t.mixer.sends[5].as_mut().unwrap();
+        (send.level_db, send.pan) = (to, to / 100.0);
+        t.mixer.inserts[5].as_mut().unwrap().params.insert(gain.clone(), to);
+    };
+    set(&mut app, -20.0);
+    let before = seen(&app);
+    assert_eq!(seen(&app), before);
+    set(&mut app, -10.0);
+    for ((was, now), param) in before.iter().zip(seen(&app)).zip(&params) {
+        assert_ne!(*was, now, "{param:?}");
+    }
+    app.engine.execute("automation.set_point", &json!({"track": kick.0, "param": "volume", "at": 0, "value": -3.0})).unwrap();
+    let written = super::drag::trim_source(&app, kick, &AutoParam::Volume);
+    set(&mut app, -5.0);
+    assert_eq!(super::drag::trim_source(&app, kick, &AutoParam::Volume), written);
+}
+
+/// A click there still places the insertion point, and Escape drops a trim.
+#[test]
+fn a_click_at_the_top_of_an_automation_lane_places_the_insertion_and_escape_drops_a_trim() {
+    let (mut h, kick, y) = pencil_over_breakpoints();
+    h.state_mut().engine.execute("edit.tool", &json!({"tool": "smart"})).unwrap();
+    let tl = timeline(&h);
+    let s = h.state().engine.session_arc();
+    let i = h.state().edit_layout.rows.iter().position(|(id, _)| *id == kick.0).unwrap();
+    let lane = lane_rect(&s, s.track(kick).unwrap(), row(&h, i), tl);
+    let at = pos2(tl.min.x + 252.0, lane.min.y + 6.0);
+    let before = volume_points(&h, kick);
+    h.hover_at(at);
+    h.drag_at(at);
+    h.step();
+    h.drop_at(at);
+    h.step();
+    let start = h.state().engine.session().edit.selection.start;
+    assert_eq!(start, super::input::snap(&s, sample_at(&s, tl, at.x)));
+    h.hover_at(at);
+    h.drag_at(at);
+    h.hover_at(at + vec2(0.0, 12.0));
+    h.run_steps(2);
+    assert!(matches!(h.state().gesture, Some(crate::Gesture::TrimAutomation { .. })));
+    h.key_press(egui::Key::Escape);
+    h.step();
+    h.drop_at(at + vec2(0.0, 12.0));
+    h.step();
+    assert_eq!(volume_points(&h, kick), before);
+    // Lower down the Smart Tool selects as before.
+    drag(&mut h, pos2(tl.min.x + 255.0, y - 8.0), pos2(tl.min.x + 305.0, y - 8.0));
+    assert!(h.state().engine.session().edit.selection.end > h.state().engine.session().edit.selection.start);
+}
+
 /// A picked grid line color keeps its hue and covers at most half of a clip, the built-in ones look as they are set, and
 /// a more translucent pick is fainter.
 #[test]

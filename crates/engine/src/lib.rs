@@ -35,6 +35,7 @@ pub mod open_files;
 pub mod plugin_catalog;
 pub mod plugin_scan;
 pub mod plugin_thumbnails;
+pub mod record_level;
 pub mod record_safe;
 pub mod recovery;
 pub mod score;
@@ -235,6 +236,8 @@ pub enum TransportRequest {
     /// into view.
     ReturnToZero,
     PlaySelection,
+    /// Audition captured bounds once without moving the edit selection on stop.
+    AuditionRange(soundcraft_time::Range),
     /// Play this range the way `Play` plays the selection ([`playback_range`]), also while playing: a running transport
     /// starts over with the range's end or loop.
     PlayRange(soundcraft_time::Range),
@@ -1057,6 +1060,8 @@ pub struct Engine {
     pub last_selection: Option<(soundcraft_time::Range, Vec<TrackId>)>,
     /// Audio decoded off the UI thread, waiting for its `file.import_audio` (see `offer_import`).
     imports: Vec<io::DecodedImport>,
+    /// Preferences › Operation › Link Record and Play Faders (see [`record_level`]).
+    link_record_play_faders: bool,
     /// The copy this engine saved last, kept only after [`Engine::keep_saved_copy`].
     saved_copy: Option<io::SavedCopy>,
     /// A session read off the UI thread, waiting for its `session.open` (see `offer_session`).
@@ -1346,6 +1351,7 @@ impl Engine {
             messages_total: 0,
             last_selection: None,
             imports: Vec::new(),
+            link_record_play_faders: false,
             saved_copy: None,
             offered_session: None,
             frozen: None,
@@ -2365,7 +2371,7 @@ impl Engine {
                 && after.edit.flags.iter().filter(|k| would_go(k)).eq(doc.edit.flags.iter().filter(|k| would_go(k)))
         };
         let untouched = |doc: &Session| {
-            // The room tone and a plugin's sample (a Sampler, an IR Reverb) play a source with no clip on it.
+            // The room tone and a plugin's sample (a Sampler, a Convolution Reverb) play a source with no clip on it.
             let played = |source: &SourceId| {
                 doc.room_tone.is_some_and(|tone| tone.source == *source) || doc.tracks.iter().any(|t| plugin_sources(t).any(|used| used == *source))
             };
