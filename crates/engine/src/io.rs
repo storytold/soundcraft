@@ -2699,6 +2699,12 @@ fn may_send_while_muted(s: &Session, t: &soundcraft_model::Track, start: Samples
     })
 }
 
+/// Whether an aux or folder plays an extra output of the instrument on `t`. Muting `t` leaves that on.
+fn output_has_return(s: &Session, t: &soundcraft_model::Track) -> bool {
+    let plays = |o: &soundcraft_model::Track| matches!(o.mixer.input, soundcraft_model::Route::Instrument { track, .. } if track == t.id);
+    s.tracks.iter().any(|o| !o.inactive && soundcraft_mix::reads_bus(o) && plays(o))
+}
+
 /// Whether the main mix of `s`, in time with `alignment`, plays anything at all over `r`. Renders it up to the first
 /// sound. A part that can't be read plays as silence, so silence with a failed read is an error, which names `stem`.
 /// Silence for want of a missing file or of a plugin that could not be loaded or dropped out is noted in `out`, as there is no stem to name
@@ -2794,8 +2800,8 @@ fn stem_session(s: &Session, id: TrackId, r: Range) -> Session {
 }
 
 /// Bounce one file per audio/instrument track (each soloed, so its sends and auxes are included)
-/// into `dir`. A muted track gets one only when the mix still plays its pre-fader sends, holding
-/// just those. Returns the written paths.
+/// into `dir`. A muted track gets one only when the mix still plays its pre-fader sends or extra
+/// outputs of its instrument, holding just those. Returns the written paths.
 pub fn bounce_stems(e: &Engine, dir: &str, r: Range, opts: &EncodeOptions) -> Result<Vec<String>> {
     bounce_stems_with(e, dir, r, opts, false).map(|stems| stems.files)
 }
@@ -2870,7 +2876,7 @@ pub struct StemBounce {
 
 impl StemBounce {
     /// One stem per audio, instrument and MIDI track that isn't inactive, into `dir`. A muted one gets a stem only when
-    /// the mix still plays its pre-fader sends.
+    /// the mix still plays its pre-fader sends or extra outputs of its instrument.
     pub fn new(e: &Engine, dir: &str, r: Range, opts: &EncodeOptions, fold_stereo: bool) -> Result<Self> {
         check_bounce_window(BOUNCE_STEMS_ID, r)?;
         let s = e.session();
@@ -2882,7 +2888,7 @@ impl StemBounce {
             .tracks
             .iter()
             .filter(|t| matches!(t.kind, TrackKind::Audio | TrackKind::Instrument | TrackKind::Midi) && !t.inactive)
-            .filter(|t| !t.mixer.mute || may_send_while_muted(s, t, r.start))
+            .filter(|t| !t.mixer.mute || may_send_while_muted(s, t, r.start) || output_has_return(s, t))
             .map(|t| (t.id, t.name.clone(), t.mixer.mute))
             .collect();
         Ok(Self {

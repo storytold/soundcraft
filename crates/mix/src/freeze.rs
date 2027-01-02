@@ -163,7 +163,8 @@ fn plugin_lanes(t: &Track) -> impl Iterator<Item = &AutomationLane> {
 
 /// Whether a freeze of `track` made in `a` still sounds right in `b`: nothing that was rendered
 /// into it changed (clips, instrument, inserts and their automation, tempo, and for an aux or a
-/// folder everything that feeds it). The fader, pan, mute, sends and names may differ.
+/// folder everything that feeds it). The fader, pan, mute, sends and names may differ, also those of an
+/// instrument that only an extra output is heard of: it comes before them.
 pub fn same_freeze(a: &Session, b: &Session, track: TrackId) -> bool {
     let (ta, tb) = (heard_through(a, track), heard_through(b, track));
     let rates = a.sample_rate == b.sample_rate && a.tempo == b.tempo && a.edit.delay_compensation == b.edit.delay_compensation;
@@ -176,7 +177,14 @@ pub fn same_freeze(a: &Session, b: &Session, track: TrackId) -> bool {
         return false;
     }
     // By id: moving a track up or down changes no sound.
-    ta.iter().all(|x| tb.iter().find(|y| y.id == x.id).is_some_and(|y| same_sound(a, x, b, y) && (x.id == track || same_mix(x, y))))
+    let fader = |x: &Track, y: &Track| x.id != track && !(only_taps(&ta, x) && only_taps(&tb, y));
+    ta.iter().all(|x| tb.iter().find(|y| y.id == x.id).is_some_and(|y| same_sound(a, x, b, y) && (!fader(x, y) || same_mix(x, y))))
+}
+
+/// Whether `t` feeds the tracks in `found` by the extra outputs of its instrument alone, not over a bus.
+fn only_taps(found: &[&Track], t: &Track) -> bool {
+    let plays = |to: &Route| matches!(to, Route::Bus(_)) && found.iter().any(|r| reads_bus(r) && r.mixer.input == *to);
+    t.instrument.is_some() && !plays(&t.mixer.output) && !t.mixer.sends.iter().flatten().any(|x| plays(&x.target))
 }
 
 /// The busses the aux and folder tracks among `tracks` read, each with its format.
