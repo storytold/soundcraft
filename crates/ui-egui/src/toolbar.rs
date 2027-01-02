@@ -1023,7 +1023,7 @@ fn transport(app: &mut SoundApp, ui: &mut Ui) {
             egui::Tooltip::always_open(ui.ctx().clone(), resp.layer_id, resp.id, below).show(|ui| ui.caption(why));
         }
         if resp.clicked() {
-            let _ = app.run("transport.record_ready", json!({}));
+            let _ = app.record_ready_from_window();
         }
         let mut bottom = key_row(ui, g, SMALL);
         bottom.spacing_mut().item_spacing.x = PITCH - KEY.x;

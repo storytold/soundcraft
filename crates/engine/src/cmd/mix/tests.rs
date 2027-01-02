@@ -706,10 +706,11 @@ fn arming_and_recording_name_a_track_that_would_record_its_own_output() {
         e.execute("track.output", &json!({"tracks": tracks, "output": "Mix"})).unwrap();
         answers
     };
-    assert_eq!(answers(true), [json!({"value": true, "record_safe": []}), json!({})]);
+    let kept = json!({"over_edit_locked": "keep"});
+    assert_eq!(answers(true), [json!({"value": true, "record_safe": []}), kept.clone()]);
     let why = json!(["“Vox” can't record “Mix”: its output or a send leads back into that bus"]);
-    assert_eq!(answers(true), [json!({"value": true, "record_safe": [], "warnings": why}), json!({"warnings": why})]);
-    assert_eq!(answers(false), [json!({"value": false, "record_safe": []}), json!({})]);
+    assert_eq!(answers(true), [json!({"value": true, "record_safe": [], "warnings": why}), json!({"over_edit_locked": "keep", "warnings": why})]);
+    assert_eq!(answers(false), [json!({"value": false, "record_safe": []}), kept]);
 }
 
 /// Returning to a saved point stays clean with independently enabled live flags on each track.

@@ -2506,7 +2506,7 @@ mod tests {
             e.transport_requests = vec![waiting];
             assert_eq!(e.execute("markers.next", &json!({})).unwrap()["at"], 10_000, "{said}");
         }
-        for waiting in [R::Record, R::RecordInto(range)] {
+        for waiting in [R::Record(Default::default()), R::RecordInto(range, Default::default())] {
             let said = format!("{waiting:?}");
             e.transport_requests = vec![waiting];
             assert!(e.execute("markers.next", &json!({})).is_err(), "{said}");
@@ -2609,7 +2609,7 @@ mod tests {
         assert_eq!(e.transport_requests.last(), Some(&crate::TransportRequest::Cue(6 * second)));
 
         // A take isn't moved, whatever the call passes.
-        e.transport_requests = vec![crate::TransportRequest::Record];
+        e.transport_requests = vec![crate::TransportRequest::Record(Default::default())];
         for id in ["markers.next", "markers.previous"] {
             assert!(e.execute(id, &json!({"at": 0})).is_err());
         }
@@ -2638,7 +2638,7 @@ mod tests {
         e.transport.recording = true;
         assert!(e.execute("markers.next", &json!({})).is_err());
         e.transport.recording = false;
-        e.transport_requests.push(crate::TransportRequest::Record);
+        e.transport_requests.push(crate::TransportRequest::Record(Default::default()));
         assert!(e.execute("markers.next", &json!({})).is_err());
         e.transport_requests.clear();
 

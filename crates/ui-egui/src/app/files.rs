@@ -631,6 +631,12 @@ impl SoundApp {
                 if let Some(note) = take_note {
                     status = format!("{status} {note}");
                 }
+                // A take of the unfinished pass was held over an edit-locked clip: say so, and ask.
+                if !self.engine.locked_takes.held.is_empty() {
+                    let held = super::playback::held_takes_status(&self.engine.locked_takes);
+                    status = format!("{status} {held}");
+                    self.dialogs.ask_place_takes();
+                }
                 self.ui.say(status);
                 Ok(answer)
             }

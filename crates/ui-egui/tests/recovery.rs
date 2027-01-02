@@ -1802,6 +1802,61 @@ fn the_delete_confirmation_leaves_session_keys_alone_after_work_begins() {
     }
 }
 
+/// A recovered take that was recorded over an edit-locked clip is held, not placed: the status says so, and the
+/// window asks whether to place it.
+#[test]
+fn a_recovered_take_held_over_an_edit_locked_clip_is_asked_about() {
+    use soundcraft_engine::{autosave::Autosaver, io};
+    let _one = one_at_a_time();
+    let dir = folder("recovery-locked-take");
+    let root = dir.join("Autosave");
+    let mut e = soundcraft_engine::Engine::default();
+    let new = e.execute("track.new", &json!({"name": "Vocal", "format": "mono"})).unwrap();
+    let track = soundcraft_model::TrackId(new["tracks"][0].as_u64().unwrap());
+    let takes = root.join(io::sanitize_name(&e.session().name)).join("Audio Files");
+    std::fs::create_dir_all(&takes).unwrap();
+    let wav = |name: &str, frames: usize| {
+        let path = takes.join(name);
+        let mut bytes = craft_audio::wav_float_header(48_000, 1, frames as u64).unwrap();
+        bytes.resize(bytes.len() + frames * 4, 0);
+        std::fs::write(&path, bytes).unwrap();
+        path
+    };
+    let clip = io::add_recording(&mut e, 0, vec![(track, wav("Base_01.wav", 9_600))], None)[0];
+    e.execute("clip.edit_lock", &json!({"clips": [clip.0]})).unwrap();
+    let take = io::Take { track, path: wav("Vocal_01.wav", 2_400), channels: 1, bus: false };
+    let plan = io::Recording {
+        start: 2_400,
+        pass: None,
+        punch: None,
+        placement_offset: 0,
+        record_offset: 0,
+        rate: 48_000,
+        takes: vec![take],
+        new_playlists: false,
+        placed: Vec::new(),
+    };
+    let w = Autosaver::new(root.clone());
+    w.write(e.session_arc(), None, Some(plan));
+    drop(w);
+    let mut h =
+        Harness::builder().with_context_setup(soundcraft_ui_egui::framework::install_headless).with_size(vec2(1600.0, 1000.0)).build_ui_state(
+            |ui, app: &mut SoundApp| {
+                app.logic(&ui.ctx().clone());
+                app.ui(ui);
+            },
+            launch(&root),
+        );
+    h.run_steps(3);
+    h.get_by_label("Recover").click();
+    h.run_steps(5);
+    let app = h.state();
+    assert_eq!(app.engine.session().track(track).unwrap().clips().len(), 1, "the locked clip stays whole");
+    assert!(app.ui.status.starts_with("Recovered") && app.ui.status.contains("1 take(s) not placed"), "{}", app.ui.status);
+    assert_eq!(app.dialogs.open_name(), Some("place_takes"));
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 #[test]
 fn recovery_prompt_session_line_can_be_selected_and_copied() {
     let _one = one_at_a_time();

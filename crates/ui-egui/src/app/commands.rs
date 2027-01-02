@@ -382,6 +382,13 @@ impl SoundApp {
         }
     }
 
+    /// Says what Place Held Takes did, for every way in: the question, the command palette, `ui.menu.invoke`.
+    fn say_placed_takes(&mut self, id: &str, result: &Value) {
+        if id == "transport.place_held_takes" {
+            self.ui.say(crate::dialogs::placed_takes_status(result));
+        }
+    }
+
     /// Capture updates the whole session. For a commit, a preset or a selected-track export, only warn
     /// about unread plugins on tracks that went into the audio or the file. `committed` is what a commit renders,
     /// resolved before it ran: without `tracks` that depends on the selection, which the commit changes.
@@ -913,6 +920,7 @@ impl SoundApp {
                 midi_editor::follow_focused_note(self, focus_before, &v);
                 self.release_autosave_after(id, replacing, keep_take || keep_recovered);
                 self.say_warning(id, &v);
+                self.say_placed_takes(id, &v);
                 self.follow_solo_mode_after(id, &v);
                 if id == "app.quit" {
                     crate::work::cancel(self);

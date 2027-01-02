@@ -71,7 +71,7 @@ pub(super) fn transport_window(app: &mut SoundApp, ctx: &egui::Context) {
                         resp.clicked()
                     };
                     if acts {
-                        let _ = app.run(cmd, json!({}));
+                        let _ = if cmd == "transport.record_ready" { app.record_ready_from_window() } else { app.run(cmd, json!({})) };
                     }
                 }
                 if flags.contains("view.transport.output_meters") {
