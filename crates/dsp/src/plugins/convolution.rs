@@ -19,9 +19,16 @@
 //! is convolved with the two responses of its side at once, as the real and the imaginary part of
 //! one, so there are twice the multiplications but no more transforms than for a stereo response.
 //!
+//! Each of five bands of the response can ring shorter or longer than it was recorded, and louder
+//! or quieter ([`bands`]). While these controls move, the partitions are made anew one after the
+//! other between the short blocks, a little at a time ([`ConvolutionReverb::renew`]).
+//!
 //! Loading a response and `prepare` allocate and transform; `process` allocates nothing.
 
-use crate::params::{Params, lin, log};
+pub mod bands;
+
+use self::bands::{BANDS, Ringing, Shape, Split};
+use crate::params::{Params, lin, log, toggle};
 use crate::util::{Smoother, Svf, frames_in, sane_channels, sane_sr};
 use crate::{Category, ParamInfo, Plugin, PluginInfo, SampleSource, Unit, db_to_gain};
 use rustfft::num_complex::Complex32;
@@ -59,13 +66,39 @@ const CUT_STEP: usize = 32;
 const NO_LOW_CUT: f32 = 20.0;
 const NO_HIGH_CUT: f32 = 20_000.0;
 
-static PARAMS: [ParamInfo; 6] = [
+/// How much of the response, in samples, is made anew in each short block while the bands' controls
+/// move: a short response follows within a few blocks, the longest one within a second or so.
+const RENEW: usize = 4096;
+/// Decay goes this far, in percent of how long the band rings by itself, which is in the middle.
+const DECAY: (f32, f32) = (10.0, 190.0);
+/// Level goes this far up and down, in dB.
+const LEVEL: f32 = 12.0;
+/// The first of the bands' parameters, and how many each band has: on, decay, level.
+const FIRST_BAND: usize = 6;
+const PER_BAND: usize = 3;
+
+static PARAMS: [ParamInfo; FIRST_BAND + PER_BAND * BANDS] = [
     lin("mix", "Mix", 0.0, 100.0, 25.0, Unit::Percent),
     lin("pre_delay", "Pre-Delay", 0.0, MAX_PREDELAY_MS, 0.0, Unit::Ms),
     lin("length", "Length", 1.0, 100.0, 100.0, Unit::Percent),
     lin("gain", "Reverb Gain", -24.0, 24.0, 0.0, Unit::Db),
     log("low_cut", "Low Cut", NO_LOW_CUT, 1000.0, NO_LOW_CUT, Unit::Hz),
     log("high_cut", "High Cut", 1000.0, NO_HIGH_CUT, NO_HIGH_CUT, Unit::Hz),
+    toggle("lf_on", "Low On", true),
+    lin("lf_decay", "Low Decay", DECAY.0, DECAY.1, 100.0, Unit::Percent),
+    lin("lf_level", "Low Level", -LEVEL, LEVEL, 0.0, Unit::Db),
+    toggle("lmf_on", "Low Mid On", true),
+    lin("lmf_decay", "Low Mid Decay", DECAY.0, DECAY.1, 100.0, Unit::Percent),
+    lin("lmf_level", "Low Mid Level", -LEVEL, LEVEL, 0.0, Unit::Db),
+    toggle("mf_on", "Mid On", true),
+    lin("mf_decay", "Mid Decay", DECAY.0, DECAY.1, 100.0, Unit::Percent),
+    lin("mf_level", "Mid Level", -LEVEL, LEVEL, 0.0, Unit::Db),
+    toggle("hmf_on", "High Mid On", true),
+    lin("hmf_decay", "High Mid Decay", DECAY.0, DECAY.1, 100.0, Unit::Percent),
+    lin("hmf_level", "High Mid Level", -LEVEL, LEVEL, 0.0, Unit::Db),
+    toggle("hf_on", "High On", true),
+    lin("hf_decay", "High Decay", DECAY.0, DECAY.1, 100.0, Unit::Percent),
+    lin("hf_level", "High Level", -LEVEL, LEVEL, 0.0, Unit::Db),
 ];
 
 pub static INFO: PluginInfo = PluginInfo {
@@ -78,6 +111,9 @@ pub static INFO: PluginInfo = PluginInfo {
     // An offline render makes its own instance, which has no response to play.
     audiosuite: false,
 };
+
+/// A lane's first response is the real part of what it convolves with, its second the imaginary part.
+const PARTS: [fn(&mut Complex32) -> &mut f32; 2] = [|v| &mut v.re, |v| &mut v.im];
 
 /// The partitions of one length of one lane.
 struct Stage {
@@ -92,6 +128,13 @@ struct Stage {
     /// where it has two.
     kernel: Vec<Complex32>,
     bins: usize,
+    /// Those that the bands' controls made anew, and which of them no block has played yet. The first that does
+    /// fades from the old one to the new one: a jump would click.
+    next: Vec<Complex32>,
+    renewed: Vec<bool>,
+    /// What the new ones add to the block in hand, when there are any.
+    change: Vec<Complex32>,
+    changes: bool,
     /// The spectra of the last blocks of input, `size + 1` bins each, one for each partition;
     /// `newest` was written last.
     spectra: Vec<Complex32>,
@@ -129,9 +172,73 @@ impl Stage {
         (left as f32 / FADE.max(self.size) as f32).min(1.0)
     }
 
+    /// Works out the spectrum of partition `j` of the lane's responses, as `shape` has them, for the next block. Doesn't
+    /// allocate.
+    fn renew(&mut self, j: usize, splits: &[Arc<Split>], shape: &Shape, t: &mut Transform) {
+        // (The last partition ends with the response: the next stage begins on a partition's edge)
+        let (size, bins) = (self.size, self.bins);
+        t.work.iter_mut().for_each(|v| *v = Complex32::default());
+        let part = t.work.get_mut(..size).unwrap_or_default();
+        for (split, of) in splits.iter().zip(PARTS) {
+            split.shaped(self.start + j * size, shape, part, of);
+        }
+        t.forward.process_with_scratch(&mut t.work, &mut t.scratch);
+        for (k, v) in self.next.iter_mut().skip(j * bins).take(bins).zip(&t.work) {
+            *k = *v / (2 * size) as f32;
+        }
+        if let Some(renewed) = self.renewed.get_mut(j) {
+            *renewed = true;
+        }
+    }
+
+    /// Plays what was made anew from here on, without a fade.
+    fn settle(&mut self) {
+        let bins = self.bins;
+        for ((kernel, next), renewed) in self.kernel.chunks_mut(bins).zip(self.next.chunks(bins)).zip(&mut self.renewed) {
+            if std::mem::take(renewed) {
+                kernel.copy_from_slice(next);
+            }
+        }
+    }
+
+    /// Partition `j`, which was made anew, into the sum as it was, and what is new about it beside the sum.
+    fn change(&mut self, j: usize, input: usize, level: f32) {
+        let (bins, size) = (self.bins, self.size);
+        if !std::mem::replace(&mut self.changes, true) {
+            self.change.iter_mut().for_each(|v| *v = Complex32::default());
+        }
+        let Some(x) = self.spectra.get(input..input + size + 1) else { return };
+        // (With two responses, the other half too, where the input's spectrum mirrors the first)
+        let x = x.iter().copied().chain(x.iter().skip(1).rev().skip(1).map(Complex32::conj));
+        let kernel = self.kernel.iter_mut().skip(j * bins).take(bins).zip(self.next.iter().skip(j * bins));
+        let sums = self.acc.iter_mut().zip(&mut self.change);
+        for (((acc, change), x), (kernel, next)) in sums.zip(x).zip(kernel) {
+            *acc += x * *kernel * level;
+            *change += x * (*next - *kernel) * level;
+            *kernel = *next;
+        }
+    }
+
+    /// Fades in what is new in the block in hand. Over the half of the block that is heard, half a period of a cosine
+    /// rises from 0 to 1. To multiply by it is to add each bin's neighbours to it, so it needs no transform of its own.
+    fn fade_in(&mut self) {
+        let (bins, all) = (self.bins, 2 * self.size);
+        // One response: its output is real, so a bin that was not summed mirrors one that was.
+        let bin = |k: usize| {
+            let at = |k: usize| self.change.get(k).copied().unwrap_or_default();
+            if k < bins { at(k) } else { at(all - k).conj() }
+        };
+        for (k, acc) in self.acc.iter_mut().enumerate().take(bins) {
+            *acc += bin(k) * 0.5 + (bin((k + all - 1) % all) + bin((k + 1) % all)) * 0.25;
+        }
+        self.changes = false;
+    }
+
     fn clear(&mut self) {
         self.spectra.iter_mut().chain(&mut self.acc).for_each(|v| *v = Complex32::default());
         self.window.iter_mut().for_each(|v| *v = 0.0);
+        self.settle();
+        self.changes = false;
         (self.newest, self.fill, self.pending, self.done, self.ticks, self.due) = (0, self.phase, false, 0, 0, 0);
     }
 
@@ -188,6 +295,12 @@ impl Stage {
         if j < parts {
             let level = self.level(j, heard);
             let input = ((self.newest + parts - j) % parts) * half;
+            if let Some(renewed) = self.renewed.get_mut(j)
+                && std::mem::take(renewed)
+            {
+                self.change(j, input, level);
+                return;
+            }
             let (Some(x), Some(h)) = (self.spectra.get(input..input + half), self.kernel.get(j * bins..(j + 1) * bins)) else { return };
             if level > 0.0 {
                 let ((low, high), (h_low, h_high)) = (self.acc.split_at_mut(half), h.split_at(half));
@@ -200,6 +313,9 @@ impl Stage {
                 }
             }
             return;
+        }
+        if self.changes {
+            self.fade_in();
         }
         // One response: its output is real, so the other half mirrors the one that was summed.
         if bins == half {
@@ -388,8 +504,13 @@ struct Blend {
 /// One channel's convolution with one channel of the response, or with the two that lead from its
 /// side to the left and to the right.
 struct Lane {
+    /// Its responses, for when the bands' controls move.
+    splits: Vec<Arc<Split>>,
     /// The first [`BLOCK`] samples of each of its responses, last first.
     heads: Vec<Vec<f32>>,
+    /// Those they fade to, and how many samples of the fade are left.
+    next_heads: Vec<Vec<f32>>,
+    head_left: usize,
     /// The last [`BLOCK`] input samples, written twice so that they are always one slice.
     history: Vec<f32>,
     at: usize,
@@ -406,6 +527,37 @@ impl Lane {
         self.history.iter_mut().chain(&mut self.block).for_each(|v| *v = 0.0);
         self.stages.iter_mut().for_each(Stage::clear);
         (self.at, self.pos, self.now) = (0, 0, 0);
+        self.settle();
+    }
+
+    /// Plays what was made anew from here on, without a fade.
+    fn settle(&mut self) {
+        if std::mem::take(&mut self.head_left) > 0 {
+            self.end_fade();
+        }
+        self.stages.iter_mut().for_each(Stage::settle);
+    }
+
+    fn end_fade(&mut self) {
+        for (head, next) in self.heads.iter_mut().zip(&self.next_heads) {
+            head.copy_from_slice(next);
+        }
+    }
+
+    /// Works out the heads as `shape` has them, and fades to them from what plays now. Doesn't allocate.
+    fn renew_heads(&mut self, shape: &Shape) {
+        let old = self.head_left as f32 / XFADE as f32;
+        for ((split, head), next) in self.splits.iter().zip(&mut self.heads).zip(&mut self.next_heads) {
+            let mut new = [Complex32::default(); BLOCK];
+            split.shaped(0, shape, &mut new, PARTS[0]);
+            for ((now, next), new) in head.iter_mut().zip(next).zip(new.iter().rev()) {
+                if self.head_left > 0 {
+                    *now = *now * old + *next * (1.0 - old);
+                }
+                *next = new.re;
+            }
+        }
+        self.head_left = XFADE;
     }
 
     /// Takes the next samples of the lane's channel, and adds what each of its responses makes of
@@ -421,8 +573,19 @@ impl Lane {
             }
             self.at = (self.at + 1) % BLOCK;
             let recent = self.history.get(self.at..self.at + BLOCK).unwrap_or_default();
-            for (out, head) in outs.iter_mut().zip(&self.heads) {
-                out.add(self.now, dot(recent, head));
+            if self.head_left == 0 {
+                for (out, head) in outs.iter_mut().zip(&self.heads) {
+                    out.add(self.now, dot(recent, head));
+                }
+            } else {
+                self.head_left -= 1;
+                let old = self.head_left as f32 / XFADE as f32;
+                for (out, (head, next)) in outs.iter_mut().zip(self.heads.iter().zip(&self.next_heads)) {
+                    out.add(self.now, dot(recent, head) * old + dot(recent, next) * (1.0 - old));
+                }
+                if self.head_left == 0 {
+                    self.end_fade();
+                }
             }
             self.now += 1;
             if let Some(slot) = self.block.get_mut(self.pos) {
@@ -450,6 +613,8 @@ struct Transform {
     forward: Arc<dyn Fft<f32>>,
     inverse: Arc<dyn Fft<f32>>,
     scratch: Vec<Complex32>,
+    /// A partition of the response being transformed.
+    work: Vec<Complex32>,
 }
 
 impl Transform {
@@ -458,7 +623,7 @@ impl Transform {
         let forward = planner.plan_fft_forward(2 * size);
         let inverse = planner.plan_fft_inverse(2 * size);
         let scratch = forward.get_inplace_scratch_len().max(inverse.get_inplace_scratch_len());
-        Self { forward, inverse, scratch: vec![Complex32::default(); scratch] }
+        Self { forward, inverse, scratch: vec![Complex32::default(); scratch], work: vec![Complex32::default(); 2 * size] }
     }
 }
 
@@ -484,6 +649,16 @@ pub struct ConvolutionReverb {
     impulse_sr: f32,
     /// The response's length at the session's rate, as it is played.
     frames: usize,
+    /// How long the response's bands ring.
+    ringing: Ringing,
+    /// What the bands' controls make of the response.
+    shape: Shape,
+    /// The partition to make anew next (see [`ConvolutionReverb::renew`]), how many are left, and
+    /// for how many samples of response the short blocks so far have allowed.
+    renewing: (usize, usize, usize),
+    offline: bool,
+    /// Nothing has played since the last reset.
+    fresh: bool,
     /// One of each for every channel of the track.
     lanes: Vec<Lane>,
     outputs: Vec<Output>,
@@ -512,6 +687,11 @@ impl ConvolutionReverb {
             impulse: Vec::new(),
             impulse_sr: 48_000.0,
             frames: 0,
+            ringing: Ringing::default(),
+            shape: Shape::default(),
+            renewing: (0, 0, 0),
+            offline: false,
+            fresh: true,
             lanes: Vec::new(),
             outputs: Vec::new(),
             transforms: STAGES.iter().map(|(size, ..)| Transform::new(&mut planner, *size)).collect(),
@@ -532,6 +712,100 @@ impl ConvolutionReverb {
         self.mix.set(self.p.v(0) / 100.0);
         self.gain.set(db_to_gain(self.p.v(3)));
         self.cuts.aim(self.p.v(4), self.p.v(5));
+        let shape = self.shaped();
+        if shape != self.shape {
+            self.shape = shape;
+            self.renewing.1 = self.partitions();
+        }
+    }
+
+    /// What the bands' controls make of the response that is loaded. A band that is off is left as
+    /// it was recorded.
+    fn shaped(&self) -> Shape {
+        let mut shape = Shape::default();
+        for b in 0..BANDS {
+            let first = FIRST_BAND + b * PER_BAND;
+            if self.p.on(first) {
+                shape.set(b, db_to_gain(self.p.v(first + 2)), self.p.v(first + 1) / 100.0, &self.ringing, self.sr);
+            }
+        }
+        shape
+    }
+
+    /// How many partitions all lanes have, counting the heads of each.
+    fn partitions(&self) -> usize {
+        self.lanes.iter().map(|l| 1 + l.stages.iter().map(Stage::parts).sum::<usize>()).sum()
+    }
+
+    /// `blocks` short blocks have played: makes the partitions anew that are due, in turn, with the
+    /// controls as they are now. Moving one starts the count over but not the turn, so all follow
+    /// while a control keeps moving, and all have the last setting when it stops. A partition waits
+    /// for a moment in which no stage has a long transform of its own.
+    fn renew(&mut self, blocks: usize) {
+        if self.renewing.1 == 0 {
+            return;
+        }
+        // (What waited for its moment is not made up for in one go)
+        let longest = STAGES.iter().map(|s| s.0).max().unwrap_or(BLOCK);
+        self.renewing.2 = (self.renewing.2 + blocks * RENEW).min(longest.max(blocks * RENEW));
+        let near = blocks * BLOCK;
+        if self.lanes.iter().flat_map(|l| &l.stages).any(|s| s.size > RENEW / 2 && (s.fill < near || s.fill + near >= s.size)) {
+            return;
+        }
+        while self.renewing.1 > 0 {
+            let cost = self.cost(self.renewing.0);
+            if cost > self.renewing.2 {
+                return;
+            }
+            self.renewing.2 -= cost;
+            self.renew_one();
+        }
+        self.renewing.2 = 0;
+    }
+
+    /// Makes all of them anew at once, and plays them from here on: not for the audio thread.
+    fn renew_all(&mut self) {
+        while self.renewing.1 > 0 {
+            self.renew_one();
+        }
+        self.lanes.iter_mut().for_each(Lane::settle);
+        self.renewing.2 = 0;
+    }
+
+    /// How long partition `n` is.
+    fn cost(&self, n: usize) -> usize {
+        self.find(n).map_or(0, |(lane, at)| at.map_or(BLOCK, |(s, _)| self.lanes.get(lane).and_then(|l| l.stages.get(s)).map_or(0, |s| s.size)))
+    }
+
+    /// The lane of partition `n`, and its stage and place there; `None` in place of these for the head.
+    fn find(&self, mut n: usize) -> Option<(usize, Option<(usize, usize)>)> {
+        for (l, lane) in self.lanes.iter().enumerate() {
+            if n == 0 {
+                return Some((l, None));
+            }
+            n -= 1;
+            for (s, stage) in lane.stages.iter().enumerate() {
+                if n < stage.parts() {
+                    return Some((l, Some((s, n))));
+                }
+                n -= stage.parts();
+            }
+        }
+        None
+    }
+
+    fn renew_one(&mut self) {
+        let (n, left, _) = self.renewing;
+        (self.renewing.0, self.renewing.1) = ((n + 1) % self.partitions().max(1), left.saturating_sub(1));
+        let Some((lane, at)) = self.find(n) else { return };
+        let Some(lane) = self.lanes.get_mut(lane) else { return };
+        let Some((s, j)) = at else {
+            lane.renew_heads(&self.shape);
+            return;
+        };
+        if let (Some(stage), Some(t)) = (lane.stages.get_mut(s), self.transforms.get_mut(s)) {
+            stage.renew(j, &lane.splits, &self.shape, t);
+        }
     }
 
     fn pre_delay(&self) -> usize {
@@ -604,26 +878,47 @@ impl ConvolutionReverb {
     /// Builds the lanes and outputs for the loaded response, the session's rate and the track's
     /// channels. Allocates and transforms: never called from `process`.
     fn rebuild(&mut self) {
-        let taps = self.fitted();
+        let mut taps = self.fitted();
         self.frames = taps.iter().map(Vec::len).max().unwrap_or(0);
+        self.ringing = bands::analyse(&taps.iter().map(Vec::as_slice).collect::<Vec<_>>(), self.sr);
+        self.shape = self.shaped();
+        // A mono track plays a stereo response as the mean of its sides; other tracks give each
+        // channel the response's channel of the same side, or in true stereo the two that lead from it.
+        if let ([left, right], 1) = (taps.as_slice(), self.ch) {
+            taps = vec![sum(left, right).iter().map(|v| 0.5 * v).collect()];
+        }
+        let true_stereo = taps.len() == 4;
+        let mut splits: Vec<Arc<Split>> = Vec::new();
+        while self.ch > 0 && !taps.is_empty() {
+            let rest = taps.split_off(taps.len().min(2));
+            splits.extend(Split::new(std::mem::replace(&mut taps, rest), self.sr).into_iter().map(Arc::new));
+        }
         let pre = (MAX_PREDELAY_MS * 0.001 * self.sr) as usize + 1;
         let (mut lanes, mut outputs) = (Vec::new(), Vec::new());
-        for c in 0..if taps.is_empty() { 0 } else { self.ch } {
-            // A mono track plays a stereo response as the mean of its sides; other tracks give
-            // each channel the response's channel of the same side, or in true stereo the two that
-            // lead from it.
-            let responses: Vec<Vec<f32>> = match taps.as_slice() {
-                [left, right] if self.ch == 1 => vec![sum(left, right).iter().map(|v| 0.5 * v).collect()],
-                [ll, lr, _, _] if c == 0 => vec![ll.clone(), lr.clone()],
-                [_, _, rl, rr] => vec![rl.clone(), rr.clone()],
-                _ => vec![taps.get(c % taps.len()).cloned().unwrap_or_default()],
+        for c in 0..if splits.is_empty() { 0 } else { self.ch } {
+            let of_lane = if true_stereo { splits.iter().skip(2 * c).take(2) } else { splits.iter().skip(c % splits.len()).take(1) };
+            let splits: Vec<Arc<Split>> = of_lane.cloned().collect();
+            let heads = vec![vec![0.0; BLOCK]; splits.len()];
+            let stages = self.transforms.iter_mut().enumerate().filter_map(|(i, t)| stage(&splits, &self.shape, i, c, t)).collect();
+            let mut lane = Lane {
+                splits,
+                next_heads: heads.clone(),
+                heads,
+                head_left: 0,
+                history: vec![0.0; 2 * BLOCK],
+                at: 0,
+                block: vec![0.0; BLOCK],
+                pos: 0,
+                stages,
+                now: 0,
             };
-            let heads = responses.iter().map(|r| (0..BLOCK).rev().map(|k| tap(r, k)).collect()).collect();
-            let stages = self.transforms.iter_mut().enumerate().filter_map(|(i, t)| stage(&responses, i, c, t)).collect();
-            lanes.push(Lane { heads, history: vec![0.0; 2 * BLOCK], at: 0, block: vec![0.0; BLOCK], pos: 0, stages, now: 0 });
+            lane.renew_heads(&self.shape);
+            lane.settle();
+            lanes.push(lane);
             outputs.push(Output { ring: vec![0.0; RING], now: 0, pre: vec![0.0; pre], pre_at: 0, cuts: Default::default() });
         }
         (self.lanes, self.outputs) = (lanes, outputs);
+        self.renewing = (0, 0, 0);
         self.pre = PreDelay::default();
     }
 }
@@ -647,45 +942,38 @@ fn phase(index: usize, lane: usize) -> usize {
     (first + lane * (size / 4)) % size / BLOCK * BLOCK
 }
 
-/// Stage `index` of `responses` (one, or a second one that is played along with it) for channel
-/// `lane`, or `None` when they end before it begins. Allocates and transforms.
-fn stage(responses: &[Vec<f32>], index: usize, lane: usize, t: &mut Transform) -> Option<Stage> {
+/// Stage `index` for channel `lane` of a response, or of a second one that is played along with it, as `shape` has them, or
+/// `None` when they end before it begins. Allocates and transforms.
+fn stage(splits: &[Arc<Split>], shape: &Shape, index: usize, lane: usize, t: &mut Transform) -> Option<Stage> {
     let (size, start, _) = *STAGES.get(index)?;
     let phase = phase(index, lane);
-    let end = STAGES.get(index + 1).map_or(usize::MAX, |next| next.1).min(responses.iter().map(Vec::len).max()?);
-    if start >= end {
-        return None;
-    }
-    let (first, second) = (responses.first()?, responses.get(1));
-    let bins = if second.is_some() { 2 * size } else { size + 1 };
-    let mut work = vec![Complex32::default(); 2 * size];
-    let mut kernel = Vec::with_capacity((end - start).div_ceil(size) * bins);
-    for from in (start..end).step_by(size) {
-        work.iter_mut().for_each(|v| *v = Complex32::default());
-        for (k, w) in work.iter_mut().take(size).enumerate() {
-            *w = Complex32::new(tap(first, from + k), second.map_or(0.0, |r| tap(r, from + k)));
-        }
-        t.forward.process_with_scratch(&mut work, &mut t.scratch);
-        kernel.extend(work.iter().take(bins).map(|v| *v / (2 * size) as f32));
-    }
-    work.iter_mut().for_each(|v| *v = Complex32::default());
-    let spectra = vec![Complex32::default(); kernel.len() / bins * (size + 1)];
-    Some(Stage {
+    let end = STAGES.get(index + 1).map_or(usize::MAX, |next| next.1).min(splits.iter().map(|s| s.whole.len()).max()?);
+    let parts = end.checked_sub(start).filter(|covered| *covered > 0)?.div_ceil(size);
+    let bins = if splits.len() > 1 { 2 * size } else { size + 1 };
+    let kernel = vec![Complex32::default(); parts * bins];
+    let mut stage = Stage {
         size,
         start,
         phase,
+        next: kernel.clone(),
         kernel,
         bins,
-        spectra,
+        renewed: vec![false; parts],
+        change: vec![Complex32::default(); bins],
+        changes: false,
+        spectra: vec![Complex32::default(); parts * (size + 1)],
         newest: 0,
         window: vec![0.0; 2 * size],
         fill: phase,
-        acc: work,
+        acc: vec![Complex32::default(); 2 * size],
         pending: false,
         done: 0,
         ticks: 0,
         due: 0,
-    })
+    };
+    (0..parts).for_each(|j| stage.renew(j, splits, shape, t));
+    stage.settle();
+    Some(stage)
 }
 
 impl Plugin for ConvolutionReverb {
@@ -721,9 +1009,14 @@ impl Plugin for ConvolutionReverb {
         self.lanes.iter_mut().for_each(Lane::clear);
         self.outputs.iter_mut().for_each(Output::clear);
         self.pre = PreDelay::default();
+        self.fresh = true;
         self.mix.snap();
         self.gain.snap();
         self.cuts.snap();
+    }
+
+    fn set_offline(&mut self, offline: bool) {
+        self.offline = offline;
     }
 
     fn load_impulse(&mut self, impulse: Option<&dyn SampleSource>) -> bool {
@@ -743,6 +1036,10 @@ impl Plugin for ConvolutionReverb {
             return;
         }
         let frames = frames_in(io, frames, ch);
+        // A render takes the time to start with its settings.
+        if std::mem::take(&mut self.fresh) && self.offline {
+            self.renew_all();
+        }
         let wanted = self.pre_delay();
         let heard = self.heard();
         let mut done = 0;
@@ -787,6 +1084,8 @@ impl Plugin for ConvolutionReverb {
             }
             self.pre.advance(n);
             done += n;
+            let pos = self.lanes.first().map_or(0, |l| l.pos);
+            self.renew((n + BLOCK - 1 - pos) / BLOCK);
         }
     }
 
@@ -1245,6 +1544,172 @@ mod tests {
         }
     }
 
+    /// A second of a room: noise that rings `decay` seconds in all bands, then silence for the rest.
+    fn room(seed: u32, decay: f32) -> Vec<f32> {
+        let fall = |i: usize| (-(1000.0_f32.ln()) * i as f32 / 48_000.0 / decay).exp();
+        noise(seed, 48_000).iter().enumerate().map(|(i, v)| v * fall(i)).collect()
+    }
+
+    /// What a reverb plays for a click.
+    fn click(r: &mut ConvolutionReverb) -> Vec<f32> {
+        let mut x = vec![0.0; 48_000];
+        x[0] = 1.0;
+        r.reset();
+        run(r, &[x], 512).remove(0)
+    }
+
+    #[test]
+    fn a_band_rings_as_long_as_its_decay_says_and_the_others_as_before() {
+        let h = room(40, 0.5);
+        // Measured in the middle of each band: at its edges the neighbours are heard too.
+        let rings = |y: &[f32]| -> Vec<f32> {
+            let all = bands::analyse(&[y], 48_000.0);
+            let middle = all.lines.iter().skip(bands::LINES_PER_BAND / 2).step_by(bands::LINES_PER_BAND);
+            middle.map(|l| bands::ring_time(&l.iter().map(|db| 10.0_f32.powf(db / 10.0)).collect::<Vec<_>>(), all.step).unwrap().0).collect()
+        };
+        let before = rings(&h);
+        assert!(before.iter().all(|t| (0.42..0.58).contains(t)), "{before:?}");
+        for (percent, band) in [(50.0, 3), (50.0, 0), (150.0, 2), (30.0, 4)] {
+            let mut r = ConvolutionReverb::new();
+            r.set_param("mix", 100.0);
+            r.set_param(["lf_decay", "lmf_decay", "mf_decay", "hmf_decay", "hf_decay"][band], percent);
+            r.load_impulse(Some(&SampleBuffer { sample_rate: 48_000.0, channels: vec![h.clone()] }));
+            r.prepare(48_000.0, 512, 1);
+            let after = rings(&click(&mut r));
+            for (b, (now, then)) in after.iter().zip(&before).enumerate() {
+                let want = if b == band { then * percent / 100.0 } else { *then };
+                assert!((now / want - 1.0).abs() < 0.25, "band {b} with band {band} at {percent} %: {now} s, not {want}");
+            }
+        }
+    }
+
+    #[test]
+    fn noise_that_a_recording_was_faded_out_over_counts_as_its_end() {
+        let fade = 60_000;
+        let hiss = noise(49, 96_000);
+        let quieter = |i: usize| 0.002 * (1.0 - i.saturating_sub(fade) as f32 / 36_000.0);
+        let mut h = room(40, 0.5);
+        h.resize(hiss.len(), 0.0);
+        h.iter_mut().zip(&hiss).enumerate().for_each(|(i, (v, hiss))| *v += hiss * quieter(i));
+        let all = bands::analyse(&[&h], 48_000.0);
+        // Longer raises a band until its end: past it, only the hiss would grow.
+        assert!(all.end.iter().all(|end| *end < fade as f32 / 48_000.0), "{:?}", all.end);
+        assert!(all.decay.iter().all(|t| (0.4..0.65).contains(t)), "{:?}", all.decay);
+    }
+
+    #[test]
+    fn a_short_room_is_not_said_to_end_while_it_still_rings() {
+        for seed in 100..140 {
+            let h: Vec<f32> = room(seed, 0.3).into_iter().take(17_000).collect();
+            let all = bands::analyse(&[&h], 48_000.0);
+            // It falls by 45 dB in 0.225 s, and there is no noise under it.
+            assert!(all.end.iter().all(|end| *end > 0.225), "{seed}: {:?}", all.end);
+        }
+    }
+
+    #[test]
+    fn a_gap_before_the_room_is_no_part_of_its_decay() {
+        let gap = 2400;
+        let h = [vec![0.0; gap], room(50, 0.6)].concat();
+        let mut r = reverb(vec![h], 48_000.0, 1);
+        let first = |y: &[f32]| y[gap..gap + 240].iter().map(|v| v * v).sum::<f32>();
+        let recorded = first(&click(&mut r));
+        for id in ["lf_decay", "lmf_decay", "mf_decay", "hmf_decay", "hf_decay"] {
+            r.set_param(id, 10.0);
+        }
+        run(&mut r, &[vec![0.0; 48_000]], 512);
+        let now = first(&click(&mut r));
+        assert!((0.5..1.1).contains(&(now / recorded)), "{now} of {recorded}");
+    }
+
+    #[test]
+    fn a_level_holds_for_a_direct_sound_at_the_very_start() {
+        for (id, hz) in [("lmf_level", 300.0_f32), ("mf_level", 1225.0), ("hmf_level", 3870.0)] {
+            let mut h = vec![0.0; 9600];
+            h[0] = 1.0;
+            let mut r = reverb(vec![h], 48_000.0, 1);
+            r.set_param(id, -12.0);
+            run(&mut r, &[vec![0.0; 48_000]], 512);
+            let turn = std::f32::consts::TAU * hz / 48_000.0;
+            let part = |f: fn(f32) -> f32, y: &[f32]| y.iter().enumerate().map(|(i, v)| v * f(turn * i as f32)).sum::<f32>();
+            let y = click(&mut r);
+            let db = 20.0 * part(f32::cos, &y[..9600]).hypot(part(f32::sin, &y[..9600])).log10();
+            assert!((-13.0..-11.0).contains(&db), "{id}: {db} dB at {hz} Hz");
+        }
+    }
+
+    #[test]
+    fn a_band_plays_the_same_wherever_in_a_long_response_it_sounds() {
+        // The response is split a stretch at a time: a sound where two meet has to come out like any other.
+        let of = |at: usize| {
+            let mut h = vec![0.0; 60_000];
+            h[at] = 1.0;
+            let mut r = reverb(vec![h], 48_000.0, 1);
+            r.set_param("lmf_level", -12.0);
+            run(&mut r, &[vec![0.0; 144_000]], 512);
+            click(&mut r)[at - 4000..at + 4000].to_vec()
+        };
+        let middle = of(10_000);
+        for at in (12_000..43_000).step_by(1900) {
+            close(&of(at), &middle, 1e-3);
+        }
+    }
+
+    #[test]
+    fn a_band_that_moves_does_not_click() {
+        let turn = std::f32::consts::TAU * 100.0 / 48_000.0;
+        let tone: Vec<f32> = (0..144_000).map(|i| 0.25 * (turn * i as f32).sin()).collect();
+        // What is left of a stretch when the tone is taken away.
+        let rest = |y: &[f32]| y.windows(3).map(|w| (w[2] - 2.0 * turn.cos() * w[1] + w[0]).abs()).fold(0.0, f32::max);
+        for (id, value) in [("lf_level", -12.0), ("lf_decay", 10.0)] {
+            let mut r = reverb(vec![room(51, 0.8)], 48_000.0, 1);
+            let before = run(&mut r, &[tone[..96_000].to_vec()], 160).remove(0);
+            r.set_param(id, value);
+            let after = run(&mut r, &[tone[96_000..].to_vec()], 160).remove(0);
+            let (before, after) = (rest(&before[72_000..]), rest(&after));
+            assert!(after < 4.0 * before, "{id}: {after}, and {before} while nothing moves");
+        }
+    }
+
+    #[test]
+    fn a_band_moved_while_it_plays_ends_up_as_one_that_was_set_before() {
+        let h = vec![[room(41, 0.4), room(42, 0.6)].concat(), [room(43, 0.7), room(44, 0.4)].concat()];
+        let settings = [("lf_decay", 40.0), ("mf_decay", 160.0), ("hf_level", -9.0), ("lmf_level", 6.0), ("lmf_on", 0.0)];
+        let mut set_before = ConvolutionReverb::new();
+        for (id, value) in [("mix", 100.0)].iter().chain(&settings) {
+            set_before.set_param(id, *value);
+        }
+        set_before.load_impulse(Some(&SampleBuffer { sample_rate: 48_000.0, channels: h.clone() }));
+        set_before.prepare(48_000.0, 512, 2);
+        let mut moved = reverb(h.clone(), 48_000.0, 2);
+        let mut untouched = reverb(h, 48_000.0, 2);
+        for (id, value) in settings {
+            moved.set_param(id, value);
+            run(&mut moved, &[noise(45, 700), noise(46, 700)], 64);
+        }
+        run(&mut moved, &[noise(47, 48_000), noise(48, 48_000)], 64);
+        assert_eq!(moved.renewing.1, 0, "all of it follows within a second");
+        assert_eq!(click(&mut moved), click(&mut set_before));
+        assert_ne!(click(&mut moved), click(&mut untouched));
+        // Back where they were, the response plays exactly as it was recorded.
+        for (id, _) in settings {
+            moved.set_param(id, INFO.params.iter().find(|p| p.id == id).unwrap().default);
+        }
+        run(&mut moved, &[noise(47, 48_000), noise(48, 48_000)], 512);
+        assert_eq!(click(&mut moved), click(&mut untouched));
+    }
+
+    /// Settings that arrive after the response, as a bounce sends them, are there from its first sample.
+    #[test]
+    fn a_render_starts_with_its_settings() {
+        let mut live = reverb(vec![room(49, 0.5)], 48_000.0, 1);
+        live.set_offline(true);
+        live.set_param("mf_level", -12.0);
+        live.reset();
+        let first = click(&mut live);
+        assert_eq!(first, click(&mut live));
+    }
+
     #[test]
     fn a_pre_delay_that_moves_does_not_click() {
         let tone: Vec<f32> = (0..96_000).map(|i| 0.5 * (std::f32::consts::TAU * 220.0 * i as f32 / 48_000.0).sin()).collect();
@@ -1347,7 +1812,7 @@ mod tests {
     fn no_two_long_transforms_fall_in_one_short_block_on_two_channels() {
         let period = STAGES[3].0 / BLOCK;
         for (len, count) in [9000, 12_288, 40_000, 49_152, 150_000, 400_000].into_iter().flat_map(|len| [(len, 1), (len, 2)]) {
-            let responses = vec![sparse(24, len, &[0, len - 1]); count];
+            let splits: Vec<Arc<Split>> = Split::new(vec![sparse(24, len, &[0, len - 1]); count], 48_000.0).into_iter().map(Arc::new).collect();
             let mut planner = FftPlanner::new();
             let mut busy = vec![0usize; 3 * period];
             let block = [0.0_f32; BLOCK];
@@ -1356,7 +1821,7 @@ mod tests {
             for (index, (size, ..)) in STAGES.iter().enumerate().skip(1) {
                 let mut t = Transform::new(&mut planner, *size);
                 for lane in 0..2 {
-                    let Some(mut stage) = stage(&responses, index, lane, &mut t) else { continue };
+                    let Some(mut stage) = stage(&splits, &Shape::default(), index, lane, &mut t) else { continue };
                     stage.clear();
                     for (tick, count) in busy.iter_mut().enumerate() {
                         let forward = stage.fill + BLOCK >= stage.size;

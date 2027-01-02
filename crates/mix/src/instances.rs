@@ -235,22 +235,26 @@ pub fn create_instance(id: &str, state: Option<&[u8]>, sample_rate: f32, max_blo
 /// the spec names, worked out here, with the settings of its insert. For the control thread.
 pub fn create_spec_instance(spec: &InstanceSpec, s: &Session, sample_rate: f32, max_block: usize) -> Option<NewInstance> {
     let mut made = create_instance(&spec.id, spec.state.as_deref(), sample_rate, max_block, spec.ch)?;
-    if let Some(audio) = spec.impulse.and_then(|id| s.pool.get(id)) {
-        let response = super::midi::PoolSample(Arc::clone(audio));
-        made.plugin.load_impulse(Some(&response as &dyn SampleSource));
-    }
     if spec.state.is_some() && is_third_party(&spec.id) {
         made.settle(s, spec.track, spec.slot);
     }
-    if spec.impulse.is_some() || soundcraft_dsp::keeps_file(&spec.id) {
+    let own = spec.impulse.is_some() || soundcraft_dsp::keeps_file(&spec.id);
+    if own {
         // It takes over while the track plays: it starts at its settings. On the way there from the
         // defaults, a reverb at Mix 100 % would let the dry track through.
         if let Some(ins) = s.track(spec.track).and_then(|t| t.mixer.inserts.get(spec.slot)?.as_ref()) {
             for (id, value) in &ins.params {
                 made.plugin.set_param(id, *value);
             }
-            made.plugin.reset();
         }
+    }
+    // After the settings: a reverb that shapes its response then does it once, here.
+    if let Some(audio) = spec.impulse.and_then(|id| s.pool.get(id)) {
+        let response = super::midi::PoolSample(Arc::clone(audio));
+        made.plugin.load_impulse(Some(&response as &dyn SampleSource));
+    }
+    if own {
+        made.plugin.reset();
     }
     Some(made)
 }
