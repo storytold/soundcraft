@@ -20,6 +20,7 @@ pub(super) fn window_view(ins: &soundcraft_model::Insert) -> soundcraft_model::I
         active: ins.active,
         preset: ins.preset.clone(),
         state: None,
+        own_params: Default::default(),
         sample: ins.sample,
     }
 }

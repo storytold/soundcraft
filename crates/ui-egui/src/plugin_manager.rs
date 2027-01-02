@@ -203,7 +203,7 @@ pub struct PluginManager {
     /// Mark the new plugins seen after the next read.
     opening: bool,
     /// Put the keyboard in the search field when the window is next drawn.
-    focus_search: bool,
+    focus_search: crate::plugin_browser::SearchFocus,
     /// Opened on request while docked behind another tab: the dock brings it to the front once.
     pub(crate) reveal: bool,
     saved: bool,
@@ -251,7 +251,7 @@ impl PluginManager {
 
     /// Asked for while it is open already: to the front, with the keyboard in the search. What it shows stays.
     pub(crate) fn come_forward(&mut self) {
-        self.focus_search = true;
+        self.focus_search.anywhere();
         self.reveal = true;
     }
 
@@ -571,9 +571,7 @@ fn body(app: &mut SoundApp, ui: &mut Ui) {
             .hint_text(crate::localization::text("Search name, maker or category"))
             .desired_width((ui.available_width() - 420.0).max(140.0));
         let search = crate::widgets::named_text_field(ui.add(field), crate::localization::text("Search installed plugins"));
-        if std::mem::take(&mut app.plugin_manager.focus_search) {
-            search.request_focus();
-        }
+        app.plugin_manager.focus_search.give(&search);
         ui.spacing_mut().item_spacing.x = 5.0;
         let chips = [
             (Show::All, crate::localization::text("All").to_string()),

@@ -256,3 +256,18 @@ fn a_floating_list_closed_beside_its_shown_dock_reopens_floating() {
     h.run_steps(4);
     assert_eq!(h.state().ui.docking.layout().floating.iter().find(|w| w.contains(&Panel::Clips)).map(|w| w.rect), Some(floated));
 }
+
+/// A panel opened by its shortcut leaves the keyboard with the session, where the dock's own rule puts it on the panel's
+/// first tab.
+#[test]
+fn space_plays_right_after_a_floating_panel_opens_from_the_keyboard() {
+    let mut h = harness(None, 1600.0, 1.0);
+    h.key_press(egui::Key::ArrowDown);
+    h.run_steps(3);
+    h.key_press_modifiers(egui::Modifiers::COMMAND, egui::Key::Num5);
+    h.run_steps(4);
+    assert!(h.state().ui.show_memory_locations, "the shortcut opens Memory Locations");
+    h.key_press(egui::Key::Space);
+    h.run_steps(3);
+    assert!(h.state().engine.transport.playing);
+}

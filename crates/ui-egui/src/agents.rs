@@ -245,8 +245,15 @@ mod tests {
     fn agents(dir: &Path, switch: AgentSwitch, scope_for: ScopeFn) -> Agents {
         let mut settings = AgentSettings::default();
         settings.control_port = 0;
-        Agents::new(Some(dir.to_path_buf()), "SoundCraft test".into(), switch, false, settings, Box::new(|_, _| Ok(())), scope_for)
-            .with_default_folder(Some(dir.join("Agents")))
+        let agents = Agents::new(Some(dir.to_path_buf()), "SoundCraft test".into(), switch, false, settings, Box::new(|_, _| Ok(())), scope_for)
+            .with_default_folder(Some(dir.join("Agents")));
+        at_once(agents)
+    }
+
+    /// `agents` with the link's file work done when `sync` returns, not in a later pass.
+    fn at_once(mut agents: Agents) -> Agents {
+        agents.link = agents.link.take().map(|link| link.jobs(Arc::new(craft_host::InlineJobs)));
+        agents
     }
 
     fn app() -> crate::SoundApp {
@@ -385,7 +392,7 @@ mod tests {
             let mut settings = AgentSettings::default();
             (settings.control_port, settings.allow_agent_control) = (0, allow);
             let read_only: SaveFn = Box::new(|_, _| Err("read-only".into()));
-            Agents::new(
+            let agents = Agents::new(
                 Some(dir.clone()),
                 "SoundCraft test".into(),
                 AgentSwitch::fixed(false, false),
@@ -394,7 +401,8 @@ mod tests {
                 read_only,
                 Box::new(no_folders),
             )
-            .with_default_folder(Some(dir.join("Agents")))
+            .with_default_folder(Some(dir.join("Agents")));
+            at_once(agents)
         };
         for key in ["connectAgents", "allowAgentControl"] {
             let mut on = window(true, true);

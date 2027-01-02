@@ -193,7 +193,7 @@ impl<'a> Builder<'a> {
             start_tc,
             tc_rate: frame_rate(self.session),
             embedded: None,
-            markers: Vec::new(),
+            markers: [].into(),
             nested: None,
         });
         self.media.push(media);

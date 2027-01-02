@@ -1249,7 +1249,7 @@ impl MonoWavAaf {
                 start_tc: None,
                 tc_rate: FrameRate::FPS_25,
                 embedded: embedded.then(|| (0..frames).flat_map(|n| ((n as i16).wrapping_add(i as i16)).to_le_bytes()).collect()),
-                markers: Vec::new(),
+                markers: [].into(),
                 nested: None,
             });
             let clip = CClip {
@@ -1654,7 +1654,7 @@ impl DocAaf {
             start_tc: None,
             tc_rate: FrameRate::FPS_25,
             embedded: embedded.then(|| (0..frames).flat_map(|n| (n as i16).to_le_bytes()).collect()),
-            markers: Vec::new(),
+            markers: [].into(),
             nested: None,
         }
     }
@@ -4009,7 +4009,7 @@ fn an_omf_source_too_large_for_the_reader_is_refused_by_name_and_never_imports_a
 fn an_omf_track_with_8_bit_audio_is_refused_by_its_depth() {
     let f = DocAaf::new();
     let mut low = f.source("Low", 48000, true);
-    (low.bits, low.embedded) = (8, Some(vec![128; 48000]));
+    (low.bits, low.embedded) = (8, Some(vec![128; 48000].into()));
     let path = two_track_omf(&f, low, f.source("Full", 48000, true));
     let p = Engine::default().execute("file.preview_aaf", &json!({"path": path, "media_dir": f.dir})).unwrap();
     assert!(p["tracks"][0]["problem"].as_str().unwrap().contains("8-bit"), "{p}");

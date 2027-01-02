@@ -382,9 +382,6 @@ fn set(e: &mut Engine, p: &Value) -> Result<Value> {
     let preset = str_param(p, "preset").unwrap_or_default();
     replace(e, SET, (t, slot), &plugin, preset, held, |ins| {
         ins.params = values.iter().cloned().collect();
-        ins.state = None;
-        if let Some(state) = &state {
-            ins.set_state_bytes(state);
-        }
+        ins.set_state_bytes(state.as_deref().unwrap_or_default());
     })
 }

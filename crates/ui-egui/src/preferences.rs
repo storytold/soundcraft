@@ -2233,7 +2233,8 @@ mod tests {
         harness.run_steps(4);
         harness.ctx.memory_mut(|memory| memory.request_focus(egui::Id::unique("preferences_search")));
         harness.run_steps(1);
-        assert!(harness.ctx.memory(|memory| memory.has_focus(egui::Id::unique("preferences_search"))));
+        // The field hands the focus to its text.
+        assert!(craft_ui::runtime::focus::has(&harness.ctx, egui::Id::unique("preferences_search")));
         let state = harness.state_mut();
         state.preferences.draft.as_mut().unwrap().theme = ThemeMode::Light;
 

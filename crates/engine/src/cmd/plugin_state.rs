@@ -201,7 +201,7 @@ fn insert_state(e: &mut Engine, p: &Value) -> Result<Value> {
         }
         match &state {
             Some(bytes) => ins.set_state_bytes(bytes),
-            None => ins.state = None,
+            None => ins.set_state_bytes(&[]),
         }
         settled(s).inspect(|flag| soundcraft_mix::note_settled(s, flag))
     };
@@ -216,7 +216,7 @@ fn insert_state(e: &mut Engine, p: &Value) -> Result<Value> {
             if let Some(ins) = insert_mut(std::sync::Arc::make_mut(doc), t, slot) {
                 match &state {
                     Some(bytes) => ins.set_state_bytes(bytes),
-                    None => ins.state = None,
+                    None => ins.set_state_bytes(&[]),
                 }
             }
             if let Some(flag) = &settled {
