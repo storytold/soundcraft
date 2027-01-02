@@ -141,6 +141,7 @@ pub(crate) use edit::set_locator_values;
 pub use edit::{locator_values, locators};
 pub(crate) use mix::{LinkedMoves, linked_inserts};
 pub use mix::{output_routes_to_track, route_to_track_destinations, route_to_track_refusal};
+pub use options::WAIT_FOR_NOTE;
 pub(crate) use plugin_state::insert_mut;
 pub use strip_silence::strip_silence_scan;
 pub use tab::tab_stop_ahead;

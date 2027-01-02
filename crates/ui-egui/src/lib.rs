@@ -261,6 +261,9 @@ pub struct UiState {
     pub undo_levels: usize,
     /// The level a send made in the Mix window starts at (Preferences › Mixing).
     pub sends_default: preferences::SendsDefault,
+    /// F11 turns Wait for Note on and off (Preferences › MIDI). Off by default: on macOS F11 is
+    /// the system's Show Desktop key.
+    pub f11_wait_for_note: bool,
     /// Preferences › Operation › Link Record and Play Faders: one fader level for recording and
     /// playback. Off by default: an armed audio track has its own record level.
     pub link_record_play_faders: bool,
@@ -459,6 +462,7 @@ impl Default for UiState {
             insert_slots: mix_window::InsertLayout::default(),
             undo_levels: 64,
             sends_default: preferences::SendsDefault::default(),
+            f11_wait_for_note: false,
             link_record_play_faders: false,
             loop_record_new_playlists: false,
             #[cfg(any(unix, windows))]
@@ -1125,9 +1129,10 @@ pub struct SoundApp {
     /// The status Stop (or the failure that ended the recording) left about that take: a later fault
     /// is said after it, replacing what an earlier one said there. Cleared with `take_unread`.
     take_notice: Option<String>,
-    /// The recording that ended with `take_unread` ended since the input was last checked: a fault of
-    /// its disk that the recorder reports now is that recording's, and its status already says what
-    /// becomes of the take. Cleared by the first check of the input after that.
+    /// The recording that ended with `take_unread`, or whose takes are still being finished, ended
+    /// since the input was last checked: a fault of its disk that the recorder reports now is that
+    /// recording's, and the status already says what becomes of a take it couldn't read back.
+    /// Cleared by the first check of the input after that.
     take_just_ended: bool,
     /// The plan in `take_plan` isn't known to be in an autosave: the last write of it failed.
     take_unsaved: bool,
@@ -1452,6 +1457,22 @@ pub struct SoundApp {
     /// the same device, lost a moment later, adds itself to that message instead of replacing it.
     /// Cleared when the transport starts or the devices reopen.
     record_ready_lost: Option<(f64, String)>,
+    /// Wait for Note: the transport was waiting for a MIDI event last frame (the inputs that
+    /// count are handed to the MIDI feed every frame while it waits).
+    note_wait: bool,
+    /// Wait for Note: while the pass that a MIDI event started is set up, when that event
+    /// arrived (the clock of the MIDI feed). The pass begins from it and the playhead is placed
+    /// by it.
+    note_start: Option<i64>,
+    /// The selection a Record that only armed the transport (Wait for Note) was asked with, when
+    /// that is not the one played (a Return to Zero in its frame moved that), and the one played
+    /// then ([`soundcraft_engine::playback_range`]). The pass records into it while that stays as
+    /// it was.
+    record_ready_asked: Option<(Range, Range)>,
+    /// Wait for Note: a pass that a MIDI event started, whose audio takes wait to be placed
+    /// until the audio engine says how far past the start point it started the playhead.
+    /// Holds the delay measured here, for a pass stopped before that.
+    note_lead: Option<i64>,
     pub quit_requested: bool,
     /// A take was still recording, or in its punch tail, when Quit was asked for: it stays in the
     /// autosave also when its tail ends, and the take is placed, before the window closes.

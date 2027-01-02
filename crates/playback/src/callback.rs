@@ -548,6 +548,20 @@ pub(crate) struct AudioState {
     /// running: should the pass also end in this callback, its last read of the queue still
     /// counts from when it began.
     midi_started: bool,
+    /// Wait for Note: the events that arrived since the one that starts the pass, while the
+    /// transport is stopped ([`midi::MidiFeed::waited_event`]), and the losses of input among them
+    /// (entries of status [`midi::RecordedMidi::LOST`]). The pass is not running yet; the command
+    /// that starts it ([`Cmd::PlayFromEvent`]) writes them into the take. Room for
+    /// [`MIDI_HELD`], allocated here and never grown.
+    midi_held: Vec<(i64, LiveMidi)>,
+    /// Wait for Note: when `midi_held` was full, the first event that did not fit and the ports
+    /// ([`midi_port_bit`]) of all that did not: the take says input was lost there.
+    midi_held_lost: Option<(i64, u64)>,
+    /// Wait for Note: the time the pass that a note began counts from, once the command that
+    /// turns recording on was read while stopped, until the one that starts the transport is
+    /// ([`Cmd::PlayFromEvent`]). The UI stops waiting in between, and the feed no longer says a
+    /// pass is pending: what arrives meanwhile is still held for the pass.
+    midi_hold_from: Option<i64>,
     /// Where the transport will start for a pass begun from stop whose start command was read
     /// and whose Play was not: what is played until then goes there.
     midi_waiting: Option<Samples>,
@@ -610,6 +624,14 @@ pub(crate) struct AudioState {
 /// Live MIDI events the engine is handed in one block, within what every instrument's own event
 /// queue holds. More than that due in one block wait for the next one ([`AudioState::due_midi`]).
 pub(crate) const MIDI_EVENTS: usize = 256;
+
+/// Wait for Note: live MIDI events (and losses) held from the waited event until the pass
+/// starts. The wait lasts until the UI notices the event and its command arrives: a frame and a
+/// few callbacks, not one callback. So it holds as much as the recorded queue
+/// ([`midi::RECORDED`]): a pass that a note starts keeps a burst played right after the key, as
+/// a pass started with Play does. Allocated with the state (16 bytes an event, 256 KiB), never
+/// on the audio thread.
+pub(crate) const MIDI_HELD: usize = midi::RECORDED;
 
 /// Live MIDI events waiting to be played: all that one callback can find in the queue from the
 /// devices, on top of as many still waiting from the callbacks before. More than that counts as
@@ -740,6 +762,9 @@ impl AudioState {
             midi_stopped_loop: None,
             midi_stopped_end: None,
             midi_started: false,
+            midi_held: Vec::with_capacity(MIDI_HELD),
+            midi_held_lost: None,
+            midi_hold_from: None,
             midi_waiting: None,
             midi_started_at: None,
             heard_from: 0,
@@ -768,7 +793,7 @@ impl AudioState {
         let mut answered = 0;
         while self.install_pending_publication() {
             let Ok(c) = self.rx.try_recv() else { break };
-            let transport = matches!(c, Cmd::Play { .. } | Cmd::Stop | Cmd::Locate(_));
+            let transport = matches!(c, Cmd::Play { .. } | Cmd::PlayFromEvent { .. } | Cmd::Stop | Cmd::Locate(_));
             answered += u64::from(transport);
             if transport || matches!(c, Cmd::Recording(..) | Cmd::Punch(..)) {
                 self.shared.heard.midi_punch_read.store(false, Ordering::Relaxed);
@@ -783,6 +808,9 @@ impl AudioState {
                 Cmd::Midi(f) => {
                     self.mix.midi_ports = Some(Arc::clone(f.ports()));
                     self.midi = Some(f);
+                    self.midi_held.clear();
+                    self.midi_held_lost = None;
+                    self.midi_hold_from = None;
                     // Another feed: releases of what is held now would never come.
                     self.midi_pending.clear();
                     self.midi_lost = u64::MAX;
@@ -851,8 +879,13 @@ impl AudioState {
                     }
                     self.midi_stopped = None;
                     self.midi_waiting = None;
+                    self.midi_hold_from = None;
                     // The pass has begun here: its start is no longer waited for.
                     if r && let Some(feed) = &self.midi {
+                        // A pass that a note began from stop: held for until its start is read.
+                        if !self.playing && feed.event_pass_pending() {
+                            self.midi_hold_from = Some(feed.record_from());
+                        }
                         if feed.begin_pending() {
                             self.midi_waiting = feed.pass_start();
                             self.midi_started_at = self.midi_waiting;
@@ -912,8 +945,61 @@ impl AudioState {
                 Cmd::Clock(clock) => self.clock = clock,
                 #[cfg(test)]
                 Cmd::OldSessions(tx) => self.old_sessions = Some(tx),
+                Cmd::PlayFromEvent { id, from, end, looped, at } => {
+                    // Numbered as a Play is, for Retrospective Record. The transport stood still
+                    // while it waited: nothing played before it is kept, and the event that
+                    // starts the pass, and what follows, are the take's.
+                    if let Some(feed) = &self.midi {
+                        feed.retro_mark(i64::try_from(id).unwrap_or(i64::MAX), midi::RetroMidi::PLAY);
+                    }
+                    let looped = looped.filter(|r| super::loops(*r));
+                    // The event is at `from`, and the player hears the timeline go on from it:
+                    // the playhead is where it would be had it started with the event, plus the
+                    // output latency, since what is rendered now is heard that much later. The
+                    // held events are placed by their time after the event and the live ones by
+                    // the heard playhead (`TakeWriter::at`), which both count from the event, so
+                    // the first live events never land before the held ones. Inside what is to
+                    // be played.
+                    let room = looped.map(|l| l.end).or(end).map_or(i64::MAX, |e| e.saturating_sub(from).saturating_sub(1).max(0));
+                    let lag = self.heard_lag(self.session.sample_rate.as_f64(), self.speed());
+                    let since = self.midi.as_ref().map_or(0, |f| self.frames_since(f.clock(), at)).saturating_add(lag).min(room);
+                    self.break_heard();
+                    self.pos = from.saturating_add(since);
+                    #[cfg(any(target_os = "linux", target_os = "macos", target_os = "windows"))]
+                    if let Some(clock) = &mut self.clock {
+                        clock.locate(self.pos);
+                    }
+                    self.shared.event_start.store(since, Ordering::Relaxed);
+                    // Nothing before the event was heard in this pass, and its take starts empty:
+                    // `write_held` says how far the held events reach.
+                    self.heard_from = from;
+                    self.midi_reach = Samples::MIN;
+                    self.end = end;
+                    self.looped = looped;
+                    self.midi_wraps = 0;
+                    self.midi_rounds = 0;
+                    self.midi_stopped = None;
+                    self.midi_waiting = None;
+                    self.midi_hold_from = None;
+                    // A playback of its own, as after a Play.
+                    self.wrapped = false;
+                    self.started = (from, 0);
+                    self.laps = 0;
+                    self.retro_lap = 0;
+                    self.playing = true;
+                    self.drop_waiting();
+                    self.rendered_since_reset = false;
+                    // Not a reset: the key that started the pass is still down, and it goes on
+                    // sounding as it did while the transport waited.
+                    self.mix.start_at(self.pos);
+                    self.pass_started = true;
+                    self.write_held(from, at);
+                }
                 Cmd::Taken(count) => self.taken = Some(count),
                 Cmd::Play { id, from, end, looped } => {
+                    self.midi_held.clear();
+                    self.midi_held_lost = None;
+                    self.midi_hold_from = None;
                     // What was played before this Play is in the queue ahead of its mark.
                     self.read_before_mark();
                     if let Some(feed) = &self.midi {
@@ -950,6 +1036,9 @@ impl AudioState {
                 Cmd::Auditions(a) => self.mix.set_auditions(a),
                 Cmd::WatchInserts(track, slots) => self.mix.watch_inserts(track, slots),
                 Cmd::Stop => {
+                    self.midi_held.clear();
+                    self.midi_held_lost = None;
+                    self.midi_hold_from = None;
                     // Everything played up to the Stop is in the queue ahead of its mark: what
                     // Retrospective Record waits for.
                     if self.playing {
@@ -973,6 +1062,9 @@ impl AudioState {
                     self.mix.reset();
                 }
                 Cmd::Locate(at) => {
+                    self.midi_held.clear();
+                    self.midi_held_lost = None;
+                    self.midi_hold_from = None;
                     #[cfg(any(target_os = "linux", target_os = "macos", target_os = "windows"))]
                     if let Some(clock) = &mut self.clock {
                         clock.locate(at);
@@ -1018,6 +1110,52 @@ impl AudioState {
                 taken.fetch_add(answered, Ordering::Release);
             }
         }
+    }
+
+    /// The counts a playback keeps from its Play on: whether the loop went round, where it
+    /// started and the rounds since, and the round Retrospective Record last marked.
+    #[cfg(test)]
+    pub(crate) fn play_counts(&self) -> (bool, (Samples, u32), u32, u32) {
+        (self.wrapped, self.started, self.laps, self.retro_lap)
+    }
+
+    /// Session frames (at normal speed) from `since` to `now`, both on the feed's clock.
+    fn frames_since(&self, now: i64, since: i64) -> i64 {
+        (now.saturating_sub(since).max(0) as f64 * self.session.sample_rate.as_f64() / 1e6) as i64
+    }
+
+    /// Wait for Note: write the events held since the one that arrived at `at` into the take, at
+    /// their places from `from` on (never past the playhead), and let the rest go. The take's
+    /// reach (`midi_reach`) moves to the last of them, so a live event read later is never placed
+    /// before what was held.
+    fn write_held(&mut self, from: Samples, at: i64) {
+        let held = std::mem::take(&mut self.midi_held);
+        let overflow = self.midi_held_lost.take();
+        if let Some(feed) = &self.midi
+            && self.recording
+        {
+            let kept = |stamp: i64| stamp >= at && stamp <= feed.record_until();
+            let place = |stamp: i64| from.saturating_add(self.frames_since(stamp, at)).min(self.pos.saturating_sub(1).max(from));
+            let mut reach = self.midi_reach;
+            for (stamp, e) in held.iter().filter(|(stamp, _)| kept(*stamp)) {
+                let at = place(*stamp);
+                if e.status == midi::RecordedMidi::LOST {
+                    feed.record_lost(at, *stamp, midi_port_bit(e.port));
+                } else {
+                    feed.record(at, *stamp, e);
+                }
+                reach = reach.max(at);
+            }
+            // What did not fit came after all of it.
+            if let Some((stamp, ports)) = overflow.filter(|(stamp, _)| kept(*stamp)) {
+                let at = place(stamp);
+                feed.record_lost(at, stamp, ports);
+                reach = reach.max(at);
+            }
+            self.midi_reach = reach;
+        }
+        self.midi_held = held;
+        self.midi_held.clear();
     }
 
     /// Install in FIFO order. The worker uses only try_lock. A short control-side
@@ -1305,6 +1443,16 @@ impl AudioState {
         // for an event, by when it happened (`TakeWriter::within`). A pass may also be begun from
         // stop while the queue is read, so that is asked again below.
         let record = pass.record || pass.playing || pass.start.is_some();
+        // Wait for Note, stopped: what comes from the event that starts the pass on is held for
+        // it, losses too, at their places (see `hold`). That event may come while the queue is
+        // read: from then on this callback holds too (see below). Once the UI has begun the pass
+        // its time counts, also after the command that turns recording on was read and until
+        // the one that starts the transport is (`midi_hold_from`): the UI stops waiting in
+        // between.
+        let hold_from = self.midi_hold_from;
+        let waited = || feed.waited_event().or_else(|| feed.event_pass_pending().then(|| feed.record_from())).or(hold_from);
+        let waiting = !pass.playing && !pass.running;
+        let mut holding = waiting && waited().is_some();
         // When each flagged port lost its input, by the place of its bit.
         let mut lost_time = [i64::MIN; 64];
         let flagged = input_lost;
@@ -1369,6 +1517,12 @@ impl AudioState {
         let mut marks = input_lost;
         let mut unplayed = 0u64;
         while let Some((stamp, e)) = feed.next() {
+            // The event that starts the pass arrived after the callback began to read the queue
+            // (it is noted before it is in the queue): what follows it in the queue, a mark of a
+            // loss too, is held for the pass like what a later callback reads.
+            if !holding && waiting && waited().is_some() {
+                holding = true;
+            }
             let record = record || take.waiting().is_some();
             let age = frames(stamp);
             let take_age = take_frames(stamp);
@@ -1396,13 +1550,19 @@ impl AudioState {
                     // an overflow whose mark never got into the queue comes before the close.
                     *t = again;
                 }
-                if record && !told {
+                if (record || holding) && !told {
                     while let Some((other, at)) = next_mark(&lost_time, marks, stamp) {
                         take.lost(at, take_frames(at).min(callback).max(take_age), other);
+                        if holding {
+                            hold_lost(&mut self.midi_held, &mut self.midi_held_lost, waited(), at, other);
+                        }
                         flag_seen(&mut self.midi_flag_seen, other, at);
                         marks &= !other;
                     }
                     take.lost(stamp, take_age, bit);
+                    if holding {
+                        hold_lost(&mut self.midi_held, &mut self.midi_held_lost, waited(), stamp, bit);
+                    }
                 }
                 self.midi_pending.retain(|(_, p)| bit & midi_port_bit(p.port) == 0);
                 self.midi_lost |= bit;
@@ -1411,10 +1571,13 @@ impl AudioState {
                 }
                 continue;
             }
-            if record {
+            if record || holding {
                 while let Some((bit, at)) = next_mark(&lost_time, marks, stamp) {
                     // Not older than this callback's own events, nor newer than this one.
                     take.lost(at, take_frames(at).min(callback).max(take_age), bit);
+                    if holding {
+                        hold_lost(&mut self.midi_held, &mut self.midi_held_lost, waited(), at, bit);
+                    }
                     flag_seen(&mut self.midi_flag_seen, bit, at);
                     marks &= !bit;
                 }
@@ -1426,16 +1589,13 @@ impl AudioState {
             }
             // Asked for every event: a pass may begin while the queue is being read.
             take.event(stamp, take_age, &e);
-            // Outside a pass, while the transport runs, it is kept for Retrospective Record where
-            // it was heard. Nothing is kept while the transport stands still.
-            // A round the loop went since the last one kept is marked ahead of it.
-            if !take.within(stamp) && pass.playing && !pass.stopped {
-                let (at, lap) = take.heard_at(take_age);
-                let wraps = u8::try_from(lap.saturating_sub(self.retro_lap).min(2)).unwrap_or(2);
-                if feed.retro(at, &e, wraps, pass.looped.map_or(at, |l| l.end)) {
-                    self.retro_lap = self.retro_lap.max(lap);
-                }
+            // Wait for Note: from the event that starts the pass on, kept for the command that
+            // starts it. Once the UI has begun the pass, the time it begun it from counts (the
+            // UI may stop waiting before this thread reads the command).
+            if held_for_wait(&pass, &waited, stamp) {
+                hold(&mut self.midi_held, &mut self.midi_held_lost, stamp, e);
             }
+            keep_retro(feed, &take, &pass, &mut self.retro_lap, (stamp, take_age), &e);
             // From before its port's loss: its release may be among what was lost.
             if input_lost & midi_port_bit(e.port) != 0 && stamp <= feed.lost_at(e.port) {
                 continue;
@@ -1458,13 +1618,18 @@ impl AudioState {
             let due = self.midi_pending.last().map_or(due, |(last, _)| due.max(*last));
             self.midi_pending.push((due, e));
         }
-        if record || take.waiting().is_some() {
+        if record || holding || take.waiting().is_some() {
             // Nothing arrived after these losses: their marks close the callback's events.
             while let Some((bit, at)) = next_mark(&lost_time, marks, i64::MAX) {
                 take.lost(at, take_frames(at).min(callback), bit);
+                if holding {
+                    hold_lost(&mut self.midi_held, &mut self.midi_held_lost, waited(), at, bit);
+                }
                 flag_seen(&mut self.midi_flag_seen, bit, at);
                 marks &= !bit;
             }
+        }
+        if record {
             // Rounds rendered but not heard yet stay owed to the next callback.
             let owed = take.flush();
             self.midi_wraps = self.midi_wraps.saturating_add(owed);
@@ -2246,6 +2411,50 @@ impl AudioState {
 fn whole(x: f64) -> f64 {
     let n = x.round();
     if (n - x).abs() < 1e-6 { n } else { x }
+}
+
+/// Outside a pass, while the transport runs, `e` (that arrived at `stamp`, `age` ago) is kept for
+/// Retrospective Record where it was heard. Nothing is kept while the transport stands still,
+/// also while it waits for a note. A round the loop went since the last one kept (`retro_lap`) is
+/// marked ahead of it.
+fn keep_retro(feed: &midi::MidiFeed, take: &TakeWriter<'_>, pass: &Pass, retro_lap: &mut u32, (stamp, age): (i64, i64), e: &LiveMidi) {
+    if !take.within(stamp) && pass.playing && !pass.stopped {
+        let (at, lap) = take.heard_at(age);
+        let wraps = u8::try_from(lap.saturating_sub(*retro_lap).min(2)).unwrap_or(2);
+        if feed.retro(at, e, wraps, pass.looped.map_or(at, |l| l.end)) {
+            *retro_lap = (*retro_lap).max(lap);
+        }
+    }
+}
+
+/// Wait for Note: whether an event that arrived at `stamp` is held for the pass that a note
+/// starts: the transport stands still and the event is not before the one it waited for
+/// (`waited`, read only then).
+fn held_for_wait(pass: &Pass, waited: &impl Fn() -> Option<i64>, stamp: i64) -> bool {
+    !pass.playing && !pass.running && waited().is_some_and(|w| stamp >= w)
+}
+
+/// Wait for Note: keep `e`, stamped `stamp`, for the pass in `held`. Once that is full, or
+/// something already did not fit, it goes: `lost` keeps when the first of those came and the
+/// ports of all of them, so the take says input was lost there (a release may be among it).
+fn hold(held: &mut Vec<(i64, LiveMidi)>, lost: &mut Option<(i64, u64)>, stamp: i64, e: LiveMidi) {
+    if lost.is_none() && held.len() < held.capacity() {
+        held.push((stamp, e));
+    } else {
+        let bits = midi_port_bit(e.port);
+        *lost = Some(lost.map_or((stamp, bits), |(at, b)| (at, b | bits)));
+    }
+}
+
+/// [`hold`] the loss of the ports in `bits` at `at`, when it is not before the event the wait
+/// started from (`waited`).
+fn hold_lost(held: &mut Vec<(i64, LiveMidi)>, lost: &mut Option<(i64, u64)>, waited: Option<i64>, at: i64, bits: u64) {
+    if !waited.is_some_and(|w| at >= w) {
+        return;
+    }
+    for bit in (0..64u8).filter(|b| bits & (1u64 << b) != 0) {
+        hold(held, lost, at, LiveMidi { offset: 0, port: bit_port(bit), status: midi::RecordedMidi::LOST, data1: 0, data2: 0, echo: false });
+    }
 }
 
 /// A port that the bit at place `bit` of a lost-ports mask ([`midi_port_bit`]) stands for. The
