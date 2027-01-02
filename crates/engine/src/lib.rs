@@ -30,6 +30,7 @@ pub mod keys;
 mod live;
 #[cfg(any(unix, windows))]
 pub use io::managed;
+pub mod midi_learn;
 pub mod no_input;
 pub mod open_files;
 pub mod plugin_catalog;

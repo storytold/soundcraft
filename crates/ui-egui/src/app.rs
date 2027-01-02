@@ -13,6 +13,7 @@ mod control;
 mod files;
 mod input;
 mod midi;
+mod midi_learn;
 pub(crate) mod param_touch;
 pub(crate) use midi::RetroBuffer;
 pub(crate) mod playback;
@@ -27,6 +28,7 @@ pub(crate) use commands::shown_section_text;
 pub(crate) use input::{HeldPress, mix_raw_input};
 pub(crate) use midi::MidiPreview;
 pub(crate) use midi::MidiTakeChanges;
+pub(crate) use midi_learn::context_menu;
 pub(crate) use param_touch::ParamTouches;
 #[cfg(test)]
 pub(crate) use playback::automation_step_due;
@@ -106,6 +108,14 @@ impl SoundApp {
             before_first_frame: true,
             signal: Default::default(),
             midi_inputs: None,
+            midi_learn_mode: Default::default(),
+            midi_learn_target: None,
+            midi_learn_escape: false,
+            ui_input_time: None,
+            midi_route_revision: None,
+            midi_moves: Vec::new(),
+            midi_moved_at: i64::MIN,
+            touched_pans: Default::default(),
             midi_scan_at: 0.0,
             midi_output_ports: None,
             midi_output_scan_at: 0.0,
@@ -303,7 +313,7 @@ impl SoundApp {
             write_start: 0,
             touched: HashSet::new(),
             keep_merge: false,
-            touched_sends: std::collections::HashSet::new(),
+            touched_sends: Default::default(),
             touched_params: ParamTouches::default(),
             last_write_at: i64::MIN,
             write_pass: crate::WritePass::default(),
@@ -334,6 +344,7 @@ impl SoundApp {
             frame_ms: 0.0,
             last_frame: None,
             menu_scans: Default::default(),
+            native_presets: None,
             last_meter_poll: f64::NEG_INFINITY,
             last_meter_block: f64::NEG_INFINITY,
             video: video_track::VideoPool::default(),
@@ -551,7 +562,7 @@ impl SoundApp {
         if hidden {
             self.pointer_down = false;
             self.wants_keyboard = false;
-            if matches!(self.gesture, Some(Gesture::Fader { .. } | Gesture::SendFader { .. })) {
+            if matches!(self.gesture, Some(Gesture::Fader { .. } | Gesture::SendFader { .. } | Gesture::Pan { .. })) {
                 self.gesture = None;
             }
             // Nor hold a MIDI Keyboard window note: its release would only be seen by a UI pass.
@@ -614,12 +625,13 @@ impl SoundApp {
             crate::media_catalog::step(self, ctx);
             updates_ui::tick(self, ctx);
         }
+        self.expire_midi_moves();
         let keep_merge = std::mem::take(&mut self.keep_merge);
         if !self.pointer_down {
             // The Edit window ends its own drags at the release, but it isn't drawn while the Mix window is shown: a
             // drag let go there is over, and would otherwise hold back a take waiting to be placed.
             let edit_shown = self.ui.mix_separate || self.ui.window == MainWindow::Edit;
-            if !edit_shown || matches!(self.gesture, Some(Gesture::Fader { .. } | Gesture::SendFader { .. })) {
+            if !edit_shown || matches!(self.gesture, Some(Gesture::Fader { .. } | Gesture::SendFader { .. } | Gesture::Pan { .. })) {
                 self.gesture = None;
             }
             // The CleanQ editor's wheel or key gesture goes on: it stays one undo step.
@@ -637,6 +649,8 @@ impl SoundApp {
         self.watch_signal();
         // Stop the old playback before sending a replacement session to the audio thread.
         self.handle_transport(dt);
+        self.service_midi(self.uptime);
+        self.service_midi_controls(ctx);
         // A Stop just handled can have started a punch's tail: its frame is asked for now, or an
         // idle or hidden window would finish the take only at the next idle tick, up to a second on.
         if let Some(left) = self.poll_take_tail() {
@@ -676,7 +690,6 @@ impl SoundApp {
         self.autosave_changes();
         self.write_automation();
         self.autosave();
-        self.service_midi(self.uptime);
         self.service_wait_for_note(ctx);
         self.service_midi_output(self.uptime);
         self.update_midi_preview();
@@ -757,6 +770,7 @@ impl SoundApp {
     fn ui_pass(&mut self, ui: &mut egui::Ui) {
         let _language = crate::localization::enter(self.ui.language);
         let ctx = ui.ctx().clone();
+        self.ui_input_time = Some(ctx.input(|i| i.time));
         // egui just processed the scripted key events. A scripted release while the host still
         // physically holds the key would report it up; put the host-only state back before any
         // shortcut or widget reads it.
@@ -849,6 +863,9 @@ impl SoundApp {
         // `DragValue` and text completion), so checking afterwards would see them missing, leave
         // the batch pending, and inject the same edit/navigation/cut again next frame.
         let received_synthetic = self.pass_received_synthetic(&ctx);
+        if self.midi_learn_target.is_some() && ctx.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Escape)) {
+            self.cancel_midi_learn();
+        }
         let held = shortcuts::keys_from_tool_windows(self, &ctx);
         shortcuts::clipboard_keys(&ctx, &self.scripted_key_press_indices());
         shortcuts::handle(self, &ctx);
