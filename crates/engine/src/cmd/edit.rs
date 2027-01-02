@@ -1261,16 +1261,18 @@ fn heal(e: &mut Engine, p: &Value) -> Result<Value> {
 fn trim_to_selection(e: &mut Engine, p: &Value) -> Result<Value> {
     let tracks = tracks_required(e, "edit.trim_to_selection", p)?;
     let r = range_param(e, "edit.trim_to_selection", p)?;
+    let sh = shuffle(e.session());
     let s = e.session_mut();
-    let n: usize = tracks.iter().map(|t| ops::trim_to(s, *t, r)).sum();
+    let n: usize = tracks.iter().map(|t| ops::trim_to(s, *t, r, sh)).sum();
     Ok(json!({"trimmed": n}))
 }
 
 fn trim_edge(e: &mut Engine, p: &Value, start: bool) -> Result<Value> {
     let tracks = tracks_required(e, "edit.trim", p)?;
     let at = position_param(e, "edit.trim", p, "at")?.unwrap_or(e.session().edit.selection.start);
+    let sh = shuffle(e.session());
     let s = e.session_mut();
-    let n: usize = tracks.iter().map(|t| if start { ops::trim_start_to(s, *t, at) } else { ops::trim_end_to(s, *t, at) }).sum();
+    let n: usize = tracks.iter().map(|t| if start { ops::trim_start_to(s, *t, at, sh) } else { ops::trim_end_to(s, *t, at, sh) }).sum();
     Ok(json!({"trimmed": n}))
 }
 
