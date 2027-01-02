@@ -2048,8 +2048,11 @@ impl SoundApp {
         // not where the playhead has got to since.
         let (midi_range, midi_kind) =
             super::midi::midi_take_span(midi_loop, midi_punch, midi_start, stopped_at, self.midi_pass_stopped_at(midi_pass));
-        let (midi_clips, midi_problem) =
-            self.finish_midi_take(midi_range, midi_punch.map(|p| p.end), !placed.clips.is_empty(), midi_confirmed, midi_kind);
+        // Punched in before a loop that was playing: what was played up to it is recorded too. (The pre-roll of
+        // loop recording is not.)
+        let lead_in = (midi_punch.is_none() && super::midi::recorded_loop(&plan).is_none()).then_some(midi_start);
+        let place = soundcraft_engine::io::MidiTakePlace { lead_in, range: midi_range, pass: midi_kind };
+        let (midi_clips, midi_problem) = self.finish_midi_take(midi_punch.map(|p| p.end), !placed.clips.is_empty(), midi_confirmed, place);
         // The MIDI of the pass has joined the "Record" step; the new playlists of a loop
         // recording follow as a step of their own, which the first Undo takes back.
         soundcraft_engine::io::add_loop_playlists(&mut self.engine, &mut placed);
@@ -4028,6 +4031,11 @@ mod bus_take_tests;
 pub(super) mod tests {
     use super::*;
 
+    /// Where the MIDI of a pass in a line over `range` goes.
+    fn in_a_line(range: Range) -> soundcraft_engine::io::MidiTakePlace {
+        soundcraft_engine::io::MidiTakePlace { lead_in: None, range, pass: soundcraft_engine::io::MidiPass::Linear }
+    }
+
     /// Two rounds of a one-second loop, and Stop as the third one starts: both rounds stay whole.
     #[test]
     fn stopping_loop_record_early_in_a_round_keeps_the_finished_rounds() {
@@ -5872,7 +5880,7 @@ pub(super) mod tests {
             std::thread::sleep(std::time::Duration::from_millis(5));
         }
         let to = app.player.as_ref().unwrap().position();
-        app.finish_midi_take(Range::new(app.record_start, to), None, false, true, soundcraft_engine::io::MidiPass::Linear);
+        app.finish_midi_take(None, false, true, in_a_line(Range::new(app.record_start, to)));
         app.autosaver.as_ref().unwrap().flush().unwrap();
 
         let folder = std::fs::read_dir(dir.path()).unwrap().flatten().map(|d| d.path()).find(|d| d.join("recording.json").is_file()).unwrap();
@@ -5914,7 +5922,7 @@ pub(super) mod tests {
             app.service_midi(0.0);
             if at_stop > 0 {
                 app.midi_take_lost = at_stop;
-                app.finish_midi_take(Range::new(0, 48_000), None, false, true, soundcraft_engine::io::MidiPass::Linear);
+                app.finish_midi_take(None, false, true, in_a_line(Range::new(0, 48_000)));
             }
             app.autosaver.as_ref().unwrap().flush().unwrap();
 

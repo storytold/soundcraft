@@ -1,6 +1,6 @@
 //! MIDI played during a record pass, turned into MIDI clips.
 
-use super::midi_spans::{MidiTakeTracks, add_midi_tracks};
+use super::midi_spans::{MidiTakePlace, MidiTakeTracks, add_midi_pass};
 use super::{Clip, ClipContent, Engine, Range, Samples, Session, TrackId, TrackKind};
 use crate::edit::{TimeCtx, add_midi_part};
 use soundcraft_midi::ops::QuantizeOptions;
@@ -776,20 +776,25 @@ pub fn place_midi_recording(
     // The playhead is noted now and then, so the last events can be past it; the range takes them in.
     // The mark of a round is no event: after a loop that was left, it says nothing of where the pass got to.
     let played = events.iter().filter(|ev| ev.status != MidiTakeEvent::WRAP);
-    let stopped = played.map(|ev| ev.at.saturating_add(1)).fold(playhead, Samples::max);
+    let seen = played.map(|ev| ev.at.saturating_add(1)).fold(playhead, Samples::max);
     let (range, pass) = match (plan.looped, plan.punch) {
         (Some(l), _) => {
             // The playhead goes round before what is heard does: one behind the newest event is in the
             // next round, and the keys still down were held to the end of this one.
             let round = events.rsplit(|ev| ev.status == MidiTakeEvent::WRAP).next().unwrap_or_default();
             let stopped = (!lost && round.last().is_none_or(|ev| ev.at <= playhead)).then_some(playhead);
+            // In front of a loop that was playing it had not gone round yet: it got as far as the last of the two.
+            let before_loop = !lost && plan.punch.is_none() && plan.start < l.start && round.len() == events.len() && seen < l.start;
+            let stopped = if before_loop { Some(seen) } else { stopped };
             (l, MidiPass::Loop { stopped, marked: true })
         }
         // A crash in the pre-roll leaves nothing, as a Stop there does.
-        (None, Some(p)) => (Range { start: p.start, end: p.end.min(stopped).max(p.start) }, MidiPass::Linear),
-        (None, None) => (Range { start: plan.start, end: stopped }, MidiPass::Linear),
+        (None, Some(p)) => (Range { start: p.start, end: p.end.min(seen).max(p.start) }, MidiPass::Linear),
+        (None, None) => (Range { start: plan.start, end: seen }, MidiPass::Linear),
     };
-    add_midi_tracks(e, range, pass, take, &plan.devices, tracks, same_pass)
+    // The loop of loop recording has its pre-roll in front, which records nothing, and is the punch range too.
+    let lead_in = plan.punch.is_none().then_some(plan.start);
+    add_midi_pass(e, MidiTakePlace { lead_in, range, pass }, take, &plan.devices, tracks, same_pass)
 }
 
 /// The largest retrospective take: what Event › Retrospective Record turns into clips at once.

@@ -3,8 +3,8 @@
 
 use super::{Range, Samples, SoundApp, json};
 use soundcraft_engine::io::{
-    DroppedMidi, MidiPass, MidiRecording, MidiTakeBuilder, MidiTakeData, MidiTakeEvent, MidiTakePoint, MidiTakeSpan, MidiTakeTracks, PASS_START,
-    pass_with_known_stop,
+    DroppedMidi, MidiPass, MidiRecording, MidiTakeBuilder, MidiTakeData, MidiTakeEvent, MidiTakePlace, MidiTakePoint, MidiTakeSpan, MidiTakeTracks,
+    PASS_START, pass_with_known_stop,
 };
 use soundcraft_midi::Note;
 use soundcraft_model::TrackId;
@@ -562,18 +562,19 @@ impl SoundApp {
     /// clip over the loop). These are the tracks the end of the pass waited for
     /// ([`Self::end_midi_pass`]). The pass is one undo step. `with_audio`: audio takes of this
     /// pass already made its undo step. `confirmed`: the audio engine said it had written down everything
-    /// played up to the stop ([`Self::await_midi_capture`]). `pass`: whether it was a loop pass,
+    /// played up to the stop ([`Self::await_midi_capture`]). `place`: its range, with the lead-in of a pass punched in before a
+    /// loop that was playing, and its pass: whether it was a loop pass,
     /// and where that stopped inside the loop; keys still down end there. `limit`: the punch-out,
     /// past which a pass in a line keeps nothing ([`span_keeping_captured`]). Returns how many
     /// clips, and what to tell the user when the take is not complete.
     pub(crate) fn finish_midi_take(
         &mut self,
-        range: Range,
         limit: Option<Samples>,
         with_audio: bool,
         confirmed: bool,
-        pass: MidiPass,
+        place: MidiTakePlace,
     ) -> (usize, Option<String>) {
+        let MidiTakePlace { lead_in, range, pass } = place;
         let Some(m) = &self.midi_inputs else { return (0, None) };
         let feed = m.feed();
         let (known, known_sysex) = (self.midi_take.len(), self.midi_take_sysex.messages.len());
@@ -601,7 +602,8 @@ impl SoundApp {
         // All is written down now: where each change lies among the entries.
         tracks.settle(&events, &arrived, uncollected > 0);
         let data = MidiTakeData { events: &events, sysex: &sysex.messages };
-        let take = soundcraft_engine::io::add_midi_tracks(&mut self.engine, range, pass, data, &devices, &tracks, with_audio);
+        let place = MidiTakePlace { lead_in, range, pass };
+        let take = soundcraft_engine::io::add_midi_pass(&mut self.engine, place, data, &devices, &tracks, with_audio);
         let (made, gaps, dropped) = (take.clips, take.gaps, take.dropped);
         // Punched out while playing: the next Retrospective Record does not replace the take.
         if self.retro.pass.is_some() {
@@ -2975,7 +2977,8 @@ mod tests {
                 // The window's queue overflowed while its key was down, before the close.
                 Lost::WindowQueue => app.midi_take.insert(1, entry(12_000, window, RecordedMidi::LOST, 0, 0)),
             }
-            let (clips, problem) = app.finish_midi_take(Range::new(0, 96_000), None, false, true, MidiPass::Linear);
+            let (clips, problem) =
+                app.finish_midi_take(None, false, true, super::MidiTakePlace { lead_in: None, range: Range::new(0, 96_000), pass: MidiPass::Linear });
             let clip = app.engine.session().track(keys).unwrap().clips().first().expect("the take made a clip").clone();
             let soundcraft_model::ClipContent::Midi { sequence } = clip.content else { panic!("not a MIDI clip") };
             let notes: Vec<(u8, i64, i64)> = sequence.notes.iter().map(|n| (n.pitch, n.start, n.length)).collect();
@@ -3442,6 +3445,59 @@ mod tests {
             let new = |c: &&(String, _, ClipContent)| !c.0.starts_with("Old");
             assert_eq!(stopped.iter().flatten().filter(new).count(), recorded, "{case}: {stopped:?}");
             assert_eq!(clips(&next), stopped, "{case}");
+        }
+    }
+
+    /// Record pressed in the pre-roll of Loop Playback: what was played up to the loop is a clip in front of the
+    /// loop's, also when the pass stops before it gets there. Recover after a crash makes the same.
+    #[test]
+    fn a_pass_punched_in_before_a_playing_loop_keeps_what_was_played_up_to_it() {
+        // (the keys: where each is pressed and let go; where the pass stops; the clips it leaves, with their notes)
+        let held = [(57_600, 60_000), (90_000, 100_800), (105_600, 108_000)];
+        let in_loop = (96_000, 192_000, vec![(96_000, 100_800), (105_600, 108_000)]);
+        for (keys, stop, leaves) in [
+            (&held[..], 120_000, vec![vec![(57_600, 60_000), (90_000, 96_000)], in_loop.2.clone()]),
+            (&held[..1], 72_000, vec![vec![(57_600, 60_000)]]),
+            (&held[2..], 120_000, vec![vec![(105_600, 108_000)]]),
+        ] {
+            let dir = tempfile::tempdir().unwrap();
+            let mut app = recording(&["A"]);
+            app.autosave_dir = Some(dir.path().to_owned());
+            arm(&mut app, 0, true);
+            app.run("options.loop_playback", serde_json::json!({"value": true})).unwrap();
+            app.run("edit.select", serde_json::json!({"start": 96_000, "end": 192_000})).unwrap();
+            let edit = &mut app.engine.session_mut().edit;
+            (edit.pre_post_roll, edit.pre_roll) = (true, 48_000);
+            app.run("transport.play", serde_json::json!({})).unwrap();
+            app.handle_transport(0.0);
+            play_to(&mut app, 52_800);
+            app.run("transport.record", serde_json::json!({})).unwrap();
+            app.handle_transport(0.0);
+            assert!(app.engine.transport.recording && app.play_loop == Some(soundcraft_time::Range::new(96_000, 192_000)), "{}", app.ui.status);
+            for (at, status) in keys.iter().flat_map(|(on, off)| [(*on, 0x90), (*off, 0x80)]) {
+                play_to(&mut app, at);
+                entry(&mut app, at, status, 60);
+                let e = *app.midi_take.last().unwrap();
+                let w = app.autosaver.as_ref().unwrap();
+                w.midi_played(super::take_events(&[e], &["Keys".into()]), vec![e.arrived], app.engine.transport.position);
+            }
+            play_to(&mut app, stop);
+            app.autosave_changes();
+            app.autosaver.as_ref().unwrap().flush().unwrap();
+            let folder = std::fs::read_dir(dir.path()).unwrap().flatten().map(|d| d.path()).find(|d| d.is_dir()).unwrap();
+            let (_copy, left) = crate::app::playback::tests::left_by_a_crash_now(&folder);
+            let mut next = soundcraft_engine::Engine::default();
+            soundcraft_engine::autosave::recover(&mut next, &left).unwrap();
+            stop_pass(&mut app);
+
+            assert_eq!(note_spans(&app, 0), leaves, "stopped at {stop}");
+            let clips = clips(&app, 0);
+            assert!(clips.iter().all(|c| c.1 <= 96_000 || (c.0, c.1) == (in_loop.0, in_loop.1)), "{clips:?}");
+            let content =
+                |e: &soundcraft_engine::Engine| e.session().tracks[0].clips().iter().map(|c| (c.start, c.content.clone())).collect::<Vec<_>>();
+            assert_eq!(content(&next), content(&app.engine), "Recover, stopped at {stop}");
+            app.run("edit.undo", serde_json::json!({})).unwrap();
+            assert!(app.engine.session().tracks[0].clips().is_empty(), "one step");
         }
     }
 

@@ -338,6 +338,57 @@ pub fn add_midi_tracks(
     out
 }
 
+/// Where the MIDI of a record pass goes.
+#[derive(Debug, Clone, Copy)]
+pub struct MidiTakePlace {
+    /// Recording began here, before the loop that was playing (in its pre-roll): what was played up to the
+    /// loop is a take in a line, in front of the one over the loop.
+    pub lead_in: Option<Samples>,
+    pub range: Range,
+    pub pass: MidiPass,
+}
+
+impl MidiTakePlace {
+    /// What the pass ran over in front of its loop: up to the loop, or to the stop when it never got there.
+    fn lead(&self, events: &[MidiTakeEvent]) -> Option<Range> {
+        let MidiPass::Loop { stopped, .. } = self.pass else { return None };
+        let start = self.lead_in.filter(|start| *start < self.range.start)?;
+        let reached = events.iter().any(|e| e.status == MidiTakeEvent::WRAP || e.at >= self.range.start);
+        let end = match stopped.filter(|_| !reached) {
+            // An event can lie right at the stop: it is still the take's.
+            Some(at) => events.iter().map(|e| e.at.saturating_add(1)).fold(at, Samples::max).clamp(start, self.range.start),
+            None => self.range.start,
+        };
+        Some(Range::new(start, end))
+    }
+}
+
+/// [`add_midi_tracks`] over `place`, with the clips of its lead-in first. A key held from there into the loop is a
+/// note in each.
+pub fn add_midi_pass(
+    e: &mut Engine,
+    place: MidiTakePlace,
+    take: MidiTakeData<'_>,
+    devices: &[String],
+    tracks: &MidiTakeTracks,
+    same_pass: bool,
+) -> MidiTake {
+    let mut out = MidiTake::default();
+    if let Some(lead) = place.lead(take.events) {
+        // What arrived once the pass went round is not of the lead-in, also when it is stamped a little before the loop.
+        let round = take.events.iter().position(|ev| ev.status == MidiTakeEvent::WRAP).unwrap_or(take.events.len());
+        let later = |(i, ev): (usize, &MidiTakeEvent)| MidiTakeEvent { at: if i < round { ev.at } else { ev.at.max(lead.end) }, ..*ev };
+        let events: Vec<MidiTakeEvent> = take.events.iter().enumerate().map(later).collect();
+        out = add_midi_tracks(e, lead, MidiPass::Linear, MidiTakeData { events: &events, ..take }, devices, tracks, same_pass);
+    }
+    let same_pass = same_pass || !out.clips.is_empty();
+    let more = add_midi_tracks(e, place.range, place.pass, take, devices, tracks, same_pass);
+    out.clips.extend(more.clips);
+    out.dropped.merge(more.dropped, 0);
+    out.gaps += more.gaps;
+    out
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
