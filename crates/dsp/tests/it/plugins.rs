@@ -1694,6 +1694,49 @@ fn channel_strip_compressor_comes_back_the_same_at_every_block_size() {
     }
 }
 
+/// The gain reduction a Channel Strip with these settings ends at after two seconds of `x` cycling.
+fn strip_reduction(set: &[(&str, f32)], cycle: &[f32]) -> f32 {
+    let mut p = prepared("channel_strip");
+    for (id, v) in set {
+        assert!(p.set_param(id, *v), "{id}");
+    }
+    p.reset();
+    let x: Vec<f32> = cycle.iter().copied().cycle().take(2 * SR as usize).collect();
+    run(p.as_mut(), &[x.clone(), x]);
+    p.gain_reduction_db()
+}
+
+#[test]
+fn the_channel_strips_compressor_hears_the_eq() {
+    let comp = [("comp_on", 1.0), ("comp_threshold", -30.0), ("comp_ratio", 2.0)];
+    let tone = sine(1000.0, 0.1, 48);
+    let boosted = strip_reduction(&[&comp[..], &[("mid_gain", 12.0)]].concat(), &tone);
+    let more = boosted - strip_reduction(&comp, &tone);
+    assert!((more - 6.0).abs() < 0.3, "12 dB more at 2:1 is 6 dB more reduction, not {more}");
+}
+
+#[test]
+fn the_channel_strips_gate_and_compressor_hear_the_same_sound_and_add_up() {
+    // The gate closes by its range, 10 dB, which would leave the compressor less to do if it came after it.
+    let gate = [("gate_on", 1.0), ("gate_threshold", 0.0), ("gate_range", 10.0)];
+    let comp = [("comp_on", 1.0), ("comp_threshold", -40.0), ("comp_ratio", 4.0)];
+    let tone = sine(1000.0, 0.25, 48);
+    let both = strip_reduction(&[gate, comp].concat(), &tone);
+    let sum = strip_reduction(&gate, &tone) + strip_reduction(&comp, &tone);
+    assert!(sum > 20.0 && (both - sum).abs() < 0.1, "together {both} dB, one by one {sum} dB");
+}
+
+#[test]
+fn the_channel_strips_compressor_goes_by_the_average_level_whatever_its_attack() {
+    let at = |attack: f32, cycle: &[f32]| {
+        strip_reduction(&[("comp_on", 1.0), ("comp_threshold", -40.0), ("comp_ratio", 10.0), ("comp_attack", attack), ("comp_release", 5.0)], cycle)
+    };
+    let tone = sine(1000.0, 0.5, 48);
+    let square: Vec<f32> = tone.iter().map(|x| if *x < 0.0 { -0.5 } else { 0.5 }).collect();
+    assert!(at(10.0, &square) > at(10.0, &tone) + 3.0, "a square wave is louder than a tone with its peak");
+    assert!((at(300.0, &tone) - at(10.0, &tone)).abs() < 0.5, "a slow attack gets there too");
+}
+
 #[test]
 fn a_new_channel_strip_in_the_middle_of_a_sound_does_not_click() {
     // The mixer prepares a plugin and then gives it its stored settings, so an insert that comes back

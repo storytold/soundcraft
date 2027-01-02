@@ -564,6 +564,279 @@ fn play_timeline_while_playing_takes_the_timeline_selection_end() {
 }
 
 #[test]
+fn pause_keeps_the_playhead_and_play_resumes_from_there() {
+    let mut app = SoundApp::new(soundcraft_engine::demo::demo_engine(), None, Services::default());
+    app.run("transport.play", json!({"from": 48_000})).unwrap();
+    app.handle_transport(0.5);
+    assert!(app.is_playing());
+    let paused_at = app.position();
+    assert!(paused_at > 48_000);
+    app.engine.transport.recording = true;
+    app.run("transport.pause", json!({})).unwrap();
+    app.handle_transport(0.25);
+    assert!(!app.is_playing());
+    assert!(app.engine.transport.paused);
+    assert!(!app.engine.transport.recording, "pause finishes an open take");
+    assert_eq!(app.position(), paused_at);
+    app.handle_transport(0.25);
+    assert_eq!(app.position(), paused_at, "pause must not keep the clock running");
+    app.run("transport.play", json!({})).unwrap();
+    app.handle_transport(0.25);
+    assert!(app.is_playing());
+    assert!(!app.engine.transport.paused);
+    assert_eq!(app.position(), paused_at + i64::from(app.engine.session().sample_rate.hz()) / 4);
+}
+
+#[test]
+fn space_toggle_pauses_instead_of_stopping_to_the_selection() {
+    let mut app = SoundApp::new(soundcraft_engine::demo::demo_engine(), None, Services::default());
+    app.run("edit.select", json!({"start": 0, "end": 192_000})).unwrap();
+    app.run("transport.toggle", json!({})).unwrap();
+    app.handle_transport(0.5);
+    let paused_at = app.position();
+    assert!(paused_at > 0);
+    app.run("transport.toggle", json!({})).unwrap();
+    app.handle_transport(0.0);
+    assert!(!app.is_playing());
+    assert_eq!(app.position(), paused_at);
+    assert_eq!(app.engine.session().edit.selection.start, 0, "pause leaves the edit selection");
+    app.run("transport.toggle", json!({})).unwrap();
+    app.handle_transport(0.25);
+    assert!(app.is_playing());
+    assert!(app.position() > paused_at, "resume must continue from the pause, not the selection start");
+}
+
+#[test]
+fn a_new_selection_after_pause_is_where_play_starts() {
+    let mut app = SoundApp::new(soundcraft_engine::demo::demo_engine(), None, Services::default());
+    app.run("transport.play", json!({"from": 48_000})).unwrap();
+    app.handle_transport(0.5);
+    let paused_at = app.position();
+    app.run("transport.toggle", json!({})).unwrap();
+    app.handle_transport(0.0);
+    assert!(app.engine.is_paused());
+    assert_eq!(app.position(), paused_at);
+    // A click elsewhere: the counter follows it, and Play starts there.
+    app.run("edit.select", json!({"start": 480_000, "end": 480_000})).unwrap();
+    assert_eq!(app.position(), 480_000, "the counter follows the click");
+    assert!(!app.engine.is_paused());
+    app.run("transport.toggle", json!({})).unwrap();
+    app.handle_transport(0.25);
+    assert!(app.is_playing() && !app.engine.transport.paused);
+    assert_eq!(app.position(), 480_000 + i64::from(app.engine.session().sample_rate.hz()) / 4);
+    // A click back on the very point that was selected before the pause counts as a click too.
+    app.run("transport.toggle", json!({})).unwrap();
+    app.handle_transport(0.0);
+    assert!(app.engine.is_paused());
+    let insertion = app.engine.session().edit.selection.start;
+    app.run("edit.select", json!({"start": insertion})).unwrap();
+    assert_eq!(app.position(), insertion, "the counter follows a click on the same spot");
+    app.run("transport.toggle", json!({})).unwrap();
+    app.handle_transport(0.25);
+    assert!(app.is_playing());
+    assert_eq!(app.position(), insertion + i64::from(app.engine.session().sample_rate.hz()) / 4);
+    // A new range does the same.
+    app.run("transport.toggle", json!({})).unwrap();
+    app.handle_transport(0.0);
+    app.run("edit.select", json!({"start": 96_000, "end": 144_000})).unwrap();
+    app.run("transport.toggle", json!({})).unwrap();
+    app.handle_transport(0.25);
+    assert!(app.is_playing() && app.position() < 144_000, "plays from the new range");
+}
+
+#[test]
+fn locating_after_pause_plays_the_pre_roll() {
+    let mut app = SoundApp::new(soundcraft_engine::demo::demo_engine(), None, Services::default());
+    app.run("options.pre_roll", json!({"length": 48_000})).unwrap();
+    if !app.engine.session().edit.pre_post_roll {
+        app.run("options.pre_post_roll", json!({})).unwrap();
+    }
+    app.run("transport.play", json!({"from": 48_000})).unwrap();
+    app.handle_transport(0.5);
+    app.run("transport.toggle", json!({})).unwrap();
+    app.handle_transport(0.0);
+    assert!(app.engine.is_paused());
+    app.run("transport.locate", json!({"at": 480_000})).unwrap();
+    app.handle_transport(0.0);
+    assert!(!app.engine.is_paused(), "a locate onto the selection start ends the pause");
+    app.run("transport.toggle", json!({})).unwrap();
+    app.handle_transport(0.0);
+    assert!(app.is_playing());
+    assert!(app.position() < 480_000, "play starts before the located point, with the pre-roll");
+    // Inside a range that stays selected, the pause goes on from the new place.
+    app.run("transport.toggle", json!({})).unwrap();
+    app.handle_transport(0.0);
+    app.run("edit.select", json!({"start": 96_000, "end": 960_000})).unwrap();
+    app.run("transport.play", json!({})).unwrap();
+    app.handle_transport(0.25);
+    app.run("transport.toggle", json!({})).unwrap();
+    app.handle_transport(0.0);
+    assert!(app.engine.is_paused());
+    app.run("transport.locate", json!({"at": 480_000})).unwrap();
+    app.handle_transport(0.0);
+    assert!(app.engine.is_paused());
+    assert_eq!(app.position(), 480_000);
+}
+
+#[test]
+fn pause_follows_the_stop_options_for_the_insertion() {
+    let mut app = SoundApp::new(soundcraft_engine::demo::demo_engine(), None, Services::default());
+    app.run("options.insertion_follows_playback", json!({"value": true})).unwrap();
+    app.run("transport.play", json!({"from": 48_000})).unwrap();
+    app.handle_transport(0.5);
+    let paused_at = app.position();
+    app.run("transport.toggle", json!({})).unwrap();
+    app.handle_transport(0.0);
+    assert_eq!(app.engine.session().edit.selection, soundcraft_time::Range::point(paused_at));
+    // The insertion moved with the pause, which is still a pause.
+    assert!(app.engine.is_paused());
+    app.run("transport.toggle", json!({})).unwrap();
+    app.handle_transport(0.25);
+    assert!(app.is_playing());
+    assert!(app.position() > paused_at, "resumes from the pause");
+}
+
+#[test]
+fn resuming_after_the_insertion_followed_the_pause_still_loops() {
+    let mut app = SoundApp::new(soundcraft_engine::demo::demo_engine(), None, Services::default());
+    app.run("options.loop_playback", json!({"value": true})).unwrap();
+    app.run("options.insertion_follows_playback", json!({"value": true})).unwrap();
+    let range = soundcraft_time::Range::new(0, 96_000);
+    app.run("edit.select", json!({"start": range.start, "end": range.end})).unwrap();
+    app.run("transport.play", json!({})).unwrap();
+    app.handle_transport(0.25);
+    app.run("transport.toggle", json!({})).unwrap();
+    app.handle_transport(0.0);
+    let paused_at = app.position();
+    assert!(paused_at > 0 && paused_at < range.end);
+    assert_eq!(app.engine.session().edit.selection, soundcraft_time::Range::point(paused_at));
+    assert!(app.engine.is_paused());
+    app.run("transport.toggle", json!({})).unwrap();
+    app.handle_transport(0.0);
+    assert!(app.is_playing());
+    assert_eq!(app.play_loop, Some(range), "the resume loops the range that was paused");
+    // Well past the original end: the playhead wrapped instead of running on.
+    app.handle_transport(3.0);
+    assert!(app.is_playing());
+    assert!(app.position() < range.end, "playback wrapped inside the loop, at {}", app.position());
+}
+
+#[test]
+fn locating_inside_a_new_selection_resumes_that_selection() {
+    let mut app = SoundApp::new(soundcraft_engine::demo::demo_engine(), None, Services::default());
+    app.run("options.loop_playback", json!({"value": true})).unwrap();
+    app.run("edit.select", json!({"start": 0, "end": 96_000})).unwrap();
+    app.run("transport.play", json!({})).unwrap();
+    app.handle_transport(0.25);
+    app.run("transport.toggle", json!({})).unwrap();
+    app.handle_transport(0.0);
+    assert!(app.engine.is_paused());
+    // Select All changes the selection without ending the pause; a locate inside it keeps it.
+    app.run("edit.select_all", json!({})).unwrap();
+    let all = app.engine.session().edit.selection;
+    assert!(all.end > 480_000, "the demo session is longer than the locate point");
+    app.run("transport.locate", json!({"at": 480_000})).unwrap();
+    app.handle_transport(0.0);
+    assert!(app.engine.is_paused());
+    assert_eq!(app.engine.session().edit.selection, all);
+    app.run("transport.toggle", json!({})).unwrap();
+    app.handle_transport(0.0);
+    assert!(app.is_playing());
+    assert_eq!(app.play_loop, Some(all), "the resume loops the selection, not the range kept at Pause");
+    assert_eq!(app.position(), 480_000);
+}
+
+#[test]
+fn resuming_past_the_loop_end_keeps_the_paused_position() {
+    let mut app = SoundApp::new(soundcraft_engine::demo::demo_engine(), None, Services::default());
+    app.run("options.loop_playback", json!({"value": true})).unwrap();
+    app.run("edit.select", json!({"start": 0, "end": 96_000})).unwrap();
+    app.run("transport.play", json!({})).unwrap();
+    app.handle_transport(0.25);
+    // Moved past the end of the selection while paused (a scrub keeps the selection).
+    app.run("transport.toggle", json!({})).unwrap();
+    app.handle_transport(0.0);
+    app.engine.transport.position = 240_000;
+    app.run("transport.toggle", json!({})).unwrap();
+    app.handle_transport(0.0);
+    assert!(app.is_playing());
+    assert_eq!(app.play_loop, None, "a playhead outside the selection does not loop");
+    assert_eq!(app.position(), 240_000);
+}
+
+#[test]
+fn record_after_pause_starts_at_the_paused_playhead_unless_a_range_is_selected() {
+    use soundcraft_playback::midi::MidiInputs;
+    let mut app = SoundApp::new(soundcraft_engine::Engine::default(), None, Services::default());
+    app.midi_inputs = Some(MidiInputs::with_port_names(Vec::new(), vec!["Keys".into()]));
+    let synth = app.run("track.new", json!({"name": "Synth", "kind": "instrument"})).unwrap()["tracks"][0].as_u64().unwrap();
+    app.run("mix.record_arm", json!({"tracks": [synth], "value": true})).unwrap();
+    app.run("transport.play", json!({"from": 480_000})).unwrap();
+    app.handle_transport(0.25);
+    app.run("transport.pause", json!({})).unwrap();
+    app.handle_transport(0.0);
+    let paused_at = app.position();
+    assert!(paused_at > 480_000);
+    app.run("transport.record", json!({})).unwrap();
+    app.handle_transport(0.0);
+    assert!(app.engine.transport.recording, "{}", app.ui.status);
+    assert_eq!(app.record_start, paused_at, "the take starts where the counter showed");
+    app.run("transport.stop", json!({})).unwrap();
+    app.handle_transport(0.0);
+
+    // With a range selected the pass punches into it, as before.
+    app.run("transport.play", json!({"from": 480_000})).unwrap();
+    app.handle_transport(0.25);
+    app.run("transport.pause", json!({})).unwrap();
+    app.handle_transport(0.0);
+    app.run("edit.select", json!({"start": 96_000, "end": 144_000})).unwrap();
+    app.run("transport.record", json!({})).unwrap();
+    app.handle_transport(0.0);
+    assert_eq!(app.record_start, 96_000);
+}
+
+/// Record, then Space: the take is finished at the pause, as Stop finished it before Pause
+/// existed. Resuming and stopping afterwards neither extends it nor makes a second one.
+#[test]
+fn space_during_a_take_finishes_it_and_resume_then_stop_leaves_it_alone() {
+    use soundcraft_playback::midi::{MidiInputs, RecordedMidi};
+    let mut app = SoundApp::new(soundcraft_engine::Engine::default(), None, Services::default());
+    app.midi_inputs = Some(MidiInputs::with_port_names(Vec::new(), vec!["Keys".into()]));
+    let synth = app.run("track.new", json!({"name": "Synth", "kind": "instrument"})).unwrap()["tracks"][0].as_u64().unwrap();
+    app.run("mix.record_arm", json!({"tracks": [synth], "value": true})).unwrap();
+    let clips = |app: &SoundApp| app.engine.session().track(TrackId(synth)).unwrap().clips().iter().map(|c| c.range()).collect::<Vec<_>>();
+
+    app.run("transport.record", json!({})).unwrap();
+    app.handle_transport(0.0);
+    assert!(app.engine.transport.recording && app.is_playing(), "{}", app.ui.status);
+    let started = app.position();
+    // A key pressed early in the pass and held: what the audio engine hands over while recording.
+    app.midi_take.push(RecordedMidi { at: started + 1_000, port: 0, status: 0x90, data1: 60, data2: 100, arrived: 0, echo: false });
+    app.handle_transport(0.5);
+    let paused_at = app.position();
+    assert!(paused_at > started + 1_000);
+
+    app.run("transport.toggle", json!({})).unwrap();
+    app.handle_transport(0.0);
+    assert!(!app.is_playing() && app.engine.transport.paused);
+    assert!(!app.engine.transport.recording, "Space ends the take");
+    assert!(app.take_plan.is_none() && app.midi_take_inputs.is_empty(), "no unfinished take is left behind");
+    let take = soundcraft_time::Range::new(started, paused_at);
+    assert_eq!(clips(&app), [take], "one take, as long as the time recorded");
+
+    // Played after the pause: not part of any take.
+    app.midi_take.push(RecordedMidi { at: paused_at + 1_000, port: 0, status: 0x90, data1: 62, data2: 100, arrived: 0, echo: false });
+    app.run("transport.toggle", json!({})).unwrap();
+    app.handle_transport(0.25);
+    assert!(app.is_playing() && !app.engine.transport.recording, "resume plays without recording");
+    assert!(app.position() > paused_at);
+    app.run("transport.stop", json!({})).unwrap();
+    app.handle_transport(0.0);
+    assert!(!app.is_playing() && !app.engine.transport.recording && !app.engine.transport.paused);
+    assert_eq!(clips(&app), [take], "resume and Stop neither extend the take nor add one");
+}
+
+#[test]
 fn session_reset_does_not_apply_old_stop_edits_to_the_new_session() {
     let mut app = SoundApp::new(soundcraft_engine::demo::demo_engine(), None, Services::default());
     app.run("transport.play", json!({"from": 48_000})).unwrap();
@@ -924,7 +1197,7 @@ fn a_fader_ride_behind_plugins_that_are_late_comes_back_with_the_same_sound() {
             let mut heard: Vec<f32> = Vec::new();
             app.engine.transport.playing = ride;
             app.pointer_down = ride;
-            app.gesture = ride.then_some(super::Gesture::Fader { track: vox, start_db: 0.0 });
+            app.gesture = ride.then_some(super::Gesture::Fader { track: vox, start_db: 0.0, record: false });
             for block in 0..60 {
                 if ride && block == 20 {
                     app.run("mix.volume", json!({"track": vox.0, "db": -60.0})).unwrap();
@@ -2611,7 +2884,7 @@ fn a_hidden_tick_does_not_write_automation_from_the_last_pass_pointer() {
     out.textures_delta.clear();
     assert!(ctx.input(|i| i.pointer.any_down()), "the visible pass left the pointer down");
     let start_db = app.engine.session().track(kick).unwrap().mixer.volume_db;
-    app.gesture = Some(super::Gesture::Fader { track: kick, start_db });
+    app.gesture = Some(super::Gesture::Fader { track: kick, start_db, record: false });
     app.last_write_at = i64::MIN;
     let points = |app: &super::SoundApp| {
         app.engine.session().track(kick).and_then(|t| t.lane(&soundcraft_model::AutoParam::Volume)).map_or(0, |l| l.points.len())
@@ -3773,7 +4046,7 @@ fn play_frames(app: &mut SoundApp, frames: usize) {
 /// What the Mix window does when its fader is grabbed and moved to `db`.
 fn grab_fader(app: &mut SoundApp, kick: TrackId, db: f32) {
     app.pointer_down = true;
-    app.gesture = Some(super::Gesture::Fader { track: kick, start_db: db });
+    app.gesture = Some(super::Gesture::Fader { track: kick, start_db: db, record: false });
     app.engine.execute_merged("mix.volume", &json!({"track": kick.0, "db": db}), &format!("fader:{}", kick.0)).unwrap();
 }
 
@@ -3876,8 +4149,8 @@ fn earlier_ride(fader: &str, mode: &str) -> (SoundApp, super::Gesture) {
     }
     let (ridden, param, gesture) = match fader {
         "send" => (steady, AutoParam::SendLevel(0), super::Gesture::SendFader { track: steady, slot: 0 }),
-        "vca" => (vca, AutoParam::Volume, super::Gesture::Fader { track: vca, start_db: -3.0 }),
-        _ => (steady, AutoParam::Volume, super::Gesture::Fader { track: steady, start_db: -3.0 }),
+        "vca" => (vca, AutoParam::Volume, super::Gesture::Fader { track: vca, start_db: -3.0, record: false }),
+        _ => (steady, AutoParam::Volume, super::Gesture::Fader { track: steady, start_db: -3.0, record: false }),
     };
     s.track_mut(ridden).unwrap().lane_mut(&param).points = (0..500).map(|i| AutomationPoint { at: i * 960, value: -3.0 }).collect();
     app.run("mix.automation_mode", json!({"tracks": [ridden.0], "mode": mode})).unwrap();
@@ -7065,7 +7338,7 @@ fn undo_of_only_the_segment_after_a_locate_keeps_the_latched_member_in_the_ride(
     play_frames(&mut app, 2);
     let first_segment = curve(&app);
     app.pointer_down = true;
-    app.gesture = Some(super::Gesture::Fader { track: kick, start_db: -18.0 });
+    app.gesture = Some(super::Gesture::Fader { track: kick, start_db: -18.0, record: false });
     // Undo of the second segment only.
     app.run("edit.undo", json!({})).unwrap();
     let key = (snare, "volume".to_string());

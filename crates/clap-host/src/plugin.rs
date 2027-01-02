@@ -37,6 +37,9 @@ enum NoteMode {
 /// their human names are in `info().params`.
 pub struct ClapPlugin {
     inst: Hosted,
+    bases: soundcraft_dsp::AutomationBases,
+    // At most one deferred release per parameter. Reserved before playback.
+    releasing: Vec<usize>,
     info: &'static PluginInfo,
     /// CLAP id of each `info.params` entry (same order).
     ids: Vec<u32>,
@@ -93,6 +96,8 @@ impl ClapPlugin {
         let values = read.iter().zip(info.params).map(|(r, p)| r.unwrap_or(p.default)).collect();
         ClapPlugin {
             inst: Hosted::new(inst),
+            bases: Default::default(),
+            releasing: Vec::with_capacity(ids.len()),
             info,
             midi_moved: MidiMoved::new(ids.len()),
             ids,
@@ -131,8 +136,15 @@ impl ClapPlugin {
         }
         // Pending changes from before the load would undo it.
         self.queue.retain(|e| !matches!(e, Event::Param { .. }));
+        Self::finish_releases(&mut self.releasing, &self.bases);
         self.param_lost = false;
         self.midi_moved.state_loaded();
+    }
+
+    fn finish_releases(releasing: &mut Vec<usize>, bases: &soundcraft_dsp::AutomationBases) {
+        for index in releasing.drain(..) {
+            bases.set(index, None);
+        }
     }
 
     /// Hands a parameter's value to `queue`, and remembers it once it is in.
@@ -381,6 +393,25 @@ fn read_output(outputs: &PortBuffers, port: usize, io: &mut [Vec<f32>], ch: usiz
 }
 
 impl Plugin for ClapPlugin {
+    fn automation_bases(&mut self) -> Option<&mut soundcraft_dsp::AutomationBases> {
+        Some(&mut self.bases)
+    }
+
+    fn publish_automation_base(&mut self, index: usize, value: Option<f32>) {
+        // A new hold supersedes a release that hasn't reached the plugin yet.
+        if let Some(i) = self.releasing.iter().position(|&p| p == index) {
+            self.releasing.swap_remove(i);
+        }
+        if value.is_none()
+            && let Some(&id) = self.ids.get(index)
+            && self.queue.iter().any(|e| matches!(e, Event::Param { id: queued, .. } if *queued == id))
+        {
+            self.releasing.push(index);
+        } else {
+            self.bases.set(index, value);
+        }
+    }
+
     fn info(&self) -> &'static PluginInfo {
         self.info
     }
@@ -437,6 +468,10 @@ impl Plugin for ClapPlugin {
 
     fn is_ready(&self) -> bool {
         self.inst.is_active() && self.max_block > 0
+    }
+
+    fn restored_params_applied(&self) -> bool {
+        self.is_ready() && !self.queue.iter().any(|event| matches!(event, Event::Param { .. }))
     }
 
     fn set_offline(&mut self, offline: bool) {
@@ -568,6 +603,10 @@ impl Plugin for ClapPlugin {
             );
             track_delivered_notes(&mut self.held, events, r.is_ok());
             finish_block(&mut self.queue, k, r.is_ok());
+            // Parameter events all have time zero. A refused block retains them.
+            if r.is_ok() && !self.releasing.is_empty() {
+                Self::finish_releases(&mut self.releasing, &self.bases);
+            }
             self.steady = self.steady.saturating_add(i64::try_from(n).unwrap_or(0));
             match (r, self.out_main) {
                 (Ok(_), Some(p)) => {
@@ -579,6 +618,23 @@ impl Plugin for ClapPlugin {
             start += n;
         }
         self.clear_sysex();
+    }
+
+    /// Answers a pending `request_flush` with `params.flush`, at most once per request. Does not
+    /// call the plugin while it is inactive (the request is kept until activation) or when none is
+    /// pending. Either way, edits an earlier call could not hand to the UI are handed over.
+    fn flush(&mut self) {
+        self.inst.publish_out_params();
+        // The main thread is restarting the plugin: the request is kept for the next call.
+        let Some(turn) = self.inst.turn() else { return };
+        // Inactive: keep the request until the plugin is activated.
+        if !self.inst.is_active() {
+            return;
+        }
+        // Consume before calling, so a request made by the plugin during the flush is kept.
+        if self.inst.take_flush_request() {
+            self.inst.flush(&turn);
+        }
     }
 
     fn latency(&self) -> usize {

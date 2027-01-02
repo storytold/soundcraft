@@ -14,10 +14,12 @@ use std::path::Path;
 /// The built-in Convolution Reverb's plugin id.
 pub const REVERB: &str = "ir_reverb";
 
-/// What the window says about the response in `ins`: its name, length, width and rate, that its
-/// audio is missing, or that there is none.
-pub fn response_line(app: &SoundApp, ins: &Insert) -> String {
+/// What the window says about the response in `ins` on track `tid`: its name, length, width and
+/// rate, that its audio is missing, or that there is none.
+pub fn response_line(app: &SoundApp, tid: TrackId, ins: &Insert) -> String {
     let s = app.engine.session();
+    let main = soundcraft_mix::main_channels(s);
+    let stereo_track = s.track(tid).is_some_and(|t| soundcraft_mix::strip_processing_format(t, main).channels() == 2);
     let source = ins.sample.and_then(|id| s.source(id));
     let audio = ins.sample.and_then(|id| s.pool.get(id));
     match (source, audio) {
@@ -27,6 +29,8 @@ pub fn response_line(app: &SoundApp, ins: &Insert) -> String {
             let width = match a.buffer.num_channels() {
                 1 => "mono".to_string(),
                 2 => "stereo".to_string(),
+                4 if stereo_track => crate::localization::text("true stereo (LL, LR, RL, RR)").to_string(),
+                4 => crate::localization::text("true stereo, which only a stereo track plays in full").to_string(),
                 n => format!("{n} ch"),
             };
             format!("{} · {secs:.2} s · {width} · {:.1} kHz", src.name, f64::from(rate) / 1000.0)
@@ -66,7 +70,7 @@ pub fn impulse_strip(app: &mut SoundApp, ui: &mut Ui, tid: TrackId, slot: usize,
     // The buttons may have changed what the slot plays: from here on it is about what it plays now.
     let now = app.engine.session().track(tid).and_then(|t| t.mixer.inserts.get(slot)?.clone());
     let ins = now.as_ref().unwrap_or(ins);
-    let mut line = response_line(app, ins);
+    let mut line = response_line(app, tid, ins);
     if let Some((place, of)) = ins.sample.and_then(|id| app.engine.impulse_place(id, Path::new(&app.ui.impulse_folder))) {
         line.push_str(&crate::localized_format!(" · {place} of {of}", place = place, of = of));
     }

@@ -25,18 +25,19 @@ fn browse(picked: Vec<PathBuf>) -> Harness<'static, SoundApp> {
     h
 }
 
+/// One file comes in like several do: without another click, which was easy to miss (#4553).
 #[test]
-fn browse_with_several_files_imports_them_and_closes_the_dialog() {
-    let h = browse(vec!["/nope/a.wav".into(), "/nope/b.wav".into()]);
-    assert!(h.state().dialogs.open.is_none());
-    assert!(h.state().imports.busy() || !h.state().ui.status.is_empty(), "the files were queued");
+fn browse_imports_the_chosen_files_and_closes_the_dialog() {
+    for picked in [&["/nope/a.wav"][..], &["/nope/a.wav", "/nope/b.wav"]] {
+        let h = browse(picked.iter().map(PathBuf::from).collect());
+        assert!(h.state().dialogs.open.is_none(), "{picked:?}");
+        assert!(h.state().imports.busy() || !h.state().ui.status.is_empty(), "{picked:?} was queued");
+    }
 }
 
 #[test]
-fn browse_with_one_file_fills_the_path_field() {
-    let h = browse(vec!["/nope/a.wav".into()]);
-    match &h.state().dialogs.open {
-        Some(Dialog::PathPrompt { path, .. }) => assert_eq!(path, "/nope/a.wav"),
-        other => panic!("{other:?}"),
-    }
+fn browse_that_is_cancelled_keeps_the_dialog() {
+    let h = browse(Vec::new());
+    assert!(matches!(h.state().dialogs.open, Some(Dialog::PathPrompt { .. })));
+    assert!(!h.state().imports.busy());
 }

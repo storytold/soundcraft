@@ -91,6 +91,10 @@ pub fn draw(painter: &Painter, r: Rect, name: &str, c: Color32) {
         "play" => {
             solid(painter, &[p(r, 0.26, 0.14), p(r, 0.86, 0.5), p(r, 0.26, 0.86)], r.width() * 0.1, c);
         }
+        "pause" => {
+            painter.rect_filled(Rect::from_min_max(p(r, 0.26, 0.22), p(r, 0.42, 0.78)), 1.0, c);
+            painter.rect_filled(Rect::from_min_max(p(r, 0.58, 0.22), p(r, 0.74, 0.78)), 1.0, c);
+        }
         "stop" => {
             painter.rect_filled(Rect::from_min_max(p(r, 0.2, 0.2), p(r, 0.8, 0.8)), r.width() * 0.08, c);
         }

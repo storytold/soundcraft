@@ -88,6 +88,59 @@ fn a_slip_move_takes_the_clips_automation_and_leaves_a_line_behind() {
     assert_eq!(points(&e, t), before, "one undo step puts the curve back");
 }
 
+/// The volume of track `t` at `at`: of its fader while the lane has no points.
+fn heard(e: &Engine, t: TrackId, at: i64) -> f32 {
+    let fader = e.session().track(t).unwrap().mixer.volume_db;
+    if points(e, t).is_empty() { fader } else { value(e, t, at) }
+}
+
+/// A copy made by dragging plays at its clip's level and everything around it at the level it had, as after Copy and
+/// Paste to the same place: also on a track without automation, where the copy's first point set the level of it all.
+#[test]
+fn a_dragged_copy_brings_its_curve_and_keeps_the_level_around_it() {
+    const AT: i64 = 192_000;
+    let ends = CLIP.1 - CLIP.0;
+    // A ride inside the clip, a level set before it, and a ramp that goes over it.
+    for curve in [&POINTS[..], &[(0, -12.0)], &[(0, -10.0), (480_000, -30.0)]] {
+        for (mode, to_other, ride) in
+            [("slip", false, false), ("slip", true, false), ("slip", true, true), ("grid", true, false), ("spot", true, false)]
+        {
+            let what = format!("{mode}, {curve:?}, other track: {to_other}, with a ride of its own: {ride}");
+            let after = |paste: bool| {
+                let (mut e, from, id) = setup(true);
+                let other = TrackId(e.execute("track.new", &json!({"count": 1})).unwrap()["tracks"][0].as_u64().unwrap());
+                let s = e.session_mut();
+                s.track_mut(from).unwrap().lane_mut(&AutoParam::Volume).points.clear();
+                s.track_mut(other).unwrap().mixer.volume_db = -3.0;
+                for (at, v) in curve {
+                    run(&mut e, "automation.set_point", json!({"track": from.0, "param": "volume", "at": at, "value": v}));
+                }
+                for (at, v) in [(0, -6.0), (400_000, 0.0)].into_iter().filter(|_| ride) {
+                    run(&mut e, "automation.set_point", json!({"track": other.0, "param": "volume", "at": at, "value": v}));
+                }
+                run(&mut e, "edit.mode", json!({"mode": mode}));
+                let to = if to_other { other } else { from };
+                let was = e.session().tracks.clone();
+                let own = [0, 12_000, 24_000, ends - 1].map(|o| (AT + o, heard(&e, from, CLIP.0 + o)));
+                let around = [0, 60_000, AT - 1, AT + ends, AT + ends + 1, 500_000].map(|at| (at, heard(&e, to, at)));
+                if paste {
+                    run(&mut e, "edit.copy", json!({"tracks": [from.0], "start": CLIP.0, "end": CLIP.1}));
+                    run(&mut e, "edit.paste", json!({"tracks": [to.0], "at": AT}));
+                } else {
+                    run(&mut e, "edit.move_clips", json!({"clips": [id.0], "by": AT - CLIP.0, "track": to.0, "copy": true}));
+                    for (at, v) in own.into_iter().chain(around) {
+                        assert!(close(heard(&e, to, at), v), "{what}: {} dB at {at}, not {v}", heard(&e, to, at));
+                    }
+                }
+                let now = points(&e, to);
+                assert!(e.undo() && e.session().tracks == was, "{what}: one undo takes it all back");
+                now
+            };
+            assert_eq!(after(false), after(true), "{what}: as a paste");
+        }
+    }
+}
+
 #[test]
 fn a_slip_clear_leaves_a_line_between_the_clip_edges() {
     for by_id in [true, false] {
@@ -103,6 +156,31 @@ fn a_slip_clear_leaves_a_line_between_the_clip_edges() {
         for (at, v) in &outside {
             assert!(close(value(&e, t, *at), *v), "the curve at {at} changed");
         }
+    }
+}
+
+#[test]
+fn a_slip_insert_silence_keeps_the_curve_around_the_range() {
+    let (mut e, t, _) = setup(true);
+    let silence = (72_000, 96_000);
+    let edges = (value(&e, t, silence.0), value(&e, t, silence.1));
+    let outside = [54_000, 66_000, 71_999, 100_000, 150_000].map(|at| (at, value(&e, t, at)));
+    run(&mut e, "edit.insert_silence", json!({"tracks": [t.0], "start": silence.0, "end": silence.1}));
+    assert_flat(&e, t, silence, edges, "insert silence");
+    for (at, v) in outside {
+        assert!(close(value(&e, t, at), v), "the curve at {at} changed from {v} to {}", value(&e, t, at));
+    }
+}
+
+/// The locked clip stays whole, so the curve it hears does too.
+#[test]
+fn a_slip_insert_silence_over_a_locked_clip_leaves_the_curve_under_it_alone() {
+    let (mut e, t, id) = setup(true);
+    run(&mut e, "clip.edit_lock", json!({"clips": [id.0]}));
+    let heard = OFFSETS.map(|o| value(&e, t, CLIP.0 + o));
+    run(&mut e, "edit.insert_silence", json!({"tracks": [t.0], "start": 72_000, "end": 130_000}));
+    for (o, h) in OFFSETS.iter().zip(heard) {
+        assert!(close(value(&e, t, CLIP.0 + o), h), "the locked clip hears {} at offset {o}, it heard {h}", value(&e, t, CLIP.0 + o));
     }
 }
 

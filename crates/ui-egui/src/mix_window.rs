@@ -5,7 +5,8 @@ use crate::controls::EditorUi as _;
 use crate::theme::{Tokens, bold, regular, rgb};
 use crate::widgets::{
     PannerEdit, PannerSpeaker, SelectorLabels, db_text, fader, fader_slot, groove, inset, meter, meter_scale, multi_meter, pan_knob, pan_text,
-    raised_key, rec_toggle, record_safe_button, selector_box_hovering, selector_box_named, shade, surround_panner, text_toggle, vgradient,
+    raised_key, rec_toggle, record_safe_button, selector_box_hovering, selector_box_named, shade, surround_panner, text_toggle, track_fader,
+    vgradient,
 };
 use egui::{Align2, Color32, CornerRadius, Rect, Sense, Stroke, StrokeKind, Ui, pos2, vec2};
 use serde_json::json;
@@ -38,7 +39,8 @@ pub(crate) use plugin_menu::{held_name, held_text};
 pub use plugin_menu::{instrument_menu, plugin_failure, plugin_info, plugin_menu};
 pub(crate) use route_context::path_context_menu;
 pub(crate) use routing::{
-    free_bus_name, input_name, midi_output_popup, midi_output_selector, output_available, output_name, route_popup, strip_output,
+    channel_span, free_bus_name, input_name, main_span, midi_output_popup, midi_output_selector, output_available, output_name, route_popup,
+    selector_tooltip, strip_output,
 };
 #[cfg(test)]
 use sends::dragged_send_db;
@@ -1256,23 +1258,20 @@ fn io_section(app: &mut SoundApp, ui: &mut Ui, cx: &StripCtx<'_>, mut y: f32) ->
         if has_input {
             let mut c = ui.new_child(egui::UiBuilder::new().id_salt(("mix-input", id.0)).max_rect(in_r));
             let input = input_name(app, track);
+            let tooltip = selector_tooltip(app, &c, in_r, track, true, crate::localization::text("Input"));
             let resp = selector_box_named(
                 &mut c,
                 in_r.width(),
                 in_r.height(),
                 &input,
                 t.text,
-                SelectorLabels {
-                    name: &crate::localized_format!("Input for {}", track.name),
-                    value: &input,
-                    tooltip: crate::localization::text("Input"),
-                },
+                SelectorLabels { name: &crate::localized_format!("Input for {}", track.name), value: &input, tooltip: &tooltip },
             );
             route_popup(app, &resp, id, true);
             path_context_menu(app, &resp, id, true);
         }
         let mut c = ui.new_child(egui::UiBuilder::new().id_salt(("mix-output", id.0)).max_rect(out_r));
-        let output = strip_output(app, track);
+        let output = strip_output(app, track, c.rect_contains_pointer(out_r));
         let color = if output.missing { c.visuals().warn_fg_color } else { t.text };
         let resp = selector_box_named(
             &mut c,
@@ -1496,7 +1495,9 @@ fn fader_and_meter(app: &mut SoundApp, ui: &mut Ui, cx: &StripCtx<'_>, y: f32) {
     let wide_meter = (if track.kind == TrackKind::Master { app.engine.session().main_format() } else { track.format }).channels() > 2;
     let fr = Rect::from_min_size(pos2(x0, y), vec2(inner_w * if wide_meter { 0.45 } else { 0.6 }, fh));
     let display_db = mixer_display_volume_db(app, track, id);
-    if let Some(db) = fader(ui, fr, display_db, ui.scope_id().with(("fader", id.0)), &format!("{} level", track.name)) {
+    // A record-enabled audio track's fader is on its record level, drawn red with an "R".
+    let record = app.engine.on_record_level(track);
+    if let Some(db) = track_fader(ui, fr, display_db, ui.scope_id().with(("fader", id.0)), &format!("{} level", track.name), record) {
         move_track_fader(app, id, display_db, db);
     }
     let md = app.meters.get(&id).copied().unwrap_or_default();
@@ -1660,8 +1661,12 @@ fn fader_overrides_automation(grabbed: bool, mode: soundcraft_model::AutomationM
     grabbed || matches!(mode, soundcraft_model::AutomationMode::Latch | soundcraft_model::AutomationMode::TouchLatch) && latched
 }
 
-/// Both Mix displays follow playback while running, and show the level where Play starts while stopped.
+/// Both Mix displays follow playback while running, and show the level where Play starts while stopped. A track on its
+/// record level shows that level: it has no automation.
 pub(crate) fn mixer_display_volume_db(app: &SoundApp, track: &Track, id: TrackId) -> f32 {
+    if app.engine.on_record_level(track) {
+        return app.engine.fader_db(track);
+    }
     displayed_volume_db(
         track,
         app.position(),
@@ -1684,12 +1689,16 @@ pub(crate) fn move_track_fader(app: &mut SoundApp, id: TrackId, start_db: f32, d
         app.carried = members.iter().map(|t| (*t, control_instance(app, *t, None))).collect();
         if !app.is_playing() {
             let step = step_since(app, &before);
-            for t in members {
+            // A move of a record level leaves what the play level shows alone.
+            let on_record = |t: TrackId| app.engine.session().track(t).is_some_and(|tr| app.engine.on_record_level(tr));
+            let held: Vec<TrackId> = members.into_iter().filter(|t| !on_record(*t)).collect();
+            for t in held {
                 app.stopped_volume_overrides.hold(t, step);
             }
         }
     }
-    app.gesture = Some(crate::Gesture::Fader { track: id, start_db });
+    let record = app.engine.session().track(id).is_some_and(|t| app.engine.on_record_level(t));
+    app.gesture = Some(crate::Gesture::Fader { track: id, start_db, record });
     app.fader_gesture_in_mix = pass_is_separate(app);
 }
 
@@ -1706,10 +1715,12 @@ pub(crate) fn commit_volume(app: &mut SoundApp, id: TrackId, db: f32) {
 fn commit_volume_with(app: &mut SoundApp, id: TrackId, db: f32, group_levels: Vec<serde_json::Value>) -> bool {
     let before = app.engine.session_arc();
     let Some(track) = before.track(id) else { return false };
-    let from = if track.mixer.volume_db == db { track.mixer.volume_db } else { mixer_display_volume_db(app, track, id) };
+    let stored = app.engine.fader_db(track);
+    let from = if stored == db { stored } else { mixer_display_volume_db(app, track, id) };
     let params = json!({"track": id.0, "db": db, "group_from_db": from, "group_levels": group_levels});
     let moved = app.engine.execute_merged("mix.volume", &params, &format!("fader:{}", id.0)).is_ok();
-    if moved && !app.is_playing() {
+    // A move of the record level leaves what the play level shows alone.
+    if moved && !app.is_playing() && !app.engine.on_record_level(track) {
         let step = step_since(app, &before);
         app.stopped_volume_overrides.hold(id, step);
     }
@@ -1735,10 +1746,13 @@ fn name_and_readout(app: &mut SoundApp, ui: &mut Ui, cx: &StripCtx<'_>) {
     let display_db = mixer_display_volume_db(app, track, id);
     let display = db_text(display_db);
     let edit_initial = format!("{display_db:.1}");
+    let record = app.engine.on_record_level(track);
     let (_, entered) = editable_readout(
         ui,
         vr,
-        ui.scope_id().with(("volume-value", id.0)),
+        // The level is part of the id: arming or disarming the track while a value is typed ends
+        // the draft, so it never lands on a level it was not typed against.
+        ui.scope_id().with(("volume-value", id.0, record)),
         Readout {
             name: &crate::localized_format!("{} volume", track.name),
             display: &display,

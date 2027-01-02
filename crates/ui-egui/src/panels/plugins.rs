@@ -44,6 +44,7 @@ fn drawn_window(plugin: &str) -> Option<(egui::Vec2, crate::skin::Window)> {
     match plugin {
         super::eq_panel::PLUGIN => Some((super::eq_panel::WINDOW, crate::skin::Window::Equalizer)),
         super::eq_strip::PLUGIN => Some((super::eq_strip::WINDOW, crate::skin::Window::SingleBand)),
+        super::reverb_panel::PLUGIN => Some((super::reverb_panel::WINDOW, crate::skin::Window::Reverb)),
         super::delay_panel::PLUGIN => Some((super::delay_panel::WINDOW, crate::skin::Window::ModDelay)),
         _ => super::dynamics_panel::window(plugin),
     }
@@ -380,8 +381,8 @@ fn plugin_body(app: &mut SoundApp, ui: &mut Ui, body: &Body<'_>, popups: &mut Ve
                         }
                     });
         }
-        if instrument && soundcraft_mix::is_third_party(&ins.plugin) {
-            // A hosted instrument keeps its sounds and settings in its own editor.
+        if instrument && soundcraft_mix::is_third_party(&ins.plugin) && app.editor_report(at).0 != "none" {
+            // A hosted instrument keeps its sounds and settings in its own editor; one without an editor gets the list below.
             ui.caption(
                 egui::RichText::new(crate::localization::text("Load and edit sounds in the plugin's own editor.")).color(Tokens::current().text_dim),
             );
@@ -447,6 +448,10 @@ fn plugin_body(app: &mut SoundApp, ui: &mut Ui, body: &Body<'_>, popups: &mut Ve
         }
         if super::eq_strip::shows(&at_param) {
             super::eq_strip::eq_strip(app, ui, &at_param, info, &ins.params, skin.as_ref());
+            return;
+        }
+        if super::reverb_panel::shows(&at_param) {
+            super::reverb_panel::reverb_panel(app, ui, &at_param, info, &ins.params, skin.as_ref());
             return;
         }
         if super::delay_panel::shows(&at_param) {
@@ -515,7 +520,7 @@ fn plugin_body(app: &mut SoundApp, ui: &mut Ui, body: &Body<'_>, popups: &mut Ve
                         let decimal = craft_ui::runtime::env::Env::of(ui).units().reader(None).decimal_separator();
                         crate::widgets::say_value(&resp, || p.format(x).replace('.', decimal.encode_utf8(&mut [0; 4])));
                     } else {
-                        let shown = if instrument {
+                        let shown = if instrument && localize_params {
                             crate::sampler_window::format_param(&ins.plugin, p, x)
                         } else {
                             app.player().and_then(|pl| pl.editor_value_text(tid, slot, p.id, x)).unwrap_or_else(|| p.format(x))
@@ -754,8 +759,8 @@ fn value_codec(ui: &Ui, p: &soundcraft_dsp::ParamInfo) -> (Option<&'static str>,
     (unit, most, codec)
 }
 
-/// The value `x` of `p` to read at a glance: a high frequency in kHz, a long time in whole milliseconds and a very short
-/// one to the hundredth. The field typed into has every digit.
+/// The value `x` of `p` to read at a glance: a high frequency in kHz, a long time in whole milliseconds or tenths of a
+/// second and a very short one to the hundredth. The field typed into has every digit.
 pub(super) fn value_text(ui: &Ui, p: &soundcraft_dsp::ParamInfo, x: f32) -> String {
     use craft_behavior::Codec as _;
     use soundcraft_dsp::Unit;
@@ -767,10 +772,10 @@ pub(super) fn value_text(ui: &Ui, p: &soundcraft_dsp::ParamInfo, x: f32) -> Stri
     let (unit, number) = match p.unit {
         Unit::Hz if x >= 9_995.0 => (Some("kHz"), places(x / 1000.0, 1, 1)),
         Unit::Hz if x >= 999.95 => (Some("kHz"), places(x / 1000.0, 2, 1)),
-        Unit::Ms if x >= 99.95 => (unit, places(x, 0, 0)),
-        // A long time that stands at a whole number of milliseconds.
-        Unit::Ms if p.min == 0.0 && p.max >= 200.0 && x.fract() == 0.0 => (unit, places(x, 0, 0)),
+        // Also a shorter one that stands at a whole number, where the control goes far past it.
+        Unit::Ms if x >= 99.95 || p.min == 0.0 && p.max >= 200.0 && x.fract() == 0.0 => (unit, places(x, 0, 0)),
         Unit::Ms if x > 0.0 && x < 0.995 && p.min < 0.1 => (unit, places(x, 2, 2)),
+        Unit::Seconds if x >= 0.995 => (unit, places(x, 1, 1)),
         Unit::Ratio => (Some(": 1"), codec.format(&Some(f64::from(x)))),
         _ => (unit, codec.format(&Some(f64::from(x)))),
     };

@@ -577,13 +577,27 @@ impl SoundApp {
                     && ((!left.is_copy() && self.engine.path == left.origin) || (left.recording && left.is_latest()))
                     && claim.retire_replaced(&mut self.engine, self.autosaver.as_ref().map(|writer| writer.replacement()));
                 let mut answer = soundcraft_engine::recovery::opened(&self.engine, left, &missing, keep_plan, removed);
+                // A movie that is away is among `missing` too, once.
+                let movies = self.engine.session().videos.iter().filter(|v| v.offline.is_some()).count();
+                let audio = missing.len().saturating_sub(movies);
                 let mut status = match missing.len() {
                     0 if self.engine.path.is_none() => crate::localization::text("Recovered as a copy. Use Save As to keep it.").into(),
                     0 => crate::localized_format!("Recovered “{name}”. Save it to keep the changes.", name = left.name),
-                    n => crate::localized_format!(
+                    n if movies == 0 => crate::localized_format!(
                         "Recovered “{name}”, but {n} audio file(s) are missing or cut off. Save it to keep the changes.",
                         name = left.name,
                         n = n
+                    ),
+                    _ if audio == 0 => crate::localized_format!(
+                        "Recovered “{name}”, but {n} movie(s) are missing. Save it to keep the changes.",
+                        name = left.name,
+                        n = movies
+                    ),
+                    _ => crate::localized_format!(
+                        "Recovered “{name}”, but {audio} audio file(s) are missing or cut off, and {movies} movie(s) are missing. Save it to keep the changes.",
+                        name = left.name,
+                        audio = audio,
+                        movies = movies
                     ),
                 };
                 if let Some(u) = left.unanswered() {
@@ -630,6 +644,12 @@ impl SoundApp {
                 // The take of the session left behind won't be placed, and the user is told so too.
                 if let Some(note) = take_note {
                     status = format!("{status} {note}");
+                }
+                // A take of the unfinished pass was held over an edit-locked clip: say so, and ask.
+                if !self.engine.locked_takes.held.is_empty() {
+                    let held = super::playback::held_takes_status(&self.engine.locked_takes);
+                    status = format!("{status} {held}");
+                    self.dialogs.ask_place_takes();
                 }
                 self.ui.say(status);
                 Ok(answer)

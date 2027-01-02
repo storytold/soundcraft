@@ -111,7 +111,7 @@ Ranked; the alpha gate, the alpha checklist and the beta plan are in [docs/roadm
 1. **Alpha blocker:** audio interfaces: duplex stream on one clock, hardware input mapping, ASIO in official builds (G-01); device, rate and buffer choice is in. 35–55 h.
 2. **Alpha blocker:** MIDI devices: input and recording are in (see [verification](docs/midi-input.md#midi-input-verification)); tracks play to external MIDI ports (checked on macOS with a hardware synth, and on Windows with virtual ports and a TASCAM Model 12 over USB) and MIDI Thru plays a keyboard through to them (checked on macOS); current physical checks, Windows record-and-playback verification, clock and loop/merge recording remain (G-02). 6–12 h.
 3. **Alpha blocker:** complete AAF/OMF interchange (G-03). AAF import can mix linked WAV and AIFF files with mono OP-Atom MXF and embedded PCM. Remaining work includes testing AAF export in other programs and supporting linked OMF media and OMF export. 50–90 h.
-4. Embedded CLAP editors on macOS (G-05). 4–9 h; the signed build loads third-party plugins (#153) and AU editors are hosted (#501).
+4. Embedded CLAP editors on macOS are hosted (G-05); the rest of G-05 is not yet re-estimated. The signed build loads third-party plugins (#153) and AU editors are hosted (#501).
 5. Land the open bug-fix PRs and clear the correctness backlog (G-04). 15–25 h.
 6. PR CI running `cargo xtask ci` on three OSes (G-14). 5–10 h.
 7. Pro Tools reference and wider fidelity cases (G-07). 15–25 h; the phase-1 verification harness is in.

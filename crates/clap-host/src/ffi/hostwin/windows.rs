@@ -435,6 +435,17 @@ impl HostWindow {
         }
     }
 
+    /// Takes the window off screen because the plugin hid its editor: the window stays open (not
+    /// closed by the user), and `raise` shows it again. Not `set_aside`: a window set aside for a
+    /// question is brought back when that is answered, a hidden one is not.
+    pub fn hide(&self) {
+        if let Some(h) = self.live() {
+            mark_aside(h, false);
+            // SAFETY: a live window of this thread.
+            unsafe { ShowWindow(h, SW_HIDE) };
+        }
+    }
+
     pub fn set_title(&self, title: &str) {
         if let Some(h) = self.live() {
             // SAFETY: a live window of this thread; a NUL-terminated string that outlives the call.

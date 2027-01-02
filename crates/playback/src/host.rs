@@ -208,6 +208,17 @@ pub(crate) fn pick(cfg: &AudioConfig, direction: Direction) -> Option<cpal::Host
     picked.map(|(_, host)| host)
 }
 
+/// The name of the audio system a `direction` stream of `cfg` is tried on first (see [`pick`]),
+/// asking none of them for a device: for the window, which must not wait for a driver. One without
+/// a device gives way to the next when the stream opens.
+pub(crate) fn first_tried(cfg: &AudioConfig, direction: Direction) -> Option<&'static str> {
+    let ids = host_ids();
+    let available: Vec<String> = ids.iter().map(ToString::to_string).collect();
+    let order = order(&available, forced().as_deref(), cfg.system_for(direction).as_deref());
+    let first = order.first()?;
+    ids.iter().find(|id| id.to_string() == *first).map(cpal::HostId::name)
+}
+
 /// Whether `host` has a default device for `direction`. `automatic` is for a host nobody asked
 /// for (the automatic order, see [`pick`]): PipeWire then also needs a sink to play to, or a source
 /// to record. Its defaults are stand-ins that exist as soon as the graph has any audio node, a lone

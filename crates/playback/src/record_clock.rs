@@ -44,6 +44,14 @@ impl Stamp {
     }
 }
 
+/// The callback cycle an input's first block belongs to, from the output clock's count read in
+/// the input's callback. An input that runs before the output in each device cycle (`first`, an
+/// input opened first) reads the count before the output raises it for that cycle: one less than
+/// an input that runs after the output reads in the same cycle.
+pub(crate) fn cycle_of_input(count: u64, first: bool) -> u64 {
+    count.wrapping_add(u64::from(first))
+}
+
 /// Number of samples by which a raw take's first sample predates the audible play origin.
 pub(crate) fn placement_offset(input: Block, output: Block, rate: u32) -> Option<i64> {
     if input.frames == 0 || input.frames != output.frames || rate == 0 {
@@ -59,7 +67,8 @@ pub(crate) fn placement_offset(input: Block, output: Block, rate: u32) -> Option
 
 #[cfg(test)]
 mod tests {
-    use super::{Block, placement_offset};
+    use super::{Block, OutputClock, cycle_of_input, placement_offset};
+    use std::sync::atomic::Ordering;
 
     #[test]
     fn uses_the_signed_callback_difference_and_driver_latency() {
@@ -70,5 +79,44 @@ mod tests {
         assert_eq!(placement_offset(Block { cycle: 3105, ..input }, output, 48_000), Some(776));
         assert_eq!(placement_offset(input, Block { frames: 512, ..output }, 48_000), None);
         assert_eq!(placement_offset(input, Block { cycle: 4000, ..output }, 48_000), None);
+    }
+
+    /// One device cycle: the output's callback raises the count and, on its first playing block,
+    /// stamps it; the input's callback reads the count, before or after the output's.
+    fn placement(input_runs_first: bool, latencies: (u64, u64)) -> Option<i64> {
+        let clock = OutputClock::default();
+        let frames = 256;
+        let mut input = None;
+        for cycle in 1..=6u64 {
+            let read = |input: &mut Option<Block>| {
+                // The take's first block is the one of the third cycle.
+                if cycle == 3 {
+                    let count = clock.cycle.load(Ordering::Relaxed);
+                    *input = Some(Block { cycle: cycle_of_input(count, input_runs_first), latency_ns: latencies.0, frames });
+                }
+            };
+            if input_runs_first {
+                read(&mut input);
+            }
+            let count = clock.cycle.fetch_add(1, Ordering::Relaxed) + 1;
+            if cycle == 3 {
+                clock.first_play.write(count, std::time::Duration::from_nanos(latencies.1), frames as usize);
+            }
+            if !input_runs_first {
+                read(&mut input);
+            }
+        }
+        placement_offset(input?, clock.first_play.read()?, 48_000)
+    }
+
+    #[test]
+    fn an_input_running_first_in_each_cycle_is_placed_as_one_running_after_the_output() {
+        for latencies in [(6_333_333, 15_166_667), (0, 0), (20_000_000, 1_000_000)] {
+            let after = placement(false, latencies);
+            assert!(after.is_some());
+            assert_eq!(placement(true, latencies), after);
+        }
+        // Without the count moved on, it is one buffer off.
+        assert_ne!(cycle_of_input(5, false), cycle_of_input(5, true));
     }
 }

@@ -15,8 +15,9 @@
 //! not compared). `dropouts` opens the output at 256 samples and 48 kHz, plays the session, and reads
 //! `audio.health` (`docs/control-protocol.md`): `xruns` and `late_callbacks` must both be 0.
 //! Both run on the typical test project, which the runner builds and gives a Master fader;
-//! `--tracks 100` builds the big one and `--session` takes a session of your own. The app runs on a
-//! scratch settings folder, so your own settings, presets and autosaves are not touched.
+//! `--tracks 100` builds the big one, with the load of a real mix, and `--session` takes a session of
+//! your own. The app runs on a scratch settings folder, so your own settings, presets and autosaves
+//! are not touched.
 
 use clap::{Parser, Subcommand};
 use serde_json::{Value, json};
@@ -35,8 +36,9 @@ mod typical_session;
 const WARM_UP: u64 = 5;
 /// How long the app may take to read the session it was started with.
 const OPEN_TIMEOUT: Duration = Duration::from_secs(60);
-/// Tracks of the typical project that are not audio tracks: two instruments, the aux and the folder.
-const OTHER_TRACKS: usize = 4;
+/// Disk space per track of the test project, its audio as generated and as saved: 100 tracks took 4.1 GB,
+/// rounded up.
+const BYTES_PER_TRACK: u64 = 50 << 20;
 
 /// Why a step stopped: the runner could not do its part, the app refused a call, or the reading failed.
 #[derive(Debug, thiserror::Error)]
@@ -171,15 +173,40 @@ fn control_lines(lines: &Receiver<String>) -> Result<(u16, PathBuf), Fail> {
     port.zip(token).ok_or_else(|| Fail::Setup("no control port".into()))
 }
 
+/// Free space on the disk that holds `folder`, if the system says.
+fn free_space(folder: &Path) -> Option<u64> {
+    let disks = sysinfo::Disks::new_with_refreshed_list().ok()?;
+    let holds = disks.iter().filter(|d| folder.starts_with(d.mount_point()));
+    holds.max_by_key(|d| d.mount_point().as_os_str().len()).map(sysinfo::Disk::available_space)
+}
+
+/// The processor, its cores, the memory and the system, for the report.
+fn computer() -> String {
+    use sysinfo::{CpuRefreshKind, MemoryRefreshKind, RefreshKind, System};
+    let what = RefreshKind::nothing().with_cpu(CpuRefreshKind::nothing()).with_memory(MemoryRefreshKind::nothing().with_ram());
+    let unknown = || "unknown".to_string();
+    let os = System::long_os_version().unwrap_or_else(|_| unknown());
+    let Ok(system) = System::new_with_specifics(what) else { return os };
+    let brand = system.cpus().first().map_or_else(unknown, |c| c.brand().trim().to_string());
+    let cores = System::physical_core_count().map_or_else(|_| unknown(), |n| n.to_string());
+    let (threads, memory) = (system.cpus().len(), system.total_memory() as f64 / f64::from(1 << 30));
+    format!("{brand}, {cores} cores ({threads} threads), {memory:.0} GB memory, {os}")
+}
+
 /// The session to run on: `--session`, else the typical test project, built and saved in `scratch`.
 fn session_file(args: &Args, scratch: &Path) -> Result<PathBuf, Fail> {
     if let Some(file) = &args.session {
         return if file.is_file() { Ok(file.clone()) } else { Err(Fail::Setup(format!("--session {}: not a file", file.display()))) };
     }
     println!("Building the typical test project with {} tracks and a Master fader.", args.tracks);
+    let need = args.tracks as u64 * BYTES_PER_TRACK;
+    if let Some(free) = free_space(scratch).filter(|&free| free < need) {
+        let (need, free) = (need.div_ceil(1 << 20), free >> 20);
+        return Err(Fail::Setup(format!("it needs up to {need} MB in {}, which has {free} MB free", scratch.display())));
+    }
     let sources = scratch.join("sources");
     std::fs::create_dir(&sources).map_err(|e| Fail::Setup(format!("{}: {e}", sources.display())))?;
-    let mut engine = typical_session::build(&sources, args.tracks - OTHER_TRACKS);
+    let mut engine = typical_session::build(&sources, args.tracks);
     // Many tracks of the same tones add up to far over full scale: played quietly, at the same load (the Master comes last).
     let master = engine.execute("track.new", &json!({"kind": "master"})).map_err(|e| Fail::Setup(format!("track.new: {e}")))?["tracks"][0].clone();
     engine.execute("mix.volume", &json!({"tracks": [master], "db": -40})).map_err(|e| Fail::Setup(format!("mix.volume: {e}")))?;
@@ -342,6 +369,7 @@ fn dropouts(args: &Args, seconds: Option<u64>) -> Step5or6 {
 
 fn main() -> ExitCode {
     let args = Args::parse();
+    println!("Computer: {}", computer());
     let (name, result) = match args.step {
         Step::Crash => ("step 5 crash recovery", crash(&args)),
         Step::Dropouts { seconds } => ("step 6 dropouts", dropouts(&args, seconds)),

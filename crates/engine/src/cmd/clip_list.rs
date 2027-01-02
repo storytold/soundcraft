@@ -83,6 +83,7 @@ fn clear(e: &mut Engine, p: &Value) -> Result<Value> {
     }
     s.edit.selected_clips.retain(|c| !gone.contains(c));
     s.edit.selected_sources.retain(|f| !sources.contains(f));
+    e.locked_takes.files_cleared(&sources);
     Ok(json!({"clips": gone.len(), "sources": sources.len()}))
 }
 
