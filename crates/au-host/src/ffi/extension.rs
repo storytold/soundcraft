@@ -139,7 +139,15 @@ pub fn load(comp: AudioComponent, patience: Duration) -> Result<AudioUnit, Strin
     std::thread::Builder::new().name("audio-unit-load".into()).spawn(ask).map_err(|e| e.to_string())?;
     match delivery.wait(patience) {
         Some((Unit(unit), 0)) if !unit.is_null() => Ok(unit),
-        Some((_, status)) => Err(format!("AudioComponentInstantiate failed ({status})")),
+        Some((Unit(unit), status)) => {
+            if !unit.is_null() {
+                // SAFETY: macOS handed over this instance along with its failure, and nobody else has it.
+                unsafe {
+                    AudioComponentInstanceDispose(unit);
+                }
+            }
+            Err(format!("AudioComponentInstantiate failed ({status})"))
+        }
         None => Err(format!("it did not load within {} seconds", patience.as_secs())),
     }
 }
