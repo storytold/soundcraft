@@ -132,6 +132,11 @@ impl SoundApp {
         if let Some(slots) = self.player.as_ref().map(soundcraft_playback::Player::state_slots) {
             let states;
             (states, failed) = self.read_plugin_states(&slots, false);
+            // Nor does it hold what was turned in the window of an instrument that keeps no state.
+            let read = |k: &(_, _)| states.iter().any(|(t, slot, _)| (*t, *slot) == *k);
+            let lost = self.unstored_plugins.iter().filter(|k| k.1 == soundcraft_mix::INSTRUMENT_SLOT && slots.contains(k) && !read(k));
+            let lost: Vec<_> = lost.filter(|k| !failed.contains(k)).copied().collect();
+            failed.extend(lost);
             failed.extend(self.store_plugin_states(states));
             // Of the slots that failed, those with a change are remembered, as the poll forgets them.
             let changed: Vec<_> = self.editor_states.iter().chain(&self.unstored_plugins).copied().collect();
@@ -626,6 +631,11 @@ impl SoundApp {
         } else if let Some(p) = &self.player {
             // The session doesn't send it, so the plugin's window has to.
             p.editor_pass_on(track, soundcraft_mix::INSTRUMENT_SLOT, &param, value);
+            // Nor does the session hold it, until the state that does is read: one that keeps none loses it.
+            let key = (track, soundcraft_mix::INSTRUMENT_SLOT);
+            if !self.unstored_plugins.contains(&key) {
+                self.unstored_plugins.push(key);
+            }
         }
     }
 
@@ -1237,7 +1247,11 @@ impl SoundApp {
         }
         self.editor_states = pending;
         // (one read only in case keeps the change it couldn't give before)
-        self.unstored_plugins.retain(|k| !asked.contains(k) || settled.contains(k));
+        // (and for one that keeps no state, what it lost)
+        let player = self.player.as_ref();
+        let stateless = |k: &(TrackId, usize)| player.is_some_and(|p| p.keeps_no_state(k.0, k.1));
+        self.unstored_plugins.retain(|k| !asked.contains(k) || settled.contains(k) || stateless(k));
+        asked.retain(|k| !stateless(k));
         // A gesture that ended is read once: a plugin that gave no state leaves its edit out of the session.
         // One that can't give a state at all has nothing to read: what its editor reported is all there is.
         asked.retain(|k| {
@@ -2442,6 +2456,59 @@ mod tests {
             let now = app.engine.session().track(track).unwrap();
             assert_eq!(now.name, "Piano", "after {frames} frames");
             assert_eq!(now.instrument.as_ref().unwrap().params[param.id], param.min, "after {frames} frames");
+        }
+    }
+
+    /// A plugin that keeps no state is no warning (#4784), unless an edit made in its window is lost: the session holds
+    /// every value of an effect, but of an instrument only those it was given.
+    #[test]
+    fn a_save_tells_of_an_edit_that_an_instrument_without_a_state_loses() {
+        struct Stateless;
+        impl soundcraft_dsp::PluginStateReader for Stateless {
+            fn save_state(&mut self) -> Option<Vec<u8>> {
+                None
+            }
+            fn has_no_state(&self) -> bool {
+                true
+            }
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let instrument = soundcraft_mix::INSTRUMENT_SLOT;
+        // The slot, whether its knob is turned, whether the session has a value for it, and what the save should say.
+        let cases = [(0, true, false, false), (instrument, false, false, false), (instrument, true, true, false), (instrument, true, false, true)];
+        for (n, (slot, turn, held, lost)) in cases.into_iter().enumerate() {
+            let mut app = crate::SoundApp::new(soundcraft_engine::Engine::default(), None, crate::Services::default());
+            let t = app.run("track.new", json!({"name": "Keys", "kind": "instrument"})).unwrap()["tracks"][0].as_u64().unwrap();
+            let track = soundcraft_model::TrackId(t);
+            app.run("mix.insert", json!({"track": t, "slot": 0, "plugin": "compressor"})).unwrap();
+            let tr = app.engine.session_mut().track_mut(track).unwrap();
+            let insert = if slot == 0 { tr.mixer.inserts[0].as_mut() } else { tr.instrument.as_mut() }.unwrap();
+            let knob = &soundcraft_dsp::plugin_info(&insert.plugin).unwrap().params[0];
+            insert.params.clear();
+            if held {
+                insert.params.insert(knob.id.into(), knob.min);
+            }
+            let player = soundcraft_playback::Player::with_generations(app.engine.session_arc(), app.engine.state_generations(), &Default::default());
+            let turned = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+            player.set_editor(track, slot, SlowWindow::new(&turned, (knob.id, knob.max)));
+            player.set_state_reader(track, slot, Box::new(Stateless));
+            // What a window reports in its first moment isn't the user's.
+            assert!(player.idle().is_empty());
+            std::thread::sleep(std::time::Duration::from_millis(600));
+            assert!(player.idle().is_empty());
+            app.player = Some(player);
+            turned.store(turn, std::sync::atomic::Ordering::Relaxed);
+            let path = dir.path().join(format!("{n}.scraft"));
+            let told = app.run("session.save_as", json!({"path": path.to_string_lossy()})).unwrap();
+            let told_again = app.run("session.save", json!({})).unwrap();
+            let mut opened = soundcraft_engine::Engine::default();
+            opened.execute("session.open", &json!({"path": path.to_string_lossy()})).unwrap();
+            let tr = opened.session().track(track).unwrap();
+            let insert = if slot == 0 { tr.mixer.inserts[0].as_ref() } else { tr.instrument.as_ref() }.unwrap();
+            assert_eq!(insert.params.get(knob.id).copied(), (turn && !lost).then_some(knob.max), "case {n}");
+            for told in [told, told_again] {
+                assert_eq!(!told["unread_plugins"].is_null(), lost, "case {n}: {told}");
+            }
         }
     }
 

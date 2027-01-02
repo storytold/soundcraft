@@ -1534,6 +1534,12 @@ impl Player {
         self.side().states.contains_key(&(track, slot))
     }
 
+    /// Whether this slot's live instance gave no state when last asked because it keeps none
+    /// ([`soundcraft_dsp::PluginStateReader::has_no_state`]).
+    pub fn keeps_no_state(&self, track: TrackId, slot: usize) -> bool {
+        self.side().states.get(&(track, slot)).is_some_and(|r| r.has_no_state())
+    }
+
     /// Whether this slot's live instance refused its stored state, which saves keep until the plugin has other settings.
     pub fn state_refused(&self, track: TrackId, slot: usize) -> bool {
         self.side().refused.contains_key(&(track, slot))
