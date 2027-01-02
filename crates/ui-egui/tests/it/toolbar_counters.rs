@@ -179,6 +179,36 @@ fn the_level_of_audio_played_from_disk_ends_with_the_clip() {
     }
 }
 
+/// The last sample of a stretched clip counts too, where dividing by the ratio comes out a hair before it.
+#[test]
+fn the_level_of_a_stretched_clip_played_from_disk_counts_its_last_sample() {
+    use soundcraft_model::{ChannelFormat, Clip, Session, SourceId, TrackKind};
+    // 23,684 samples from frame 1,000 on at 1.1: the last one plays frame 22,530.
+    const LAST: u64 = 22_530;
+    let sample = |frame: u64| match frame {
+        LAST => 0.5,
+        f if f > LAST => 1.0,
+        _ => 0.1,
+    };
+    let read = move |start: u64, n: usize| Ok((start..start + n as u64).map(sample).collect());
+    let mut s = Session::new("t", soundcraft_time::SampleRate::HZ_48000);
+    s.edit.zoom.samples_per_px = 48.0;
+    let track = s.add_track(TrackKind::Audio, ChannelFormat::Mono, None);
+    let mut clip = Clip::audio(s.new_clip_id(), "c", SourceId(900), 1_000, 0, 23_684);
+    clip.stretch = 1.1;
+    s.track_mut(track).unwrap().playlist_mut().unwrap().clips.push(clip);
+    s.pool.insert(SourceId(900), soundcraft_mix::open_streamed_mono("t".as_ref(), 48_000, 480_000, read, None).unwrap());
+    let mut h = harness(SoundApp::new(soundcraft_engine::Engine::new(s), None, Services::default()));
+    let (left, row) = (h.state().edit_layout.timeline[0], h.state().edit_layout.rows[0].1);
+    point_at(&mut h, pos2(left + 491.0, (row[1] + row[3]) / 2.0));
+    let start = std::time::Instant::now();
+    while decibels(&under_pointer(&h).1) != -6.0 {
+        assert!(start.elapsed().as_secs() < 20, "{} at the end of the clip", under_pointer(&h).1);
+        std::thread::sleep(std::time::Duration::from_millis(5));
+        h.run_steps(1);
+    }
+}
+
 #[test]
 fn the_mute_and_freeze_keys_light_and_clear_every_track() {
     let mut app = demo();
