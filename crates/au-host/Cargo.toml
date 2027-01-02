@@ -1,6 +1,6 @@
 [package]
 name = "soundcraft-au-host"
-description = "SoundCraft Audio Unit (AUv2, macOS) plugin host: lists, loads and runs system-registered Audio Units behind the safe soundcraft-dsp Plugin trait (an isolated unsafe FFI crate)"
+description = "SoundCraft Audio Unit (macOS) plugin host: lists, loads and runs system-registered Audio Units behind the safe soundcraft-dsp Plugin trait (an isolated unsafe FFI crate)"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
@@ -16,6 +16,8 @@ log.workspace = true
 # The editor host window (an NSWindow holding the unit's Cocoa view), as in soundcraft-vst3-host.
 [target.'cfg(target_os = "macos")'.dependencies]
 objc2 = "0.6"
+# The block macOS calls once an AUv3 extension has loaded.
+block2 = "0.6"
 objc2-foundation = { version = "0.3", default-features = false, features = ["std", "NSGeometry", "NSNotification", "NSObject", "NSString"] }
 objc2-app-kit = { version = "0.3", default-features = false, features = ["std", "NSApplication", "NSResponder", "NSView", "NSWindow", "NSGraphics"] }
 
