@@ -1115,7 +1115,9 @@ impl SoundApp {
         // system is: the driver is loaded once per process, also while it is being recovered.
         let old = self.player.as_ref();
         let open_on = old.and_then(|p| p.audio_system.as_deref()).unwrap_or_default();
-        let close_first = closes_first(&self.ui.audio, open_on) || old.is_some_and(Player::uses_asio);
+        // So does one whose output has answered late and is not taken up yet (a recording goes on):
+        // it holds a stream, and does not say of which system.
+        let close_first = closes_first(&self.ui.audio, open_on) || old.is_some_and(|p| p.uses_asio() || p.output_pending());
         // As playback hears it: a record-enabled audio track at its record level.
         let session = self.engine.audio_session_arc();
         #[cfg(test)]
@@ -3318,6 +3320,20 @@ mod audio_input_tests {
         (app.ui.audio, app.unsettled_choice) = (output("Babyface"), applied());
         app.keep_choice("JACK", wired);
         assert_eq!(app.ui.audio, output("Babyface"));
+    }
+
+    /// The stream of an output that answered late is held until it is taken up, which waits for the
+    /// end of a recording. On JACK, Reconnect then opened another one next to it, could not tell the
+    /// two apart and was left without an output.
+    #[test]
+    fn a_player_whose_output_is_not_taken_up_closes_before_the_next_one_opens() {
+        let engine = soundcraft_engine::Engine::default();
+        let (answer, answered) = std::sync::mpsc::channel();
+        let player = soundcraft_playback::Player::waiting_for_output(engine.session_arc(), answered);
+        let mut app = crate::SoundApp::new(engine, Some(player), crate::Services::default());
+        answer.send(true).unwrap();
+        let _next = app.reopen_player(false);
+        assert!(app.player.is_none(), "closed before the next one opened");
     }
 
     /// With an output saved by name, a second Apply that changed only the buffer, made in the window
