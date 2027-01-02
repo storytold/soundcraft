@@ -61,6 +61,8 @@ pub(super) fn plugin_menu_with_search(app: &mut SoundApp, ui: &mut Ui, id: Track
         move_or_copy_menus(app, ui, id, slot);
         ui.rule();
     }
+    crate::track_presets::slot_menu(app, ui, id, slot, false);
+    ui.rule();
     if let Some(plugin) = favorites(ui, &marks, false) {
         pick_insert(app, ui, id, slot, &plugin);
         return;

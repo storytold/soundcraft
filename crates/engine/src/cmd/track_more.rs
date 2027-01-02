@@ -9,8 +9,8 @@ use serde_json::{Value, json};
 use soundcraft_dsp::Category;
 use soundcraft_midi::CtrlKind;
 use soundcraft_model::{
-    AutoParam, AutomationLane, AutomationMode, AutomationPoint, ChannelFormat, Clip, ClipContent, Insert, Route, SEND_SLOTS, Session, SourceId,
-    Track, TrackId, TrackKind,
+    AutoParam, AutomationLane, AutomationMode, AutomationPoint, ChannelFormat, Clip, ClipContent, INSERT_SLOTS, Insert, Route, SEND_SLOTS, Session,
+    SourceId, Track, TrackId, TrackKind,
 };
 use soundcraft_time::Samples;
 
@@ -88,7 +88,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Recall Track Preset",
             [],
             None,
-            "{path, tracks?, use_sources?: [source ids]} — applies a saved track preset's mixer, inserts, sends and instrument; a sampler finds its sample's audio in this session and a Convolution Reverb its impulse response, else `missing_samples` and `warning` say to load it again (with `unverified_sample` for a preset saved before presets recorded that audio, which never binds by source id by itself: `session_sources` lists what this session holds under the preset's ids as {source, name}, and `use_sources` names the ones that are the preset's audio). A send finds its bus by name; a bus the session doesn't have is made (`created_buses`) unless an output path or a built-in route has that name (`refused_sends`); a bus send from a preset saved without bus names is left out (`skipped_sends`, its slots); a track keeps its own send in a slot left out, and a master or VCA track makes no bus",
+            "{path, tracks?, use_sources?: [source ids], only?: \"inserts\"|\"sends\"|null, from?: 0..9|a..j|null} — applies a saved track preset's mixer, inserts, sends and instrument; with `only`, just its inserts or sends, shifted to start at slot `from`: an empty preset slot leaves the track's slot alone, and what would land past the last slot is dropped; a sampler finds its sample's audio in this session and a Convolution Reverb its impulse response, else `missing_samples` and `warning` say to load it again (with `unverified_sample` for a preset saved before presets recorded that audio, which never binds by source id by itself: `session_sources` lists what this session holds under the preset's ids as {source, name}, and `use_sources` names the ones that are the preset's audio). A send finds its bus by name; a bus the session doesn't have is made (`created_buses`) unless an output path or a built-in route has that name (`refused_sends`); a bus send from a preset saved without bus names is left out (`skipped_sends`, its slots); a track keeps its own send in a slot left out, and a master or VCA track makes no bus",
             has_selection,
             load_preset
         ),
@@ -396,12 +396,79 @@ fn push_new(names: &mut Vec<String>, name: &str) {
     }
 }
 
+/// The part of a preset a slot recall takes (Recall Inserts, Recall Sends).
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum Only {
+    Inserts,
+    Sends,
+}
+
+/// The `only` and `from` of `track.load_preset`: without `only`, the whole preset. A selector that
+/// isn't one of the two strings is an error, never a whole-preset recall; `null` is the same as
+/// leaving it out.
+pub(super) fn slot_recall(p: &Value) -> Result<(Option<Only>, usize)> {
+    let id = "track.load_preset";
+    let only = match p.get("only") {
+        None | Some(Value::Null) => None,
+        Some(v) if v == "inserts" => Some(Only::Inserts),
+        Some(v) if v == "sends" => Some(Only::Sends),
+        Some(_) => return Err(bad(id, "`only` must be \"inserts\" or \"sends\"")),
+    };
+    let from = match (p.get("from").filter(|v| !v.is_null()), only) {
+        (None, _) => 0,
+        (Some(_), None) => return Err(bad(id, "`from` needs `only`")),
+        (Some(_), Some(only)) => {
+            let slots = if only == Only::Sends { SEND_SLOTS } else { INSERT_SLOTS };
+            super::mix::slot_of(p, "from", slots).ok_or_else(|| bad(id, "`from` must be 0..9 or a..j"))?
+        }
+    };
+    Ok((only, from))
+}
+
+/// Refuses a slot recall onto a track that can't have those slots.
+fn takes_slots(e: &Engine, id: &str, tracks: &[TrackId], only: Option<Only>) -> Result<()> {
+    for tr in tracks.iter().filter_map(|t| e.session().track(*t)) {
+        match only {
+            Some(Only::Inserts) if !tr.kind.is_audio_path() => return Err(bad(id, super::mix::NO_INSERTS)),
+            Some(Only::Sends) if !soundcraft_mix::has_pan_and_sends(tr.kind) => return Err(bad(id, super::mix::NO_SENDS)),
+            _ => {}
+        }
+    }
+    Ok(())
+}
+
+/// Gives `tr` the preset's `mixer`, apart from the sends at `left_out`, which stay its own.
+fn take_mixer(tr: &mut Track, mixer: &soundcraft_model::Mixer, left_out: &[usize]) {
+    // Routing and live input state are track-specific: a preset must not replace them.
+    let keep = (tr.mixer.input.clone(), tr.mixer.output.clone(), tr.mixer.vca, tr.mixer.record_arm, tr.mixer.input_monitor, tr.mixer.pan.clone());
+    let own_sends = std::mem::take(&mut tr.mixer.sends);
+    tr.mixer = mixer.clone();
+    for &i in left_out {
+        if let Some(own) = own_sends.get(i).cloned().flatten() {
+            if tr.mixer.sends.len() <= i {
+                tr.mixer.sends.resize(i + 1, None);
+            }
+            tr.mixer.sends[i] = Some(own);
+        }
+    }
+    tr.mixer.input = keep.0;
+    tr.mixer.output = keep.1;
+    tr.mixer.vca = keep.2;
+    tr.mixer.record_arm = keep.3;
+    tr.mixer.input_monitor = keep.4;
+    if tr.mixer.pan.len() != keep.5.len() {
+        tr.mixer.pan = keep.5;
+    }
+}
+
 /// Load persistent mixer settings while retaining destination routing and live input flags.
 fn load_preset(e: &mut Engine, p: &Value) -> Result<Value> {
     let id = "track.load_preset";
     let path = str_param(p, "path").ok_or_else(|| bad(id, "`path` required"))?.to_string();
     // A basic folder has no audio path: a preset's sends, inserts and levels would do nothing there.
     let tracks = super::mix::audible_tracks(e, id, p)?;
+    let (only, from) = slot_recall(p)?;
+    takes_slots(e, id, &tracks, only)?;
     let text = crate::io::read_text(&path)?;
     let v: Value = serde_json::from_str(&text).map_err(|err| EngineError::Io(format!("{path}: {err}")))?;
     if v.get("format").and_then(Value::as_str) != Some(PRESET_FORMAT) {
@@ -430,7 +497,8 @@ fn load_preset(e: &mut Engine, p: &Value) -> Result<Value> {
     // The sampler's sample was a source of the session that saved the preset: find the same audio
     // here, or play nothing and say so, rather than whatever source holds that id or file name here.
     // Only a destination that takes the instrument (an instrument or MIDI track) can be missing it.
-    let taken = tracks.iter().any(|t| e.session().track(*t).is_some_and(|tr| takes_from(tr.kind)));
+    // Recall Inserts and Recall Sends leave the instrument alone.
+    let taken = only.is_none() && tracks.iter().any(|t| e.session().track(*t).is_some_and(|tr| takes_from(tr.kind)));
     let mut missing = Vec::new();
     // A preset saved before presets described their sample (no `sample` key) has only the source
     // id the saving session gave it. That id says nothing about the audio: another session, or
@@ -451,11 +519,13 @@ fn load_preset(e: &mut Engine, p: &Value) -> Result<Value> {
             unverified = rebind_confirmed(e, ins, &confirmed, SAMPLE, &mut missing, &mut offered);
         }
     }
-    // The same for the impulse response of each reverb in the insert slots, which every destination takes.
+    // The same for the impulse response of each reverb in the insert slots, which every destination takes, except
+    // Recall Sends; Recall Inserts takes only those that land on a slot.
+    let landing = if only == Some(Only::Sends) { 0 } else { INSERT_SLOTS.saturating_sub(from) };
     let described = v.get("insert_samples");
     let mut responses = Vec::new();
     let mut unverified_response = false;
-    for (slot, ins) in mixer.inserts.iter_mut().enumerate() {
+    for (slot, ins) in mixer.inserts.iter_mut().enumerate().take(landing) {
         if let Some(ins) = ins.as_mut().filter(|i| i.sample.is_some()) {
             if described.is_some() {
                 rebind(e, ins, described.and_then(|x| x.get(slot)), RESPONSE, &mut responses);
@@ -467,17 +537,20 @@ fn load_preset(e: &mut Engine, p: &Value) -> Result<Value> {
     // Each plugin slot the preset gives other contents (another plugin, settings or state): its
     // live instance must take them, as for any plugin given to a slot on purpose.
     let mut replaced = Vec::new();
-    // The send slots the preset empties: a send that comes into one later is another send.
+    // The send slots the preset empties or gives a send to another destination: that is another send.
     let mut emptied_sends = Vec::new();
     let s = e.session_mut();
     // What the plugins' states hold, as the session that saved the preset noted it: no other flag comes from a file.
     let settled = v.get("settled").and_then(Value::as_array).into_iter().flatten().filter_map(Value::as_str);
     s.edit.flags.extend(settled.filter(|f| f.starts_with(soundcraft_mix::SETTLED_FLAG)).map(str::to_string));
     // Buses are for the destinations that have sends: a master fader or a VCA has none, so a preset
-    // recalled onto only those drops its bus sends without making a bus.
+    // recalled onto only those drops its bus sends without making a bus. Recall Inserts leaves the sends, and their
+    // buses, alone.
     let sends = tracks.iter().any(|t| s.track(*t).is_some_and(|tr| soundcraft_mix::has_pan_and_sends(tr.kind)));
-    let matched = if sends {
-        match_send_buses(&mut mixer, v.get("send_buses"), s)
+    let matched = if only == Some(Only::Inserts) {
+        SendBuses::default()
+    } else if sends {
+        match_send_buses(&mut mixer, v.get("send_buses"), s, from)
     } else {
         for slot in mixer.sends.iter_mut().filter(|x| x.as_ref().is_some_and(|x| matches!(x.target, Route::Bus(_)))) {
             *slot = None;
@@ -486,6 +559,20 @@ fn load_preset(e: &mut Engine, p: &Value) -> Result<Value> {
     };
     for t in &tracks {
         if let Some(tr) = s.track_mut(*t) {
+            // Recall Inserts / Recall Sends, as in Pro Tools: the preset's slot A lands on `from`, B
+            // on the next, and so on. An empty preset slot leaves the track's slot alone; whatever
+            // would land past slot J is dropped.
+            match only {
+                Some(Only::Inserts) => {
+                    replaced.extend(recall_inserts(tr, &mixer.inserts, from).into_iter().map(|i| (*t, i)));
+                    continue;
+                }
+                Some(Only::Sends) => {
+                    emptied_sends.extend(recall_sends(tr, &mixer.sends, from).into_iter().map(|i| (*t, i)));
+                    continue;
+                }
+                None => {}
+            }
             let slots = tr.mixer.inserts.len().max(mixer.inserts.len());
             let at = |m: &soundcraft_model::Mixer, i: usize| m.inserts.get(i).cloned().flatten();
             replaced.extend((0..slots).filter(|&i| at(&tr.mixer, i) != at(&mixer, i)).map(|i| (*t, i)));
@@ -497,32 +584,11 @@ fn load_preset(e: &mut Engine, p: &Value) -> Result<Value> {
             }
             // A send the preset left out (`SendBuses::left_out`) is not one it empties: the track keeps its own.
             for i in (0..tr.mixer.sends.len()).filter(|i| !matched.left_out.contains(i)) {
-                let used = |m: &soundcraft_model::Mixer| m.sends.get(i).is_some_and(Option::is_some);
-                if used(&tr.mixer) && !used(&mixer) && super::mix::empty_send_slot(tr, i) {
+                if !same_send(tr, i, mixer.sends.get(i).and_then(Option::as_ref)) && super::mix::empty_send_slot(tr, i) {
                     emptied_sends.push((*t, i));
                 }
             }
-            // Routing and live input state are track-specific: a preset must not replace them.
-            let keep =
-                (tr.mixer.input.clone(), tr.mixer.output.clone(), tr.mixer.vca, tr.mixer.record_arm, tr.mixer.input_monitor, tr.mixer.pan.clone());
-            let own_sends = std::mem::take(&mut tr.mixer.sends);
-            tr.mixer = mixer.clone();
-            for &i in &matched.left_out {
-                if let Some(own) = own_sends.get(i).cloned().flatten() {
-                    if tr.mixer.sends.len() <= i {
-                        tr.mixer.sends.resize(i + 1, None);
-                    }
-                    tr.mixer.sends[i] = Some(own);
-                }
-            }
-            tr.mixer.input = keep.0;
-            tr.mixer.output = keep.1;
-            tr.mixer.vca = keep.2;
-            tr.mixer.record_arm = keep.3;
-            tr.mixer.input_monitor = keep.4;
-            if tr.mixer.pan.len() != keep.5.len() {
-                tr.mixer.pan = keep.5;
-            }
+            take_mixer(tr, &mixer, &matched.left_out);
             // Instrument and MIDI tracks both play `Track::instrument` from their notes.
             if takes_from(tr.kind) {
                 if tr.instrument != instrument {
@@ -588,10 +654,13 @@ struct SendBuses {
 /// format (stereo if unknown), unless routing couldn't tell it from a built-in route or an output
 /// path of that name. A bus send without a name (older presets, or a send whose bus was gone when
 /// saved) and one whose bus can't be made is dropped from `mixer` and its slot listed as left out.
-fn match_send_buses(mixer: &mut soundcraft_model::Mixer, saved: Option<&Value>, s: &mut Session) -> SendBuses {
+/// Preset slot `i` lands on the track's slot `i + from` (Recall Sends), which is the letter it is
+/// listed by; a send that would land past the last slot is dropped by the recall, so its bus isn't made.
+fn match_send_buses(mixer: &mut soundcraft_model::Mixer, saved: Option<&Value>, s: &mut Session, from: usize) -> SendBuses {
     let mut out = SendBuses::default();
     // `Mixer::sanitize` has capped the sends at 10 slots, a..j.
-    for ((i, slot), letter) in mixer.sends.iter_mut().enumerate().zip('a'..) {
+    let landing = SEND_SLOTS.saturating_sub(from);
+    for ((i, slot), letter) in mixer.sends.iter_mut().enumerate().take(landing).zip(('a'..).skip(from)) {
         let Some(send) = slot.as_mut().filter(|x| matches!(x.target, Route::Bus(_))) else { continue };
         let bus = saved.and_then(|b| b.get(i));
         let Some(name) = bus.and_then(|b| b.get("name")).and_then(Value::as_str).filter(|n| !n.trim().is_empty()) else {
@@ -877,6 +946,48 @@ fn find_file_audio(e: &Engine, want: &str, frames: u64, rate: u32, channels: usi
         (file_fingerprint(e, id)?.0 == want).then_some(())?;
         Some((id, soundcraft_mix::whole(a).ok()?))
     })
+}
+
+/// Whether `new` is the send already in the slot: one to the same destination, whatever its level.
+fn same_send(tr: &Track, slot: usize, new: Option<&soundcraft_model::SendSlot>) -> bool {
+    tr.mixer.sends.get(slot).and_then(Option::as_ref).map(|s| &s.target) == new.map(|s| &s.target)
+}
+
+/// Puts a preset's inserts on `tr` from slot `from` on, and returns the slots that got other contents. What
+/// another plugin replaces takes its automation along, as when it is replaced there by hand.
+fn recall_inserts(tr: &mut Track, preset: &[Option<Insert>], from: usize) -> Vec<usize> {
+    let mut changed = Vec::new();
+    for (slot, new) in (from..tr.mixer.inserts.len()).zip(preset) {
+        let Some(new) = new else { continue };
+        let old = tr.mixer.inserts.get(slot).and_then(Option::as_ref);
+        if old == Some(new) {
+            continue;
+        }
+        if old.is_some_and(|old| old.plugin != new.plugin) {
+            super::mix::empty_insert_slot(tr, slot);
+        }
+        if let Some(x) = tr.mixer.inserts.get_mut(slot) {
+            *x = Some(new.clone());
+            changed.push(slot);
+        }
+    }
+    changed
+}
+
+/// Puts a preset's sends on `tr` from slot `from` on, and returns the slots whose send went, with its automation,
+/// for one to another destination.
+fn recall_sends(tr: &mut Track, preset: &[Option<soundcraft_model::SendSlot>], from: usize) -> Vec<usize> {
+    let mut changed = Vec::new();
+    for (slot, new) in (from..tr.mixer.sends.len()).zip(preset) {
+        let Some(new) = new else { continue };
+        if !same_send(tr, slot, Some(new)) && super::mix::empty_send_slot(tr, slot) {
+            changed.push(slot);
+        }
+        if let Some(x) = tr.mixer.sends.get_mut(slot) {
+            *x = Some(new.clone());
+        }
+    }
+    changed
 }
 
 fn bypass_where(e: &mut Engine, p: &Value, pick: fn(usize, Option<Category>) -> bool) -> Result<Value> {

@@ -1603,7 +1603,7 @@ fn insert_targets(e: &Engine, p: &Value) -> Result<InsertTargets> {
 /// Why a track can't take `info` in an insert slot, or `None` when it can.
 fn insert_unsuitable(tr: &soundcraft_model::Track, info: &soundcraft_dsp::PluginInfo) -> Option<&'static str> {
     if !tr.kind.is_audio_path() {
-        Some("no inserts on this kind of track")
+        Some(NO_INSERTS)
     } else if info.is_instrument {
         // Inserts get audio only, no MIDI: an instrument there would play nothing over the track.
         Some("an instrument goes in the instrument slot, not an insert")
@@ -2269,7 +2269,17 @@ pub(super) fn plugin_slots_taken(e: &Engine, id: &str, p: &Value) -> Vec<(TrackI
         "mix.instrument" | "mix.sampler_load" => {
             tracks_required(e, id, p).ok().and_then(|t| t.first().map(|t| vec![(*t, soundcraft_mix::INSTRUMENT_SLOT)])).unwrap_or_default()
         }
-        "track.duplicate" | "track.delete" | "track.load_preset" => {
+        "track.load_preset" => {
+            let slots: Vec<usize> = match super::track_more::slot_recall(p) {
+                Ok((None, _)) => (0..INSERT_SLOTS).chain([soundcraft_mix::INSTRUMENT_SLOT]).collect(),
+                Ok((Some(super::track_more::Only::Inserts), from)) => (from..INSERT_SLOTS).collect(),
+                // Recall Sends takes no plugin, and what can't be read is refused.
+                Ok((Some(super::track_more::Only::Sends), _)) | Err(_) => Vec::new(),
+            };
+            let tracks = tracks_required(e, id, p).unwrap_or_default();
+            tracks.into_iter().flat_map(|t| slots.iter().map(move |slot| (t, *slot))).collect()
+        }
+        "track.duplicate" | "track.delete" => {
             // A copy without its inserts still has its instrument.
             let inserts = if id == "track.duplicate" && !bool_or(p, "inserts", true) { 0 } else { INSERT_SLOTS };
             let slots = |t| (0..inserts).chain([soundcraft_mix::INSTRUMENT_SLOT]).map(move |slot| (t, slot));
@@ -2441,7 +2451,7 @@ fn insert_transfer_checked(e: &Engine, p: &Value) -> Result<((TrackId, usize), (
     // so an instrument plugin there would play nothing.
     let reason = match super::clap::plugin_info(&ins.plugin) {
         Some(info) => insert_unsuitable(to_track, info),
-        None => (!to_track.kind.is_audio_path()).then_some("no inserts on this kind of track"),
+        None => (!to_track.kind.is_audio_path()).then_some(NO_INSERTS),
     };
     if let Some(reason) = reason {
         return Err(bad(CMD, reason));
@@ -2512,7 +2522,8 @@ pub fn send_slot_target(e: &Engine, p: &Value) -> Result<(TrackId, Option<usize>
     Ok((t, optional_slot(p, "mix.send", SEND_SLOTS)?))
 }
 
-const NO_SENDS: &str = "no sends on this kind of track";
+pub(super) const NO_INSERTS: &str = "no inserts on this kind of track";
+pub(super) const NO_SENDS: &str = "no sends on this kind of track";
 
 /// Assign a send to a bus (`bus`) or to an output path (`output`: the main
 /// path or a path in I/O Setup, see [`output_path_route`]). Giving both is refused.

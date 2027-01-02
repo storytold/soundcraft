@@ -68,6 +68,7 @@ mod session_copy;
 mod session_import_tempo;
 mod session_inspect;
 mod session_transport;
+mod slot_recall;
 mod split_into_mono;
 mod step_grid;
 mod sysex_import;

@@ -4,12 +4,12 @@
 use crate::SoundApp;
 use crate::dialogs::Dialog;
 use crate::theme::Tokens;
-use serde_json::json;
+use serde_json::{Value, json};
 use soundcraft_model::TrackId;
 use std::path::{Path, PathBuf};
 
 /// The Track Presets folder, beside the plugin presets' folders (desktop only).
-fn dir(app: &SoundApp) -> Option<PathBuf> {
+pub(crate) fn dir(app: &SoundApp) -> Option<PathBuf> {
     app.preset_dir.as_ref().map(|d| d.join("Track Presets"))
 }
 
@@ -116,7 +116,12 @@ pub(crate) fn name_menu(app: &mut SoundApp, ui: &mut egui::Ui, id: TrackId, open
 /// What a Recall Track Preset menu lists: the folder and the names of the presets in it, or the line
 /// it shows instead.
 pub(crate) fn listing(app: &SoundApp, ui: &egui::Ui) -> Result<(PathBuf, std::sync::Arc<[String]>), String> {
-    listed(dir(app), |dir| crate::listed_presets(ui, dir).map_err(|e| e.to_string()))
+    listing_in(ui, dir(app))
+}
+
+/// [`listing`] of the folder `dir`, for a menu that can't lend `SoundApp` while it draws.
+fn listing_in(ui: &egui::Ui, dir: Option<PathBuf>) -> Result<(PathBuf, std::sync::Arc<[String]>), String> {
+    listed(dir, |dir| crate::listed_presets(ui, dir).map_err(|e| e.to_string()))
 }
 
 /// [`listing`] for a menu bar the host draws (the macOS system menu), which has no `Ui` to keep the
@@ -158,27 +163,82 @@ fn listed(
 /// can't be read says why in the menu, a preset that can't be recalled in the status line
 /// (`SoundApp::run`).
 fn recall_menu(app: &mut SoundApp, ui: &mut egui::Ui, tracks: &[u64]) {
-    ui.menu_button(crate::localization::text("Recall Track Preset"), |ui| {
-        let (dir, names) = match listing(app, ui) {
+    if let Some(path) = presets_menu(ui, "Recall Track Preset", dir(app)) {
+        recall(app, &path, json!({"tracks": tracks}));
+    }
+}
+
+/// Recalls the preset file `path`, with the other parameters of `track.load_preset` in `params`.
+fn recall(app: &mut SoundApp, path: &Path, mut params: Value) {
+    params["path"] = json!(path.to_string_lossy());
+    let _ = app.run("track.load_preset", params);
+}
+
+/// What was picked in an insert or send slot's track preset items.
+pub(crate) enum SlotPick {
+    Save,
+    /// The preset file to recall.
+    Recall(PathBuf),
+}
+
+/// An insert or send slot's menu items, Save Track Preset... for the clicked track
+/// (desktop only), and Recall Inserts (or Recall Sends). For menus that can't lend `SoundApp` while
+/// they draw; `slot_pick` acts on the pick.
+pub(crate) fn slot_items(ui: &mut egui::Ui, dir: Option<PathBuf>, sends: bool) -> Option<SlotPick> {
+    if dir.is_some() && ui.button(crate::localization::text("Save Track Preset...")).clicked() {
+        ui.close();
+        return Some(SlotPick::Save);
+    }
+    presets_menu(ui, if sends { "Recall Sends" } else { "Recall Inserts" }, dir).map(SlotPick::Recall)
+}
+
+/// Acts on `slot_items`' pick: Save Track Preset for `track`, or a recall whose inserts or sends land
+/// on `track` starting at `slot`.
+pub(crate) fn slot_pick(app: &mut SoundApp, track: TrackId, slot: usize, sends: bool, pick: SlotPick) {
+    match pick {
+        SlotPick::Save => {
+            open_save(app, track);
+        }
+        SlotPick::Recall(path) => {
+            let only = if sends { "sends" } else { "inserts" };
+            recall(app, &path, json!({"tracks": [track.0], "only": only, "from": slot}));
+        }
+    }
+}
+
+/// `slot_items` and `slot_pick` together, for a menu that has `SoundApp` at hand.
+pub(crate) fn slot_menu(app: &mut SoundApp, ui: &mut egui::Ui, track: TrackId, slot: usize, sends: bool) {
+    if let Some(pick) = slot_items(ui, dir(app), sends) {
+        slot_pick(app, track, slot, sends, pick);
+    }
+}
+
+/// The presets in `dir` as a submenu; the file of the one picked.
+fn presets_menu(ui: &mut egui::Ui, label: &str, dir: Option<PathBuf>) -> Option<PathBuf> {
+    ui.menu_button(crate::localization::text(label), |ui| {
+        let (dir, names) = match listing_in(ui, dir) {
             Ok(listed) => listed,
             Err(why) => {
                 ui.add_enabled(false, egui::Button::new(why));
-                return;
+                return None;
             }
         };
+        let mut picked = None;
         // A menu doesn't scroll by itself: with many presets the last would be out of reach.
         crate::mix_window::scrolled_menu(ui, |ui| {
             for n in names.iter() {
                 let entry = ui.button(n);
                 crate::mix_window::keep_in_view(&entry);
                 if entry.clicked() {
-                    let path = dir.join(format!("{n}.json"));
-                    let _ = app.run("track.load_preset", json!({"path": path.to_string_lossy(), "tracks": tracks}));
+                    picked = Some(dir.join(format!("{n}.json")));
                     ui.close();
                 }
             }
         });
-    });
+        picked
+    })
+    .inner
+    .flatten()
 }
 
 /// The status line after a Save or Recall Track Preset: the audio a preset went without (the

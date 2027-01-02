@@ -195,6 +195,8 @@ fn a_master_or_vca_track_alone_makes_no_bus() {
         e.execute("track.new", &json!({"name": "Dest", "kind": kind})).unwrap();
         let r = e.execute("track.load_preset", &json!({"path": path, "tracks": ["Dest"]})).unwrap();
         assert!(e.session().busses.is_empty(), "no bus for a {kind} track");
+        let refused = e.execute("track.load_preset", &json!({"path": path, "tracks": ["Dest"], "only": "sends"}));
+        assert!(refused.is_err(), "Recall Sends says so");
         assert_eq!((&r["created_buses"], &r["skipped_sends"], &r["refused_sends"]), (&json!([]), &json!([]), &json!([])));
     }
     let _ = std::fs::remove_file(&path);
