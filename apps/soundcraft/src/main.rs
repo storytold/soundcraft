@@ -113,9 +113,9 @@ fn say_notice(ui: &mut UiState, notice: &str) {
 }
 
 /// Whether a session or audio file given at launch is still waiting for the notice about a plugin
-/// that crashed, or is being read or decoded.
+/// that crashed, is being read or decoded, or waits for the answer about the open session's changes.
 fn launch_files_busy(app: &SoundApp) -> bool {
-    !app.open_after_crash_notice.is_empty() || app.opening.busy() || app.imports.busy()
+    !app.open_after_crash_notice.is_empty() || app.opening.pending() || app.dialogs.deciding_save() || app.imports.busy()
 }
 
 /// Sends the title only when it changes, remembered here as X11 and Wayland can't read it back.
@@ -1147,6 +1147,30 @@ mod tests {
         app.plugin_crash_notices = vec![Note { plugin: "Bad Reverb".into(), format: "VST3".into(), action: Action::SetUp }];
         soundcraft_ui_egui::dialogs::open_path(&mut app, std::path::Path::new("Launch.scraft"));
         assert!(super::launch_files_busy(&app));
+    }
+
+    /// A launch file that stops at the question about the open session's changes is not done: the
+    /// settings notice waits for the session that replaces it on the status line.
+    #[test]
+    fn a_launch_file_holding_the_save_question_keeps_the_settings_notice_pending() {
+        let directory = TempDir::new("soundcraft-save-question-notice");
+        let path = directory.path().join("Song.scraft").to_string_lossy().into_owned();
+        let mut app = soundcraft_ui_egui::SoundApp::new(soundcraft_engine::demo::demo_engine(), None, super::Services::default());
+        app.run("session.save_as", serde_json::json!({"path": path})).unwrap();
+        app.run("track.new", serde_json::json!({"name": "Vocal"})).unwrap();
+        assert!(!super::launch_files_busy(&app), "nothing of a launch file is under way yet");
+        soundcraft_ui_egui::dialogs::run_or_ask(&mut app, "session.open", serde_json::json!({"path": path})).unwrap();
+        // A small session can be read in the same call, which then leaves the question up.
+        while app.opening.busy() && app.dialogs.open_name().is_none() {
+            std::thread::sleep(std::time::Duration::from_millis(5));
+            soundcraft_ui_egui::opening::step(&mut app);
+        }
+        assert_eq!(app.dialogs.open_name(), Some("save_changes"));
+        assert!(!app.opening.busy(), "no read is in flight while the question is up");
+        assert!(super::launch_files_busy(&app), "the launch file still waits for the answer");
+        // With the question gone, nothing of the launch file is left to wait for.
+        app.dialogs.open = None;
+        assert!(!super::launch_files_busy(&app));
     }
 
     /// The save dialog keeps the extension of the name its command suggests: a filter for other files would replace it.
