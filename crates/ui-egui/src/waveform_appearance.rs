@@ -235,9 +235,8 @@ impl WaveformAppearance {
     pub(crate) fn track_timeline_background(&self, base: Color32, track_color: Option<[u8; 3]>, folder_color: Option<[u8; 3]>) -> Color32 {
         let appearance = self.appearance();
         let color = if appearance.is_some_and(Values::folder_tint_only) { folder_color } else { track_color };
-        let tint = self.timeline_tint();
-        let base = color.map_or(base, |color| base.lerp_to_gamma(rgb(color), 0.2 * tint));
-        appearance.map_or(base, |values| values.shade_timeline(base, tint > 0.0 && color.is_some_and(has_chroma)))
+        let base = color.map_or(base, |color| base.lerp_to_gamma(rgb(color), 0.2 * self.timeline_tint()));
+        appearance.map_or(base, |values| values.timeline_background(base))
     }
 
     pub(crate) fn appearance(&self) -> Option<&Values> {
@@ -463,10 +462,6 @@ pub(crate) fn adjust_toggle(current: &mut bool, default: bool, value: Option<&se
     Ok(serde_json::json!({"value": current, "custom": *current != default}))
 }
 
-fn has_chroma([r, g, b]: [u8; 3]) -> bool {
-    r != g || g != b
-}
-
 fn timeline_default(mode: craft_theme::Mode) -> [u8; 3] {
     if mode == craft_theme::Mode::Dark {
         [0x24, 0x24, 0x25]
@@ -516,28 +511,9 @@ impl Values {
     }
 
     pub(crate) fn timeline_background(&self, base: Color32) -> Color32 {
-        self.shade_timeline(base, false)
-    }
-
-    fn shade_timeline(&self, base: Color32, track_tint: bool) -> Color32 {
-        let overlay_mix = self.timeline_base.map_or(0.0, |_| f32::from(self.timeline_mix.min(100)) / 100.0);
-        let lift_track_tint = track_tint && self.timeline_brightness > 0 && overlay_mix < 1.0;
-        if lift_track_tint && overlay_mix == 0.0 {
-            return crate::theme::lift_timeline_tint(base, self.timeline_brightness);
-        }
-
-        // Keep the existing overlay blend. A stronger overlay covers more of the track tint.
-        let base = self.timeline_base.map_or(base, |color| base.lerp_to_gamma(rgb(color), overlay_mix));
-        let shaded = if track_tint || (overlay_mix > 0.0 && self.timeline_base.is_some_and(has_chroma)) {
-            crate::theme::brighten_tinted_timeline(base, self.timeline_brightness)
-        } else {
-            crate::look::shade_surface(base, self.timeline_brightness)
-        };
-        if lift_track_tint {
-            shaded.lerp_to_gamma(crate::theme::lift_timeline_tint(base, self.timeline_brightness), 1.0 - overlay_mix)
-        } else {
-            shaded
-        }
+        // Profiles without an explicit overlay color keep the theme surface.
+        let base = self.timeline_base.map_or(base, |color| base.lerp_to_gamma(rgb(color), f32::from(self.timeline_mix.min(100)) / 100.0));
+        crate::look::shade_surface(base, self.timeline_brightness)
     }
 
     pub(crate) fn folder_tint_only(&self) -> bool {
@@ -1001,36 +977,6 @@ mod tests {
             );
             appearance.values.timeline_brightness = 0;
         }
-    }
-
-    #[test]
-    fn positive_timeline_brightness_lifts_track_colors_without_washing_them_out() {
-        let base = Color32::from_gray(110);
-        let mut appearance = WaveformAppearance {
-            custom_appearance: Some(true),
-            values: Values { timeline_tint: Some(1.0), ..Values::default() },
-            ..WaveformAppearance::default()
-        };
-        for track in [[176, 72, 225], [21, 184, 168], [240, 111, 25]] {
-            let tinted = base.lerp_to_gamma(rgb(track), 0.2);
-            for brightness in [-60, 0] {
-                appearance.values.timeline_brightness = brightness;
-                assert_eq!(appearance.track_timeline_background(base, Some(track), None), crate::look::shade_surface(tinted, brightness));
-            }
-            let spread = |c: Color32| c.r().max(c.g()).max(c.b()) - c.r().min(c.g()).min(c.b());
-            let mut previous = tinted;
-            for brightness in [60, 85, 100] {
-                appearance.values.timeline_brightness = brightness;
-                let color = appearance.track_timeline_background(base, Some(track), None);
-                assert!(relative_luminance(color) > relative_luminance(previous));
-                assert!(spread(color) >= spread(tinted), "{track:?}: {color:?} vs {tinted:?}");
-                assert_eq!(appearance.track_timeline_background(base, None, None), crate::look::shade_surface(base, brightness));
-                previous = color;
-            }
-        }
-        appearance.values.timeline_base = Some([80, 120, 160]);
-        appearance.values.timeline_mix = 100;
-        assert_eq!(appearance.track_timeline_background(base, Some([176, 72, 225]), None), appearance.values.timeline_background(base));
     }
 
     #[test]
