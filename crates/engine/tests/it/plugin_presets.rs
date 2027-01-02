@@ -108,6 +108,8 @@ fn a_plugin_without_preset_files_says_so() {
     assert!(run(&mut e, "mix.plugin_presets", json!({})).unwrap_err().contains("built in"));
     let load = json!({"track": e.session().tracks[0].id.0, "slot": 0, "path": "a.vstpreset"});
     assert!(e.plugin_slots_moved("mix.load_plugin_preset", &load).is_empty(), "a refused load names no slot");
+    let mut e = engine_with(&format!("vst3:{}", class_of("Fixture Gain")), 200.0);
+    assert!(run(&mut e, "mix.plugin_presets", json!({"factory": true})).unwrap_err().contains("only for Audio Units"));
 }
 
 #[cfg(target_os = "macos")]
@@ -134,6 +136,41 @@ fn an_audio_unit_preset_changes_the_sound() {
     run(&mut e, "mix.load_plugin_preset", json!({"path": dir.path().join("Dark.aupreset")})).unwrap();
     assert!(peak(&e) < before * 0.1, "before {before}, with the preset {}", peak(&e));
     assert!(run(&mut e, "mix.load_plugin_preset", json!({"path": dir.path().join("Bright.aupreset")})).is_err());
+}
+
+/// The system's reverb: its own presets differ in how long it rings, and the one loaded is what the session keeps.
+#[cfg(target_os = "macos")]
+#[test]
+fn an_audio_units_own_presets_are_listed_and_loaded() {
+    let mut e = engine_with("au:aufx:rvb2:appl", 200.0);
+    let all = run(&mut e, "mix.plugin_presets", json!({"factory": true})).unwrap();
+    let number =
+        |part: &str| all["presets"].as_array().unwrap().iter().find(|p| p["name"].as_str().unwrap().contains(part)).unwrap()["factory"].clone();
+    let filtered = run(&mut e, "mix.plugin_presets", json!({"factory": true, "filter": "cathedral"})).unwrap();
+    assert_eq!(filtered["presets"][0]["factory"], number("Cathedral"), "{filtered}");
+    // A value set by hand before must not be sent over the preset.
+    let decay = soundcraft_au_host::plugin_info("au:aufx:rvb2:appl").unwrap().params.iter().find(|p| p.name.contains("Decay")).unwrap().id;
+    run(&mut e, "mix.insert_param", json!({"param": decay, "value": 0.01})).unwrap();
+    let mut heard = |name: &str| {
+        let loaded = run(&mut e, "mix.load_plugin_preset", json!({"factory": number(name)})).unwrap();
+        assert!(loaded["preset"].as_str().unwrap().contains(name), "{loaded}");
+        let ins = e.session().tracks[0].mixer.inserts[0].clone().unwrap();
+        let reopened = soundcraft_mix::create_instance(&ins.plugin, ins.state_bytes().as_deref(), 48_000.0, 512, 2).unwrap().plugin;
+        assert_eq!(reopened.param(decay), ins.params.get(decay).copied().or(reopened.param(decay)), "the stored values are the preset's");
+        reopened.param(decay).unwrap()
+    };
+    let (small, large) = (heard("Small Room"), heard("Cathedral"));
+    assert!(large > 2.0 * small && small > 0.01, "{small} s in the small room, {large} s in the cathedral");
+    for wrong in [json!({"factory": 9_999}), json!({"factory": "Cathedral"}), json!({"factory": number("Cathedral"), "path": "a.aupreset"})] {
+        assert!(run(&mut e, "mix.load_plugin_preset", wrong.clone()).is_err(), "{wrong}");
+    }
+    let moved = |mut p: Value| {
+        p["track"] = json!(e.session().tracks[0].id.0);
+        p["slot"] = json!(0);
+        e.plugin_slots_moved("mix.load_plugin_preset", &p).len()
+    };
+    assert_eq!(moved(json!({"factory": 1})), 1);
+    assert_eq!([moved(json!({"factory": "1"})), moved(json!({"path": 42}))], [0, 0], "a refused load names no slot");
 }
 
 #[test]
