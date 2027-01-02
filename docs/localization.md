@@ -1,6 +1,6 @@
 # Localization
 
-SoundCraft's interface ships in English and 简体中文 (Simplified Chinese), and English source text
+SoundCraft's interface ships in English, 简体中文 (Simplified Chinese) and 日本語 (Japanese) among others, and English source text
 is the key: the strings in the code are what the catalogs translate, so a missing translation falls
 back to readable English instead of an empty label. Catalogs are compiled into the binary; a
 release has no catalog files to install or find, and the web build carries them too.
@@ -16,6 +16,7 @@ This page describes the mechanism. For the Chinese catalog itself see
 |---|---|---|---|
 | English (source) | `en` | — (the strings live in the code) | fallback for every catalog |
 | 简体中文 — Simplified Chinese | `zh-Hans` | [`crates/ui-egui/locales/zh-Hans/mod.rs`](../crates/ui-egui/locales/zh-Hans/mod.rs) | generated from [`zh-hans.tsv`](../crates/ui-egui/src/i18n/zh-hans.tsv) |
+| 日本語 — Japanese | `ja` | [`crates/ui-egui/locales/ja/mod.rs`](../crates/ui-egui/locales/ja/mod.rs) | generated from [`ja.tsv`](../crates/ui-egui/src/i18n/ja.tsv) by `docs/i18n/tools/gen_ja_locale.py`; `@error` rows are engine error templates |
 | Português (Brasil) — Portuguese (Brazil) | `pt-BR` | [`crates/ui-egui/locales/pt-BR/mod.rs`](../crates/ui-egui/locales/pt-BR/mod.rs) | hand-written |
 | Čeština — Czech | `cs` | [`crates/ui-egui/locales/cs/mod.rs`](../crates/ui-egui/locales/cs/mod.rs) | hand-written; same source keys and error templates as pt-BR |
 
@@ -32,7 +33,7 @@ English source name the menu draws through the catalog.
   translation keeps the same placeholders (a test enforces that).
 - `localization::error_text(message)` matches an engine error against the catalog's error templates
   and carries the embedded values over, so a low-level library error stays in English rather than
-  turning into a half-translated sentence. Only a wrapped message (`{why}`) is translated too and
+  turning into a half-translated sentence. Only a wrapped message (`{why}`, or another name in `MESSAGE_FIELDS`) is translated too and
   only a fraction (`{ratio}`, `{secs}`) takes the language's decimal separator; names and paths stay
   as written.
 - A catalog module exposes `pub(super) fn translate(source: &str) -> Option<&'static str>` and, if
@@ -106,6 +107,12 @@ egui's bundled faces carry no Han glyphs, so the interface needs a CJK fallback
   ```
 
   and keep [`ATTRIBUTION.md`](../ATTRIBUTION.md) in step; `cargo xtask assets` enforces that.
+- A Japanese interface puts a Japanese face ahead of the Han and Hangul faces, so Han glyphs take
+  Japanese shapes. That is the operating system's own face. Where there is none, and always in the web
+  build, it is BIZ UDPGothic (OFL-1.1) from [craft-fonts](https://github.com/storytold/craft-fonts), which
+  `crates/ui-egui/build.rs` embeds when `CRAFT_FONTS_DIR` names a checkout. In the other languages it is
+  the last CJK fallback, which supplies kana and what no earlier face has. A build without the checkout
+  has no Japanese face of its own: kana draw as boxes on a desktop without a Japanese font and on the web.
 - Han comes before the Hangul fallback for every interface language except Korean, so a Chinese
   interface and Chinese names draw Chinese shapes even where fontconfig would resolve the Korean
   face of Noto Sans CJK first.

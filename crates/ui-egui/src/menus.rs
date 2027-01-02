@@ -1133,6 +1133,15 @@ fn plugin_slot_command(app: &mut SoundApp, p: &Value) -> Result<Value, String> {
     Ok(json!({"value": true, "track": track.0, "slot": slot}))
 }
 
+/// The font chain is ordered for the interface language (Japanese and Korean shapes for Han
+/// glyphs), so a change rebuilds it on the next frame, as at startup.
+fn rebuild_fonts_if_language_changed(app: &mut SoundApp, previous: crate::localization::Language) {
+    if app.ui.language != previous {
+        app.fonts_ready = false;
+        app.fonts_installed = false;
+    }
+}
+
 /// The commands that are kept beside the window they act on: a plugin's window and thumbnail, the Video window, and Keyboard
 /// Shortcuts with what it changes; and `ui.src_quality`. `None` for any other id.
 fn window_command(app: &mut SoundApp, id: &str, p: &Value) -> Option<Result<Value, String>> {
@@ -1295,7 +1304,9 @@ pub fn run_ui_command(app: &mut SoundApp, id: &str, p: &Value) -> Option<Result<
                 let known = crate::localization::Language::ALL.map(crate::localization::Language::id).join(", ");
                 return Some(Err(format!("unknown language `{tag}` ({known})")));
             };
+            let previous_language = app.ui.language;
             app.ui.language = language;
+            rebuild_fonts_if_language_changed(app, previous_language);
             json!({"language": language.id()})
         }
         "app.checkForUpdates" | "help.checkForUpdates" => {
@@ -1648,6 +1659,7 @@ pub fn run_ui_command(app: &mut SoundApp, id: &str, p: &Value) -> Option<Result<
                         }
                         crate::look::check_state(app, &mut ns, p.get("look_id").is_some());
                         let closed_preferences = app.ui.show_preferences && !ns.show_preferences;
+                        let previous_language = app.ui.language;
                         crate::docking::cancel_replaced_state(app, &ns);
                         // Only a patch that opens or closes the window resets its section.
                         let toggled_playback_engine = app.ui.show_playback_engine != ns.show_playback_engine;
@@ -1659,6 +1671,7 @@ pub fn run_ui_command(app: &mut SoundApp, id: &str, p: &Value) -> Option<Result<
                         // Not a setting, so not in `cur`: the command whose error the status line shows.
                         let status_error = app.ui.status_error.take();
                         crate::panels::keyboard_shortcuts::put_state(app, ns, p);
+                         rebuild_fonts_if_language_changed(app, previous_language);
                         app.ui.status_error = status_error;
                         #[cfg(any(unix, windows))]
                         {

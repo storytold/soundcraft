@@ -11,6 +11,9 @@
 //! `OUT_DIR/mono_face.rs` (`fonts.rs` includes it). Unset, or a checkout without the face, embeds nothing and
 //! monospace text draws in egui's Hack; so does the web build, to keep its download small. A checkout that lists the
 //! face but cannot give it is a warning, and an error with `CRAFT_FONTS_REQUIRED=1`.
+//!
+//! BIZ UDPGothic, the Japanese face, comes from the same checkout into `OUT_DIR/japanese_face.rs`, for the web build
+//! too, which has no system face to draw kana with. Without it Japanese draws in the system's Japanese face.
 
 use std::fmt::Write as _;
 
@@ -18,9 +21,11 @@ use craft_fonts_build::{Embed, Error};
 use serde_json::Value;
 
 const MONO_TABLE: &str = "mono_face.rs";
+const JAPANESE_TABLE: &str = "japanese_face.rs";
 
 fn main() {
     write_mono_face();
+    write_japanese_face();
     let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../contributors");
     let json = read(&dir.join("contributors.json"), "the About window shows no contributors", |t| {
         serde_json::from_str::<Value>(t).map_err(|e| e.to_string())
@@ -54,6 +59,15 @@ fn write_mono_face() {
     };
     if faces.is_empty() && std::env::var_os("CRAFT_FONTS_DIR").is_some_and(|d| !d.is_empty()) {
         println!("cargo::warning=no monospace face from craft-fonts: monospace text draws in Hack");
+    }
+}
+
+/// Writes the table of the Japanese face: one [`craft_fonts_build::EmbeddedFace`], or none.
+fn write_japanese_face() {
+    match Embed::documents(&["BIZ UDPGothic"]).filter(|f| f.style == "Regular").write(JAPANESE_TABLE) {
+        // A sound checkout that is older than the face: let a required build pass too.
+        Ok(_) | Err(Error::NoFaces { .. } | Error::UnknownFamilies { .. }) => {}
+        Err(e) => println!("cargo::error={e}"),
     }
 }
 

@@ -1983,6 +1983,7 @@ fn menu_translate(source: &str) -> Option<&'static str> {
         "French" => "Francês",
         "Spanish" => "Espanhol",
         "Simplified Chinese" => "Chinês simplificado",
+        "Japanese" => "Japonês",
         "German" => "Alemão",
         "Finnish" => "Finlandês",
         "key:Space" => "Espaço",

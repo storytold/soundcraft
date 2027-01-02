@@ -10,6 +10,8 @@ mod es;
 mod fi;
 #[path = "../locales/fr/mod.rs"]
 mod fr;
+#[path = "../locales/ja/mod.rs"]
+mod ja;
 #[path = "../locales/pt-BR/mod.rs"]
 mod pt_br;
 #[path = "../locales/ru/mod.rs"]
@@ -45,11 +47,13 @@ pub enum Language {
     Czech,
     #[serde(rename = "ru")]
     Russian,
+    #[serde(rename = "ja")]
+    Japanese,
 }
 
 impl Language {
     /// All supported languages, in the order they are shown in the language menu.
-    pub const ALL: [Self; 9] = [
+    pub const ALL: [Self; 10] = [
         Self::English,
         Self::PortugueseBrazil,
         Self::French,
@@ -59,6 +63,7 @@ impl Language {
         Self::Finnish,
         Self::Czech,
         Self::Russian,
+        Self::Japanese,
     ];
 
     /// Stable language tag used in preferences and control commands.
@@ -73,6 +78,7 @@ impl Language {
             Self::Finnish => "fi",
             Self::Czech => "cs",
             Self::Russian => "ru",
+            Self::Japanese => "ja",
         }
     }
 
@@ -88,6 +94,7 @@ impl Language {
             Self::Finnish => "Finnish",
             Self::Czech => "Czech",
             Self::Russian => "Russian",
+            Self::Japanese => "Japanese",
         }
     }
 
@@ -138,7 +145,7 @@ impl Language {
             Self::PortugueseBrazil | Self::French | Self::Spanish | Self::German | Self::Finnish | Self::Czech | Self::Russian => {
                 number.replace('.', ",")
             }
-            Self::SimplifiedChinese => number.to_owned(),
+            Self::SimplifiedChinese | Self::Japanese => number.to_owned(),
         }
     }
 
@@ -154,6 +161,7 @@ impl Language {
             Self::Finnish => fi::translate(source).unwrap_or(source),
             Self::Czech => cs::translate(source).unwrap_or(source),
             Self::Russian => ru::translate(source).unwrap_or(source),
+            Self::Japanese => ja::translate(source).unwrap_or(source),
         }
     }
 }
@@ -233,9 +241,9 @@ pub fn text(source: &str) -> &str {
 }
 
 /// Translates an engine error message for display. Messages are matched against the catalog's
-/// error templates and their embedded values are carried over: a wrapped message (`{why}`) is
-/// translated too, a fraction takes the language's decimal separator, and names and paths stay as
-/// written. Text that matches no template is returned unchanged, so low-level library errors stay
+/// error templates and their embedded values are carried over: a wrapped message (`{why}`, or
+/// another of [`MESSAGE_FIELDS`]) is translated too, a fraction takes the language's decimal
+/// separator, and names and paths stay as written. Text that matches no template is returned unchanged, so low-level library errors stay
 /// in English. A command refused during a pass reads "Stop recording first" in every language.
 pub fn error_text(message: &str) -> String {
     error_text_in(current_language(), message, 0)
@@ -251,6 +259,13 @@ const FRACTION_FIELDS: [&str; 2] = ["ratio", "secs"];
 fn waits_for_the_take(message: &str) -> bool {
     message.starts_with('`') && message.ends_with("` is not available: stop recording first")
 }
+/// Field names whose captured value is itself an error message — a reason or an underlying
+/// error the raising code composed — as opposed to a name, path or value the message talks
+/// about. Only these captures are translated recursively: anything else is data, so a track
+/// named "no clips" keeps its name instead of being replaced by the translation of the
+/// "no clips" message. The catalogs name their message fields from this set; a template that
+/// embeds a nested message uses one of these names for it.
+const MESSAGE_FIELDS: &[&str] = &["why", "e", "err", "error", "verr", "aerr", "source"];
 
 fn error_text_in(language: Language, message: &str, depth: usize) -> String {
     // The person needs to know what to do, not which command id was refused.
@@ -267,6 +282,7 @@ fn error_text_in(language: Language, message: &str, depth: usize) -> String {
         Language::Finnish => fi::ERROR_TEMPLATES,
         Language::Czech => cs::ERROR_TEMPLATES,
         Language::Russian => ru::ERROR_TEMPLATES,
+        Language::Japanese => ja::ERROR_TEMPLATES,
     };
     let mut best: Option<(usize, &str, Vec<(String, String)>)> = None;
     for (template, translation) in templates {
@@ -280,8 +296,9 @@ fn error_text_in(language: Language, message: &str, depth: usize) -> String {
     let captures: Vec<(String, String)> = captures
         .into_iter()
         .map(|(name, value)| {
-            // Only `why` wraps another message. A name that reads like one stays as written.
-            let value = if name == "why" && depth < MAX_ERROR_DEPTH { error_text_in(language, &value, depth + 1) } else { value };
+            // Only the fields that wrap another message. A name that reads like one stays as written.
+            let value =
+                if depth < MAX_ERROR_DEPTH && MESSAGE_FIELDS.contains(&name.as_str()) { error_text_in(language, &value, depth + 1) } else { value };
             (name, value)
         })
         .collect();
@@ -406,6 +423,7 @@ pub(crate) fn has_entry(language: Language, source: &str) -> bool {
         Language::German => de::translate(source).is_some(),
         Language::Finnish => fi::translate(source).is_some(),
         Language::Russian => ru::translate(source).is_some(),
+        Language::Japanese => ja::translate(source).is_some(),
     }
 }
 
@@ -537,7 +555,7 @@ macro_rules! localized_format {
 
 #[cfg(test)]
 mod tests {
-    use super::{Arg, Language, enter, error_text, format_named, format_positional, language_from_locale_env, text};
+    use super::{Arg, Language, Piece, enter, error_text, format_named, format_positional, language_from_locale_env, split_template, text};
 
     #[test]
     fn language_tags_are_stable_and_round_trip() {
@@ -553,6 +571,7 @@ mod tests {
         assert_eq!(Language::parse("it"), None);
         assert_eq!(Language::parse(" ZH-hans "), Some(Language::SimplifiedChinese));
         assert_eq!(Language::parse(" CS "), Some(Language::Czech));
+        assert_eq!(Language::parse(" JA "), Some(Language::Japanese));
         assert_eq!(Language::parse(" RU "), Some(Language::Russian));
     }
 
@@ -633,7 +652,7 @@ mod tests {
         assert_ne!(Language::Russian.text("Appearance"), "Appearance");
         assert_eq!(Language::Russian.text("A source string with no catalog entry"), "A source string with no catalog entry");
         assert_eq!(Language::English.text("Appearance"), "Appearance");
-        for language in [Language::French, Language::Spanish, Language::Czech] {
+        for language in [Language::French, Language::Spanish, Language::Czech, Language::Japanese] {
             assert_ne!(language.text("Appearance"), "Appearance", "{language:?}");
             assert_eq!(language.text("A source string with no catalog entry"), "A source string with no catalog entry");
         }
@@ -647,6 +666,56 @@ mod tests {
             assert_ne!(Language::SimplifiedChinese.text(language.native_name()), language.native_name(), "{language:?}");
         }
         assert_eq!(Language::SimplifiedChinese.text("Simplified Chinese"), "简体中文");
+    }
+
+    #[test]
+    fn japanese_translates_the_language_menu() {
+        for language in Language::ALL {
+            assert_ne!(Language::Japanese.text(language.native_name()), language.native_name(), "{language:?}");
+        }
+        assert_eq!(Language::Japanese.text("Japanese"), "日本語");
+        // Every other catalog names Japanese in its own language, so the menu never shows English there.
+        for language in [Language::PortugueseBrazil, Language::French, Language::Spanish, Language::SimplifiedChinese] {
+            assert_ne!(language.text("Japanese"), "Japanese", "{language:?}");
+        }
+    }
+
+    /// A translation that drops or renames a `{name}` placeholder would show the wrong value, or a
+    /// bare brace, in the interface. The English source says which placeholders each row must keep.
+    #[test]
+    fn japanese_rows_keep_their_placeholders() {
+        fn fields(text: &str) -> Vec<&str> {
+            let mut fields: Vec<&str> = split_template(text)
+                .into_iter()
+                .filter_map(|piece| match piece {
+                    Piece::Field(field) => Some(field),
+                    Piece::Literal(_) => None,
+                })
+                .collect();
+            fields.sort_unstable();
+            fields
+        }
+        for (source, translation) in super::ja::ERROR_TEMPLATES {
+            assert_eq!(fields(source), fields(translation), "ja error template {source:?}");
+        }
+        let catalog = include_str!("i18n/ja.tsv");
+        for line in catalog.lines().filter(|line| !line.starts_with('#') && !line.is_empty()) {
+            let mut columns = line.splitn(3, '\t');
+            let (_, Some(source), Some(translation)) = (columns.next(), columns.next(), columns.next()) else {
+                panic!("ja.tsv row without three columns: {line}");
+            };
+            assert_eq!(fields(source), fields(translation), "ja row {source:?}");
+        }
+    }
+
+    #[test]
+    fn japanese_engine_errors_keep_their_values() {
+        let _scope = enter(Language::Japanese);
+        assert_ne!(error_text("select a clip"), "select a clip");
+        let wrapped = error_text("bad parameters for `track.new`: `name` required");
+        assert!(wrapped.contains("`track.new`"), "{wrapped}");
+        assert!(!wrapped.contains("bad parameters"), "{wrapped}");
+        assert_eq!(error_text("some unknown library failure"), "some unknown library failure");
     }
 
     /// AGENTS.md rule 16: a feature PR adds English only, translations are added in
@@ -666,6 +735,7 @@ mod tests {
             ("es", super::es::translate),
             ("cs", super::cs::translate),
             ("fi", super::fi::translate),
+            ("ja", super::ja::translate),
         ] {
             let missing: Vec<&str> = labels.iter().copied().filter(|label| lookup(label).is_none()).collect();
             assert!(missing.len() < labels.len(), "{locale}: the catalog translates none of the {} menu labels", labels.len());
@@ -751,6 +821,20 @@ mod tests {
                 }
             }
         }
+    }
+
+    /// A captured name is data, not a message: a track named "no clips" keeps its name when a
+    /// template embeds it, while a capture that carries a nested error message (here `why`)
+    /// is still translated, including one nested inside `bad parameters`.
+    #[test]
+    fn error_text_keeps_identifier_captures_untranslated() {
+        let _scope = enter(Language::Japanese);
+        assert_eq!(error_text("no clips: no audio"), "no clips: オーディオがありません");
+        assert_eq!(error_text("not opened: no such track"), "開けません: そのトラックはありません");
+        assert_eq!(
+            error_text("bad parameters for `track.new`: `name` required"),
+            "`track.new` のパラメーターが正しくありません: `name` を指定してください"
+        );
     }
 
     #[test]

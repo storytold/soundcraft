@@ -55,6 +55,12 @@ Noto Sans SC variable font, pinned at weight 400 and reduced with fontTools to t
 punctuation, arrows and triangles; about 1.1 MiB). It is SIL Open Font License 1.1 — see
 `assets/fonts/OFL.txt`. Native builds embed it only with the `bundled-han` feature.
 
+The Japanese interface needs kana, which neither egui's faces nor the Simplified Chinese subset
+carry, and Han glyphs with Japanese shapes. They come from the operating system's Japanese face; where
+there is none, and in the web build, from BIZ UDPGothic Regular (The BIZ UDGothic Project Authors,
+OFL-1.1, unmodified) in a build made with `CRAFT_FONTS_DIR` set to a craft-fonts checkout that has it.
+craft-fonts' `ATTRIBUTION.md` gives its source. The file is not in this repository.
+
 ## Bundled egui font icons
 
 These dependency fonts are embedded by the pinned egui font definitions; no font file is added
