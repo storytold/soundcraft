@@ -33,8 +33,8 @@ pub(crate) struct Knob<'a> {
     name: &'a str,
     color: Color32,
     radius: f32,
-    /// The arc starts at the middle of the travel, for a value that goes both ways (a gain).
-    centered: bool,
+    /// The value the arc starts at: 0 for one that goes both ways (a gain), else the lowest.
+    origin: f32,
     cap: bool,
     ticks: bool,
     lit: bool,
@@ -44,12 +44,18 @@ pub(crate) struct Knob<'a> {
 impl<'a> Knob<'a> {
     /// A knob of `radius` points for `p`, named `name` for screen readers, its arc in `color`.
     pub fn new(p: &'a ParamInfo, name: &'a str, color: Color32, radius: f32) -> Self {
-        Self { p, name, color, radius, centered: p.min < 0.0 && p.max > 0.0, cap: false, ticks: false, lit: true, skin: None }
+        Self { p, name, color, radius, origin: if p.min < 0.0 && p.max > 0.0 { 0.0 } else { p.min }, cap: false, ticks: false, lit: true, skin: None }
     }
 
     /// A cap in the knob's colour, for the control of a group that matters most.
     pub fn cap(mut self) -> Self {
         self.cap = true;
+        self
+    }
+
+    /// The arc starts at the default, for a value that says how much of what there is stays.
+    pub fn arc_from_default(mut self) -> Self {
+        self.origin = self.p.default;
         self
     }
 
@@ -113,7 +119,7 @@ impl<'a> Knob<'a> {
         }
         let track = if light { t.panel_bg } else { t.fader_track };
         painter.add(Shape::line(arc(0.0, 1.0, ring), Stroke::new(width, track)));
-        let from = if self.centered { self.p.to_normalized(0.0) } else { 0.0 };
+        let from = self.p.to_normalized(self.origin);
         if (at - from).abs() > 0.004 {
             let color = if self.lit { self.color } else { t.text_dim };
             painter.add(Shape::line(arc(from, at, ring), Stroke::new(width, color)));
@@ -140,7 +146,7 @@ impl<'a> Knob<'a> {
 
     fn paint_skin(&self, painter: &Painter, c: Pos2, value: f32, skin: &Skin) {
         let t = Tokens::current();
-        let from = if self.centered { self.p.to_normalized(0.0) } else { 0.0 };
+        let from = self.p.to_normalized(self.origin);
         let color = if self.lit { self.color } else { t.text_dim };
         if skin.flat {
             skin.disc(painter, (c, self.radius), [from, self.p.to_normalized(value)], self.lit.then_some(self.color));

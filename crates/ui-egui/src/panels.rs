@@ -10,6 +10,8 @@ mod about;
 mod cleanq_editor;
 mod clips;
 mod color_palette;
+mod convolution_display;
+mod convolution_panel;
 mod delay_panel;
 mod dynamics_panel;
 mod eq_graph;
