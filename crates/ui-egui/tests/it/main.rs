@@ -134,6 +134,7 @@ mod plugin_header;
 mod plugin_manager;
 mod plugin_never_answers;
 mod plugin_preset_file;
+mod plugin_reverb_view;
 mod plugin_skin;
 mod plugin_slot;
 mod plugin_trouble;

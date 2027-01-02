@@ -7,6 +7,7 @@ mod de_esser_hf_only;
 mod fuzz;
 mod gate_side_chain;
 mod mod_delay;
+mod multi_reverb;
 mod offline_meters;
 mod offline_normalize;
 mod param_text;

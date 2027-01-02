@@ -119,10 +119,11 @@ pub static EQ7_VIEW: EqView = EqView { bands: &EQ7_BANDS, response: eq7_response
 const EQ1_TYPES: &[&str] = &["Peak", "Low Shelf", "High Shelf", "High Pass", "Low Pass", "Notch", "Band Pass"];
 
 /// How the filters of EQ 1-Band are made: as in its first version, which a song saved with that one keeps, or with the
-/// shape of an analog filter up to 20 kHz and a slope for the cuts.
+/// shape of an analog filter up to 20 kHz (a notch has its plain one) and a slope for the cuts.
 const EQ1_SHAPES: &[&str] = &["Original", "Analog"];
-/// A notch with a Q is this much narrower than the filter of that Q.
-const NOTCH_Q: f32 = 1.558;
+/// A notch with a Q is this much narrower than the filter of that Q. Two in a row, as EQ 7-Band has them, are then 3 dB
+/// down across frequency / Q.
+const NOTCH_Q: f32 = 1.553_774;
 
 /// The parameters from `input_gain` on came later: a session saved without them gets their defaults, which leave its sound
 /// as it was. What a new EQ starts with instead is in [`EQ1_START`].
@@ -191,35 +192,134 @@ fn pass_filter(slope: usize, high: bool, freq: f32, sr: f32) -> [Coeffs; 2] {
     }
 }
 
-/// The sections of a cut at the end of EQ 7-Band: none while it is off (`on`), one as a notch (`kind`), else its slope's.
-fn cut_or_notch(v: &[f32], [on, freq, slope, kind, q]: [usize; 5], high: bool, sr: f32) -> [Coeffs; 2] {
-    if val(v, on) < 0.5 {
-        [Coeffs::IDENTITY; 2]
-    } else if val(v, kind) >= 0.5 {
-        [Coeffs::design(FilterType::Notch, val(v, freq), val(v, q), 0.0, sr), Coeffs::IDENTITY]
-    } else {
-        pass_filter(val(v, slope).round() as usize, high, val(v, freq), sr)
-    }
+const PLAIN_EQ7_SECTIONS: usize = 9;
+/// The sections EQ 7-Band runs one after the other at most: four for each cut, two for each band between them.
+const EQ7_SECTIONS: usize = 4 + 5 * 2 + 4;
+
+/// What a band of EQ 7-Band does with its settings.
+enum Eq7Filter {
+    Notch { freq: f32, q: f32 },
+    Cut { slope: usize, high: bool, freq: f32 },
+    Band { kind: FilterType, freq: f32, q: f32, gain: f32 },
 }
 
-fn design_eq7(v: &[f32], sr: f32) -> [Coeffs; 9] {
-    let mut c = [Coeffs::IDENTITY; 9];
-    [c[0], c[1]] = cut_or_notch(v, [1, 2, 3, 24, 25], true, sr);
+/// The filters the settings ask for, low to high: `None` for a band that is off or flat.
+fn eq7_filters(v: &[f32]) -> [Option<Eq7Filter>; 7] {
+    let cut = |[on, freq, slope, kind, q]: [usize; 5], high| {
+        let freq = val(v, freq);
+        (val(v, on) >= 0.5).then(|| {
+            if val(v, kind) >= 0.5 {
+                Eq7Filter::Notch { freq, q: val(v, q) }
+            } else {
+                Eq7Filter::Cut { slope: val(v, slope).round() as usize, high, freq }
+            }
+        })
+    };
     // Each band's frequency (its gain and Q follow), its switch and, for the outer two, its shelf and its choice.
-    let bands =
-        [(4, 28, Some((FilterType::LowShelf, 29))), (7, 30, None), (10, 31, None), (13, 32, None), (16, 33, Some((FilterType::HighShelf, 34)))];
-    for (slot, (i, on, shelf)) in c.iter_mut().skip(2).zip(bands) {
-        let g = val(v, i + 1);
-        if g.abs() > 1e-4 && val(v, on) >= 0.5 {
-            let q = val(v, i + 2);
-            *slot = match shelf {
-                Some((kind, bell)) if val(v, bell) < 0.5 => Coeffs::design(kind, val(v, i), q.min(SHELF_MAX_Q), g, sr),
-                _ => Coeffs::design(FilterType::Peak, val(v, i), q, g, sr),
-            };
+    let band = |i: usize, on: usize, shelf: Option<(FilterType, usize)>| {
+        let (freq, gain, q) = (val(v, i), val(v, i + 1), val(v, i + 2));
+        (gain.abs() > 1e-4 && val(v, on) >= 0.5).then(|| match shelf {
+            Some((kind, bell)) if val(v, bell) < 0.5 => Eq7Filter::Band { kind, freq, q: q.min(SHELF_MAX_Q), gain },
+            _ => Eq7Filter::Band { kind: FilterType::Peak, freq, q, gain },
+        })
+    };
+    [
+        cut([1, 2, 3, 24, 25], true),
+        band(4, 28, Some((FilterType::LowShelf, 29))),
+        band(7, 30, None),
+        band(10, 31, None),
+        band(13, 32, None),
+        band(16, 33, Some((FilterType::HighShelf, 34))),
+        cut([19, 20, 21, 26, 27], false),
+    ]
+}
+
+fn design_eq7(v: &[f32], sr: f32) -> [Coeffs; EQ7_SECTIONS] {
+    let mut c = [Coeffs::IDENTITY; EQ7_SECTIONS];
+    let mut at = 0;
+    for (n, filter) in eq7_filters(v).into_iter().enumerate() {
+        let size = if n == 0 || n == 6 { 4 } else { 2 };
+        let slots = c.iter_mut().skip(at).take(size);
+        at += size;
+        match filter {
+            None => {}
+            Some(Eq7Filter::Notch { freq, q }) => {
+                slots.take(2).for_each(|slot| *slot = Coeffs::design(FilterType::Notch, freq, q * NOTCH_Q, 0.0, sr));
+            }
+            Some(Eq7Filter::Cut { slope, high, freq }) => slots.zip(analog_cut(slope, high, freq, sr)).for_each(|(slot, c)| *slot = c),
+            Some(Eq7Filter::Band { kind, freq, q, gain }) => {
+                let q = if kind == FilterType::Peak { peak_q(q, gain) } else { q };
+                slots.zip(analog_shape::design(kind, freq, q, gain, sr)).for_each(|(slot, c)| *slot = c);
+            }
         }
     }
-    [c[7], c[8]] = cut_or_notch(v, [19, 20, 21, 26, 27], false, sr);
     c
+}
+
+/// EQ 7-Band as it was first made, with one plain filter for each band.
+fn design_plain_eq7(v: &[f32], sr: f32) -> [Coeffs; PLAIN_EQ7_SECTIONS] {
+    let mut c = [Coeffs::IDENTITY; PLAIN_EQ7_SECTIONS];
+    let ends = |filter| match filter {
+        Some(Eq7Filter::Notch { freq, q }) => [Coeffs::design(FilterType::Notch, freq, q, 0.0, sr), Coeffs::IDENTITY],
+        Some(Eq7Filter::Cut { slope, high, freq }) => pass_filter(slope, high, freq, sr),
+        _ => [Coeffs::IDENTITY; 2],
+    };
+    let [low, bands @ .., high] = eq7_filters(v);
+    [c[0], c[1]] = ends(low);
+    for (slot, band) in c.iter_mut().skip(2).zip(bands) {
+        if let Some(Eq7Filter::Band { kind, freq, q, gain }) = band {
+            *slot = Coeffs::design(kind, freq, q, gain, sr);
+        }
+    }
+    [c[7], c[8]] = ends(high);
+    c
+}
+
+/// The filters of the Channel Strip's EQ: a low cut, a low shelf, a bell and a high shelf.
+const STRIP_SECTIONS: usize = 4;
+
+/// The Channel Strip's EQ, set by the parameters of EQ 7-Band that the strip has knobs for.
+pub(crate) type StripEq = Eq<STRIP_SECTIONS>;
+
+pub(crate) fn strip_eq() -> StripEq {
+    Eq::build(&EQ7_INFO, design_strip, &[0, 22], Some(23))
+}
+
+fn design_strip(v: &[f32], sr: f32) -> [Coeffs; STRIP_SECTIONS] {
+    let [low_cut, low, _, mid, _, high, _] = eq7_filters(v);
+    [low_cut, low, mid, high].map(|filter| match filter {
+        Some(Eq7Filter::Cut { high, freq, .. }) => {
+            let kind = if high { FilterType::HighPass } else { FilterType::LowPass };
+            Coeffs::design(kind, freq, std::f32::consts::FRAC_1_SQRT_2, 0.0, sr)
+        }
+        Some(Eq7Filter::Band { kind: FilterType::Peak, freq, q, gain }) => strip_bell(freq, q, gain, sr),
+        Some(Eq7Filter::Band { kind, freq, gain, .. }) => strip_shelf(kind == FilterType::HighShelf, freq, gain, sr),
+        _ => Coeffs::IDENTITY,
+    })
+}
+
+/// Half the angle of a frequency as the filters see it, and its tangent is where they put it.
+fn half_angle(freq: f32, sr: f32) -> f64 {
+    std::f64::consts::PI * f64::from((freq / sr).clamp(1.0e-6, 0.49))
+}
+
+/// A bell that is wide at a small gain and narrows as the gain grows, boost or cut.
+fn strip_bell(freq: f32, q: f32, gain_db: f32, sr: f32) -> Coeffs {
+    let gain = gain_db.abs();
+    let width = (1.0 + half_angle(freq, sr).tan() as f32 / 2.0) * 18.0 / (gain + 3.0);
+    // The cookbook's Q is the one halfway up the bell in dB; this one is that of the filter's poles at a boost.
+    Coeffs::design(FilterType::Peak, freq, q / width / db_to_gain(gain / 2.0), gain_db, sr)
+}
+
+/// A gentle shelf of 6 dB per octave.
+fn strip_shelf(high: bool, freq: f32, gain_db: f32, sr: f32) -> Coeffs {
+    let k = half_angle(freq, sr).tan();
+    let a = 10f64.powf(f64::from(gain_db.abs()) / 20.0);
+    let boost = if high { [k + a, k - a] } else { [1.0 + a * k, a * k - 1.0] };
+    let flat = [k + 1.0, k - 1.0];
+    // A cut undoes the boost.
+    let ([b0, b1], [a0, a1]) = if gain_db > 0.0 { (boost, flat) } else { (flat, boost) };
+    Coeffs { b0: (b0 / a0) as f32, b1: (b1 / a0) as f32, b2: 0.0, a1: (a1 / a0) as f32, a2: 0.0 }
 }
 
 fn design_eq1(v: &[f32], sr: f32) -> [Coeffs; EQ1_SECTIONS] {
@@ -244,15 +344,43 @@ fn design_eq1(v: &[f32], sr: f32) -> [Coeffs; EQ1_SECTIONS] {
     c
 }
 
-/// The Q a peak of this gain gets for the Q it is set to: past 6 dB it widens with the gain, less so the narrower it is set,
-/// so a strong boost or cut stays broad and the highest Q stays as narrow as it is.
+/// How much of its Q a broad peak keeps at a gain in dB, boost or cut. A stronger one stays broad.
+const PEAK_Q_KEPT: [(f32, f32); 9] =
+    [(6.0, 1.0), (6.5, 0.896), (7.0, 0.813), (8.0, 0.659), (9.0, 0.628), (10.0, 0.588), (12.0, 0.499), (15.0, 0.406), (18.0, 0.342)];
+/// How much of what [`PEAK_Q_KEPT`] takes away a narrow peak gets back at a Q: the highest Q acts as it is set.
+const PEAK_Q_BACK: [(f32, f32); 9] =
+    [(5.0, 0.0), (6.0, 0.196), (6.5, 0.297), (7.0, 0.383), (8.0, 0.577), (8.5, 0.683), (9.0, 0.770), (9.5, 0.872), (10.0, 1.0)];
+
+/// The two points around `x`, or the last two past the end, and how far along from one to the other it lies.
+fn between(points: &[(f32, f32)], x: f32) -> (f32, f32, f32) {
+    let mut around = points.windows(2).filter_map(|w| if let [a, b] = w { Some((*a, *b)) } else { None });
+    let last = around.clone().next_back();
+    let Some(((x0, y0), (x1, y1))) = around.find(|(_, b)| x <= b.0).or(last) else { return (1.0, 1.0, 0.0) };
+    (y0, y1, ((x - x0) / (x1 - x0)).max(0.0))
+}
+
+/// The Q a peak of this gain gets for the Q it is set to: past 6 dB it widens with the gain, unless it is set narrow.
 fn peak_q(q: f32, gain_db: f32) -> f32 {
-    let g = gain_db.abs();
-    if g <= 6.0 {
-        return q;
-    }
-    let wider = 10f32.powf(-g / 40.0).max(10f32.powf(-0.092 * (g - 6.0)));
-    (q * wider.max(q / 10.0)).max(0.1)
+    let (from, to, t) = between(&PEAK_Q_KEPT, gain_db.abs());
+    // Past the last gain it goes on widening at the same rate.
+    let kept = from * (to / from).powf(t);
+    let (from, to, t) = between(&PEAK_Q_BACK, q);
+    let back = (from + (to - from) * t).min(1.0);
+    (q * (kept + (1.0 - kept) * back)).max(0.1)
+}
+
+/// A high-pass (`high`) or low-pass of the given slope index (6/12/18/24 dB/oct) with the shape of an analog one.
+fn analog_cut(slope: usize, high: bool, freq: f32, sr: f32) -> [Coeffs; 4] {
+    let (first, second) = if high { (FilterType::HighPass1, FilterType::HighPass) } else { (FilterType::LowPass1, FilterType::LowPass) };
+    let one = |kind, q| analog_shape::design(kind, freq, q, 0.0, sr);
+    let none = [Coeffs::IDENTITY; 2];
+    let [[a, b], [c, d]] = match slope {
+        0 => [one(first, 1.0), none],
+        2 => [one(first, 1.0), one(second, 1.0)],
+        3 => [0.541_196_1, 1.306_563].map(|q| one(second, q)),
+        _ => [one(second, std::f32::consts::FRAC_1_SQRT_2), none],
+    };
+    [a, b, c, d]
 }
 
 /// EQ 1-Band's filter of this kind with the shape of an analog one.
@@ -261,19 +389,8 @@ fn analog_eq1(kind: FilterType, v: &[f32], sr: f32) -> [Coeffs; EQ1_SECTIONS] {
     let none = [Coeffs::IDENTITY; 2];
     let one = |kind, q| analog_shape::design(kind, freq, q, gain, sr);
     let [[a, b], [c, d]] = match kind {
-        FilterType::HighPass | FilterType::LowPass => {
-            let first = if kind == FilterType::HighPass { FilterType::HighPass1 } else { FilterType::LowPass1 };
-            match val(v, 7).round() as usize {
-                0 => [one(first, 1.0), none],
-                2 => [one(first, 1.0), one(kind, 1.0)],
-                3 => {
-                    let [q1, q2] = [0.541_196_1, 1.306_563];
-                    [one(kind, q1), one(kind, q2)]
-                }
-                _ => [one(kind, std::f32::consts::FRAC_1_SQRT_2), none],
-            }
-        }
-        FilterType::Notch => [one(kind, q * NOTCH_Q), none],
+        FilterType::HighPass | FilterType::LowPass => return analog_cut(val(v, 7).round() as usize, kind == FilterType::HighPass, freq, sr),
+        FilterType::Notch => [[Coeffs::design(kind, freq, q * NOTCH_Q, 0.0, sr), Coeffs::IDENTITY], none],
         FilterType::LowShelf | FilterType::HighShelf if gain.abs() < 1e-4 => [none; 2],
         FilterType::Peak => [one(kind, peak_q(q, gain)), none],
         _ => [one(kind, q), none],
@@ -327,13 +444,27 @@ pub struct Eq<const S: usize> {
 }
 
 /// EQ 7-Band.
-pub type Eq7 = Eq<9>;
+pub type Eq7 = Eq<EQ7_SECTIONS>;
+/// EQ 7-Band with its first filters, as Clip Effects have it: same settings, their own sound.
+pub type PlainEq7 = Eq<PLAIN_EQ7_SECTIONS>;
 /// EQ 1-Band.
 pub type Eq1 = Eq<EQ1_SECTIONS>;
 
 impl Eq7 {
     pub fn new() -> Self {
         Eq::build(&EQ7_INFO, design_eq7, &[0, 22], Some(23))
+    }
+}
+
+impl PlainEq7 {
+    pub fn new() -> Self {
+        Eq::build(&EQ7_INFO, design_plain_eq7, &[0, 22], Some(23))
+    }
+}
+
+impl Default for PlainEq7 {
+    fn default() -> Self {
+        Self::new()
     }
 }
 
@@ -628,11 +759,78 @@ mod tests {
         assert!(side(1.0, 12.0, 1.0) > side(0.0, 12.0, 1.0) + 1.0);
         assert!((side(1.0, 12.0, 1.0) + side(1.0, -12.0, 1.0)).abs() < 0.01);
         assert!((side(1.0, 12.0, 10.0) - side(0.0, 12.0, 10.0)).abs() < 0.1, "the highest Q stays as narrow");
+        assert!(peak_q(2.0, 24.0) < peak_q(2.0, 18.0), "the strongest boost is the widest");
         // Turning either knob never makes the filter jump or turn back.
         for g in 0..240 {
             let g = g as f32 * 0.1;
             assert!((peak_q(1.0, g + 0.1) - peak_q(1.0, g)).abs() < 0.05, "{g} dB");
             assert!((1..100).all(|q| peak_q(q as f32 * 0.1 + 0.1, g) >= peak_q(q as f32 * 0.1, g)), "{g} dB");
+        }
+    }
+
+    #[test]
+    fn eq_7_band_keeps_an_analog_shape_and_its_plain_twin_the_old_one() {
+        let at = |params: &[(&str, f32)], f: f32| eq7_response(params, &[f], 48_000.0)[0];
+        // Two octaves above a 12 dB per octave cut, next to the end of the scale.
+        let cut = [("lpf_on", 1.0), ("lpf_freq", 5000.0)];
+        assert!((at(&cut, 20_000.0) + 24.0).abs() < 1.0);
+        let strong = [("mid_gain", 12.0)];
+        assert!((at(&strong, 500.0) - eq1_response(&[("shape", 1.0), ("gain", 12.0)], &[500.0], 48_000.0)[0]).abs() < 0.01);
+        // The lowest cut is where it is set.
+        let low = [("hpf_on", 1.0), ("hpf_freq", 10.0)];
+        assert!((at(&low, 10.0) + 3.0).abs() < 0.2);
+
+        let mut rng = Rng::new(7);
+        let x: Vec<f32> = (0..4800).map(|_| rng.bipolar() * 0.5).collect();
+        for (set, kind, [freq, q, gain]) in [
+            (&[("mid_freq", 7000.0), ("mid_gain", 12.0), ("mid_q", 3.0)][..], FilterType::Peak, [7000.0, 3.0, 12.0]),
+            (&[("high_shelf_gain", 9.0), ("high_shelf_q", 1.0)], FilterType::HighShelf, [8000.0, 1.0, 9.0]),
+            (&[("lpf_on", 1.0), ("lpf_freq", 5000.0)], FilterType::LowPass, [5000.0, std::f32::consts::FRAC_1_SQRT_2, 0.0]),
+            (&[("hpf_on", 1.0), ("hpf_type", 1.0), ("hpf_freq", 900.0), ("hpf_q", 2.0)], FilterType::Notch, [900.0, 2.0, 0.0]),
+        ] {
+            let mut eq = PlainEq7::new();
+            set.iter().for_each(|&(id, v)| assert!(eq.set_param(id, v)));
+            eq.prepare(48_000.0, 512, 1);
+            let mut io = [x.clone()];
+            eq.process(&mut io, x.len());
+            let mut want = x.clone();
+            Biquad::design(kind, freq, q, gain, 48_000.0).process_block(&mut want);
+            assert!(io[0] == want, "{kind:?}");
+        }
+    }
+
+    #[test]
+    fn the_channel_strips_eq_has_gentle_shelves_and_bells_that_narrow_with_their_gain() {
+        let at = |set: &[(&str, f32)], f: f32| {
+            let mut eq = strip_eq();
+            set.iter().for_each(|&(id, v)| assert!(eq.set_param(id, v)));
+            eq.response_db(&[f], 48_000.0)[0]
+        };
+        for (gain, freq, far, side) in [("low_shelf_gain", "low_shelf_freq", 20.0, 4000.0), ("high_shelf_gain", "high_shelf_freq", 20_000.0, 250.0)] {
+            let boost = |f| at(&[(gain, 12.0), (freq, 1000.0)], f);
+            assert!((boost(far) - 12.0).abs() < 0.1 && boost(1000.0) > 9.0, "{gain} is past halfway at its frequency");
+            assert!((1.0..3.0).contains(&boost(side)), "{gain} still reaches two octaves out");
+            assert!((boost(side) + at(&[(gain, -12.0), (freq, 1000.0)], side)).abs() < 0.01, "{gain}: a cut mirrors the boost");
+        }
+        // How much of its gain a bell has an octave away.
+        let reach = |gain: f32| at(&[("mid_gain", gain)], 500.0) / at(&[("mid_gain", gain)], 1000.0);
+        let [small, middle, large] = [2.0, 6.0, 18.0].map(reach);
+        assert!(small > middle + 0.05 && middle > large + 0.02, "{small} {middle} {large}");
+        assert!((reach(12.0) - reach(-12.0)).abs() < 0.001 && (at(&[("mid_gain", -12.0)], 1000.0) + 12.0).abs() < 0.01);
+    }
+
+    #[test]
+    fn the_notch_of_eq_7_band_is_as_wide_as_its_q_says() {
+        for (on, kind, freq, q) in [("hpf_on", "hpf_type", "hpf_freq", "hpf_q"), ("lpf_on", "lpf_type", "lpf_freq", "lpf_q")] {
+            for width in [0.5f32, 2.0, 8.0] {
+                let set = [(on, 1.0), (kind, 1.0), (freq, 500.0), (q, width)];
+                // The edges lie this far from the middle, in octaves as many below as above.
+                let side = (0.5 / width).hypot(1.0);
+                for edge in [500.0 * (side - 0.5 / width), 500.0 * (side + 0.5 / width)] {
+                    let db = eq7_response(&set, &[edge], 48_000.0)[0];
+                    assert!((db + 3.0).abs() < 0.1, "{on} Q {width} at {edge} Hz: {db}");
+                }
+            }
         }
     }
 
@@ -707,6 +905,7 @@ mod tests {
     #[test]
     fn flat_sections_are_passed_by_without_changing_a_sample() {
         passing_flat_sections_by_does_not_change_a_sample(Eq7::new);
+        passing_flat_sections_by_does_not_change_a_sample(PlainEq7::new);
         passing_flat_sections_by_does_not_change_a_sample(Eq1::new);
     }
 

@@ -3205,6 +3205,23 @@ fn clip_effects_gain_and_trim_automation_apply() {
 
 /// Changing a track's width leaves no channel without the clip effects.
 #[test]
+fn clip_effects_keep_the_first_filters_of_the_eq() {
+    let x: Vec<f32> = (0..4096).map(|i| if i % 512 == 0 { 0.5 } else { 0.0 }).collect();
+    let mut fx = crate::clips::ClipFx::new(48_000.0, 1);
+    fx.configure([("eq.mid_gain", 12.0), ("eq.mid_freq", 9000.0)].into_iter());
+    fx.reset();
+    let mut clip = [x.clone()];
+    fx.process(&mut clip, x.len());
+    let mut plain = soundcraft_dsp::PlainEq7::new();
+    plain.set_param("mid_gain", 12.0);
+    plain.set_param("mid_freq", 9000.0);
+    plain.prepare(48_000.0, 4096, 1);
+    let mut want = [x.clone()];
+    plain.process(&mut want, x.len());
+    assert!(clip == want);
+}
+
+#[test]
 fn clip_effects_cover_every_channel_after_a_track_gets_wider() {
     for (param, value) in [("eq.output_gain", 12.0), ("comp.makeup", 12.0)] {
         let (mut s, t) = session_with_dc(0.1, 9600);
