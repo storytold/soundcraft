@@ -4,7 +4,7 @@
 use serde_json::{Value, json};
 use soundcraft_dsp::PluginEditor;
 use soundcraft_engine::Engine;
-use soundcraft_model::{ChannelFormat, Insert, TrackId, TrackKind, b64};
+use soundcraft_model::{ChannelFormat, Insert, Session, TrackId, TrackKind, b64};
 use soundcraft_playback::Player;
 use soundcraft_ui_egui::{Services, SoundApp};
 
@@ -42,11 +42,15 @@ fn track_preset_captures_live_plugin_state_before_serializing() {
 /// An app with the test CLAP plugin on insert A of a track, playing with settings the session
 /// doesn't know of yet: the track, and the plugin's state now.
 fn app_with_a_plugin_ahead_of_the_session() -> (SoundApp, TrackId, Vec<u8>) {
+    app_ahead_of_the_session(Player::new)
+}
+
+fn app_ahead_of_the_session(player: impl FnOnce(std::sync::Arc<Session>) -> Player) -> (SoundApp, TrackId, Vec<u8>) {
     install_clap_fixture();
     let mut engine = Engine::default();
     let track = engine.session_mut().add_track(TrackKind::Audio, ChannelFormat::Stereo, Some("Vox"));
     engine.session_mut().track_mut(track).unwrap().mixer.inserts[0] = Some(Insert::new("clap:org.soundcraft.test.gain"));
-    let player = Player::new(engine.session_arc());
+    let player = player(engine.session_arc());
     let live = player.capture_states().remove(0).2;
     let stale: Vec<u8> = [0.25_f64, 0.0].into_iter().flat_map(f64::to_le_bytes).collect();
     engine.session_mut().track_mut(track).unwrap().mixer.inserts[0].as_mut().unwrap().set_state_bytes(&stale);
@@ -92,6 +96,72 @@ fn a_new_audio_device_keeps_the_settings_plugins_play_with() {
     let (mut app, track, live) = app_with_a_plugin_ahead_of_the_session();
     app.reconnect_audio();
     assert_eq!(app.player().unwrap().capture_states(), vec![(track, 0, live)]);
+}
+
+/// The app of [`app_with_a_plugin_ahead_of_the_session`] with its song saved, and what gives it another
+/// audio device: Reconnect, or the answer of one that was slow to answer (`late`).
+fn saved_app_for_a_new_device(late: bool) -> (SoundApp, TrackId, Vec<u8>, impl Fn(&mut SoundApp), tempfile::TempDir) {
+    let (answer, answered) = std::sync::mpsc::channel();
+    let (mut app, track, live) =
+        app_ahead_of_the_session(|session| if late { Player::waiting_for_output(session, answered) } else { Player::new(session) });
+    let dir = tempfile::tempdir().unwrap();
+    app.engine.execute("session.save_as", &json!({"path": dir.path().join("song.scraft").to_string_lossy()})).unwrap();
+    assert!(!app.engine.is_dirty());
+    let new_device = move |app: &mut SoundApp| {
+        if !late {
+            return app.reconnect_audio();
+        }
+        answer.send(true).unwrap();
+        let ctx = egui::Context::default();
+        let start = std::time::Instant::now();
+        while app.player().unwrap().output_pending() {
+            assert!(start.elapsed().as_secs() < 20, "the late device is not taken up");
+            ctx.run_ui(egui::RawInput::default(), |ui| app.logic(ui.ctx())).textures_delta.clear();
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+    };
+    (app, track, live, new_device, dir)
+}
+
+#[test]
+fn a_new_audio_device_is_not_a_change_to_the_song() {
+    for late in [false, true] {
+        let (mut app, track, live, new_device, dir) = saved_app_for_a_new_device(late);
+        new_device(&mut app);
+        assert!(!app.engine.is_dirty(), "late: {late}");
+        assert_eq!(app.player().unwrap().capture_states(), vec![(track, 0, live.clone())], "late: {late}");
+        // The next save has the settings the plugin plays with.
+        app.run("session.save", json!({})).unwrap();
+        let mut saved = Engine::default();
+        saved.execute("session.open", &json!({"path": dir.path().join("song.scraft").to_string_lossy()})).unwrap();
+        assert_eq!(saved.session().track(track).unwrap().mixer.inserts[0].as_ref().unwrap().state_bytes(), Some(live), "late: {late}");
+    }
+}
+
+/// Undoing the only change made since the save leaves nothing to save, with a new device in between too.
+#[test]
+fn a_new_audio_device_keeps_the_saved_song_within_reach_of_undo() {
+    for late in [false, true] {
+        let (mut app, track, live, new_device, _dir) = saved_app_for_a_new_device(late);
+        app.run("track.rename", json!({"track": track.0, "name": "Lead"})).unwrap();
+        new_device(&mut app);
+        assert!(app.engine.is_dirty(), "the new name is a change, late: {late}");
+        app.run("edit.undo", json!({})).unwrap();
+        assert_eq!(stored(&app, track), Some(live), "late: {late}");
+        assert!(!app.engine.is_dirty(), "late: {late}");
+    }
+}
+
+/// What the plugin says has changed still asks to be saved. (`plugin_reports.rs` has one whose window was opened.)
+#[test]
+fn a_plugin_that_says_it_changed_still_counts_with_a_new_audio_device() {
+    for late in [false, true] {
+        let (mut app, track, live, new_device, _dir) = saved_app_for_a_new_device(late);
+        app.player().unwrap().set_editor(track, 0, Box::new(ChangedEditor));
+        new_device(&mut app);
+        assert_eq!(stored(&app, track), Some(live), "late: {late}");
+        assert!(app.engine.is_dirty(), "late: {late}");
+    }
 }
 
 /// A copy made without inserts doesn't touch the plugins it leaves behind.

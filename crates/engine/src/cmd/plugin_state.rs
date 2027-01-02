@@ -85,6 +85,29 @@ impl Engine {
     }
 }
 
+impl Engine {
+    /// Counts the state the document holds for this slot as saved, where the saved document has the
+    /// same plugin with the same parameters and the state `was`. For one read from a live instance
+    /// nobody changed: it only writes the same settings differently. The Undo and Redo steps that
+    /// hold `was` get it too, so undoing back to the saved document still leaves nothing to save.
+    pub fn count_state_as_saved(&mut self, (track, slot): (soundcraft_model::TrackId, usize), was: Option<&[u8]>) {
+        let slot = (slot != soundcraft_mix::INSTRUMENT_SLOT).then_some(slot);
+        let Some(now) = stored_insert(self, track, slot).cloned() else { return };
+        let update = |doc: &mut std::sync::Arc<soundcraft_model::Session>| {
+            let same = |i: &soundcraft_model::Insert| i.plugin == now.plugin && i.params == now.params && state_matches(i, was);
+            if insert_in(doc, track, slot).is_some_and(same)
+                && let Some(ins) = insert_mut(std::sync::Arc::make_mut(doc), track, slot)
+            {
+                ins.state.clone_from(&now.state);
+            }
+        };
+        self.past_sessions().for_each(update);
+        update(&mut self.saved);
+        let dirty = !crate::dirty::same_document(&self.saved, &self.doc);
+        self.dirty_at.set((self.revision, dirty));
+    }
+}
+
 fn state_matches(ins: &soundcraft_model::Insert, state: Option<&[u8]>) -> bool {
     ins.state_bytes().as_deref() == state.filter(|b| !b.is_empty())
 }
