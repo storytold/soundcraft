@@ -89,8 +89,8 @@ struct Step {
     action: Option<String>,
     /// Its number, and of how many.
     number: Option<(u64, u64)>,
-    /// The element it found, and whether no other had as good a name.
-    found: Option<(Element, bool)>,
+    /// The element it found.
+    found: Option<Element>,
     /// Where its element was found.
     window: MainWindow,
     /// The layers that were up then: a dialog can hold the element.
@@ -149,6 +149,8 @@ pub(crate) struct Tour {
     moved: Option<Pos2>,
     place: usize,
     size: Vec2,
+    /// The height its text has.
+    page: f32,
     /// What was up when the card got its place: it makes room for what opens after.
     settled: Vec<egui::LayerId>,
     /// The person went on from the keyboard: the next card's button gets the focus.
@@ -312,15 +314,11 @@ fn find<'a>(elements: &[&'a Element], step: &Step) -> Option<&'a Element> {
     fits.min_by(|(a, x), (b, y)| a.cmp(b).then(away(x).total_cmp(&away(y)))).map(|(_, e)| e)
 }
 
-/// The element a step found, where it is now. One with a namesake is never looked up by name again: with its own
-/// scrolled away, the step would move on to another track's.
+/// The element a step found, where it is now. It is never looked up by name again: with its own track scrolled away, the
+/// step would move on to the same button of another. (Its name can change as it is used.)
 fn follow<'a>(elements: &[&'a Element], step: &Step) -> Option<&'a Element> {
-    let (found, only) = step.found.as_ref()?;
-    let same = |e: &&&Element| e.node == found.node && e.role == found.role;
-    let named = |e: &&&Element| e.name == found.name && e.role == found.role;
-    let by_name = || elements.iter().find(named).filter(|_| *only);
-    // (its name can change as it is used, and its node as what is before it comes and goes)
-    elements.iter().find(|e| same(e) && named(e)).or_else(by_name).or_else(|| elements.iter().find(same)).copied()
+    let found = step.found.as_ref()?;
+    elements.iter().find(|e| e.node == found.node && e.role == found.role).copied()
 }
 
 fn told(e: &Element) -> Value {
@@ -358,8 +356,7 @@ pub(crate) fn show(app: &mut SoundApp, ctx: &egui::Context) {
             }
             Ask::Show(mut step) => match find(&seen, &step) {
                 Some(e) => {
-                    let namesakes = seen.iter().filter(|other| other.name == e.name && other.role == e.role).count();
-                    step.found = Some((e.clone(), namesakes == 1));
+                    step.found = Some((*e).clone());
                     (step.window, step.since) = (app.ui.window, ctx.input(|i| i.time));
                     step.layers = layers(ctx);
                     let step_layers = step.layers.clone();
@@ -489,7 +486,17 @@ fn card(app: &mut SoundApp, ctx: &egui::Context, screen: Rect, hole: Option<Rect
             say(ui, egui::RichText::new(&whose).color(t.text_dim).size(11.0));
             // A long text scrolls, so that the buttons below it stay on screen.
             let body = egui::ScrollArea::vertical().id_salt(app.tour.serial).max_height((screen.height() - BUTTONS).max(64.0));
-            body.show(ui, |ui| {
+            let by_key = ui.unique_id().with("agent_tour_text");
+            let page = (app.tour.page * 0.9).max(24.0);
+            let body = body.show(ui, |ui| {
+                if ui.memory(|m| m.has_focus(by_key)) {
+                    let keys = [(egui::Key::ArrowDown, -24.0), (egui::Key::ArrowUp, 24.0), (egui::Key::PageDown, -page), (egui::Key::PageUp, page)];
+                    let by: f32 =
+                        ui.input_mut(|i| keys.iter().map(|(key, by)| i.count_and_consume_key(egui::Modifiers::NONE, *key) as f32 * by).sum());
+                    if by != 0.0 {
+                        ui.scroll_with_delta_animation(vec2(0.0, by), egui::style::ScrollAnimation::none());
+                    }
+                }
                 if !step.title.is_empty() {
                     say(ui, egui::RichText::new(&step.title).color(t.text).size(16.0).strong());
                     ui.add_space(4.0);
@@ -500,6 +507,18 @@ fn card(app: &mut SoundApp, ctx: &egui::Context, screen: Rect, hole: Option<Rect
                     say(ui, egui::RichText::new(format!("→ {action}")).color(t.text).size(13.0).strong());
                 }
             });
+            app.tour.page = body.inner_rect.height();
+            if body.content_size.y > app.tour.page + 1.0 {
+                // By keyboard too: it takes the focus, and then the arrows and the page keys.
+                let r = ui.interact(body.inner_rect, by_key, egui::Sense::focusable_noninteractive());
+                r.widget_info(|| egui::WidgetInfo::labeled(Role::ScrollView, true, tr("The text of this step")));
+                keep(&r);
+                crate::widgets::show_focus(ui.painter(), body.inner_rect.expand(4.0), &r);
+                if r.has_focus() {
+                    let filter = egui::EventFilter { vertical_arrows: true, ..Default::default() };
+                    ui.memory_mut(|m| m.set_focus_lock_filter(r.id, filter));
+                }
+            }
             // Spoken as it appears, without taking the focus from what the person does.
             let live = ui.unique_id().with(("agent_tour_said", app.tour.serial));
             ctx.register_accesskit_parent(live, ui.unique_id());

@@ -157,6 +157,54 @@ fn a_step_stays_with_the_control_it_found() {
     assert!(h.query_by_label("It isn't on screen right now.").is_some());
 }
 
+/// What is up over the window, each with all of its place: the card is the one in the tooltips' order.
+fn areas(h: &Harness<'_, SoundApp>) -> Vec<(egui::LayerId, egui::Rect)> {
+    h.ctx.memory(|m| {
+        let layers = m.areas().visible_layer_ids().into_iter().filter(|layer| layer.order > egui::Order::Background);
+        layers.filter_map(|layer| Some((layer, m.area_rect(layer.id)?))).collect()
+    })
+}
+
+/// Nor does it move on to another track's when no other was in sight as it began.
+#[test]
+fn a_step_does_not_move_on_to_a_namesake_that_comes_into_sight() {
+    let (mut h, tx) = window();
+    let hide = |h: &mut Harness<'_, SoundApp>, track: &str, hidden: bool| {
+        h.state_mut().run("track.hide", json!({"tracks": [track], "hidden": hidden})).unwrap();
+        h.run_steps(6);
+    };
+    for track in ["Snare", "Hats", "Bass", "Pad", "Keys", "Lead", "Verb", "Master 1"] {
+        hide(&mut h, track, true);
+    }
+    let listed = agent_sends(&mut h, &tx, "ui.tour.targets", json!({"filter": "Playlists"}));
+    assert_eq!(listed["result"].as_array().unwrap().len(), 1, "{listed}");
+    assert_eq!(agent_sends(&mut h, &tx, "ui.tour.show", json!({"target": "Playlists", "text": "What it is for"}))["ok"], true);
+    hide(&mut h, "Snare", false);
+    assert!(h.query_by_label("It isn't on screen right now.").is_none(), "its own is still there");
+    hide(&mut h, "Kick", true);
+    assert!(h.query_by_label("It isn't on screen right now.").is_some());
+}
+
+/// Yet it keeps hold of its control while the window changes around it.
+#[test]
+fn a_step_keeps_its_control_while_the_window_changes() {
+    let (mut h, tx) = window();
+    shows(&mut h, &tx, "Count Off", 1);
+    let gone = |h: &Harness<'_, SoundApp>| h.query_by_label("It isn't on screen right now.").is_some();
+    h.state_mut().run("track.new", json!({"name": "New", "kind": "audio"})).unwrap();
+    h.run_steps(6);
+    assert!(!gone(&h), "a new track");
+    agent_sends(&mut h, &tx, "ui.menu.invoke", json!({"id": "file.bounce_mix"}));
+    h.run_steps(6);
+    assert!(!gone(&h), "a dialog");
+    press(&mut h, Modifiers::NONE, Key::Escape);
+    h.run_steps(6);
+    assert!(!gone(&h), "the dialog closed");
+    h.set_size(egui::vec2(1500.0, 800.0));
+    h.run_steps(6);
+    assert!(!gone(&h), "another size");
+}
+
 /// A dialog opened during a step is not dimmed, nor is the card in its way.
 #[test]
 fn the_card_makes_room_for_a_dialog_that_opens() {
@@ -175,8 +223,10 @@ fn the_card_makes_room_for_a_dialog_that_opens() {
     assert_eq!(opened["ok"], true, "{opened}");
     h.run_steps(6);
     assert_eq!(dims(&h), 0);
-    let dialog = h.get_by_label("Bounce").rect();
-    assert!(!dialog.intersects(card(&h)), "{dialog:?} {:?}", card(&h));
+    let areas = areas(&h);
+    let (dialogs, card): (Vec<_>, Vec<_>) = areas.iter().partition(|(layer, _)| layer.order != egui::Order::Tooltip);
+    assert!(!dialogs.is_empty() && card.len() == 1, "{areas:?}");
+    assert!(dialogs.iter().all(|(_, rect)| !rect.intersects(card[0].1)), "{areas:?}");
 }
 
 /// Of a control that a scroll area hides in part, only the part in sight is pointed at.
@@ -216,6 +266,65 @@ fn a_long_text_scrolls_and_leaves_the_buttons_on_screen() {
         }
         click(&mut h, "Move");
     }
+    // It scrolls by keyboard too, and no further than its end.
+    let title = |h: &Harness<'_, SoundApp>| h.get_by_label("A title").rect().min.y;
+    h.get_by_label("The text of this step").focus();
+    h.run_steps(2);
+    let top = title(&h);
+    press(&mut h, Modifiers::NONE, Key::ArrowDown);
+    h.run_steps(3);
+    let line = title(&h);
+    assert!(line < top, "{line} {top}");
+    for _ in 0..20 {
+        press(&mut h, Modifiers::NONE, Key::PageDown);
+    }
+    h.run_steps(3);
+    let end = title(&h);
+    press(&mut h, Modifiers::NONE, Key::PageDown);
+    h.run_steps(3);
+    assert!(end < line && title(&h) == end);
+    for _ in 0..25 {
+        press(&mut h, Modifiers::NONE, Key::PageUp);
+    }
+    h.run_steps(3);
+    assert_eq!(title(&h), top);
+}
+
+/// The window's own menus, which are no egui popups, are not dimmed or covered either.
+#[test]
+fn the_card_makes_room_for_a_menu_of_the_windows_own_bar() {
+    let (tx, rx) = std::sync::mpsc::channel();
+    let app = demo().with_control(rx);
+    let mut h = Harness::builder()
+        .with_context_setup(soundcraft_ui_egui::framework::install_headless_linux)
+        .with_size(egui::vec2(1400.0, 900.0))
+        .build_ui_state(
+            |ui, app: &mut SoundApp| {
+                app.logic(&ui.ctx().clone());
+                app.ui(ui);
+            },
+            app,
+        );
+    h.run_steps(3);
+    let shown = agent_sends(&mut h, &tx, "ui.tour.show", json!({"target": "Track", "role": "MenuItem", "text": "What it is for"}));
+    assert_eq!(shown["ok"], true, "{shown}");
+    let was = card(&h);
+    let rect: Vec<f32> = shown["result"]["rect"].as_array().unwrap().iter().map(|v| v.as_f64().unwrap() as f32).collect();
+    let at = egui::pos2((rect[0] + rect[2]) / 2.0, (rect[1] + rect[3]) / 2.0);
+    let button = |pressed| Event::PointerButton { pos: at, button: egui::PointerButton::Primary, pressed, modifiers: Modifiers::NONE };
+    for event in [Event::PointerMoved(at), button(true), button(false)] {
+        h.input_mut().events.push(event);
+        // (any request runs frames in the host's order)
+        state(&mut h, &tx);
+    }
+    let row = h.get_by_label("Group...").rect();
+    let areas = areas(&h);
+    assert!(was.intersects(row) || was.y_range().intersects(row.y_range()), "{was:?} {row:?}");
+    let (menus, card): (Vec<_>, Vec<_>) = areas.iter().partition(|(layer, _)| layer.order != egui::Order::Tooltip);
+    assert!(menus.iter().any(|(_, rect)| rect.contains_rect(row)), "{areas:?} {row:?}");
+    assert!(card.iter().all(|(_, rect)| menus.iter().all(|(_, menu)| !menu.intersects(*rect))), "{areas:?}");
+    let dimmed = h.output().shapes.iter().any(|s| matches!(&s.shape, egui::Shape::Rect(r) if r.fill == egui::Color32::from_black_alpha(150) && r.rect.width() == 1400.0 && r.rect.height() < 900.0));
+    assert!(!dimmed);
 }
 
 /// The card can be dragged away, and Move does the same for someone who can't drag.
