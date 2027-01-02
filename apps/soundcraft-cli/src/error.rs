@@ -36,6 +36,10 @@ pub(crate) enum CliError {
     Roots(#[from] RootError),
     #[error(transparent)]
     Serve(std::io::Error),
+    #[error("{source}\nthe recorded take was autosaved for recovery in {}", recovery.display())]
+    WithRecovery { source: Box<CliError>, recovery: PathBuf },
+    #[error("{source}\nthe recorded take could not be autosaved for recovery: {reason}")]
+    RecoveryFailed { source: Box<CliError>, reason: String },
 }
 
 /// A path as the text the engine's commands take.
@@ -50,4 +54,6 @@ pub(crate) enum ConvertError {
     OutputFormat { output: PathBuf, ext: String },
     #[error("{}: {packets} damaged packet(s) would be written as silence; not replacing the file (convert to another file to keep what decodes)", input.display())]
     Damaged { input: PathBuf, packets: u64 },
+    #[error("{}: too long to convert to {rate} Hz (at most {secs} s)", input.display())]
+    TooLong { input: PathBuf, rate: u32, secs: u64 },
 }

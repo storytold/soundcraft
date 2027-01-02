@@ -87,7 +87,7 @@ fn pan(h: &Harness<SoundApp>) -> f32 {
 #[test]
 fn ctrl_dragging_a_sends_level_is_as_fine_as_shift_dragging_it() {
     let mut h = harness();
-    let at = h.get_by_label("Send A level for Vox").rect().center();
+    let at = h.get_by_label("Verb, Send A level for Vox").rect().center();
     let by = vec2(0.0, -40.0);
     let plain = drag(&mut h, at, by, Modifiers::NONE, level);
     let shift = drag(&mut h, at, by, Modifiers::SHIFT, level);
@@ -101,7 +101,7 @@ fn ctrl_dragging_a_sends_level_is_as_fine_as_shift_dragging_it() {
 
 /// Opens the send's options menu with a right-click on its level.
 fn options_menu(h: &mut Harness<SoundApp>) {
-    let at = h.get_by_label("Send A level for Vox").rect().center();
+    let at = h.get_by_label("Verb, Send A level for Vox").rect().center();
     h.hover_at(at);
     for pressed in [true, false] {
         h.event(Event::PointerButton { pos: at, button: PointerButton::Secondary, pressed, modifiers: Modifiers::NONE });
@@ -197,10 +197,10 @@ fn track_pan(h: &Harness<SoundApp>) -> f32 {
 #[test]
 fn pan_knobs_turn_a_tenth_as_far_with_ctrl_held() {
     let mut h = harness();
-    h.get_by_label("Send A level for Vox").click();
+    h.get_by_label("Verb, Send A level for Vox").click();
     h.run_steps(3);
     let knobs: [(&str, fn(&Harness<SoundApp>) -> f32); 2] =
-        [("Send pan (drag; double-click centres)", pan), ("Pan (drag; double-click centres)", track_pan)];
+        [("Send pan (drag; double-click centres)", pan), ("Vox pan 1 (drag; double-click centres)", track_pan)];
     for (label, read) in knobs {
         let at = h.get_by_role_and_label(Role::Slider, label).rect().center();
         let plain = drag(&mut h, at, vec2(0.0, -30.0), Modifiers::NONE, read);
@@ -221,4 +221,36 @@ fn the_send_options_level_box_shows_db() {
     options_menu(&mut h);
     let shown = h.get_by_role_and_label(Role::SpinButton, "Level").value().unwrap_or_default();
     assert!(shown.starts_with("-10") && shown.ends_with(" dB"), "the Level box shows {shown:?}");
+}
+
+fn button_text_width(h: &Harness<SoundApp>, name: &str) -> f32 {
+    let font = egui::TextStyle::Button.resolve(&h.ctx.global_style());
+    h.ctx.fonts_mut(|f| f.layout_no_wrap(name.to_owned(), font, egui::Color32::WHITE).size().x)
+}
+
+#[test]
+fn the_options_menu_leaves_room_for_mute_before_pre_fader() {
+    let mut h = harness();
+    options_menu(&mut h);
+    // The accessible bounds cover the box. Its label needs room before the next box.
+    let mute = h.get_by_role_and_label(Role::CheckBox, "Mute").rect();
+    let pre = h.get_by_role_and_label(Role::CheckBox, "Pre-fader").rect();
+    let room = pre.min.x - mute.max.x;
+    let text = button_text_width(&h, "Mute");
+    assert!(room + 0.5 >= text, "Mute has {room} pt before Pre-fader for a {text} pt label");
+}
+
+#[test]
+fn the_options_menu_steps_fit_their_labels() {
+    let mut h = harness();
+    options_menu(&mut h);
+    for name in ["−3", "−1", "+1", "+3", "0 dB", "−∞"] {
+        let text = button_text_width(&h, name);
+        let mut steps = h.query_all_by_role_and_label(Role::Button, name).peekable();
+        assert!(steps.peek().is_some(), "missing step {name}");
+        for step in steps {
+            let width = step.rect().width();
+            assert!(width + 0.5 >= text, "{name} has {width} pt for a {text} pt label");
+        }
+    }
 }

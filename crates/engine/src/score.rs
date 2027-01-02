@@ -68,7 +68,7 @@ pub fn layout(s: &Session, tracks: &[TrackId]) -> Vec<Part> {
         if !matches!(t.kind, TrackKind::Midi | TrackKind::Instrument) || (!tracks.is_empty() && !tracks.contains(&t.id)) {
             continue;
         }
-        let mut notes = Vec::new();
+        let mut held = Vec::new();
         for c in t.clips() {
             let ClipContent::Midi { sequence } = &c.content else { continue };
             if c.muted {
@@ -76,19 +76,28 @@ pub fn layout(s: &Session, tracks: &[TrackId]) -> Vec<Part> {
             }
             let base = s.tempo.samples_to_ticks(c.start, sr);
             let end = s.tempo.samples_to_ticks(c.start.saturating_add(c.length), sr);
+            let last = crate::io::last_ring_tick(s, c);
             for n in &sequence.notes {
-                if notes.len() >= MAX_NOTES_PER_PART {
+                if held.len() >= MAX_NOTES_PER_PART {
                     break;
                 }
                 let st = base.saturating_add(n.start);
                 if st < base || st >= end || n.length <= 0 {
                     continue;
                 }
-                let a = quantize(st);
-                let b = quantize(st.saturating_add(n.length).min(end)).max(a + 1);
-                notes.push((a, b, n.pitch));
+                let note = soundcraft_midi::Note { start: st, length: n.length.min(last - st), ..*n };
+                held.push(crate::edit::ClipNote { note, clip: c.id, clip_end: end, muted: false });
             }
         }
+        // A note longer than its clip is written as long as it sounds.
+        crate::edit::end_overlong_notes(&mut held);
+        let notes = held
+            .iter()
+            .map(|crate::edit::ClipNote { note: n, .. }| {
+                let a = quantize(n.start);
+                (a, quantize(n.start.saturating_add(n.length)).max(a + 1), n.pitch)
+            })
+            .collect();
         raw.push((t.name.clone(), notes));
     }
     let last = raw.iter().flat_map(|(_, n)| n.iter().map(|x| x.1)).max().unwrap_or(0);
@@ -108,11 +117,15 @@ fn quantize(tick: i64) -> i64 {
 /// (start unit, length in units, numerator, denominator) per measure, covering `end_unit`.
 fn measure_grid(s: &Session, end_unit: i64) -> Vec<(i64, i64, u32, u32)> {
     let mut v = Vec::new();
+    // Counted from 1, whatever number the session shows for its first bar: a lead-in can start at
+    // bar 0 or -1, and near the end of the range bars run out of numbers.
+    let mut tempo = s.tempo.clone();
+    tempo.set_first_bar(1);
     let mut bar = 1;
     loop {
-        let a = s.tempo.bar_start_tick(bar);
-        let b = s.tempo.bar_start_tick(bar + 1);
-        let m = s.tempo.meter_at_tick(a);
+        let a = tempo.bar_start_tick(bar);
+        let b = tempo.bar_start_tick(bar + 1);
+        let m = tempo.meter_at_tick(a);
         if b <= a {
             break;
         }
@@ -421,6 +434,20 @@ mod tests {
     /// Note onsets (pitch count of every chord that is not a tie continuation).
     fn note_starts(parts: &[Part]) -> usize {
         parts.iter().flat_map(|p| &p.measures).flat_map(|m| &m.items).filter(|i| i.tie_stop.is_empty()).map(|i| i.pitches.len()).sum()
+    }
+
+    #[test]
+    fn renumbering_the_bars_does_not_change_the_score() {
+        let mut session = crate::demo::demo_engine().session().clone();
+        let score = |s: &Session| layout(s, &[]).iter().map(|p| format!("{:?}", p.measures)).collect::<Vec<_>>();
+        // A later meter boundary, so renumbering is also checked against a meter change.
+        let tick = session.tempo.bar_start_tick(3);
+        session.tempo.set_meter(tick, 3, 4).expect("valid meter");
+        let numbered_from_one = score(&session);
+        for first in [i64::MIN, -3, 0, 5, i64::MAX - 1, i64::MAX] {
+            session.tempo.set_first_bar(first);
+            assert!(score(&session) == numbered_from_one, "the score changed with first bar {first}");
+        }
     }
 
     #[test]
