@@ -2008,6 +2008,18 @@ impl Player {
         p
     }
 
+    /// Ends the silent clock thread, if it runs, so that nothing takes the queued auditions out
+    /// any more: for tests that fill the audition queue and need it to stay full. The player keeps
+    /// the audio state, so its commands still go somewhere. Not for use outside tests.
+    #[doc(hidden)]
+    #[cfg(not(target_arch = "wasm32"))]
+    pub fn stop_clock_for_tests(&mut self) {
+        if let Some((stop, thread)) = self.clock.take() {
+            stop.store(true, Ordering::Relaxed);
+            let _ = thread.join();
+        }
+    }
+
     /// True while the output cannot play until the device is reopened: its stream was lost, the
     /// device stopped asking for audio, or the engine hit an internal error. Unlike
     /// [`Player::trouble`], it keeps answering after the problem has been reported.

@@ -247,6 +247,9 @@ mod tests {
     fn with_player(app: &mut SoundApp) {
         let mut player = soundcraft_playback::Player::new(app.engine.session_arc());
         player.silent = false;
+        // The silent clock empties the audition queue every 10 ms, which on a loaded machine can
+        // be between a test filling it and the note that should not fit: let nothing take notes.
+        player.stop_clock_for_tests();
         app.player = Some(player);
     }
 
