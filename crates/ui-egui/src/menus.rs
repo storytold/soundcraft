@@ -1671,7 +1671,7 @@ pub fn run_ui_command(app: &mut SoundApp, id: &str, p: &Value) -> Option<Result<
                         // Not a setting, so not in `cur`: the command whose error the status line shows.
                         let status_error = app.ui.status_error.take();
                         crate::panels::keyboard_shortcuts::put_state(app, ns, p);
-                         rebuild_fonts_if_language_changed(app, previous_language);
+                        rebuild_fonts_if_language_changed(app, previous_language);
                         app.ui.status_error = status_error;
                         #[cfg(any(unix, windows))]
                         {
