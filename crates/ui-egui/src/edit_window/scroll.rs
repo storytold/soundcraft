@@ -274,6 +274,23 @@ struct WheelFrame {
     coarse_events: Vec<(egui::TouchPhase, egui::Vec2)>,
 }
 
+/// Input for stepped zoom before egui spreads a wheel notch across several frames.
+enum ZoomInput {
+    Begin,
+    End,
+    Playhead(f64),
+    Pointer(f64),
+}
+
+fn wheel_points(unit: egui::MouseWheelUnit, source: egui::MouseWheelSource, delta: egui::Vec2, line_speed: f32, page: egui::Vec2) -> egui::Vec2 {
+    match unit {
+        egui::MouseWheelUnit::Point => delta,
+        egui::MouseWheelUnit::Line if source == egui::MouseWheelSource::Wheel => (delta * line_speed).clamp(-page, page),
+        egui::MouseWheelUnit::Line => delta * line_speed,
+        egui::MouseWheelUnit::Page => delta * page.y,
+    }
+}
+
 fn wheel_zoom_mods(m: egui::Modifiers) -> WheelZoom {
     if !m.alt {
         return WheelZoom::None;
@@ -292,30 +309,64 @@ fn wheel_zoom_mods(m: egui::Modifiers) -> WheelZoom {
 pub(super) fn scroll_and_zoom(app: &mut SoundApp, ui: &Ui, area: Rect, tl: Rect) {
     middle_pan(app, ui, tl);
     pinch(app, ui, Rect::from_min_max(pos2(tl.min.x, area.min.y), tl.max), tl);
-    let (zoom_speed, line_speed) = ui.ctx().options(|o| (o.input_options.scroll_zoom_speed, o.input_options.line_scroll_speed));
+    let (zoom_speed, line_speed, zoom_modifier) =
+        ui.ctx().options(|o| (o.input_options.scroll_zoom_speed, o.input_options.line_scroll_speed, o.input_options.zoom_modifier));
     let coarse = app.stepped_scrolling();
+    let coarse_zoom = app.stepped_zooming();
+    let exp_factor = |axis: f32| f64::from(zoom_speed * axis).clamp(-50.0, 50.0).exp();
     let page = ui.ctx().viewport_rect().size();
     let was_in_touch = app.edit_layout.in_touch;
-    let (mut delta, zoom, pointer, scrolling, wheel) = ui.input(|i| {
-        let zoom = if i.multi_touch().is_some() { 1.0 } else { i.zoom_delta() };
+    let (mut delta, zoom, pointer, scrolling, wheel, zoom_events, command_gesture) = ui.input(|i| {
+        let multi_touch = i.multi_touch().is_some();
+        let zoom = if multi_touch { 1.0 } else { i.zoom_delta() };
         let mut wheel = WheelFrame::default();
+        let mut zoom_events = Vec::new();
         let mut in_touch = was_in_touch;
+        let mut raw_in_touch = was_in_touch;
+        let mut wheel_axis = app.edit_layout.wheel_zoom;
+        let mut command_gesture = raw_in_touch && app.edit_layout.coarse_zoom_command;
         for e in &i.events {
             if let egui::Event::MouseWheel { phase, modifiers, source, unit, delta, .. } = e {
                 if coarse && *source != egui::MouseWheelSource::Momentum {
                     let points = if modifiers.alt || modifiers.ctrl || modifiers.command {
                         egui::Vec2::ZERO
                     } else {
-                        match unit {
-                            egui::MouseWheelUnit::Point => *delta,
-                            egui::MouseWheelUnit::Line if *source == egui::MouseWheelSource::Wheel => (*delta * line_speed).clamp(-page, page),
-                            egui::MouseWheelUnit::Line => *delta * line_speed,
-                            egui::MouseWheelUnit::Page => *delta * page.y,
-                        }
+                        wheel_points(*unit, *source, *delta, line_speed, page)
                     };
                     wheel.coarse_events.push((*phase, points));
                 }
                 let mode = wheel_zoom_mods(*modifiers);
+                if coarse_zoom && *source != egui::MouseWheelSource::Momentum {
+                    if *phase == egui::TouchPhase::Start {
+                        zoom_events.push(ZoomInput::Begin);
+                        raw_in_touch = true;
+                        wheel_axis = WheelZoom::None;
+                        command_gesture = false;
+                    }
+                    let command = modifiers.matches_any(zoom_modifier) && mode != WheelZoom::Midi;
+                    let other = mode == WheelZoom::None && (modifiers.command || modifiers.ctrl || modifiers.shift);
+                    if mode != WheelZoom::None || other {
+                        wheel_axis = mode;
+                    }
+                    command_gesture |= raw_in_touch && command;
+                    let mode = if raw_in_touch { wheel_axis } else { mode };
+                    if *phase != egui::TouchPhase::Cancel && matches!(mode, WheelZoom::Horizontal | WheelZoom::None) {
+                        let points = wheel_points(*unit, *source, *delta, line_speed, page);
+                        if (command || command_gesture) && !multi_touch {
+                            let axis = points.x + points.y;
+                            if axis.is_finite() && axis != 0.0 {
+                                zoom_events.push(ZoomInput::Pointer(exp_factor(axis)));
+                            }
+                        } else if mode == WheelZoom::Horizontal && points.y.is_finite() && points.y != 0.0 {
+                            zoom_events.push(ZoomInput::Playhead(exp_factor(points.y)));
+                        }
+                    }
+                    if matches!(phase, egui::TouchPhase::End | egui::TouchPhase::Cancel) {
+                        zoom_events.push(ZoomInput::End);
+                        raw_in_touch = false;
+                        command_gesture = false;
+                    }
+                }
                 match phase {
                     egui::TouchPhase::Start => {
                         wheel.start_zoom = Some(mode);
@@ -335,14 +386,23 @@ pub(super) fn scroll_and_zoom(app: &mut SoundApp, ui: &Ui, area: Rect, tl: Rect)
                 }
                 wheel.has_shift |= modifiers.shift && !modifiers.alt && !modifiers.command && !modifiers.ctrl;
                 wheel.has_other_mod |= mode == WheelZoom::None && (modifiers.command || modifiers.ctrl || modifiers.shift);
+            } else if coarse_zoom
+                && !multi_touch
+                && let egui::Event::Zoom(factor) = e
+                && factor.is_finite()
+                && *factor > 0.0
+                && *factor != 1.0
+            {
+                zoom_events.push(ZoomInput::Pointer(f64::from(*factor)));
             }
         }
         let scrolling = i.is_scrolling();
         wheel.in_touch = in_touch && scrolling;
         // A finger gesture is live through its own End frame, which egui no longer counts as scrolling.
         wheel.in_gesture = wheel.started || (was_in_touch && (scrolling || wheel.ended));
-        (i.smooth_scroll_delta, zoom, i.pointer.hover_pos(), scrolling, wheel)
+        (i.smooth_scroll_delta, zoom, i.pointer.hover_pos(), scrolling, wheel, zoom_events, command_gesture)
     });
+    app.edit_layout.coarse_zoom_command = command_gesture;
     let WheelFrame {
         start_zoom: wheel_start_zoom,
         zoom: wheel_frame_zoom,
@@ -404,8 +464,34 @@ pub(super) fn scroll_and_zoom(app: &mut SoundApp, ui: &Ui, area: Rect, tl: Rect)
         if coarse && (wheel.started || wheel.ended) {
             app.finish_horizontal_scroll();
         }
+        if coarse_zoom && zoom_events.iter().any(|event| matches!(event, ZoomInput::Begin | ZoomInput::End)) {
+            app.finish_stepped_zoom();
+        }
         return;
     };
+    if !zoom_events.is_empty() {
+        let id = ui.scope_id().with("coarse_zoom_frame");
+        let frame = ui.ctx().cumulative_frame_nr();
+        let first_pass = ui.data_mut(|data| {
+            let previous = data.get_temp::<u64>(id);
+            data.insert_temp(id, frame);
+            previous != Some(frame)
+        });
+        if first_pass {
+            let x = p.x.clamp(tl.min.x, tl.max.x) - tl.min.x;
+            for event in zoom_events {
+                let params = match event {
+                    ZoomInput::Begin | ZoomInput::End => {
+                        app.finish_stepped_zoom();
+                        continue;
+                    }
+                    ZoomInput::Playhead(factor) => json!({"factor": factor, "width_px": tl.width()}),
+                    ZoomInput::Pointer(factor) => json!({"factor": factor, "x": x}),
+                };
+                let _ = app.execute_with_zoom_granularity("view.zoom_by", &params);
+            }
+        }
+    }
     if wheel_zoom != WheelZoom::None {
         if coarse && (wheel.started || wheel.ended) {
             app.finish_horizontal_scroll();
@@ -416,10 +502,8 @@ pub(super) fn scroll_and_zoom(app: &mut SoundApp, ui: &Ui, area: Rect, tl: Rect)
             i.events.retain(|e| !matches!(e, egui::Event::MouseWheel { .. }));
             i.smooth_scroll_delta = egui::Vec2::ZERO;
         });
-        // In f64 and bounded, so one large frame is a large finite step the engine clamps, not an infinite one.
-        let exp_factor = |axis: f32| f64::from(zoom_speed * axis).clamp(-50.0, 50.0).exp();
         match wheel_zoom {
-            WheelZoom::Horizontal if delta.y != 0.0 => {
+            WheelZoom::Horizontal if !coarse_zoom && delta.y != 0.0 => {
                 let _ = app.execute_with_zoom_granularity("view.zoom_by", &json!({"factor": exp_factor(delta.y), "width_px": tl.width()}));
             }
             WheelZoom::Waveform => {
@@ -446,7 +530,7 @@ pub(super) fn scroll_and_zoom(app: &mut SoundApp, ui: &Ui, area: Rect, tl: Rect)
         }
         return;
     }
-    if zoom != 1.0 {
+    if !coarse_zoom && zoom != 1.0 {
         let _ = app.execute_with_zoom_granularity("view.zoom_by", &json!({"factor": zoom, "x": p.x.clamp(tl.min.x, tl.max.x) - tl.min.x}));
     }
     // A Shift pan latched mid-gesture turns the movement sideways, whatever axis the swipe settled on.

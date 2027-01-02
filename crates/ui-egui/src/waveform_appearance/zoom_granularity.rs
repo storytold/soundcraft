@@ -131,6 +131,14 @@ impl ZoomGranularity {
 }
 
 impl SoundApp {
+    pub(crate) fn stepped_zooming(&self) -> bool {
+        self.ui.waveform_appearance.zoom.mode == Mode::Coarse
+    }
+
+    pub(crate) fn finish_stepped_zoom(&mut self) {
+        self.ui.waveform_appearance.zoom.remainder = 0.0;
+    }
+
     pub(crate) fn stepped_scrolling(&self) -> bool {
         self.ui.waveform_appearance.zoom.scroll_mode() == Mode::Coarse
     }
