@@ -101,7 +101,7 @@ fn activation_flags(app: &SoundApp) -> [bool; 2] {
 
 /// A mouse click at `at` in frames of their own, in the host's order: a row picked in the shared menu bar reaches the
 /// app through the runtime's frame output, which `before_input` reads at the start of the next frame.
-fn host_click(h: &mut Harness<SoundApp>, at: Pos2) {
+pub(crate) fn host_click(h: &mut Harness<SoundApp>, at: Pos2) {
     let pressed = |pressed| Event::PointerButton { pos: at, button: PointerButton::Primary, pressed, modifiers: Modifiers::NONE };
     for frame in [vec![Event::PointerMoved(at)], vec![pressed(true)], vec![pressed(false)], vec![], vec![], vec![]] {
         h.input_mut().events.extend(frame);

@@ -1799,7 +1799,7 @@ fn switches_do_not_click() {
         }
         out
     };
-    let cases: [(&str, &[(&str, f32)], &str, [f32; 2]); 13] = [
+    let cases: [(&str, &[(&str, f32)], &str, [f32; 2]); 18] = [
         ("phaser", &[("mix", 100.0)], "stages", [0.0, 4.0]),
         ("ring_mod", &[("frequency", 30.0)], "effect", [0.0, 1.0]),
         ("ring_mod", &[("frequency", 200.0)], "effect", [0.0, 2.0]),
@@ -1813,6 +1813,11 @@ fn switches_do_not_click() {
         ("expander_gate", &[("sc_lf_on", 1.0), ("sc_lf_freq", 200.0)], "sc_listen", [0.0, 1.0]),
         ("expander_gate", &[("sc_listen", 1.0), ("sc_lf_freq", 200.0)], "sc_lf_on", [0.0, 1.0]),
         ("expander_gate", &[("sc_listen", 1.0), ("sc_hf_on", 1.0), ("sc_hf_freq", 50.0)], "sc_hf_type", [0.0, 1.0]),
+        ("compressor", &[("sc_hpf_on", 1.0), ("sc_hpf_freq", 200.0)], "sc_listen", [0.0, 1.0]),
+        ("compressor", &[("sc_listen", 1.0), ("sc_hpf_freq", 200.0)], "sc_hpf_on", [0.0, 1.0]),
+        ("compressor", &[("sc_listen", 1.0), ("sc_hpf_on", 1.0)], "sc_hpf_freq", [100.0, 200.0]),
+        ("compressor", &[("sc_listen", 1.0), ("sc_hpf_on", 1.0), ("sc_hpf_freq", 200.0)], "sc_lf_type", [0.0, 1.0]),
+        ("compressor", &[("sc_listen", 1.0), ("sc_hf_on", 1.0), ("sc_hf_freq", 50.0)], "sc_hf_type", [0.0, 1.0]),
     ];
     for (id, set, param, ends) in cases {
         for [before, after] in [ends, [ends[1], ends[0]]] {

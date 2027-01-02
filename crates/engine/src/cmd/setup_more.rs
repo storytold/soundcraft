@@ -806,6 +806,10 @@ fn click_countoff(e: &mut Engine, p: &Value) -> Result<Value> {
         }
         if let Some(value) = countoff {
             edit.countoff = value;
+            if value {
+                // Not both: see `options::countoff`.
+                edit.set_flag(super::options::WAIT_FOR_NOTE, false);
+            }
         }
         if let Some(value) = bars {
             edit.countoff_bars = value;
@@ -1120,6 +1124,14 @@ fn import_session_data_here(e: &mut Engine, p: &Value) -> Result<Value> {
         if let Some(tr) = s.track_mut(*id) {
             tr.folder = folder.and_then(|f| here.get(&f.0).copied());
             tr.mixer.vca = vca.and_then(|v| here.get(&v)).map(|v| v.0);
+            // An input from an instrument's output follows that instrument, or goes when it stayed behind.
+            if let Route::Instrument { track, bus } = tr.mixer.input {
+                tr.mixer.input = here.get(&track.0).map_or(Route::None, |&track| Route::Instrument { track, bus });
+                if tr.mixer.input == Route::None {
+                    let from = other.track(track).map_or("?", |t| t.name.as_str());
+                    missing.push(format!("{}: its input, an output of the instrument on `{from}`, did not come along", tr.name));
+                }
+            }
         }
     }
     let tracks: Vec<_> = links.iter().map(|(donor, ..)| *donor).zip(out.iter().copied()).collect();
@@ -2452,5 +2464,21 @@ mod tests {
         let track = |name| e.session().track_by_name(name).unwrap();
         assert_eq!(track("Kick").mixer.vca, Some(track("Drums").id.0));
         assert_eq!(track("Bass").mixer.vca, None);
+    }
+
+    /// A track that plays an instrument's extra output plays it here too, and never one of a track
+    /// that happens to have the donor's number.
+    #[test]
+    fn import_session_data_keeps_the_instrument_outputs_that_come_along() {
+        let mut donor = Engine::default();
+        for (name, kind) in [("Kit", "instrument"), ("Kick", "aux")] {
+            donor.execute("track.new", &json!({"name": name, "kind": kind})).unwrap();
+        }
+        donor.execute("track.input", &json!({"tracks": ["Kick"], "input": "inst:Kit:2"})).unwrap();
+        let input = |e: &Engine| e.session().track_by_name("Kick").unwrap().mixer.input.clone();
+        let both = import_from(&mut donor, "instrument-output", &["Kit", "Kick"]);
+        assert_eq!(input(&both), Route::Instrument { track: both.session().track_by_name("Kit").unwrap().id, bus: 2 });
+        let alone = import_from(&mut donor, "instrument-output-alone", &["Kick"]);
+        assert_eq!(input(&alone), Route::None);
     }
 }

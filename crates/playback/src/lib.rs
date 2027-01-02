@@ -366,6 +366,16 @@ enum Cmd {
         end: Option<Samples>,
         looped: Option<Range>,
     },
+    /// [`Cmd::Play`] for a record pass that began with the MIDI event that arrived at `at`
+    /// (Wait for Note, on the clock of the feed's stamps): that event is at `from`.
+    PlayFromEvent {
+        /// The number of this Play, as [`Cmd::Play`]'s.
+        id: u64,
+        from: Samples,
+        end: Option<Samples>,
+        looped: Option<Range>,
+        at: i64,
+    },
     Stop,
     Locate(Samples),
     /// Auditions queued before this place in the audition queue never sound
@@ -393,6 +403,9 @@ struct Shared {
     /// Speed × 1000.
     speed: AtomicU32,
     meters: Mutex<MeterSnapshot>,
+    /// How far past its start point the audio engine started the playhead of the last
+    /// [`Cmd::PlayFromEvent`], once it has (`i64::MIN` until then).
+    event_start: AtomicI64,
     /// What the output stream's callbacks report (see [`Player::output_latency`] and
     /// [`latency::report_of`]).
     output_latency: latency::ReportedLatency,
@@ -424,6 +437,7 @@ impl Shared {
             playing: AtomicBool::new(false),
             speed: AtomicU32::new(1000),
             meters: Mutex::new(MeterSnapshot::with_room()),
+            event_start: AtomicI64::new(i64::MIN),
             output_latency: latency::ReportedLatency::default(),
             probe: Arc::default(),
             one_device: AtomicBool::new(true),
@@ -2016,6 +2030,30 @@ impl Player {
             && devices::one_clock((&self.device_name, &self.device_id), (&recorder.device_name, &recorder.device_id))
     }
 
+    /// [`Self::play`] for a record pass that Wait for Note started: the MIDI event that arrived
+    /// at `at` ([`midi::MidiFeed::waited_event`]) is at `from`. The playhead starts as far past
+    /// `from` as the time since then plus the output latency ([`Self::heard_lag`]), so what the
+    /// player hears and what was played after that event keep their places relative to it, and
+    /// the events that arrived before this command are written into the take at their places from
+    /// `from` on. Recording has to be on already. Unlike [`Self::play`] it does not reset the
+    /// instruments: the key that started the pass is still down. Returns the number of this Play
+    /// ([`Self::play_numbered`]); None, and nothing done, while the output is [lost](Player::lost).
+    pub fn play_from_event(&self, from: Samples, end: Option<Samples>, looped: Option<Range>, at: i64) -> Option<u64> {
+        if self.lost() {
+            return None;
+        }
+        // A stream still slow from an earlier Play is reported again, and stopped.
+        self.fault.playing_again();
+        self.stop_preview();
+        let mut side = self.side();
+        side.seal_publication();
+        self.shared.event_start.store(i64::MIN, Ordering::Relaxed);
+        let _ = self.tx.send(Cmd::CutAuditions(self.shared.audition.cut()));
+        let id = self.plays.fetch_add(1, Ordering::Relaxed).wrapping_add(1);
+        self.send_transport(false, || self.asked.ask(&self.tx, Some(true), Some(from), Cmd::PlayFromEvent { id, from, end, looped, at }));
+        Some(id)
+    }
+
     /// Play MIDI devices through record-enabled and input-monitored MIDI and instrument tracks.
     /// Its input also goes out on the MIDI output of those tracks (MIDI Thru).
     pub fn set_midi(&self, feed: Arc<midi::MidiFeed>) {
@@ -2196,6 +2234,13 @@ impl Player {
         self.asked.position().unwrap_or_else(|| self.shared.position.load(Ordering::Relaxed))
     }
 
+    /// How far past `from` the audio engine started the playhead of the last
+    /// [`Self::play_from_event`] (the time from the event to the block it started in, plus the
+    /// output latency), once it has.
+    pub fn event_start(&self) -> Option<Samples> {
+        Some(self.shared.event_start.load(Ordering::Relaxed)).filter(|s| *s != i64::MIN)
+    }
+
     /// Whether the transport plays, or was asked to, while the audio callback has not taken that yet.
     pub fn is_playing(&self) -> bool {
         // A failed engine takes no command any more.
@@ -2299,6 +2344,12 @@ impl Player {
     /// The published position is already at the next buffer, whose input has yet to arrive.
     pub fn midi_punch_read(&self) -> bool {
         self.asked.position().is_none() && self.shared.heard.midi_punch_read.load(Ordering::Acquire)
+    }
+
+    /// The outputs of each instrument that reports several, with the plugin's names for them: what the input menu offers.
+    /// Empty until such an instrument has loaded.
+    pub fn instrument_outs(&self) -> Vec<(TrackId, Vec<soundcraft_dsp::OutputBus>)> {
+        self.side().instrument_outs().to_vec()
     }
 
     /// A copy of the meters accumulated since the last [`Player::take_meters`], leaving them in

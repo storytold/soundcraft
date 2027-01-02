@@ -313,6 +313,17 @@ pub enum ParamAdmission {
     Rejected,
 }
 
+/// One output bus a plugin renders, for multi-out instruments routing their
+/// auxiliary outs onto other tracks. `output_buses()[0]` is the main output the
+/// hosting track's channel already carries.
+#[derive(Debug, Clone, PartialEq)]
+pub struct OutputBus {
+    /// The plugin's name for the bus ("Out 2", "Kick"…), falling back to "Out N".
+    pub name: String,
+    /// Channels the bus carries.
+    pub channels: usize,
+}
+
 /// Values to return to after automation. Allocated with the state reader on the control thread.
 /// The mixer publishes a finite value before the first lane write and clears it on release.
 #[derive(Clone, Default)]
@@ -456,6 +467,22 @@ pub trait Plugin: Send {
     }
     /// In-place processing of `channels` planar buffers each `frames` long.
     fn process(&mut self, io: &mut [Vec<f32>], frames: usize);
+    /// Every output bus the plugin renders (`[0]` is the main output). Empty when the
+    /// plugin has only its main out or cannot report its buses.
+    fn output_buses(&self) -> &[OutputBus] {
+        &[]
+    }
+    /// Activates or suspends output `bus` (indexed like `output_buses`). Plugins render
+    /// inactive auxiliary buses as silence; a host activates one only while a route
+    /// reads it. `prepare` resets every auxiliary bus to inactive.
+    ///
+    /// Called on the audio thread. A plugin that can only switch its buses while it is stopped (VST3) has them all on
+    /// from `prepare` on and ignores this.
+    fn set_output_bus_active(&mut self, _bus: usize, _active: bool) {}
+    /// Copies rendered audio from output `bus` (indexed like `output_buses`) into `dst`
+    /// planar channels after `process`, on the audio thread; `dst[c].len() >= frames`.
+    /// Never allocates; out-of-range `bus` does nothing.
+    fn tap_output(&self, _bus: usize, _dst: &mut [Vec<f32>], _frames: usize) {}
     /// Lets a hosted plugin apply and report parameter changes it asked for (CLAP
     /// `host.params.request_flush`: typically an edit in its own editor) when it is not being
     /// processed: the transport is stopped, or the plugin is bypassed or inactive. The host does
