@@ -195,6 +195,40 @@ pub fn tool_definitions() -> Vec<Value> {
             Effect::Files,
         ),
         tool(
+            "tour_targets",
+            "List What a Tour Can Point At",
+            "APP_ONLY. What is on screen now that has a name: name, role and rectangle. The names are in the window's language. Filter by a part of the name. menu_invoke opens the window or dialog of a menu item, so what is in it can be pointed at; a menu itself can't be opened that way: give its path in the text.",
+            json!({"filter": {"type": "string"}}),
+            &[],
+            Effect::ReadOnly,
+        ),
+        tool(
+            "tour_show",
+            "Show a Tour Step",
+            "APP_ONLY. Show the person around: dims the window but for one element and explains it on a card beside it, with Next, Previous, Stop and a field for a question. The window stays usable: they can click anything and the step stays. If they haven't said how they work, ask in your conversation first, and show only what matters to them, in 5 to 8 steps, in their language. Look up what you tell them (list_commands, tour_targets), and say so when something they need isn't there. `target` is a name from tour_targets, or a part of one; `near` the same for something close by when several fit. `action` is something to try. It returns at once; then call tour_state with `wait`. To answer a question, show the step again with the answer as `text`. clear: true ends the tour.",
+            json!({
+                "target": {"type": "string"},
+                "role": {"type": "string", "description": "Only an element with this role, as tour_targets gives it."},
+                "near": {"type": "string"},
+                "title": {"type": "string"},
+                "text": {"type": "string", "description": "At most 600 characters; two or three short sentences read best."},
+                "action": {"type": "string"},
+                "step": {"type": "integer", "description": "The number of this step, from 1. With `steps`: the last one ends with Done."},
+                "steps": {"type": "integer"},
+                "clear": {"type": "boolean"},
+            }),
+            &[],
+            Effect::Edits,
+        ),
+        tool(
+            "tour_state",
+            "Read a Tour Answer",
+            "APP_ONLY. What the person did on the tour's card: `answer` is next, previous, done (Next on the last step), stop or question (with the `question`), or null; it stays until the next tour_show. `tried` says they clicked the element. With `wait` (seconds, at most 60) it returns as soon as they answer.",
+            json!({"wait": {"type": "number"}}),
+            &[],
+            Effect::ReadOnly,
+        ),
+        tool(
             "click",
             "Click",
             "APP_ONLY. Click at window coordinates (points).",
@@ -333,6 +367,9 @@ impl<B: Backend> SoundcraftTools<B> {
             "ui_inspect" => self.backend.call("ui.inspect", json!({})),
             "ui_set" => self.backend.call("ui.set", a("state").unwrap_or(json!({}))),
             "menu_invoke" => self.backend.call("ui.menu.invoke", args.clone()),
+            "tour_targets" => self.backend.call("ui.tour.targets", args.clone()),
+            "tour_show" => self.backend.call("ui.tour.show", args.clone()),
+            "tour_state" => self.backend.call("ui.tour.state", args.clone()),
             "click" => self.backend.call("ui.click", args.clone()),
             "drag" => self.backend.call("ui.drag", args.clone()),
             "key" => self.backend.call("ui.key", args.clone()),
@@ -422,7 +459,7 @@ mod tests {
         let v: Value = serde_json::from_str(text.trim()).unwrap();
         let tools = v["result"]["tools"].as_array().unwrap();
         assert_eq!(tools.len(), tool_definitions().len());
-        let lookers = ["list_commands", "inspect_session", "parity", AGENT_FOLDERS_TOOL, "ui_inspect"];
+        let lookers = ["list_commands", "inspect_session", "parity", AGENT_FOLDERS_TOOL, "ui_inspect", "tour_targets", "tour_state"];
         let writers = ["execute", "batch", "new_session", "open_session", "save_session", "bounce_mix", "screenshot", "menu_invoke", "ui_set"];
         let file_readers = ["new_session", "open_session", "import_audio"];
         for t in tools {

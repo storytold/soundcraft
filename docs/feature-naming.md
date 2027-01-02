@@ -31,6 +31,7 @@ The algorithm labels describe the existing behavior. This change does not add a 
 | 2026-12-29 | Sets of keyboard shortcuts (`ui.shortcut_set`), with New Set… and the set SoundCraft for the defaults | Ordinary words for what it is: a set of shortcuts with a name. "Set" and "New Set…" are the shared Keyboard Shortcuts dialog's own words. No web or trademark register search was run |
 | 2026-12-29 | Drum Kit (`drum_kit`) | The ordinary words for a set of drums. Web search only: the words turned up as a description, not as the name of one product. The USPTO, EUIPO/TMview and WIPO register searches were not run. |
 | 2026-12-31 | Meter and Graph in the menu of a compressor's or gate's display (`ui.plugin_display`) | The ordinary words for a needle on a scale and for a curve over two axes; many audio programs use both. No trademark register search was run. |
+| 2027-01-02 | Tour (`ui.tour.show`) | The ordinary word for being shown around; the card itself says only "From your agent". No trademark register search was run. |
 
 ## Deferred to RFC-0029
 

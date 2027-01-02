@@ -413,6 +413,7 @@ pub(crate) fn synthetic_delivered(app: &mut SoundApp, delivered: usize) {
 /// control request. Cancel the whole pending gesture chain: FIFO means no later request can run
 /// while an earlier undelivered click is still waiting.
 pub(crate) fn expire_gestures(app: &mut SoundApp, ctx: &egui::Context) {
+    crate::agent_tour::expire(app);
     let now = app.clock_now();
     if app.injected_acks.iter().any(|ack| now >= ack.deadline) {
         // A timed-out request is abandoned, not retargeted: `withdraw_injected` keeps keys and text
@@ -761,6 +762,10 @@ fn handle(app: &mut SoundApp, ctx: &egui::Context, req: &ControlRequest) -> Opti
             }
         }
         "ui.set" => match app.run("ui.set", p.clone()) {
+            Ok(v) => ok(v),
+            Err(e) => err(e),
+        },
+        "ui.tour.show" | "ui.tour.targets" | "ui.tour.state" => match crate::agent_tour::handle(app, ctx, &req.method, p, &req.reply)? {
             Ok(v) => ok(v),
             Err(e) => err(e),
         },
