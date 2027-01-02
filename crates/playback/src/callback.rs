@@ -993,6 +993,11 @@ impl AudioState {
             // Place adopted instances now (not only once playback starts), so editors see them;
             // `sync` creates no third-party plugins here.
             self.mix.ensure_synced(&self.session);
+            // `render` sends an insert's values only when it processes it. With the transport
+            // stopped, or for a bypassed or inactive insert, an Undo (or a control) reaches a
+            // hosted plugin here; else a value its own editor moved would stay. Built-ins are not
+            // sent here: they take their values at the playback position when they render.
+            self.mix.apply_insert_params(&self.session, self.pos);
         }
         #[cfg(test)]
         self.send_garbage();
@@ -1140,6 +1145,11 @@ impl AudioState {
             hook();
         }
         self.mix.ensure_synced(&self.session);
+        // `render` sends an insert's values only when it processes it. With the transport stopped,
+        // or for a bypassed or inactive insert, an Undo (or a control) reaches a hosted plugin
+        // here; else a value its own editor moved would stay. Built-ins are not sent here: they
+        // take their values at the playback position when they render.
+        self.mix.apply_insert_params(&self.session, self.pos);
         // The UI can briefly hold this slot while discovering it was consumed.
         // Leave retirement storage with the mix and keep the slot owned until next time.
         if let Ok(mut publication) = slot.try_lock() {
@@ -1553,8 +1563,10 @@ impl AudioState {
     /// Render until the frame at `read` can be played: it waits, and so do the `ahead` frames after
     /// it that the filter reads. `left` more frames, `step` apart, follow it in this callback;
     /// nothing past what they read is rendered, since a frame rendered early is one whose input
-    /// was monitored late. The whole device callback takes `demand` frames.
-    fn render_ahead(&mut self, step: f64, ahead: usize, left: usize, demand: usize, monitoring: bool) {
+    /// was monitored late. The whole device callback takes `demand` frames. Whether any block was
+    /// rendered.
+    fn render_ahead(&mut self, step: f64, ahead: usize, left: usize, demand: usize, monitoring: bool) -> bool {
+        let mut rendered = false;
         while self.read as usize + ahead >= self.pending_len {
             // The frames before the end are all played before the transport stops. The filter reads
             // silence after them.
@@ -1563,8 +1575,9 @@ impl AudioState {
                 break;
             }
             let last = (self.read + step * left as f64) as usize;
-            self.render_next((last + ahead + 1).saturating_sub(self.pending_len), demand);
+            rendered |= self.render_next((last + ahead + 1).saturating_sub(self.pending_len), demand);
         }
+        rendered
     }
 
     /// Add the first `n` frames of `pending` to those that wait, in place of those played.
@@ -1662,8 +1675,9 @@ impl AudioState {
     }
 
     /// Render the next block at the session rate, of `quantum` frames at most, for `line`. The whole
-    /// device callback takes `demand` frames.
-    fn render_next(&mut self, quantum: usize, demand: usize) {
+    /// device callback takes `demand` frames. False when playback ran to its end and there was
+    /// nothing to render, so no plugin was processed.
+    fn render_next(&mut self, quantum: usize, demand: usize) -> bool {
         let mut n = quantum.clamp(1, BLOCK);
         let mut draining = false;
         if let Some(l) = self.looped
@@ -1704,7 +1718,7 @@ impl AudioState {
         }
         if n == 0 {
             self.queue_silence(BLOCK);
-            return;
+            return false;
         }
         if let Some(ring) = &self.input {
             let ch = ring.channels.load(Ordering::Relaxed).max(1);
@@ -1743,6 +1757,7 @@ impl AudioState {
         if self.playing {
             self.next += n as i64;
         }
+        true
     }
 
     /// Drop deleted tracks' meters from the shared snapshot and put the new tracks' in, unless the UI holds it right now.
@@ -2058,6 +2073,9 @@ impl AudioState {
         }
         let monitoring = midi_live || auditioning || audio_monitoring;
         if !self.playing && !monitoring {
+            // Plugins whose editor changed a parameter (CLAP `request_flush`) apply it without
+            // processing audio. Nothing is rendered here, so every plugin that asked is flushed.
+            self.mix.flush_requested();
             self.drop_midi();
             // Edits from a plugin's window reach it in every callback, so a state read finds them.
             // Flushing one may start its instrument (as a block would): then no plugin is started
@@ -2097,8 +2115,9 @@ impl AudioState {
         }
         // The compensation of the block this fill's first frame comes from.
         let mut first_latency = None;
+        let mut rendered = false;
         for (i, frame) in out.chunks_mut(channels).enumerate() {
-            self.render_ahead(step, ahead, callback_frames.saturating_sub(i + 1), demand, monitoring);
+            rendered |= self.render_ahead(step, ahead, callback_frames.saturating_sub(i + 1), demand, monitoring);
             first_latency.get_or_insert(self.waiting_latency());
             let sounding = self.playing || monitoring;
             if sounding {
@@ -2108,6 +2127,13 @@ impl AudioState {
             // The output paths' channels wait behind the main mix's in the same line.
             let nch = self.pending.len();
             write_frame(frame, first..main, nch, sounding, &self.fold, |c| self.line.sample(c), |c| self.line.sample(nch + c));
+        }
+        // After the render, so that only the plugins it did not process (idle, bypassed or
+        // inactive) are flushed: processing answers a request itself, and a flush would stop and
+        // restart the plugin. A callback that rendered nothing leaves the requests to the next one
+        // that does.
+        if rendered {
+            self.mix.flush_requested();
         }
         if self.playing {
             self.move_playhead();
