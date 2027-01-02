@@ -4,6 +4,8 @@
 //! not wander. Gain computers work in the log domain. The Compressor's attack and release move the level it hears; the
 //! others smooth the gain reduction.
 
+use std::collections::VecDeque;
+
 use crate::biquad::{Biquad, Coeffs, FilterType};
 use crate::params::{Params, choice, lin, log, param_plumbing, toggle};
 use crate::util::{DelayLine, GONE, Smoother, Switch, frames_in, is_silent, ms_to_samples, sane_channels, sane_sr, time_coef};
@@ -102,7 +104,8 @@ const CURVE_GLIDE_MS: f32 = 10.0;
 
 /// Feed-forward compressor / limiter with optional lookahead and sidechain high-pass.
 ///
-/// Attack and release move the level it hears, and the gain reduction is what the curve says for that level.
+/// Attack and release move the level it hears, and the gain reduction is what the curve says for that level. With Limit that
+/// level stays up for the peaks it holds back: see [`Compressor::hear`].
 pub struct Compressor {
     info: &'static PluginInfo,
     p: Params,
@@ -114,6 +117,9 @@ pub struct Compressor {
     level: f32,
     rise: f32,
     fall: f32,
+    /// With Limit, the sidechain levels still inside the lookahead that no later one reaches, each with the frame it came in.
+    ahead: VecDeque<(usize, f32)>,
+    frame: usize,
     /// The curve for that level: the threshold, [`ratio_slope`] and the knee.
     curve: [Smoother; 3],
     makeup: Smoother,
@@ -150,6 +156,8 @@ impl Compressor {
             level: 0.0,
             rise: 1.0,
             fall: 0.0,
+            ahead: VecDeque::new(),
+            frame: 0,
             curve: [Smoother::new(0.0); 3],
             makeup: Smoother::new(1.0),
             mix: Smoother::new(1.0),
@@ -168,7 +176,9 @@ impl Compressor {
     fn update(&mut self) {
         let sr = self.sr;
         // The level covers 90 % of the way to a louder sound in the attack time, and falls 20 dB in the release time.
-        self.rise = 1.0 / (1.0 + ms_to_samples(self.p.v(2), sr) / std::f32::consts::LN_10);
+        // An attack of a few samples is a little softer than that, but not with Limit, which has peaks to catch.
+        let attack = ms_to_samples(self.p.v(2), sr) / std::f32::consts::LN_10;
+        self.rise = if self.limiting() { -(-1.0 / attack).exp_m1() } else { 1.0 / (1.0 + attack) };
         self.fall = (-std::f32::consts::LN_10 / ms_to_samples(self.p.v(3), sr).max(1.0)).exp();
         let ratio = if self.limiting() { LIMIT_RATIO } else { self.p.v(1) };
         let curve = [self.p.v(0), ratio_slope(ratio), self.p.v(4)];
@@ -178,6 +188,9 @@ impl Compressor {
             if self.level == 0.0 {
                 s.snap();
             }
+        }
+        if !self.limiting() {
+            self.ahead.clear();
         }
         self.makeup.set(db_to_gain(self.p.v(5)));
         self.mix.set(self.p.v(10) / 100.0);
@@ -197,13 +210,30 @@ impl Compressor {
         knee_gr(gain_to_db(self.level) - threshold, slope, knee)
     }
 
-    /// Moves the level it hears one frame towards `level`.
+    /// Moves the level it hears one frame towards `level`. With Limit it falls no further than to the loudest sound still
+    /// inside the lookahead, so the reduction for a sound is there when the sound comes out.
     #[inline]
     fn hear(&mut self, level: f32) {
-        self.level = if level > self.level { self.level + (level - self.level) * self.rise } else { self.level * self.fall };
+        let least = if self.limiting() { self.loudest_ahead(level) } else { 0.0 };
+        self.level =
+            if level > self.level { self.level + (level - self.level) * self.rise } else { (self.level * self.fall).max(least.min(self.level)) };
         if !(self.level >= GONE && self.level.is_finite()) {
             self.level = 0.0;
         }
+    }
+
+    /// The loudest sidechain level inside the lookahead, with `level` as the newest.
+    #[inline]
+    fn loudest_ahead(&mut self, level: f32) -> f32 {
+        self.frame = self.frame.wrapping_add(1);
+        while self.ahead.back().is_some_and(|(_, l)| *l <= level) {
+            self.ahead.pop_back();
+        }
+        while self.ahead.front().is_some_and(|(at, _)| self.frame.wrapping_sub(*at) > self.lookahead) {
+            self.ahead.pop_front();
+        }
+        self.ahead.push_back((self.frame, level));
+        self.ahead.front().map_or(level, |(_, l)| *l)
     }
 
     /// Whether no sound is left in the filters and delay lines and no setting is on its way: silence
@@ -291,6 +321,7 @@ impl Plugin for Compressor {
                 d
             })
             .collect();
+        self.ahead = VecDeque::with_capacity(max + 1);
         self.curve.iter_mut().for_each(|s| s.set_time(CURVE_GLIDE_MS, self.sr));
         self.makeup.set_time(20.0, self.sr);
         self.mix.set_time(20.0, self.sr);
@@ -301,6 +332,7 @@ impl Plugin for Compressor {
     fn reset(&mut self) {
         self.sc.iter_mut().for_each(Biquad::reset);
         self.delay.iter_mut().for_each(DelayLine::clear);
+        self.ahead.clear();
         self.level = 0.0;
         self.gr_meter = 0.0;
         self.curve.iter_mut().for_each(Smoother::snap);
@@ -311,6 +343,7 @@ impl Plugin for Compressor {
     fn resume(&mut self) {
         self.sc.iter_mut().for_each(Biquad::reset);
         self.delay.iter_mut().for_each(DelayLine::clear);
+        self.ahead.clear();
     }
 
     fn process(&mut self, io: &mut [Vec<f32>], frames: usize) {

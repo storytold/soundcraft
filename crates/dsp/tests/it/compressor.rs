@@ -103,3 +103,34 @@ fn a_tone_is_turned_down_alike_at_every_frequency() {
     assert!(mid < most && mid > most - 3.0, "{mid} of {most}");
     assert!((low - mid).abs() < 0.2 && (high - mid).abs() < 0.2, "{low}, {mid}, {high}");
 }
+
+/// With Limit a level that stays keeps its reduction, also with an attack shorter than a sample.
+#[test]
+fn a_steady_level_has_a_steady_limit() {
+    for attack in [0.01, 1.0] {
+        let mut p = compressor(&[("threshold", -20.0), ("limiter", 1.0), ("attack", attack), ("release", 5.0)]);
+        let gr = hold(p.as_mut(), -6.0, 100.0);
+        let last = &gr[gr.len() - 1000..];
+        assert!(last.iter().all(|g| (g - last[0]).abs() < 1.0e-4), "attack {attack}: {last:?}");
+    }
+}
+
+/// With Limit the reduction a sound asked for is still there when that sound comes out of the lookahead, also when it is the
+/// lower of two close together.
+#[test]
+fn what_comes_out_of_the_lookahead_is_under_the_limit() {
+    for lookahead in [0.0, 1.0, 5.0, 10.0] {
+        let set = [("threshold", -6.0), ("limiter", 1.0), ("attack", 0.01), ("release", 50.0), ("lookahead", lookahead)];
+        let mut p = compressor(&set);
+        let mut io = [vec![0.0]];
+        let mut loudest = 0.0f32;
+        for n in 0..4800 {
+            // Two sounds that come up in 1 ms and then stop, the second one 4 ms later and a little lower.
+            let sound = |from: usize| if (from..from + 48).contains(&n) { (n - from) as f32 / 47.0 } else { 0.0 };
+            io[0][0] = sound(0) + 0.95 * sound(192);
+            p.process(&mut io, 1);
+            loudest = loudest.max(io[0][0]);
+        }
+        assert!(gain_to_db(loudest) < -5.9, "{lookahead} ms: {} dB", gain_to_db(loudest));
+    }
+}
