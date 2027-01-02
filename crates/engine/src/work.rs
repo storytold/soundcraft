@@ -5,12 +5,14 @@
 //! the result in place: Undo, the journal, the CLI, MCP and the control channel see the same command.
 //! Until that moment the session is untouched, so a cancel, an error or a crash leaves it as it was.
 
+use crate::clip_effects::ClipEffects;
 use crate::dirty::same_document;
 use crate::hosted::{self, Ask, HostedRender};
 use crate::{Clipboard, Engine, EngineError, Result, find_command, io, panic_message};
 use serde_json::Value;
 use soundcraft_dsp::follow::Follow;
-use soundcraft_model::{AutoParam, AutomationLane, Session, Track, TrackId};
+use soundcraft_model::{AutoParam, AutomationLane, Clip, ClipId, Session, Track, TrackId};
+use std::collections::HashMap;
 use std::sync::Arc;
 use std::sync::mpsc::Sender;
 
@@ -271,6 +273,9 @@ fn carry_over(start: &Session, now: &Session, made: &Session, copied: &Copied) -
         Some(())
     }
     let (mut rest, mut made) = (now.clone(), made.clone());
+    if start.edit != now.edit && !same_clip_effects(start, now, &made, copied) {
+        return None;
+    }
     carry_edit(&start.edit, &mut rest.edit, &mut made.edit)?;
     for t in &mut rest.tracks {
         let was = start.track(t.id)?;
@@ -283,6 +288,17 @@ fn carry_over(start: &Session, now: &Session, made: &Session, copied: &Copied) -
         carry(&was.comments, &mut t.comments, made.track_mut(t.id).map(|m| &mut m.comments))?;
     }
     same_document(start, &rest).then_some(made)
+}
+
+/// Whether the clips that `made` changed or took away, and those it rendered into the tracks that take over from the
+/// `copied` ones, kept their Clip Effects and the bypass of their gain: the new audio has them as they were in `start`.
+fn same_clip_effects(start: &Session, now: &Session, made: &Session, copied: &Copied) -> bool {
+    let after: HashMap<ClipId, &Clip> = made.tracks.iter().flat_map(|t| &t.playlists).flat_map(|pl| &pl.clips).map(|c| (c.id, c)).collect();
+    start.tracks.iter().all(|t| {
+        let of_copied = copied.tracks.contains(&t.id);
+        let mut rendered = t.playlists.iter().flat_map(|pl| &pl.clips).filter(|c| of_copied || after.get(&c.id) != Some(c));
+        rendered.all(|c| ClipEffects::of(start, c.id) == ClipEffects::of(now, c.id))
+    })
 }
 
 /// Whether two states of a track have the same mixer and automation. Its plugins count only `with_plugins`: otherwise

@@ -197,7 +197,13 @@ fn audio_take(e: &mut Engine, d: &mut Dice, dir: &Path) -> Result<Option<Done>, 
             parts.push((part, from));
             from = to;
         }
-        takes.push(io::Take { track: *track, path: first.clone(), channels: inputs.channels(), bus: matches!(inputs, io::TakePlan::Bus(..)) });
+        takes.push(io::Take {
+            track: *track,
+            path: first.clone(),
+            channels: inputs.channels(),
+            bus: matches!(inputs, io::TakePlan::Bus(..)),
+            input_offset: 0,
+        });
         let stem = first.file_stem().map(|s| s.to_string_lossy().into_owned()).unwrap_or_default();
         played.push((*track, parts, stem));
     }
@@ -440,11 +446,12 @@ fn midi_take(e: &mut Engine, d: &mut Dice) -> Result<Option<Done>, Wrong> {
     // In the order they were played, with a mark each time the loop goes round.
     let lap = range.len();
     let round = |n: i64| if pass.looped { ((pass.start + n - range.start).max(0)) / lap } else { 0 };
-    let event = |n: i64, status, data1, data2| (n, io::MidiTakeEvent { at: pass.start + n - round(n) * lap, device: 0, status, data1, data2 });
+    let event =
+        |n: i64, status, data1, data2| (n, io::MidiTakeEvent { at: pass.start + n - round(n) * lap, device: 0, status, data1, data2, echo: false });
     let mut played: Vec<_> = keys.iter().flat_map(|k| [event(k.on, 0x90, k.pitch, k.velocity), event(k.off, 0x80, k.pitch, 64)]).collect();
     played.retain(|(n, _)| *n < pass.length);
     for r in 1..=round(pass.length - 1) {
-        let mark = io::MidiTakeEvent { at: range.end, device: 0, status: io::MidiTakeEvent::WRAP, data1: 0, data2: 0 };
+        let mark = io::MidiTakeEvent { at: range.end, device: 0, status: io::MidiTakeEvent::WRAP, data1: 0, data2: 0, echo: false };
         played.push((range.start - pass.start + r * lap, mark));
     }
     played.sort_by_key(|(n, ev)| (*n, ev.status != io::MidiTakeEvent::WRAP));

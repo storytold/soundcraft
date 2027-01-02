@@ -35,6 +35,7 @@ pub mod framework;
 mod freeze;
 pub mod icons;
 pub mod import;
+pub mod input_offsets;
 pub mod input_quantize;
 pub mod keymap;
 mod knob;
@@ -65,6 +66,7 @@ pub mod system_usage;
 pub mod theme;
 pub mod toolbar;
 mod track_bounce;
+mod track_presets;
 pub mod updates_ui;
 pub mod video_track;
 pub mod waveform;
@@ -135,9 +137,11 @@ pub struct UiState {
     pub recent_sessions: Vec<String>,
     /// The shortcuts the person changed, by command id (see `keymap`).
     pub shortcuts: keymap::Rebinds,
+    /// The named sets of shortcuts the person keeps, and the one in use (see `keymap::sets`).
+    pub shortcut_sets: keymap::Sets,
     /// While the Keyboard Shortcuts dialog is open: what Cancel there goes back to. Not saved.
     #[serde(skip)]
-    pub shortcut_edit: Option<keymap::Rebinds>,
+    pub shortcut_edit: Option<keymap::Before>,
     pub docking: docking::Workspace,
     #[serde(default = "docking::mix_default")]
     pub mix_docking: docking::Workspace,
@@ -258,6 +262,12 @@ pub struct UiState {
     pub undo_levels: usize,
     /// The level a send made in the Mix window starts at (Preferences › Mixing).
     pub sends_default: preferences::SendsDefault,
+    /// F11 turns Wait for Note on and off (Preferences › MIDI). Off by default: on macOS F11 is
+    /// the system's Show Desktop key.
+    pub f11_wait_for_note: bool,
+    /// Preferences › Operation › Link Record and Play Faders: one fader level for recording and
+    /// playback. Off by default: an armed audio track has its own record level.
+    pub link_record_play_faders: bool,
     /// Loop Record also copies each take but the last to a new playlist (Preferences › Operation › Create New
     /// Playlists when Loop Recording). Off by default: the takes stay in the Clip List, with only
     /// the last on the track.
@@ -273,12 +283,17 @@ pub struct UiState {
     /// is placed, for a driver whose reported latency is off. Positive places takes later.
     /// Within ±[`RECORD_OFFSET_LIMIT`].
     pub record_offset: i64,
+    /// Offsets for ranges of hardware inputs (Setup › I/O), added to where a take recorded from
+    /// one of them is placed: for inputs whose delay differs from the one the driver reports.
+    pub input_offsets: Vec<input_offsets::InputOffset>,
     /// Last explicitly saved measurement, in ui.json on this machine only.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub loopback_profile: Option<soundcraft_playback::loopback::Profile>,
     /// The Mix window lives in its own native window (Window › Mix in Separate Window); the main
     /// window then always shows Edit.
     pub mix_separate: bool,
+    /// Plugin windows are native windows of their own (Window › Plugins in Separate Windows).
+    pub plugins_separate: bool,
     pub show_io_setup: bool,
     /// The AFL or PFL level window a Command-click on a Solo button opens.
     pub show_listen_level: bool,
@@ -382,6 +397,7 @@ impl Default for UiState {
         UiState {
             recent_sessions: Vec::new(),
             shortcuts: keymap::Rebinds::default(),
+            shortcut_sets: keymap::Sets::default(),
             shortcut_edit: None,
             docking: docking::edit_default(),
             mix_docking: docking::mix_default(),
@@ -447,14 +463,18 @@ impl Default for UiState {
             insert_slots: mix_window::InsertLayout::default(),
             undo_levels: 64,
             sends_default: preferences::SendsDefault::default(),
+            f11_wait_for_note: false,
+            link_record_play_faders: false,
             loop_record_new_playlists: false,
             #[cfg(any(unix, windows))]
             media_catalog: Default::default(),
             audio: soundcraft_playback::AudioConfig::default(),
             midi_sync: Default::default(),
             record_offset: 0,
+            input_offsets: Vec::new(),
             loopback_profile: None,
             mix_separate: false,
+            plugins_separate: false,
             show_io_setup: false,
             show_listen_level: false,
             show_shortcuts: false,
@@ -497,6 +517,49 @@ impl Default for UiState {
             src_quality: soundcraft_dsp::offline::SrcQuality::default().id().into(),
         }
     }
+}
+
+/// The presets in a preset folder: its regular `.json` files, not hidden ones, by name, sorted ignoring
+/// case. Empty while the folder doesn't exist; an error when it can't be read in full, rather than a list
+/// missing presets, or is one [`panels::preset_folder_ok`] refuses.
+fn preset_names(dir: &std::path::Path) -> Result<Vec<String>, String> {
+    let unreadable = |e: std::io::Error| crate::localized_format!("Couldn't read {folder}: {error}", folder = dir.display(), error = e);
+    let entries = match panels::preset_folder_ok(dir, false).and_then(|()| std::fs::read_dir(dir)) {
+        Ok(entries) => entries,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
+        Err(e) => return Err(unreadable(e)),
+    };
+    let mut names = Vec::new();
+    for entry in entries {
+        let entry = entry.map_err(unreadable)?;
+        if !entry.file_type().map_err(unreadable)?.is_file() {
+            continue;
+        }
+        let path = entry.path();
+        if path.extension().is_some_and(|x| x == "json")
+            && let Some(name) = path.file_stem().and_then(|n| n.to_str())
+            && !name.starts_with('.')
+        {
+            names.push(name.to_string());
+        }
+    }
+    names.sort_by_cached_key(|n| n.to_lowercase());
+    Ok(names)
+}
+
+type Listed = Result<std::sync::Arc<[String]>, std::sync::Arc<str>>;
+
+/// `preset_names` for a menu: read when the menu opens, not on every frame it stays open. Each window
+/// counts its own frames, so each keeps its own list.
+pub(crate) fn listed_presets(ui: &egui::Ui, dir: &std::path::Path) -> Listed {
+    let id = egui::Id::unique(("listed_presets", dir, ui.ctx().viewport_id()));
+    let frame = ui.ctx().cumulative_frame_nr();
+    let shown = ui.ctx().data(|d| d.get_temp::<(u64, Listed)>(id));
+    let listed = shown
+        .filter(|(seen, _)| seen.saturating_add(1) >= frame)
+        .map_or_else(|| preset_names(dir).map(Into::into).map_err(Into::into), |(_, listed)| listed);
+    ui.ctx().data_mut(|d| d.insert_temp(id, (frame, listed.clone())));
+    listed
 }
 
 /// Which part of the still-combined audio setup window a menu entry opens.
@@ -569,8 +632,12 @@ pub(crate) struct WritePass {
     pub(crate) levels: std::collections::HashMap<(TrackId, String), f32>,
     /// Where each lane being written started: its pin to the old curve sits one sample before.
     pub(crate) began: std::collections::HashMap<(TrackId, String), soundcraft_time::Samples>,
+    /// Which plugin had last brought its lanes to the slot of each plugin lane when the pass started
+    /// writing it (see [`soundcraft_engine::Engine::lanes_moved`]): with another since, the lane is
+    /// not the one this pass rides.
+    pub(crate) lanes_moved: std::collections::HashMap<(TrackId, String), u64>,
     /// Where the newest point of each lane being written sits. The player's copy of the lane ends there, also when the
-    /// track's sound has become more or less late since.
+    /// track's sound has become more or less late since. With no point there, someone else has rewritten the lane since.
     pub(crate) newest: std::collections::HashMap<(TrackId, String), soundcraft_time::Samples>,
     /// A fader still held when the loop wrapped writes nothing until it is let go and grabbed again.
     pub(crate) held_over_wrap: bool,
@@ -588,6 +655,9 @@ pub(crate) struct WritePass {
     /// The pass has written a point: the pass and what is dragged during it stay one undo step
     /// until Stop, through rounds where nothing is touched.
     pub(crate) wrote: bool,
+    /// The transport was playing at some write of this pass: a gesture made in it but not written yet still has Stop to
+    /// finish it. One made while stopped is no pass.
+    pub(crate) running: bool,
 }
 
 /// What an automation pass holds for one send: its entries in [`WritePass`] and whether Latch has it touched.
@@ -598,13 +668,13 @@ pub(crate) struct SendPass {
     pub(crate) level: Option<f32>,
     pub(crate) began: Option<soundcraft_time::Samples>,
     pub(crate) returning: Vec<(soundcraft_model::AutomationLane, soundcraft_time::Samples)>,
-    pub(crate) touched: bool,
+    pub(crate) touched: Option<soundcraft_model::Route>,
     pub(crate) carried: bool,
 }
 
 impl SendPass {
     pub(crate) fn is_empty(&self) -> bool {
-        self.writing.is_none() && self.level.is_none() && self.began.is_none() && self.returning.is_empty() && !self.touched
+        self.writing.is_none() && self.level.is_none() && self.began.is_none() && self.returning.is_empty() && self.touched.is_none()
     }
 }
 
@@ -657,6 +727,17 @@ pub enum Gesture {
         fade_in: bool,
         to: Samples,
     },
+    /// The Smart Tool moving a lane's automation up or down, all of it or what is selected.
+    TrimAutomation {
+        track: TrackId,
+        param: soundcraft_model::AutoParam,
+        range: Option<soundcraft_time::Range>,
+        /// What was pressed: the drag ends when something else is in its place.
+        was: Option<edit_window::TrimSource>,
+        /// Where the press was, down the window.
+        from: f32,
+        delta: f32,
+    },
     /// A crossfade pulled out from the boundary between two clips that touch.
     Crossfade {
         track: TrackId,
@@ -677,10 +758,16 @@ pub enum Gesture {
     Fader {
         track: TrackId,
         start_db: f32,
+        /// Pressed on the record level of a record-enabled audio track: the drag sets that level, not the play level.
+        record: bool,
     },
     SendFader {
         track: TrackId,
         slot: usize,
+    },
+    Pan {
+        track: TrackId,
+        index: usize,
     },
     ClipGain {
         clip: soundcraft_model::ClipId,
@@ -857,6 +944,8 @@ struct TakeEnd {
     /// No Stop the user asked for ended the pass (the device went, the disk failed, the session
     /// closes): every loop pass it reached is kept.
     unasked: bool,
+    /// What the pass does with a take that would change an edit-locked clip.
+    over_edit_locked: soundcraft_engine::io::OverEditLocked,
     /// Stop moved the selection along before the take was placed: the edit and timeline selections of the pass, and where
     /// they went.
     followed: Option<((Range, Range), Range)>,
@@ -960,6 +1049,18 @@ pub struct SoundApp {
     /// back before it later: the pass ran through its range, so a take it couldn't read waits.
     punch_reached: bool,
     recorder_failed: bool,
+    /// The input opened first with the output (at launch, Apply or Reconnect) and the system
+    /// default input has not been checked against it since: with no input chosen, the first record
+    /// or monitor reopens the input when the default is another device now (see
+    /// `SoundApp::recheck_default_input`).
+    default_input_unchecked: bool,
+    /// The tuner, shown with no track or take asking, has looked at that default for itself: it
+    /// does not ask again while it is shown, and the record's check stays due
+    /// (`default_input_unchecked`).
+    default_input_tuner_checked: bool,
+    /// What the status line said for want of an audio input, to go once an input opens (see
+    /// `SoundApp::input_back`).
+    input_problem: Option<String>,
     /// When the audio devices were last reopened automatically after a device reset, so a device
     /// that keeps resetting is left to the user (see `SoundApp::reopen_after_reset`). Cleared by
     /// a user's open (Apply, Reconnect).
@@ -1008,6 +1109,17 @@ pub struct SoundApp {
     signal: app::SignalWatch,
     /// MIDI device input, opened on the first frame of an app that has an audio engine.
     pub midi_inputs: Option<soundcraft_playback::midi::MidiInputs>,
+    midi_route_revision: Option<u64>,
+    midi_moves: Vec<(soundcraft_engine::midi_learn::Target, f64)>,
+    /// When the latest continuous CC movement arrived, on the MIDI feed's clock.
+    midi_moved_at: i64,
+    touched_pans: std::collections::HashSet<(TrackId, usize)>,
+    midi_learn_mode: soundcraft_engine::midi_learn::ControlMode,
+    midi_learn_target: Option<soundcraft_engine::midi_learn::Target>,
+    /// This pass carries the Escape that `ui` cancels MIDI Learn with, so nothing is bound.
+    midi_learn_escape: bool,
+    /// Input time of the last pass `ui` got: a logic-only tick still holds that pass's input.
+    ui_input_time: Option<f64>,
     /// When the MIDI ports were last looked for (app uptime, seconds).
     midi_scan_at: f64,
     /// The MIDI output ports tracks can play to, once listed (an error where there are none to
@@ -1031,7 +1143,7 @@ pub struct SoundApp {
     midi_take_lost: u64,
     /// What the current pass has recorded so far, as the Edit window draws it.
     midi_preview: app::MidiPreview,
-    /// Per-track routes and the recording filter captured when this pass started.
+    /// Per-track routes, MIDI outputs and the recording filter captured when this pass started.
     midi_take_inputs: Vec<soundcraft_engine::io::MidiRecordInput>,
     /// The MIDI takes of the current pass that start or end during it: a track put in or taken
     /// out of record, or given another input.
@@ -1040,11 +1152,21 @@ pub struct SoundApp {
     pub(crate) retro: app::RetroBuffer,
     /// The loop the transport is playing round, when it was started with one.
     play_loop: Option<Range>,
+    /// The edit selection as it stood when Pause was pressed, before Insertion Follows Playback
+    /// could turn it into a point. A resume plays this range (its loop or end), not the point.
+    /// A locate that keeps the pause on the current selection sets it to that selection.
+    /// It matters only while the engine reports the transport as paused.
+    paused_play_range: Option<Range>,
+    /// This pass must leave the edit selection alone when it stops.
+    auditioning: bool,
     /// Input this take lost to a slow disk, as last reported (ms).
     lost_shown: u64,
     /// Where the takes being recorded go, autosaved with the session so a crash can't lose them.
     /// After Stop, the plan of the takes in a Media Folder it couldn't read, for recovery to place.
     take_plan: Option<soundcraft_engine::io::Recording>,
+    /// The hardware inputs of each audio take armed for this pass, in `take_plan`'s order: the plan
+    /// follows the input offsets of these while the pass records, as it follows the record offset.
+    take_inputs: Vec<Vec<usize>>,
     /// The take on the pass in `take_plan` is placed by the ASIO output's callback clock the input shares, once measured.
     record_alignment_pending: bool,
     /// When a punch aligned by it stops waiting for the rest of its capture after playback ended.
@@ -1064,9 +1186,10 @@ pub struct SoundApp {
     /// The status Stop (or the failure that ended the recording) left about that take: a later fault
     /// is said after it, replacing what an earlier one said there. Cleared with `take_unread`.
     take_notice: Option<String>,
-    /// The recording that ended with `take_unread` ended since the input was last checked: a fault of
-    /// its disk that the recorder reports now is that recording's, and its status already says what
-    /// becomes of the take. Cleared by the first check of the input after that.
+    /// The recording that ended with `take_unread`, or whose takes are still being finished, ended
+    /// since the input was last checked: a fault of its disk that the recorder reports now is that
+    /// recording's, and the status already says what becomes of a take it couldn't read back.
+    /// Cleared by the first check of the input after that.
     take_just_ended: bool,
     /// The plan in `take_plan` isn't known to be in an autosave: the last write of it failed.
     take_unsaved: bool,
@@ -1094,6 +1217,11 @@ pub struct SoundApp {
     copy_to_send_status: Option<String>,
     /// What the last save said about plugin settings it couldn't read, taken off the status line by one that reads them.
     save_note: Option<String>,
+    /// The last unread-settings notice from a stems export. A later successful
+    /// export may clear it only if nothing else has been announced since.
+    stems_note: Option<(u64, String)>,
+    /// Unread plugin names held for the completion of a background Bounce Mix.
+    bounce_settings_warning: Option<String>,
     pub audio_health_report: Option<Result<Value, String>>,
     pub services: Services,
     /// Set only by a desktop host after installing an OS menu bar.
@@ -1134,7 +1262,7 @@ pub struct SoundApp {
     panic_rev: u64,
     /// Screen readers were told that autosave fails, and no autosave has worked since.
     autosave_failure_heard: bool,
-    /// Folder for user plugin presets (native apps set it).
+    /// Folder for user plugin presets and the Track Presets folder (native apps set it).
     pub preset_dir: Option<std::path::PathBuf>,
     last_autosave: Option<std::time::Instant>,
     pub dialogs: dialogs::Dialogs,
@@ -1194,11 +1322,15 @@ pub struct SoundApp {
     pub preferences: preferences::PreferencesState,
     /// The window to bring to the front next, while Mix has a window of its own.
     pub(crate) forward: Option<mix_window::Forward>,
+    /// An Escape pressed in a native plugin window that the main window's dialog is to take: the next input of the
+    /// main window gets it, as that window sees only its own keys.
+    pub(crate) escape_for_main: bool,
     /// Whether a text field had the keyboard in the separate Mix window when it last drew. egui
     /// keeps keyboard focus per window, so the main window's `text_edit_focused` can't see it,
     /// and the macOS menu bar needs to. Counts only while Mix is in its own window.
     pub text_focused_in_other_window: bool,
     pub(crate) video_window: video_window::SeparateState,
+    pub(crate) native_plugins: panels::plugin_native::NativeWindows,
     /// The first PRE value per changed send, to speak only its final state on the next focused draw.
     pending_send_pre_fader: HashMap<(TrackId, usize), bool>,
     /// The document a Move Song Start that lost changes left behind: its changes-lost warning on the status line tells
@@ -1378,6 +1510,26 @@ pub struct SoundApp {
     sim: Option<(Samples, Option<Samples>, Option<Range>)>,
     /// When Record last found nothing to record on, and why: the Record buttons show it for a moment.
     record_hint: Option<(f64, &'static str)>,
+    /// When a lost device last cancelled Record Ready (uptime), and what was lost: the other side of
+    /// the same device, lost a moment later, adds itself to that message instead of replacing it.
+    /// Cleared when the transport starts or the devices reopen.
+    record_ready_lost: Option<(f64, String)>,
+    /// Wait for Note: the transport was waiting for a MIDI event last frame (the inputs that
+    /// count are handed to the MIDI feed every frame while it waits).
+    note_wait: bool,
+    /// Wait for Note: while the pass that a MIDI event started is set up, when that event
+    /// arrived (the clock of the MIDI feed). The pass begins from it and the playhead is placed
+    /// by it.
+    note_start: Option<i64>,
+    /// The selection a Record that only armed the transport (Wait for Note) was asked with, when
+    /// that is not the one played (a Return to Zero in its frame moved that), and the one played
+    /// then ([`soundcraft_engine::playback_range`]). The pass records into it while that stays as
+    /// it was.
+    record_ready_asked: Option<(Range, Range)>,
+    /// Wait for Note: a pass that a MIDI event started, whose audio takes wait to be placed
+    /// until the audio engine says how far past the start point it started the playhead.
+    /// Holds the delay measured here, for a pass stopped before that.
+    note_lead: Option<i64>,
     pub quit_requested: bool,
     /// A take was still recording, or in its punch tail, when Quit was asked for: it stays in the
     /// autosave also when its tail ends, and the take is placed, before the window closes.
@@ -1396,8 +1548,10 @@ pub struct SoundApp {
     /// Set by a panel for each frame a gesture with no button held (a run of wheel turns) is
     /// live, so the next frame keeps it one undo step; taken every frame, so it lapses by itself.
     keep_merge: bool,
-    /// Sends whose level was touched during this pass (Touch/Latch writing), as (track, slot).
-    touched_sends: std::collections::HashSet<(TrackId, usize)>,
+    /// Destination touched in each send slot during this pass. Retargeting a send releases the latch.
+    touched_sends: std::collections::HashMap<(TrackId, usize), soundcraft_model::Route>,
+    /// Plugin parameters moved by hand, for the same passes.
+    touched_params: app::ParamTouches,
     /// The pass's last point; `i64::MIN` after a stop or a jump, so the next point erases nothing it skipped.
     last_write_at: Samples,
     /// How the lanes an automation pass writes end: the curve each had before it was written.
@@ -1436,6 +1590,9 @@ pub struct SoundApp {
     /// Tests stand in for the player's live instances: the state generation they were made for.
     #[cfg(test)]
     live_generation_fixture: Option<u64>,
+    /// Tests read the session a player opened on a device (Apply, Reconnect) started with.
+    #[cfg(test)]
+    opened_player_session: Option<std::sync::Arc<soundcraft_model::Session>>,
     /// Instrument parameters changed in their editors that the session also holds (set by
     /// command): stored with the instrument's state (see `store_plugin_states`), or by
     /// `mix.insert_params` when a due capture returns no state. Each entry remembers the
@@ -1452,6 +1609,10 @@ pub struct SoundApp {
     last_frame: Option<f64>,
     /// Plugin scans started from the native menu bar that have not finished (#2632).
     menu_scans: crate::menus::dynamic::MenuScans,
+    /// The Track Presets folder as the native menu bar last listed it, and when: the bar refreshes
+    /// several times a second, so the folder is read again only after a short while
+    /// (`track_presets::native_listing`).
+    native_presets: Option<(std::path::PathBuf, web_time::Instant, Listed)>,
     last_meter_poll: f64,
     /// When a meter take last brought new audio blocks (uptime, seconds).
     last_meter_block: f64,

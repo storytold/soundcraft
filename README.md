@@ -122,12 +122,13 @@ where things are.
 - **Automation:** volume, pan, mute, send and every plugin parameter; Write, Touch, Latch and
   Trim passes recorded live from the faders; thin, glide, coalesce and convert to clip gain.
 - **Plugins:** 7-band and 1-band EQ, compressor/limiter, expander/gate, de-esser, maximizer,
-  channel strip, room and plate reverbs, a convolution reverb (plays an impulse response from an
-  audio file), mod delay, auto pan, chorus, flanger, phaser, ring modulator, frequency shifter,
-  saturator, lo-fi, rectifier, subharmonic, a captured amp that plays `.nam` files
-  ([how](docs/captured-amp.md)), pitch shifter, time shift, gain, trim, invert, DC
-  removal, signal generator, dither, a subtractive synth, a drum synth, a 16-pad drum kit and a
-  sampler (plays any WAV, AIFF, FLAC, MP3 or OGG across the keyboard), all original.
+  channel strip, a reverb with seven types from hall to non-linear, room and plate reverbs, a
+  convolution reverb (plays an impulse response from an audio file), mod delay, auto pan, chorus,
+  flanger, phaser, ring modulator, frequency shifter, saturator, lo-fi, rectifier, subharmonic, a
+  captured amp that plays `.nam` files ([how](docs/captured-amp.md)), pitch shifter, time shift,
+  gain, trim, invert, DC removal, signal generator, dither, a subtractive synth, a drum synth, a
+  16-pad drum kit and a sampler (plays any WAV, AIFF, FLAC, MP3 or OGG across the keyboard), all
+  original.
   **CLAP plugins** load too. Any processor but the convolution reverb and the captured amp runs
   offline as AudioSuite, and user presets save per plugin.
 - **MIDI:** instrument and MIDI tracks, a piano-roll MIDI editor with a velocity lane, an event
@@ -171,7 +172,21 @@ Useful shortcuts: <kbd>Space</kbd> play/stop, <kbd>⌘</kbd><kbd>=</kbd> Mix/Edi
 <kbd>F1</kbd>–<kbd>F4</kbd> edit modes, <kbd>F5</kbd>–<kbd>F9</kbd> tools, <kbd>⌘</kbd><kbd>6</kbd> Pencil, <kbd>⌘</kbd><kbd>E</kbd>
 separate, <kbd>⌘</kbd><kbd>D</kbd> duplicate, <kbd>Enter</kbd> new marker, <kbd>⌘</kbd><kbd>⇧</kbd><kbd>N</kbd>
 new tracks. **Setup › Keyboard Shortcuts** lists every command and changes its keys: choose a
-command's keys, then press the new ones.
+command's keys, then press the new ones. It keeps them as named sets too, to pick from or to take along as a file.
+
+With playback stopped, use these shortcuts to audition the time selection. Use Command on
+macOS and Ctrl on Windows or Linux. Alt is labeled Option on Mac keyboards.
+
+| Shortcut | Plays |
+| --- | --- |
+| Alt+Left | Pre-roll before the selection start |
+| Command/Ctrl+Left | From the selection start for the post-roll duration |
+| Command/Ctrl+Alt+Left | Pre-roll and post-roll around the selection start |
+| Alt+Right | Pre-roll before the selection end |
+| Command/Ctrl+Right | Post-roll after the selection end |
+| Command/Ctrl+Alt+Right | Pre-roll and post-roll around the selection end |
+
+With notes selected in the MIDI Editor, Alt+Left and Alt+Right change the notes' length by a grid step instead of auditioning.
 
 In **New Tracks**, each row has its own count, format, type, Samples/Ticks timebase and name.
 Use **+** to add a row below or **−** to remove it; **Create** makes all rows in order, with one
@@ -306,15 +321,15 @@ Pro Tools session (.ptx) exchange are unavailable.
 
 Czech (`cs`) is available under `Setup › Appearance › Language` or through `ui.language` with `{"language":"cs"}`, with the same catalog coverage as pt-BR and its own catalog tests (AI-assisted, skimmed by a native speaker, not reviewed line by line).
 
-**Translations:** the Brazilian Portuguese (`pt-BR`) catalog is **100 % complete** for every fixed
-UI string found in the current source — menus, dialogs and buttons, tooltips (including those
+**Translations:** the Brazilian Portuguese (`pt-BR`) catalog covers **~99 %** of the fixed
+UI strings (newer ones, such as the MIDI Learn texts, show in English until translated) — menus, dialogs and buttons, tooltips (including those
 localized inside buttons and toggles), accessibility names, the Edit-window status bar, the
 remove-session question, formatted messages, engine error templates and engine error text at display
-time. All these entries are covered by a test, placeholders match, keys are unique, and the
+time. Tests check that placeholders match and keys are unique, and the
 `pt-BR` catalog is chosen automatically when `ui.language` is `pt-BR` (or "Portuguese (Brazil)")
 under `Setup › Appearance`. Engine errors keep their run-time values and a decimal comma in
-`pt-BR`. The remaining localization work is a native-speaker (human) review of wording plus CJK /
-Devanagari / Arabic font fallbacks and RTL layout — not new UI translation. A Finnish (`fi`) catalog
+`pt-BR`. The remaining localization work is translating the newer strings, a native-speaker (human)
+review of wording, and CJK / Devanagari / Arabic font fallbacks and RTL layout. A Finnish (`fi`) catalog
 covers most of the same strings (the rest show in English) and is checked by the same tests. The status, the stage
 and our effort estimates are in [`ROADMAP.md`](ROADMAP.md); the full assessment is in
 [`docs/target-app-parity.md`](docs/target-app-parity.md), the ranked list of what's missing in

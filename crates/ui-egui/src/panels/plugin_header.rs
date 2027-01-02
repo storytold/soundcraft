@@ -2,7 +2,7 @@
 //! They are the same in every look, for built-in and hosted plugins. A narrow window has the plugin, Bypass and the
 //! presets in its rows, and the rest in the More menu.
 
-use super::plugins::{preset_dir, preset_file, preset_file_button, preset_names, recallable, save_row};
+use super::plugins::{load_preset_file, preset_dir, preset_file, preset_file_button, preset_names, recallable, save_row};
 use super::{SoundApp, Tokens, Ui, bold, json, regular};
 use crate::controls::EditorUi as _;
 use crate::localization::text;
@@ -226,7 +226,7 @@ pub(crate) fn load(app: &mut SoundApp, at: Slot, name: &str) -> Result<(), Strin
             // The defaults a plugin reports aren't always what it starts with.
             return apply(app, at, &Settings { plugin, preset: name.to_owned(), params: Map::new(), state: None, held: Vec::new() });
         }
-        info.params.iter().map(|p| (p.id.to_owned(), json!(p.default))).collect()
+        info.params.iter().map(|p| (p.id.to_owned(), json!(info.start(p)))).collect()
     } else {
         let saved = read(app, &plugin, name)?;
         let params = recallable(info, &saved.params);
@@ -283,7 +283,8 @@ fn edited(app: &mut SoundApp, info: &PluginInfo, ins: &Insert) -> bool {
         })
     };
     if ins.preset == FACTORY_DEFAULT {
-        return info.params.iter().any(|p| differs(p.id, p.default));
+        // An older session's insert can lack a parameter that now starts elsewhere: it was not edited for that.
+        return info.params.iter().any(|p| differs(p.id, if ins.params.contains_key(p.id) { info.start(p) } else { p.default }));
     }
     let now = app.last_frame.unwrap_or_default();
     let key = (ins.plugin.clone(), ins.preset.clone());
@@ -645,13 +646,27 @@ pub(super) fn tool_row(app: &mut SoundApp, ui: &mut Ui, head: &Header<'_>, popup
         if changed { crate::localized_format!("{preset}, edited, Presets", preset = preset) } else { format!("{preset}, {}", text("Presets")) };
     let resp = preset_button(ui, r, &preset, changed, &said);
     menu(at, popups, &resp, true, |ui| {
-        for name in presets(app, &ins.plugin) {
-            if ui.choice(name == ins.preset, shown_name(&name)).clicked() {
-                let done = load(app, at, &name);
-                told(app, done);
-                ui.close();
-            }
+        // A folder that can't be read in full is named, not shown as having no presets.
+        if let Some(dir) = preset_dir(app, &ins.plugin)
+            && let Err(e) = crate::listed_presets(ui, &dir)
+        {
+            ui.label(&*e);
         }
+        // The menu can't leave its window, and a native one can be small: a long list scrolls, so what is under it stays
+        // in reach.
+        let room = (ui.ctx().content_rect().height() - 110.0).max(40.0);
+        egui::ScrollArea::vertical().max_height(room).min_scrolled_height(40.0).show(ui, |ui| {
+            for name in presets(app, &ins.plugin) {
+                let entry = ui.choice(name == ins.preset, shown_name(&name));
+                // An entry that gets the focus by key may be out of sight in the scrolled list.
+                crate::mix_window::keep_in_view(&entry);
+                if entry.clicked() {
+                    let done = load(app, at, &name);
+                    told(app, done);
+                    ui.close();
+                }
+            }
+        });
         if narrow {
             ui.rule();
             save_row(app, ui, at, info);
@@ -694,7 +709,9 @@ pub(super) fn tool_row(app: &mut SoundApp, ui: &mut Ui, head: &Header<'_>, popup
     for n in [-1.0, 0.0, 1.0] {
         ui.painter().circle_filled(more.center() + vec2(5.0 * n, 0.0), 1.4, t.text);
     }
-    menu(at, popups, &resp, false, |ui| more_entries(app, ui, head, narrow));
+    let mut load = false;
+    menu(at, popups, &resp, false, |ui| load = more_entries(app, ui, head, narrow));
+    load_preset_file(app, ui.ctx(), at.0, at.1, info.id, load);
 }
 
 fn pastes(app: &SoundApp, plugin: &str) -> bool {
@@ -730,7 +747,8 @@ fn preset_button(ui: &mut Ui, rect: Rect, preset: &str, changed: bool, said: &st
     resp
 }
 
-fn more_entries(app: &mut SoundApp, ui: &mut Ui, head: &Header<'_>, narrow: bool) {
+/// The entries of the More menu. Whether the one that loads a preset file was picked.
+fn more_entries(app: &mut SoundApp, ui: &mut Ui, head: &Header<'_>, narrow: bool) -> bool {
     let (at, ins) = (head.at, head.ins);
     if narrow {
         ui.menu_button(text("Track"), |ui| track_entries(app, ui, at));
@@ -759,7 +777,8 @@ fn more_entries(app: &mut SoundApp, ui: &mut Ui, head: &Header<'_>, narrow: bool
         }
         ui.rule();
     }
-    if preset_file_button(app, ui, at.0, at.1, head.info.id) {
+    let load = preset_file_button(app, ui, head.info.id);
+    if load {
         ui.close();
     }
     if head.skins {
@@ -788,6 +807,7 @@ fn more_entries(app: &mut SoundApp, ui: &mut Ui, head: &Header<'_>, narrow: bool
         run_on(app, "mix.insert_remove", at);
         ui.close();
     }
+    load
 }
 
 /// The list of presets beside the plugin, in `rect`: found by name, the favorites, or the user's own.

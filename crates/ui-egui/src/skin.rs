@@ -28,6 +28,7 @@ pub(crate) enum Window {
     SingleBand,
     DeEsser,
     ModDelay,
+    Reverb,
 }
 
 impl Window {
@@ -37,7 +38,7 @@ impl Window {
             Self::Dynamics => Some(&COMPRESSOR),
             Self::Gate => Some(&GATE),
             Self::DeEsser => Some(&DE_ESSER),
-            Self::Equalizer | Self::SingleBand | Self::ModDelay => None,
+            Self::Equalizer | Self::SingleBand | Self::ModDelay | Self::Reverb => None,
         }
     }
 
@@ -50,6 +51,7 @@ impl Window {
             Self::Equalizer => &[(18.0, false), (20.0, false), (22.0, true), (12.0, true), (22.0, false), (12.0, false)],
             Self::SingleBand => &[(25.0, true), (25.0, false), (13.0, true), (18.0, false)],
             Self::ModDelay => &[(14.0, false), (17.0, false), (31.0, true)],
+            Self::Reverb => &[(15.0, false), (29.0, true)],
         }
     }
 }
@@ -170,6 +172,10 @@ impl Picture {
             (Art::Glass { wide: false }, true, _) => art!("glass-hardware"),
             (Art::Glass { wide: true }, false, _) => art!("glass-wide-metal"),
             (Art::Glass { wide: true }, true, _) => art!("glass-wide-hardware"),
+            (Art::Wear(Window::Reverb), false, false) => art!("wear-reverb-metal-dark"),
+            (Art::Wear(Window::Reverb), false, true) => art!("wear-reverb-metal-light"),
+            (Art::Wear(Window::Reverb), true, false) => art!("wear-reverb-hardware-dark"),
+            (Art::Wear(Window::Reverb), true, true) => art!("wear-reverb-hardware-light"),
             (Art::Parts, _, false) => art!("parts-dark"),
             (Art::Parts, _, true) => art!("parts-light"),
             (Art::Knob { cap: true, .. }, false, false) => art!("metal-dark-knob-capped"),
@@ -259,7 +265,7 @@ pub(crate) struct Skin {
     pictures: Vec<(Art, CachedTexture)>,
 }
 
-/// The room for pictures on the graphics card: the window at double scale, with room for a second look.
+/// The room for pictures on the graphics card: two windows at double scale, in one theme.
 const BUDGET: usize = 128 * 1024 * 1024;
 
 /// How many seconds the pictures stay that no window shows any more, for someone who goes back and forth.
@@ -426,7 +432,7 @@ impl Skin {
     }
 
     /// The light on a painted key or bar: brighter at the top.
-    pub fn sheen(&self, p: &Painter, rect: Rect, radius: f32) {
+    pub fn sheen(&self, p: &Painter, rect: Rect, radius: impl Into<CornerRadius>) {
         if !self.hardware && !self.flat {
             rounded_vgradient(p, rect, radius, Color32::from_white_alpha(44), Color32::from_black_alpha(34));
         }
@@ -496,16 +502,6 @@ impl Skin {
         let pointer = if color.is_some() { t.text_on(fill) } else { t.window_bg };
         p.circle_filled(c, radius, fill);
         p.line_segment([spot(at, radius * 0.28), spot(at, radius * 0.94)], Stroke::new(if big { 3.4 } else { 2.6 }, pointer));
-    }
-
-    /// The font for words that are in `font` in the other looks: larger and heavier in the Flat one.
-    pub fn font(&self, font: FontId) -> FontId {
-        if self.flat { bold(font.size * 1.1) } else { font }
-    }
-
-    /// The row a choice's keys lie in, in the Flat look: `color` is the chosen key's.
-    pub fn row(&self, p: &Painter, rect: Rect, color: Color32) {
-        p.rect_filled(rect, 4.0, Tokens::current().panel_bg.lerp_to_gamma(color, if self.light { 0.26 } else { 0.32 }));
     }
 
     /// The slot of a fader, and the part of it between its start and its cap, lit in `color`.
@@ -580,6 +576,16 @@ impl Skin {
         }
     }
 
+    /// The font for words that are in `font` in the other looks: larger and heavier in the Flat one.
+    pub fn font(&self, font: FontId) -> FontId {
+        if self.flat { bold(font.size * 1.1) } else { font }
+    }
+
+    /// The row a choice's keys lie in, in the Flat look: `color` is the chosen key's.
+    pub fn row(&self, p: &Painter, rect: Rect, color: Color32) {
+        p.rect_filled(rect, 4.0, Tokens::current().panel_bg.lerp_to_gamma(color, if self.light { 0.26 } else { 0.32 }));
+    }
+
     /// A value in the Flat look, which has no box: on the panel. With `left` it stands under its
     /// name, else in the middle.
     pub fn words(&self, p: &Painter, rect: Rect, value: &str, left: bool) {
@@ -616,18 +622,19 @@ impl Skin {
         p.rect_filled(rect, 4.0, hex(0x07090aff));
     }
 
-    /// A key of a row of choices, and the ink on it. One that is `on` is grey while what it belongs to isn't `lit`.
-    pub fn key(&self, p: &Painter, rect: Rect, [on, lit]: [bool; 2], text: Color32) -> Color32 {
+    /// A key of a row of choices with `corners`, and the ink on it. One that is `on` is grey while what it belongs to isn't
+    /// `lit`.
+    pub fn key(&self, p: &Painter, (rect, corners): (Rect, CornerRadius), [on, lit]: [bool; 2], text: Color32) -> Color32 {
         if on && !lit {
             let fill = Tokens::current().text_dim;
-            p.rect_filled(rect, 2.0, fill);
+            p.rect_filled(rect, corners, fill);
             return Tokens::current().text_on(fill);
         }
         if on {
-            rounded_vgradient(p, rect, 2.0, hex(0xffd79aff), hex(0xff9d3cff));
+            rounded_vgradient(p, rect, corners, hex(0xffd79aff), hex(0xff9d3cff));
             return hex(0x1a0d00ff);
         }
-        rounded_vgradient(p, rect, 2.0, self.pick(0x4a4c50ff, 0xf5f6f7ff), self.pick(0x2b2c2fff, 0xbfc1c6ff));
+        rounded_vgradient(p, rect, corners, self.pick(0x4a4c50ff, 0xf5f6f7ff), self.pick(0x2b2c2fff, 0xbfc1c6ff));
         text
     }
 
@@ -990,6 +997,7 @@ mod tests {
                 Art::Meter { wide: true },
                 Art::Glass { wide: false },
                 Art::Glass { wide: true },
+                Art::Wear(Window::Reverb),
                 Art::Parts,
                 Art::Knob { side: 48, cap: false },
                 Art::Knob { side: 48, cap: true },

@@ -17,6 +17,9 @@ fn agent_ui_state_mutations_are_refused_at_every_command_entry_point() {
         ("ui.menu.invoke", json!({"id": "ui.set"})),
         ("engine.execute", json!({"command": "ui.shortcut", "params": {"command": "session.save", "shortcut": null}})),
         ("ui.menu.invoke", json!({"id": "ui.shortcut"})),
+        ("engine.execute", json!({"command": "ui.shortcut_set", "params": {"set": "SoundCraft"}})),
+        ("command", json!({"command": "ui.shortcut_set"})),
+        ("ui.menu.invoke", json!({"id": "ui.shortcut_set"})),
     ];
     for (method, params) in requests {
         let error = agent_refuses(method, &params, &scope).expect_err(method);
@@ -627,8 +630,8 @@ fn a_command_sent_right_after_stop_runs_once_the_take_has_ended() {
         a.run("transport.record", json!({})).unwrap();
         a.handle_transport(0.0);
         assert!(a.engine.transport.recording);
-        a.midi_take.push(RecordedMidi { at: 2_400, port: 0, status: 0x90, data1: 60, data2: 100, arrived: 0 });
-        a.midi_take.push(RecordedMidi { at: 4_800, port: 0, status: 0x80, data1: 60, data2: 0, arrived: 0 });
+        a.midi_take.push(RecordedMidi { at: 2_400, port: 0, status: 0x90, data1: 60, data2: 100, arrived: 0, echo: false });
+        a.midi_take.push(RecordedMidi { at: 4_800, port: 0, status: 0x80, data1: 60, data2: 0, arrived: 0, echo: false });
         a.handle_transport(0.5);
 
         let (tx, rx) = channel();

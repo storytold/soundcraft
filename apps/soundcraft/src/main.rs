@@ -406,6 +406,7 @@ fn open_filter<'a>(purpose: &str, exts: &'a [&'a str]) -> (&'static str, &'a [&'
         "file.import_midi" => ("MIDI", &["mid", "midi", "smf"]),
         "file.import_video" => ("Video", &["mp4", "mov", "m4v", "mkv", "webm"]),
         "file.import_clip_groups" => ("Clip Groups", &[soundcraft_engine::clip_group_file::EXTENSION]),
+        "window.shortcuts" => ("Keyboard Shortcuts", &["json"]),
         "ui.theme.import" => ("Theme", &["json"]),
         "mix.load_plugin_preset" => ("Plugin Preset", exts),
         _ => ("Audio", craft_audio::DECODE_EXTENSIONS),
@@ -462,6 +463,7 @@ fn save_filter(purpose: &str) -> Option<(&'static str, &'static [&'static str])>
         "file.print_score" => Some(("SVG", &["svg"])),
         "file.export_session_text" => Some(("Text", &["txt"])),
         "file.export_clip_groups" => Some(("Clip Groups", &[soundcraft_engine::clip_group_file::EXTENSION])),
+        "window.shortcuts" => Some(("Keyboard Shortcuts", &["json"])),
         "file.export_aaf" => Some(("AAF", &["aaf"])),
         "track.save_preset" => None,
         "ui.theme.export" => Some(("Theme", &["json"])),
@@ -817,7 +819,9 @@ fn main() -> eframe::Result {
         let player = if no_audio {
             None
         } else {
-            Some(soundcraft_playback::Player::with_generations(engine.session_arc(), engine.state_generations(), &prefs.audio))
+            // Where the input is the output's own device on ASIO or Core Audio, it opens before the
+            // output (see `Player::with_input`); otherwise on the first record or monitor.
+            Some(soundcraft_playback::Player::with_input(engine.session_arc(), engine.state_generations(), &prefs.audio))
         };
         let mut app = SoundApp::new(engine, player, services());
         app.plugin_crash_notices = plugin_crash_notices;

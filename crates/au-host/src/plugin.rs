@@ -30,6 +30,7 @@ enum Message {
 /// strings; values are the unit's own values, with names and ranges in `info().params`.
 pub struct AuPlugin {
     inst: Instance,
+    bases: soundcraft_dsp::AutomationBases,
     info: &'static PluginInfo,
     /// Audio Unit id of each `info.params` entry (same order).
     ids: Vec<u32>,
@@ -75,6 +76,7 @@ impl AuPlugin {
         let values = read.iter().zip(info.params).map(|(r, p)| r.unwrap_or(p.default)).collect();
         AuPlugin {
             inst,
+            bases: Default::default(),
             info,
             host_set: vec![false; ids.len()],
             midi_moved: MidiMoved::new(ids.len()),
@@ -90,6 +92,17 @@ impl AuPlugin {
             channels: 2,
             tail: 0,
         }
+    }
+
+    pub(crate) fn factory_presets(&self) -> Vec<(i32, String)> {
+        self.inst.factory_presets()
+    }
+
+    /// The name of the unit's own preset `number`, and the unit's state with it; `None` when it has none or refuses it.
+    pub(crate) fn factory_preset_state(&self, number: i32) -> Option<(String, Vec<u8>)> {
+        let _activity = note(crate::FORMAT, self.info.name, Action::RestoreState);
+        let name = self.inst.use_factory_preset(number)?;
+        Some((name, self.inst.state_link().save_state()?))
     }
 
     /// The editor's size in points without showing it (makes the view in a hidden window and
@@ -151,6 +164,10 @@ impl AuPlugin {
 }
 
 impl Plugin for AuPlugin {
+    fn automation_bases(&mut self) -> Option<&mut soundcraft_dsp::AutomationBases> {
+        Some(&mut self.bases)
+    }
+
     fn info(&self) -> &'static PluginInfo {
         self.info
     }

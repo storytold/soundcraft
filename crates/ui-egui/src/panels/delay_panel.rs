@@ -173,10 +173,6 @@ fn faded(ui: &mut Ui, rect: Rect, keeps: f32) -> Ui {
 }
 
 impl Panel<'_> {
-    fn paint_in(&mut self, band: usize) {
-        self.color = Tokens::current().eq_bands[band];
-    }
-
     fn label(&self, ui: &Ui, at: Pos2, align: Align2, words: &str) {
         self.words(ui, (at, align), words, regular(11.5), Tokens::current().text, 90.0);
     }

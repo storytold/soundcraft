@@ -346,10 +346,11 @@ fn save_ui_with(path: &std::path::Path, ui: &soundcraft_ui_egui::UiState, follow
     let mut saved = ui.clone();
     saved.plugin_windows.clear();
     saved.status.clear();
-    // Shortcuts changed in the open Keyboard Shortcuts dialog are in force but not accepted: the file keeps what Cancel
-    // there goes back to, so a quit with the dialog open cannot make them permanent.
+    // Shortcuts and sets changed in the open Keyboard Shortcuts dialog are in force but not accepted: the file keeps what
+    // Cancel there goes back to, so a quit with the dialog open cannot make them permanent.
     if let Some(before) = &ui.shortcut_edit {
-        saved.shortcuts = before.clone();
+        saved.shortcuts = before.shortcuts.clone();
+        saved.shortcut_sets = before.sets.clone();
     }
     saved.docking_version = docking::LAYOUT_VERSION;
     let bytes = match before.filter(|before| !before.unknown.is_empty() || !before.unknown_names.is_empty()) {
@@ -379,25 +380,28 @@ mod config_tests {
     use super::*;
 
     /// A quit with the Keyboard Shortcuts dialog open: what was changed there and not accepted is in force, but the file
-    /// keeps the shortcuts Cancel goes back to.
+    /// keeps the shortcuts and the sets Cancel goes back to.
     #[test]
     fn shortcuts_changed_in_the_open_dialog_are_not_saved_until_accepted() {
-        use soundcraft_ui_egui::{Services, SoundApp};
+        use soundcraft_ui_egui::{Services, SoundApp, keymap};
         let directory = std::env::temp_dir().join(format!("soundcraft-shortcut-prefs-{}", std::process::id()));
         let path = directory.join("ui.json");
         let _ = std::fs::remove_dir_all(&directory);
         let mut app = SoundApp::new(soundcraft_engine::Engine::default(), None, Services::default());
         app.ui.shortcuts.set("session.save", Some("Cmd+Alt+F9")).unwrap();
-        let accepted = app.ui.shortcuts.clone();
-        app.ui.shortcut_edit = Some(accepted.clone());
+        let in_force = |ui: &soundcraft_ui_egui::UiState| (ui.shortcuts.clone(), ui.shortcut_sets.clone());
+        let accepted = in_force(&app.ui);
+        app.ui.shortcut_edit = Some(keymap::Before { shortcuts: accepted.0.clone(), sets: accepted.1.clone() });
         app.ui.shortcuts.set("window.shortcuts", Some("Cmd+Alt+K")).unwrap();
-        assert_ne!(app.ui.shortcuts, accepted);
+        app.ui.shortcut_sets = keymap::Sets { active: "Film".into(), sets: [("Film".into(), app.ui.shortcuts.clone())].into() };
+        let changed = in_force(&app.ui);
+        assert!(changed.0 != accepted.0 && changed.1 != accepted.1);
         save_ui(&path, &app.ui).unwrap();
-        assert_eq!(load_ui(&path).unwrap().unwrap().shortcuts, accepted, "the unaccepted change is not saved");
-        assert_ne!(app.ui.shortcuts, accepted, "and it stays in force while the dialog is open");
+        assert_eq!(in_force(&load_ui(&path).unwrap().unwrap()), accepted, "the unaccepted change is not saved");
+        assert_eq!(in_force(&app.ui), changed, "and it stays in force while the dialog is open");
         app.ui.shortcut_edit = None;
         save_ui(&path, &app.ui).unwrap();
-        assert_eq!(load_ui(&path).unwrap().unwrap().shortcuts, app.ui.shortcuts, "accepted, it is saved");
+        assert_eq!(in_force(&load_ui(&path).unwrap().unwrap()), changed, "accepted, it is saved");
         std::fs::remove_dir_all(directory).unwrap();
     }
 

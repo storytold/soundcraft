@@ -306,6 +306,20 @@ fn a_modal_dialog_holds_the_keys_of_both_windows() {
     assert!(w.app.is_playing(), "nothing is open any more");
 }
 
+/// A focused control loses the press of a chord that ran a shortcut. The key is held all the same, and its auto-repeats
+/// must not reach the main window.
+#[test]
+fn a_dialog_asked_for_from_a_focused_control_waits_for_the_key() {
+    let mut w = Windows::new();
+    w.click(mix());
+    w.press(Modifiers::NONE, Key::Tab);
+    w.key(Modifiers::COMMAND, Key::S, true);
+    assert!(w.app.dialogs.open.is_some(), "a session that was never saved asks where to");
+    assert_eq!(FRONT.get(), mix(), "the key is still down");
+    w.key(Modifiers::COMMAND, Key::S, false);
+    assert_eq!(FRONT.get(), ViewportId::ROOT, "the dialog comes forward");
+}
+
 /// This dialog is up by a flag of its own.
 #[test]
 fn keyboard_shortcuts_opened_from_mix_comes_forward() {
@@ -579,7 +593,7 @@ fn the_tap_that_comes_with_the_cancel_of_a_finger_the_system_takes_back_still_mu
 fn a_finger_the_system_takes_back_in_the_mix_window_leaves_a_fader_held_in_edit() {
     use TouchPhase::{Cancel, Start};
     let kick = soundcraft_model::TrackId(0);
-    let held = |app: &mut SoundApp| app.gesture = Some(soundcraft_ui_egui::Gesture::Fader { track: kick, start_db: 0.0 });
+    let held = |app: &mut SoundApp| app.gesture = Some(soundcraft_ui_egui::Gesture::Fader { track: kick, start_db: 0.0, record: false });
     let (_, gestures) = passes(&[], &held, &|at| {
         let (mute, beside) = (at(MainWindow::Mix, "Mute for Snare"), at(MainWindow::Edit, "Hats track name"));
         let mouse = (MainWindow::Edit, vec![Event::PointerMoved(beside), button(beside, true)]);
