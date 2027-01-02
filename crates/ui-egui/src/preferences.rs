@@ -218,6 +218,7 @@ struct PreferencesDraft {
     undo_levels: usize,
     midi_note_compensation: bool,
     sends_default: SendsDefault,
+    f11_wait_for_note: bool,
     link_record_play_faders: bool,
     src_quality: soundcraft_dsp::offline::SrcQuality,
     loop_record_new_playlists: bool,
@@ -229,6 +230,7 @@ struct PreferencesDraft {
     undo_levels_edited: bool,
     midi_note_compensation_edited: bool,
     sends_default_edited: bool,
+    f11_wait_for_note_edited: bool,
     link_record_play_faders_edited: bool,
     src_quality_edited: bool,
     loop_record_new_playlists_edited: bool,
@@ -245,6 +247,7 @@ impl PreferencesDraft {
             undo_levels: app.ui.undo_levels,
             midi_note_compensation: app.ui.midi_sync.compensation.notes,
             sends_default: app.ui.sends_default,
+            f11_wait_for_note: app.ui.f11_wait_for_note,
             link_record_play_faders: app.ui.link_record_play_faders,
             src_quality: src_quality(&app.ui.src_quality),
             loop_record_new_playlists: app.ui.loop_record_new_playlists,
@@ -255,6 +258,7 @@ impl PreferencesDraft {
             undo_levels_edited: false,
             midi_note_compensation_edited: false,
             sends_default_edited: false,
+            f11_wait_for_note_edited: false,
             link_record_play_faders_edited: false,
             src_quality_edited: false,
             loop_record_new_playlists_edited: false,
@@ -282,6 +286,9 @@ impl PreferencesDraft {
         if !self.sends_default_edited {
             self.sends_default = app.ui.sends_default;
         }
+        if !self.f11_wait_for_note_edited {
+            self.f11_wait_for_note = app.ui.f11_wait_for_note;
+        }
         if !self.link_record_play_faders_edited {
             self.link_record_play_faders = app.ui.link_record_play_faders;
         }
@@ -303,6 +310,7 @@ impl PreferencesDraft {
         self.undo_levels_edited |= self.undo_levels != before.undo_levels;
         self.midi_note_compensation_edited |= self.midi_note_compensation != before.midi_note_compensation;
         self.sends_default_edited |= self.sends_default != before.sends_default;
+        self.f11_wait_for_note_edited |= self.f11_wait_for_note != before.f11_wait_for_note;
         self.link_record_play_faders_edited |= self.link_record_play_faders != before.link_record_play_faders;
         self.src_quality_edited |= self.src_quality != before.src_quality;
         self.loop_record_new_playlists_edited |= self.loop_record_new_playlists != before.loop_record_new_playlists;
@@ -347,6 +355,7 @@ enum Control {
     ReduceVisualEffects,
     UndoLevels,
     SendsDefault,
+    F11WaitForNote,
     LinkRecordPlayFaders,
     SrcQuality,
     LoopRecordNewPlaylists,
@@ -369,6 +378,7 @@ impl Control {
             Self::ReduceVisualEffects => "Reduce Visual Effects",
             Self::UndoLevels => "Levels of Undo",
             Self::SendsDefault => "Sends Default to",
+            Self::F11WaitForNote => "Use F11 for Wait for Note",
             Self::LinkRecordPlayFaders => "Link Record and Play Faders",
             Self::SrcQuality => "Sample Rate Conversion Quality",
             Self::LoopRecordNewPlaylists => "Create New Playlists when Loop Recording",
@@ -385,6 +395,7 @@ impl Control {
             Self::ReduceVisualEffects => Some("Reduce optional animation and decoration during playback or all the time."),
             Self::UndoLevels => Some("Set how many recent edits can be undone."),
             Self::SendsDefault => Some("Choose the starting level for new sends in the Mix window."),
+            Self::F11WaitForNote => Some("Turn Wait for Note on and off with F11."),
             Self::LinkRecordPlayFaders => {
                 Some("One fader level for recording and playback. Off, a record-enabled audio track's fader sets a record level of its own.")
             }
@@ -838,7 +849,7 @@ const MIDI: &[Section] = &[
             Control::Check("Remove Range Selection after Opening a MIDI or Score Editor"),
             Control::Check("Use MIDI to Tap Tempo"),
             Control::Check("Display Events as Modified by Real-Time Properties"),
-            Control::Check("Use F11 for Wait for Note"),
+            Control::F11WaitForNote,
             Control::Check("Automatically Create Click Track in New Sessions"),
             Control::Check("MIDI Input Monitoring Follows Selected Track"),
             Control::Value("Pencil Resolution for Controller Data", "30 ms"),
@@ -1101,6 +1112,7 @@ pub fn show(app: &mut SoundApp, ctx: &egui::Context) {
             let _ = app.run("ui.undo_levels", json!({"levels": draft.undo_levels}));
             let _ = app.run("ui.midi_output_compensation", json!({"value": draft.midi_note_compensation}));
             let _ = app.run("ui.sends_default", json!({"level": draft.sends_default.id()}));
+            let _ = app.run("ui.f11_wait_for_note", json!({"value": draft.f11_wait_for_note}));
             let _ = app.run("ui.link_record_play_faders", json!({"value": draft.link_record_play_faders}));
             let _ = app.run("ui.src_quality", json!({"quality": draft.src_quality.id()}));
             let _ = app.run("ui.loop_record_new_playlists", json!({"value": draft.loop_record_new_playlists}));
@@ -1474,6 +1486,15 @@ fn control_ui(ui: &mut egui::Ui, page: PreferencesPage, section: &str, index: us
         }
         Control::LinkRecordPlayFaders => {
             ui.checkbox(&mut draft.link_record_play_faders, label("Link Record and Play Faders"));
+        }
+        Control::F11WaitForNote => {
+            // macOS gives F11 to Show Desktop unless the user frees it.
+            let hint = if cfg!(target_os = "macos") {
+                "F11 turns Wait for Note on and off. On a Mac, F11 is the system's Show Desktop key first: free it in System Settings › Keyboard › Keyboard Shortcuts."
+            } else {
+                "F11 turns Wait for Note on and off."
+            };
+            ui.checkbox(&mut draft.f11_wait_for_note, label("Use F11 for Wait for Note")).on_hover_text(crate::localization::text(hint));
         }
         Control::SrcQuality => {
             crate::controls::Picker::labelled(id, label("Sample Rate Conversion Quality"))
@@ -2176,6 +2197,33 @@ mod tests {
         assert_eq!(app.ui.record_offset, 0);
         assert!(app.run("ui.set", json!({"record_offset": -crate::RECORD_OFFSET_LIMIT})).is_ok());
         assert_eq!(app.ui.record_offset, -crate::RECORD_OFFSET_LIMIT);
+    }
+
+    /// The input offsets describe this machine's interface: they are saved with the
+    /// preferences, a recalled layout keeps the current ones, and `ui.set` refuses ranges that
+    /// overlap or go out of range.
+    #[test]
+    fn the_input_offsets_are_kept_per_machine() {
+        use crate::input_offsets::InputOffset;
+        let adat = vec![InputOffset { first: 15, last: 22, samples: 42 }];
+        let saved = serde_json::to_value(crate::UiState { input_offsets: adat.clone(), ..crate::UiState::default() }).unwrap();
+        assert_eq!(serde_json::from_value::<crate::UiState>(saved.clone()).unwrap().input_offsets, adat, "saved and read back");
+        let mut older = saved.clone();
+        older.as_object_mut().unwrap().remove("input_offsets");
+        assert!(serde_json::from_value::<crate::UiState>(older.clone()).unwrap().input_offsets.is_empty(), "older preferences have none");
+        let mine = vec![InputOffset { first: 1, last: 2, samples: -3 }];
+        for saved in [older, saved] {
+            let mut app = SoundApp::new(Engine::default(), None, crate::Services::default());
+            app.ui.input_offsets = mine.clone();
+            crate::windows::recall_configuration(&mut app, &saved).unwrap();
+            assert_eq!(app.ui.input_offsets, mine);
+        }
+        let mut app = SoundApp::new(Engine::default(), None, crate::Services::default());
+        assert!(app.run("ui.set", json!({"input_offsets": [{"first": 1, "last": 8, "samples": 1}, {"first": 8, "last": 9, "samples": 1}]})).is_err());
+        assert!(app.run("ui.set", json!({"input_offsets": [{"first": 1, "last": 1, "samples": 96_001}]})).is_err());
+        assert!(app.ui.input_offsets.is_empty());
+        assert!(app.run("ui.set", json!({"input_offsets": [{"first": 15, "last": 22, "samples": 42}]})).is_ok());
+        assert_eq!(app.ui.input_offsets, adat);
     }
 
     /// Enter belongs to the focused search field and must not apply its window.

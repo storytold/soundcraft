@@ -366,6 +366,16 @@ enum Cmd {
         end: Option<Samples>,
         looped: Option<Range>,
     },
+    /// [`Cmd::Play`] for a record pass that began with the MIDI event that arrived at `at`
+    /// (Wait for Note, on the clock of the feed's stamps): that event is at `from`.
+    PlayFromEvent {
+        /// The number of this Play, as [`Cmd::Play`]'s.
+        id: u64,
+        from: Samples,
+        end: Option<Samples>,
+        looped: Option<Range>,
+        at: i64,
+    },
     Stop,
     Locate(Samples),
     /// Auditions queued before this place in the audition queue never sound
@@ -393,6 +403,9 @@ struct Shared {
     /// Speed × 1000.
     speed: AtomicU32,
     meters: Mutex<MeterSnapshot>,
+    /// How far past its start point the audio engine started the playhead of the last
+    /// [`Cmd::PlayFromEvent`], once it has (`i64::MIN` until then).
+    event_start: AtomicI64,
     /// What the output stream's callbacks report (see [`Player::output_latency`] and
     /// [`latency::report_of`]).
     output_latency: latency::ReportedLatency,
@@ -424,6 +437,7 @@ impl Shared {
             playing: AtomicBool::new(false),
             speed: AtomicU32::new(1000),
             meters: Mutex::new(MeterSnapshot::with_room()),
+            event_start: AtomicI64::new(i64::MIN),
             output_latency: latency::ReportedLatency::default(),
             probe: Arc::default(),
             one_device: AtomicBool::new(true),
@@ -1599,6 +1613,20 @@ impl Player {
         self.side().capture_states_of_checked(slots)
     }
 
+    /// The parameters someone is moving in an open plugin editor, or let go of since the last call
+    /// (see `PluginEditor::gestures`). Call after [`Player::idle`]. Nobody can hold a control of a
+    /// closed editor, so whatever its plugin says about one is dropped.
+    pub fn gestures(&self) -> Vec<(TrackId, usize, soundcraft_dsp::ParamGesture)> {
+        let mut out = Vec::new();
+        for (&(t, slot), e) in self.side().editors.iter_mut() {
+            let gestures = e.gestures();
+            if e.is_open() {
+                out.extend(gestures.into_iter().map(|g| (t, slot, g)));
+            }
+        }
+        out
+    }
+
     /// Whether someone may have changed what this slot's instance holds, in its editor or from a
     /// MIDI input. A state it gives otherwise is the one it loaded, maybe written differently.
     pub fn touched(&self, track: TrackId, slot: usize) -> bool {
@@ -1807,6 +1835,12 @@ impl Player {
         self.side().editors.get_mut(&(track, slot))?.value_text(id, value)
     }
 
+    /// A parameter's value in the live plugin, as its editor handle reads it (`None` for a built-in
+    /// plugin, which has none). Main thread only.
+    pub fn editor_param(&self, track: TrackId, slot: usize, id: &str) -> Option<f32> {
+        self.side().editors.get(&(track, slot))?.param(id)
+    }
+
     pub fn restore_sync_output_ids(&self, ids: &BTreeMap<String, String>) {
         #[cfg(any(target_os = "linux", target_os = "macos", target_os = "windows"))]
         self.sync_output.lock().unwrap_or_else(PoisonError::into_inner).restore_port_ids(ids);
@@ -1996,6 +2030,30 @@ impl Player {
             && devices::one_clock((&self.device_name, &self.device_id), (&recorder.device_name, &recorder.device_id))
     }
 
+    /// [`Self::play`] for a record pass that Wait for Note started: the MIDI event that arrived
+    /// at `at` ([`midi::MidiFeed::waited_event`]) is at `from`. The playhead starts as far past
+    /// `from` as the time since then plus the output latency ([`Self::heard_lag`]), so what the
+    /// player hears and what was played after that event keep their places relative to it, and
+    /// the events that arrived before this command are written into the take at their places from
+    /// `from` on. Recording has to be on already. Unlike [`Self::play`] it does not reset the
+    /// instruments: the key that started the pass is still down. Returns the number of this Play
+    /// ([`Self::play_numbered`]); None, and nothing done, while the output is [lost](Player::lost).
+    pub fn play_from_event(&self, from: Samples, end: Option<Samples>, looped: Option<Range>, at: i64) -> Option<u64> {
+        if self.lost() {
+            return None;
+        }
+        // A stream still slow from an earlier Play is reported again, and stopped.
+        self.fault.playing_again();
+        self.stop_preview();
+        let mut side = self.side();
+        side.seal_publication();
+        self.shared.event_start.store(i64::MIN, Ordering::Relaxed);
+        let _ = self.tx.send(Cmd::CutAuditions(self.shared.audition.cut()));
+        let id = self.plays.fetch_add(1, Ordering::Relaxed).wrapping_add(1);
+        self.send_transport(false, || self.asked.ask(&self.tx, Some(true), Some(from), Cmd::PlayFromEvent { id, from, end, looped, at }));
+        Some(id)
+    }
+
     /// Play MIDI devices through record-enabled and input-monitored MIDI and instrument tracks.
     /// Its input also goes out on the MIDI output of those tracks (MIDI Thru).
     pub fn set_midi(&self, feed: Arc<midi::MidiFeed>) {
@@ -2174,6 +2232,13 @@ impl Player {
     /// Where the playhead is: where it was asked to go, until the audio callback has taken that.
     pub fn position(&self) -> Samples {
         self.asked.position().unwrap_or_else(|| self.shared.position.load(Ordering::Relaxed))
+    }
+
+    /// How far past `from` the audio engine started the playhead of the last
+    /// [`Self::play_from_event`] (the time from the event to the block it started in, plus the
+    /// output latency), once it has.
+    pub fn event_start(&self) -> Option<Samples> {
+        Some(self.shared.event_start.load(Ordering::Relaxed)).filter(|s| *s != i64::MIN)
     }
 
     /// Whether the transport plays, or was asked to, while the audio callback has not taken that yet.

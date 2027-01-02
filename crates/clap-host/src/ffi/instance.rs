@@ -1,6 +1,9 @@
 use super::activation::{Setup, Turn};
 use super::bundle::Bundle;
-use super::events::{Event, RawEvent, ReadCursor, in_events_get, in_events_size, istream_read, out_events_try_push, transport_event};
+use super::events::{
+    Event, HostSet, RawEvent, ReadCursor, Report, ReportSink, hand_over, in_events_get, in_events_size, istream_read, out_events_try_push,
+    transport_event,
+};
 use super::gui::GuiLink;
 use super::host::HostState;
 use super::{
@@ -149,10 +152,10 @@ pub(crate) struct NotePort {
     pub preferred: u32,
 }
 
-/// Moves the reported parameter values into the UI's queue. Never blocks or grows. A full queue
-/// drops what does not fit; while the UI is reading the queue they stay in `reported`, for the
-/// next call.
-pub(super) fn publish_edits(reported: &mut Vec<(u32, f64)>, queue: &Mutex<Vec<(u32, f64)>>) {
+/// Moves the reports into the UI's queue (see [`hand_over`]). Never blocks or grows. A full queue
+/// drops the values that do not fit; while the UI is reading the queue, the reports stay in
+/// `reported`, for the next call.
+pub(super) fn publish_edits(reported: &mut Vec<Report>, queue: &Mutex<Vec<Report>>) {
     if reported.is_empty() {
         return;
     }
@@ -162,12 +165,7 @@ pub(super) fn publish_edits(reported: &mut Vec<(u32, f64)>, queue: &Mutex<Vec<(u
         Err(TryLockError::Poisoned(e)) => e.into_inner(),
         Err(TryLockError::WouldBlock) => return,
     };
-    for &e in reported.iter() {
-        if edits.len() < edits.capacity() {
-            edits.push(e);
-        }
-    }
-    reported.clear();
+    hand_over(reported, &mut edits);
 }
 
 /// A live plugin instance plus the host struct it was created with.
@@ -181,9 +179,11 @@ pub(crate) struct Instance {
     pub(super) render: *const clap_plugin_render,
     pub(super) gui: Arc<GuiLink>,
     pub(super) raw: Vec<RawEvent>,
-    /// Parameter values the plugin reported through output events (`process`, `params.flush`)
-    /// that are not yet in the UI queue.
-    pub(super) out_params: Vec<(u32, f64)>,
+    /// Parameter values and gestures the plugin reported through output events (`process`,
+    /// `params.flush`) that are not yet in the UI queue.
+    pub(super) out_params: Vec<Report>,
+    /// What the host set each parameter to, for the gestures among them.
+    pub(crate) host_set: Arc<HostSet>,
     pub(super) max_frames: usize,
     pub(super) created: bool,
     // Field order matters for drop: the plugin is destroyed in `Drop::drop` first; then the host
@@ -486,8 +486,8 @@ impl Instance {
             size: Some(in_events_size),
             get: Some(in_events_get),
         };
-        let out_events =
-            clap_output_events { ctx: (&mut self.out_params as *mut Vec<(u32, f64)>).cast::<c_void>(), try_push: Some(out_events_try_push) };
+        let mut sink = ReportSink { queue: &mut self.out_params, host_set: &self.host_set, opening: &self.state.opening };
+        let out_events = clap_output_events { ctx: (&mut sink as *mut ReportSink<'_>).cast::<c_void>(), try_push: Some(out_events_try_push) };
         // SAFETY: valid, active instance; `&mut self` rules out a concurrent `process`. The event
         // lists and their contexts live on this stack frame / in `self.raw` and `self.out_params`,
         // untouched until the call returns.
@@ -541,8 +541,8 @@ impl Instance {
             size: Some(in_events_size),
             get: Some(in_events_get),
         };
-        let out_events =
-            clap_output_events { ctx: (&mut self.out_params as *mut Vec<(u32, f64)>).cast::<c_void>(), try_push: Some(out_events_try_push) };
+        let mut sink = ReportSink { queue: &mut self.out_params, host_set: &self.host_set, opening: &self.state.opening };
+        let out_events = clap_output_events { ctx: (&mut sink as *mut ReportSink<'_>).cast::<c_void>(), try_push: Some(out_events_try_push) };
         let transport = transport.map(transport_event);
         let p = clap_process {
             steady_time,
@@ -561,8 +561,10 @@ impl Instance {
         // SysEx bytes in `sysex`, borrowed for the whole call: untouched until the call returns.
         let status = unsafe { process(self.plugin, &p) };
         self.publish_out_params();
-        // Counted once its reports can be read.
-        self.state.blocks.fetch_add(1, Ordering::Release);
+        // Counted once its reports can be read: one that waits for the next block leaves this one uncounted.
+        if self.out_params.is_empty() {
+            self.state.blocks.fetch_add(1, Ordering::Release);
+        }
         if status == CLAP_PROCESS_ERROR { Err(ClapError::Process("plugin reported a processing error".into())) } else { Ok(status) }
     }
 }
@@ -783,6 +785,7 @@ mod tests {
             gui: Arc::new(GuiLink::default()),
             raw: Vec::new(),
             out_params: Vec::new(),
+            host_set: Arc::default(),
             max_frames: 0,
             created: true,
             _host: host,

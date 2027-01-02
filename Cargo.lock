@@ -6883,6 +6883,7 @@ dependencies = [
  "soundcraft-engine",
  "soundcraft-playback",
  "soundcraft-vst3-host",
+ "sysinfo 0.40.5",
  "thiserror 2.0.24",
 ]
 

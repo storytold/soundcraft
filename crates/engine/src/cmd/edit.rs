@@ -965,6 +965,9 @@ pub(super) fn select(e: &mut Engine, p: &Value) -> Result<Value> {
         ids_param(p, "edit.select", "clips", "clip ids (numbers)")?.map(|ids| ids.into_iter().map(soundcraft_model::ClipId).collect::<Vec<_>>());
     let sources = ids_param(p, "edit.select", "sources", "audio file ids (numbers)")?
         .map(|ids| ids.into_iter().map(soundcraft_model::SourceId).collect::<Vec<_>>());
+    // A click or drag that sets the selection ends a pause (Play then starts from the selection),
+    // also when it lands on the selection that is already there.
+    let sets_selection = st.is_some() || clips.is_some();
     let exact = bool_or(p, "exact", false);
     let add = bool_or(p, "add", false);
     let s = e.session();
@@ -1061,6 +1064,10 @@ pub(super) fn select(e: &mut Engine, p: &Value) -> Result<Value> {
     });
     if ed != s.edit {
         e.session_mut().edit = ed;
+    }
+    if sets_selection {
+        e.transport.paused = false;
+        e.transport.paused_selection = None;
     }
     Ok(out)
 }
@@ -1167,18 +1174,14 @@ fn insert_silence(e: &mut Engine, p: &Value) -> Result<Value> {
     let tracks = tracks_required(e, "edit.insert_silence", p)?;
     let range = range_param(e, "edit.insert_silence", p)?;
     let sh = shuffle(e.session());
-    let follow = e.session().edit.automation_follows_edit;
     let s = e.session_mut();
     for t in &tracks {
         if sh {
             ops::make_room(s, *t, range.start, range.len()).map_err(|why| bad("edit.insert_silence", why))?;
         } else {
+            // As in `clear`: the curve around the range and under a locked clip plays as it did.
+            ops::flatten_unlocked(s, *t, range.start, range.end);
             ops::clear_range(s, *t, range, false);
-            if follow && let Some(tr) = s.track_mut(*t) {
-                for l in &mut tr.automation {
-                    l.clear_range(range.start, range.end);
-                }
-            }
         }
     }
     Ok(json!({"inserted": range.len()}))
@@ -1258,16 +1261,18 @@ fn heal(e: &mut Engine, p: &Value) -> Result<Value> {
 fn trim_to_selection(e: &mut Engine, p: &Value) -> Result<Value> {
     let tracks = tracks_required(e, "edit.trim_to_selection", p)?;
     let r = range_param(e, "edit.trim_to_selection", p)?;
+    let sh = shuffle(e.session());
     let s = e.session_mut();
-    let n: usize = tracks.iter().map(|t| ops::trim_to(s, *t, r)).sum();
+    let n: usize = tracks.iter().map(|t| ops::trim_to(s, *t, r, sh)).sum();
     Ok(json!({"trimmed": n}))
 }
 
 fn trim_edge(e: &mut Engine, p: &Value, start: bool) -> Result<Value> {
     let tracks = tracks_required(e, "edit.trim", p)?;
     let at = position_param(e, "edit.trim", p, "at")?.unwrap_or(e.session().edit.selection.start);
+    let sh = shuffle(e.session());
     let s = e.session_mut();
-    let n: usize = tracks.iter().map(|t| if start { ops::trim_start_to(s, *t, at) } else { ops::trim_end_to(s, *t, at) }).sum();
+    let n: usize = tracks.iter().map(|t| if start { ops::trim_start_to(s, *t, at, sh) } else { ops::trim_end_to(s, *t, at, sh) }).sum();
     Ok(json!({"trimmed": n}))
 }
 

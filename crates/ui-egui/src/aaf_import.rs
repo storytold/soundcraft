@@ -295,7 +295,8 @@ pub fn show(app: &mut SoundApp, ctx: &egui::Context) {
                     if edited {
                         state.path_edited(&before);
                     }
-                    if ui.add_enabled_control(state.idle(), crate::controls::Action::new("Browse…")).clicked()
+                    let browse = ui.add_enabled_control(state.idle(), crate::controls::Action::new("Browse…"));
+                    if crate::panels::plugin_native::file_dialog_due(app, ui.ctx(), egui::Id::unique("file.import_aaf"), browse.clicked())
                         && let Some(path) = app.services.pick_open.as_ref().and_then(|pick| pick("file.import_aaf", &["aaf", "omf"]))
                     {
                         match crate::dialogs::unicode(&path) {
@@ -375,7 +376,8 @@ pub fn show(app: &mut SoundApp, ctx: &egui::Context) {
                         if has_files {
                         let label=ui.caption(crate::localization::text("Locate source files in:"));
                         if ui.add_enabled_control(state.idle(),crate::controls::Input::new(&mut state.media_dir).desired_width(275.0)).labelled_by(label.id).changed(){state.preview=None;}
-                        if ui.add_enabled_control(state.idle(),crate::controls::Action::new("Choose media folder…")).clicked()
+                        let choose=ui.add_enabled_control(state.idle(),crate::controls::Action::new("Choose media folder…"));
+                        if crate::panels::plugin_native::file_dialog_due(app,ui.ctx(),egui::Id::unique("import_aaf_media"),choose.clicked())
                             && let Some(dir)=app.services.pick_folder.as_ref().and_then(|pick|pick(std::path::Path::new(&state.media_dir))){
                             match crate::dialogs::unicode(&dir) { Ok(d)=>{state.media_dir=d.to_string();state.invalidate();} Err(e)=>state.error=Some(e.to_string()) }
                         }

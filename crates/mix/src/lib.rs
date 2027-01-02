@@ -928,6 +928,20 @@ impl MixEngine {
         self.fresh = true;
     }
 
+    /// Start playback at `pos` from a stopped transport without [`Self::reset`]: the instruments
+    /// are not silenced and the notes played live go on sounding, as do the plugins. A record
+    /// pass that the first note played starts this way, with that key still down. The rest is as
+    /// after a seek to `pos`: clip notes are chased from there and faders start at their level.
+    pub fn start_at(&mut self, pos: Samples) {
+        for s in self.strips.values_mut() {
+            s.chase = true;
+            s.forget_faders();
+            (s.running, s.joins_frozen, s.held_latency) = (false, false, 0);
+        }
+        self.moved_to = pos;
+        self.last_end = pos;
+    }
+
     /// While stopped: lets one hosted plugin that isn't processing start ([`Plugin::start_ahead`]), whether
     /// a reset stopped it or it hasn't played yet,
     /// so that the first block of the next pass does not have to start them all. One per call,
@@ -2060,6 +2074,9 @@ impl MixEngine {
                 }
                 strip.readings = meter::InsertReadings::default();
                 for (i, ins) in t.mixer.inserts.iter().enumerate() {
+                    if let Some(at) = strip.insert_ages.get_mut(i) {
+                        *at = age;
+                    }
                     if let (Some(ins), Some(Some(slot))) = (ins, strip.plugins.get_mut(i)) {
                         if !slot.plays(ins) {
                             if strip::is_watched(strip.watched, i) && slot.is_bypassed(ins) {
@@ -2091,7 +2108,7 @@ impl MixEngine {
                 let m = self.meters.entry(t.id).or_default();
                 m.measure(&self.main, frames, &strip.readings);
                 m.plugin_failures = strip.failures;
-                m.late = Late { fader: clock.late(), ..Late::default() };
+                m.late = Late { fader: clock.late(), inserts: strip.insert_ages.map(|age| blk.clock(age).late()), ..Late::default() };
             }
         }
     }
@@ -2593,6 +2610,7 @@ impl MixEngine {
             fader: strip.clock.late(),
             pre_fader_sends: blk.clock(strip.send_pre_age).late(),
             post_fader_sends: blk.clock(strip.send_post_age).late(),
+            inserts: strip.insert_ages.map(|age| blk.clock(age).late()),
         };
         let src_fmt = strip_format(t, strip.buf.len());
         let law = self.pan_law;

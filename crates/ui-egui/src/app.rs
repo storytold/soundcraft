@@ -13,10 +13,12 @@ mod control;
 mod files;
 mod input;
 mod midi;
+pub(crate) mod param_touch;
 pub(crate) use midi::RetroBuffer;
 pub(crate) mod playback;
 pub(crate) mod plugin_watch;
 mod plugins;
+mod wait_note;
 
 #[cfg(test)]
 pub(crate) use audio::InputDriver;
@@ -25,6 +27,7 @@ pub(crate) use commands::shown_section_text;
 pub(crate) use input::{HeldPress, mix_raw_input};
 pub(crate) use midi::MidiPreview;
 pub(crate) use midi::MidiTakeChanges;
+pub(crate) use param_touch::ParamTouches;
 #[cfg(test)]
 pub(crate) use playback::automation_step_due;
 #[cfg(test)]
@@ -118,9 +121,11 @@ impl SoundApp {
             midi_take_inputs: Vec::new(),
             midi_take_changes: Default::default(),
             play_loop: None,
+            paused_play_range: None,
             auditioning: false,
             lost_shown: 0,
             take_plan: None,
+            take_inputs: Vec::new(),
             record_alignment_pending: false,
             punch_tail_deadline: None,
             pass_dropouts: 0,
@@ -201,8 +206,10 @@ impl SoundApp {
             palette: palette::PaletteState::default(),
             preferences: preferences::PreferencesState::default(),
             forward: None,
+            escape_for_main: false,
             text_focused_in_other_window: false,
             video_window: video_window::SeparateState::default(),
+            native_plugins: Default::default(),
             pending_send_pre_fader: HashMap::new(),
             song_start_warning_doc: None,
             edit_scroll_into_view: None,
@@ -283,6 +290,10 @@ impl SoundApp {
             sim: None,
             record_hint: None,
             record_ready_lost: None,
+            note_wait: false,
+            note_start: None,
+            record_ready_asked: None,
+            note_lead: None,
             quit_requested: false,
             take_at_quit: false,
             quit_keeps_work: false,
@@ -293,6 +304,7 @@ impl SoundApp {
             touched: HashSet::new(),
             keep_merge: false,
             touched_sends: std::collections::HashSet::new(),
+            touched_params: ParamTouches::default(),
             last_write_at: i64::MIN,
             write_pass: crate::WritePass::default(),
             editor_states: Vec::new(),
@@ -502,6 +514,7 @@ impl SoundApp {
         // Saved preferences are read as they are: a record offset out of range would place every
         // take that far off, and a punch would wait that long for it.
         self.ui.record_offset = self.ui.record_offset.clamp(-crate::RECORD_OFFSET_LIMIT, crate::RECORD_OFFSET_LIMIT);
+        self.ui.input_offsets = crate::input_offsets::sanitized(&self.ui.input_offsets);
         self.follow_record_offset();
         // A saved state (a hand-edited `ui.json`) can hold more than the menu keeps: keep the newest
         // (the list is newest first) and have the host save the corrected list.
@@ -532,7 +545,8 @@ impl SoundApp {
         let mix_seen = |i: &egui::InputState| {
             self.ui.mix_separate && i.raw.viewports.get(&crate::mix_window::separate_viewport()).is_some_and(|mix| mix.visible() != Some(false))
         };
-        let hidden = ctx.input(|i| i.viewport().visible() == Some(false) && !mix_seen(i));
+        let plugin_seen = |i: &egui::InputState| i.raw.viewports.iter().any(|(id, w)| self.native_plugins.has(*id) && w.visible() != Some(false));
+        let hidden = ctx.input(|i| i.viewport().visible() == Some(false) && !mix_seen(i) && !plugin_seen(i));
         self.window_hidden = hidden;
         if hidden {
             self.pointer_down = false;
@@ -573,6 +587,7 @@ impl SoundApp {
             _ => None,
         };
         let light = theme::wants_light(self.ui.theme, os);
+        theme::dress_windows(ctx, self.ui.theme);
         let want = (light, theme::look_generation());
         if self.theme_applied != Some(want) || theme::is_light() != light {
             theme::apply(ctx, light);
@@ -649,7 +664,7 @@ impl SoundApp {
         self.await_output();
         self.say_unasked_settings();
         // While hidden the pointer state is stale (see above): a held audition ends.
-        self.follow_auditions(!hidden && ctx.input(|i| i.pointer.any_down()));
+        self.follow_auditions(!hidden && (ctx.input(|i| i.pointer.any_down()) || self.native_plugins.pointer_down(ctx)));
         // Auditions go after the session that has their track.
         self.forward_auditions_in_frame();
         self.open_inserted();
@@ -662,6 +677,7 @@ impl SoundApp {
         self.write_automation();
         self.autosave();
         self.service_midi(self.uptime);
+        self.service_wait_for_note(ctx);
         self.service_midi_output(self.uptime);
         self.update_midi_preview();
         // Not while the output device's answer is outstanding: the input opens on this thread,
@@ -1029,6 +1045,12 @@ impl SoundApp {
                 p.set_auditions(self.engine.auditions());
             }
         }
+    }
+
+    /// Whether a text field has the keyboard in a window other than the main one, which the macOS menu bar leaves the
+    /// editing keys to.
+    pub fn types_in_other_window(&self) -> bool {
+        self.ui.mix_separate && self.text_focused_in_other_window || self.native_plugins.text_focused()
     }
 
     /// Ends the open undo step when this pass of a window (the main window, Mix or a tool, each with its own

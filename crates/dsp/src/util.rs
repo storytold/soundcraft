@@ -140,7 +140,7 @@ impl Smoother {
 
 /// Topology-preserving-transform state-variable filter, 12 dB per octave: its corner can move while
 /// it plays without a click. `g` is `tan(pi * corner / sample rate)`, `k` is 1 / Q.
-#[derive(Debug, Clone, Copy, Default)]
+#[derive(Debug, Clone, Copy, Default, PartialEq)]
 pub(crate) struct Svf {
     ic1: f32,
     ic2: f32,

@@ -806,14 +806,14 @@ impl GuiLink {
 
     /// Main-thread housekeeping: runs a requested `on_main_thread`, restarts a plugin that asked
     /// for it (its new latency counts from there), follows the plugin's
-    /// show/hide/closed requests, and returns the parameter edits reported since the last call.
+    /// show/hide/closed requests, and returns what was reported about parameters since the last call.
     ///
     /// The plugin is called without the lock, and may run a nested event loop (a dialog it opens)
     /// that closes the editor, drops the instance or gets here again: the first two wait until this
-    /// returns, and a nested `idle` only hands over the edits.
+    /// returns, and a nested `idle` only hands over the reports.
     ///
     /// `plugin` is the name a crash in it is noted under.
-    pub fn idle(&self, plugin: &str) -> Vec<(u32, f64)> {
+    pub fn idle(&self, plugin: &str) -> Vec<super::events::Report> {
         if !on_main_thread() {
             return Vec::new();
         }

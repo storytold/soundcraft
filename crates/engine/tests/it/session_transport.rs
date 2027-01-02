@@ -59,7 +59,7 @@ fn audition_handles_insertion_clamps_at_zero_and_refuses_an_empty_or_busy_range(
 
     // Requests still waiting for the window count, as the transport flags do not change until they run.
     engine.transport = TransportStatus::default();
-    for queued in [TransportRequest::Play, TransportRequest::Record] {
+    for queued in [TransportRequest::Play, TransportRequest::Record(Default::default())] {
         engine.transport_requests = vec![queued];
         assert!(engine.execute("transport.audition", &params).is_err());
         assert_eq!(engine.transport_requests.len(), 1, "the refused audition queued nothing");
@@ -73,7 +73,15 @@ fn audition_handles_insertion_clamps_at_zero_and_refuses_an_empty_or_busy_range(
 #[test]
 fn replacing_session_resets_status_and_discards_old_transport_requests() {
     let mut engine = Engine::default();
-    engine.transport = TransportStatus { playing: true, recording: true, record_ready: true, position: 48_000 };
+    engine.transport = TransportStatus {
+        playing: true,
+        recording: true,
+        record_ready: true,
+        waiting_for_note: true,
+        position: 48_000,
+        paused: false,
+        paused_selection: None,
+    };
     engine.execute("transport.play", &json!({})).unwrap();
     engine.execute("transport.record", &json!({})).unwrap();
     let mut session = Session::default();
@@ -94,6 +102,97 @@ fn failed_new_session_keeps_the_current_transport() {
     assert!(engine.execute("session.new", &json!({"sample_rate": 0})).is_err());
     assert_eq!(engine.transport, status);
     assert_eq!(engine.transport_requests, requests);
+}
+
+/// With Wait for Note on, a Record from stop only arms the transport: a Play from a place queued
+/// after it starts the take there and is not refused as if a take already ran. The Record button
+/// (`transport.record_ready`) while recording punches out, so a take that it ends is ending.
+#[test]
+fn a_record_that_only_arms_lets_play_from_through_and_record_ready_ends_a_take() {
+    let mut engine = Engine::default();
+    engine.execute("track.new", &json!({"kind": "instrument", "name": "Keys"})).unwrap();
+    engine.execute("mix.record_arm", &json!({"value": true})).unwrap();
+    engine.execute("options.wait_for_note", &json!({"value": true})).unwrap();
+    engine.execute("transport.record", &json!({})).unwrap();
+    assert!(!engine.records_on(), "the Record only arms");
+    engine.execute("transport.play", &json!({"from": 48_000})).expect("Play from a place in Record Ready");
+    assert!(engine.records_on(), "the Play starts the take");
+    engine.transport_requests.clear();
+    engine.transport = TransportStatus { playing: true, recording: true, ..TransportStatus::default() };
+    engine.execute("transport.record_ready", &json!({})).unwrap();
+    assert!(engine.take_is_ending(), "the Record button punches out");
+}
+
+/// An engine paused at `at` with the edit insertion at 0.
+fn paused_at(at: i64) -> Engine {
+    let mut engine = Engine::default();
+    engine.transport =
+        TransportStatus { paused: true, paused_selection: Some(engine.session().edit.selection), position: at, ..TransportStatus::default() };
+    engine
+}
+
+#[test]
+fn rewind_and_fast_forward_step_from_the_paused_playhead() {
+    let mut engine = paused_at(1_440_000);
+    assert_eq!(engine.session().edit.selection.start, 0);
+    engine.execute("transport.fast_forward", &json!({"seconds": 1})).unwrap();
+    assert_eq!(engine.transport_requests, vec![TransportRequest::Step(1_440_000 + 48_000)]);
+    let mut engine = paused_at(1_440_000);
+    engine.execute("transport.rewind", &json!({"seconds": 1})).unwrap();
+    assert_eq!(engine.transport_requests, vec![TransportRequest::Step(1_440_000 - 48_000)]);
+}
+
+#[test]
+fn add_marker_uses_the_paused_playhead() {
+    let mut engine = paused_at(1_440_000);
+    engine.execute("markers.add", &json!({})).unwrap();
+    assert_eq!(engine.session().markers.last().unwrap().start, 1_440_000);
+}
+
+#[test]
+fn next_and_previous_marker_step_from_the_paused_playhead() {
+    let mut engine = paused_at(1_440_000);
+    for at in [480_000, 2_400_000] {
+        engine.execute("markers.add", &json!({"name": "M", "at": at})).unwrap();
+    }
+    assert_eq!(engine.session().edit.selection.start, 0);
+    engine.execute("markers.next", &json!({})).unwrap();
+    assert_eq!(engine.transport_requests, vec![TransportRequest::Cue(2_400_000)]);
+    let mut engine = paused_at(1_440_000);
+    for at in [480_000, 2_400_000] {
+        engine.execute("markers.add", &json!({"name": "M", "at": at})).unwrap();
+    }
+    engine.execute("markers.previous", &json!({})).unwrap();
+    assert_eq!(engine.transport_requests, vec![TransportRequest::Cue(480_000)]);
+}
+
+#[test]
+fn a_pause_ends_when_the_selection_changes() {
+    let mut engine = paused_at(1_440_000);
+    assert!(engine.is_paused());
+    assert_eq!(engine.transport_position(), 1_440_000);
+    engine.execute("edit.select", &json!({"start": 96_000})).unwrap();
+    assert!(!engine.is_paused());
+    assert_eq!(engine.transport_position(), 96_000);
+    engine.execute("transport.fast_forward", &json!({"seconds": 1})).unwrap();
+    assert_eq!(engine.transport_requests, vec![TransportRequest::Step(96_000 + 48_000)]);
+    assert_eq!(engine.execute("transport.status", &json!({})).unwrap()["paused"], json!(false));
+}
+
+#[test]
+fn selecting_again_where_the_selection_already_is_ends_the_pause() {
+    for params in [json!({"start": 0}), json!({"start": 0, "end": 0})] {
+        let mut engine = paused_at(1_440_000);
+        let before = engine.session().edit.selection;
+        engine.execute("edit.select", &params).unwrap();
+        assert_eq!(engine.session().edit.selection, before, "the click lands on the selection that is there");
+        assert!(!engine.is_paused(), "{params}");
+        assert_eq!(engine.transport_position(), before.start);
+    }
+    // Choosing tracks only leaves the selection, and the pause, alone.
+    let mut engine = paused_at(1_440_000);
+    engine.execute("edit.select", &json!({"tracks": []})).unwrap();
+    assert!(engine.is_paused());
 }
 
 /// #1969: Down/Up put the left and right locators at the playhead, the play position while playing

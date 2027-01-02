@@ -57,7 +57,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Record Safe",
             [],
             None,
-            "{tracks?, value?: bool} — a track in Record Safe can't be record-enabled; one that is leaves record",
+            "{tracks?, value?: bool} — a track in Record Safe can't be record-enabled; one that is leaves record, but a take it is recording goes on to the end of the pass",
             has_selection,
             record_safe
         ),
@@ -631,7 +631,7 @@ fn record_arm(e: &mut Engine, p: &Value) -> Result<Value> {
     let (kept_out, change): (Vec<_>, Vec<_>) = tracks.into_iter().partition(|t| v && safe::is_on(s, *t));
     let s = e.runtime_session_mut();
     let mut unchanged = Vec::new();
-    let mut changed = false;
+    let mut switched = Vec::new();
     for t in change {
         let Some(tr) = s.track_mut(t) else { continue };
         if recording && !tr.kind.is_midi() {
@@ -642,9 +642,12 @@ fn record_arm(e: &mut Engine, p: &Value) -> Result<Value> {
             }
         } else if tr.mixer.record_arm != v {
             tr.mixer.record_arm = v;
-            changed = true;
+            switched.push(t);
         }
     }
+    let changed = !switched.is_empty();
+    // A track Record Safe took out of record, armed again, records as its record enable says from here.
+    e.forget_safe_takes(&switched);
     let mut reply = json!({"value": v, "record_safe": kept_out});
     if !unchanged.is_empty() {
         if !changed && !names_midi {
@@ -656,7 +659,10 @@ fn record_arm(e: &mut Engine, p: &Value) -> Result<Value> {
 }
 
 /// Put tracks in Record Safe or release them. A take being recorded goes on: what a pass records
-/// is settled when it starts.
+/// is settled when it starts. A track put in Record Safe leaves record, but one that was recording
+/// goes on to the end of the pass ([`Engine::safe_takes`]), also once it is released, and an audio
+/// track keeps its input until then. A MIDI or instrument track that is armed again follows its
+/// record enable from there, as [`record_arm`] says.
 fn record_safe(e: &mut Engine, p: &Value) -> Result<Value> {
     const CMD: &str = "mix.record_safe";
     let mut tracks = tracks_required(e, CMD, p)?;
@@ -671,6 +677,10 @@ fn record_safe(e: &mut Engine, p: &Value) -> Result<Value> {
     }
     let v = value.unwrap_or_else(|| !tracks.iter().all(|t| safe::is_on(s, *t)));
     tracks.retain(|t| safe::is_on(s, *t) != v);
+    // Those it takes out of record: their takes go on.
+    let recording: Vec<TrackId> =
+        if v { tracks.iter().copied().filter(|t| s.track(*t).is_some_and(|tr| tr.mixer.record_arm)).collect() } else { Vec::new() };
+    e.note_safe_takes(recording);
     if !tracks.is_empty() {
         let s = e.session_mut();
         for t in &tracks {
@@ -2303,9 +2313,11 @@ fn insert_move(e: &mut Engine, p: &Value) -> Result<Value> {
     }
     let slot8 = |k: usize| u8::try_from(k).map_err(|_| bad("mix.insert_move", "slot"));
     let (from8, to8) = (slot8(from)?, slot8(to)?);
+    let mut moved_lanes = false;
     if let Some(tr) = e.session_mut().track_mut(t) {
         let used = |k: usize| tr.mixer.inserts.get(k).is_some_and(Option::is_some);
         let (from_used, to_used) = (used(from), used(to));
+        moved_lanes = from_used || to_used;
         tr.mixer.inserts.swap(from, to);
         // Automation is keyed by slot: each plugin's goes with it, the lane on show too. A slot with no plugin has
         // nothing to hand over: moving a plugin into it replaces the curves there, as a drag does, and when both are
@@ -2330,6 +2342,10 @@ fn insert_move(e: &mut Engine, p: &Value) -> Result<Value> {
                 tr.view = format!("plugin:{}:{param}", char::from(b'a' + moved(slot)));
             }
         }
+    }
+    if moved_lanes {
+        e.note_lanes_moved(t, from);
+        e.note_lanes_moved(t, to);
     }
     e.swap_auditions(t, from, to);
     // Two instances of one plugin swapped must swap their live settings too.
@@ -2485,6 +2501,7 @@ fn insert_transfer(e: &mut Engine, p: &Value) -> Result<Value> {
     }
     e.replace_rewidened_states(&before);
     e.replace_plugin_state(to_t, to);
+    e.note_lanes_moved(to_t, to);
     e.retake_insert(to_t, to);
     Ok(json!({"track": to_t, "slot": to, "widened": widened}))
 }

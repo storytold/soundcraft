@@ -73,9 +73,10 @@ fn streamed_ranges(
     const RUN: usize = soundcraft_mix::OVERVIEW_FRAMES;
     const BLOCK: usize = detail::BLOCK as usize;
     let frames = usize::try_from(st.frames()).unwrap_or(usize::MAX);
-    // Rounded, as a stretched clip's first frame can come out a hair before it.
-    let (a, b) = (from.round().max(0.0) as usize, (to.max(0.0) as usize).saturating_add(1).min(frames));
-    let (first, end) = (first.round().max(0.0) as usize, (last.max(0.0) as usize).saturating_add(1).min(frames));
+    // A stretched clip's first and last frame can come out a hair before where they are.
+    let past = |pos: f64| ((pos.max(0.0) + 1e-6) as usize).saturating_add(1).min(frames);
+    let (a, b) = (from.round().max(0.0) as usize, past(to));
+    let (first, end) = (first.round().max(0.0) as usize, past(last));
     if a >= b {
         return Vec::new();
     }

@@ -396,6 +396,7 @@ pub(crate) fn spike_session(spike_at: usize) -> (Arc<Shared>, AudioState, Sender
         playing: AtomicBool::new(false),
         speed: AtomicU32::new(1000),
         meters: Mutex::new(MeterSnapshot::default()),
+        event_start: AtomicI64::new(i64::MIN),
         output_latency: Default::default(),
         probe: Default::default(),
         one_device: AtomicBool::new(true),
@@ -696,6 +697,7 @@ fn tone_session() -> (Arc<Shared>, AudioState, Sender<Cmd>) {
         playing: AtomicBool::new(false),
         speed: AtomicU32::new(1000),
         meters: Mutex::new(MeterSnapshot::default()),
+        event_start: AtomicI64::new(i64::MIN),
         output_latency: Default::default(),
         probe: Default::default(),
         one_device: AtomicBool::new(true),
@@ -941,6 +943,7 @@ fn a_block_that_panics_goes_silent_and_is_reported_once() {
         playing: AtomicBool::new(true),
         speed: AtomicU32::new(1000),
         meters: Mutex::new(MeterSnapshot::default()),
+        event_start: AtomicI64::new(i64::MIN),
         output_latency: Default::default(),
         probe: Default::default(),
         one_device: AtomicBool::new(true),
@@ -1243,6 +1246,7 @@ fn audio_state_plays_and_stops_at_end() {
         playing: AtomicBool::new(false),
         speed: AtomicU32::new(1000),
         meters: Mutex::new(MeterSnapshot::default()),
+        event_start: AtomicI64::new(i64::MIN),
         output_latency: Default::default(),
         probe: Default::default(),
         one_device: AtomicBool::new(true),
@@ -1270,6 +1274,7 @@ fn short_device_callbacks_render_short_mix_blocks() {
         playing: AtomicBool::new(false),
         speed: AtomicU32::new(1000),
         meters: Mutex::new(MeterSnapshot::default()),
+        event_start: AtomicI64::new(i64::MIN),
         output_latency: Default::default(),
         probe: Default::default(),
         one_device: AtomicBool::new(true),
@@ -1318,6 +1323,7 @@ fn audio_output_state_with(
         playing: AtomicBool::new(false),
         speed: AtomicU32::new(1000),
         meters: Mutex::new(MeterSnapshot::default()),
+        event_start: AtomicI64::new(i64::MIN),
         output_latency: Default::default(),
         probe: Default::default(),
         one_device: AtomicBool::new(true),
@@ -2091,6 +2097,7 @@ fn surround_main_maps_to_device_channels_or_folds_down() {
         playing: AtomicBool::new(false),
         speed: AtomicU32::new(1000),
         meters: Mutex::new(MeterSnapshot::default()),
+        event_start: AtomicI64::new(i64::MIN),
         output_latency: Default::default(),
         probe: Default::default(),
         one_device: AtomicBool::new(true),
@@ -2133,6 +2140,7 @@ fn instances_arrive_with_the_session_and_leave_through_the_return_channel() {
         playing: AtomicBool::new(false),
         speed: AtomicU32::new(1000),
         meters: Mutex::new(MeterSnapshot::default()),
+        event_start: AtomicI64::new(i64::MIN),
         output_latency: Default::default(),
         probe: Default::default(),
         one_device: AtomicBool::new(true),
@@ -2466,6 +2474,7 @@ fn the_audio_state_comes_back_even_when_the_callback_is_released_late_on_another
         playing: AtomicBool::new(false),
         speed: AtomicU32::new(1000),
         meters: Mutex::new(MeterSnapshot::default()),
+        event_start: AtomicI64::new(i64::MIN),
         output_latency: Default::default(),
         probe: Default::default(),
         one_device: AtomicBool::new(true),
@@ -2499,6 +2508,7 @@ fn sessions_stop_going_out_once_the_audio_state_has_come_back_but_removed_editor
             playing: AtomicBool::new(false),
             speed: AtomicU32::new(1000),
             meters: Mutex::new(MeterSnapshot::default()),
+            event_start: AtomicI64::new(i64::MIN),
             output_latency: Default::default(),
             probe: Default::default(),
             one_device: AtomicBool::new(true),
@@ -2581,6 +2591,7 @@ fn dropping_the_player_closes_its_editors_on_the_dropping_thread() {
         playing: AtomicBool::new(false),
         speed: AtomicU32::new(1000),
         meters: Mutex::new(MeterSnapshot::default()),
+        event_start: AtomicI64::new(i64::MIN),
         output_latency: Default::default(),
         probe: Default::default(),
         one_device: AtomicBool::new(true),
@@ -3382,6 +3393,7 @@ fn the_silent_clock_hands_its_audio_state_back_when_stopped() {
         playing: AtomicBool::new(false),
         speed: AtomicU32::new(1000),
         meters: Mutex::new(MeterSnapshot::default()),
+        event_start: AtomicI64::new(i64::MIN),
         output_latency: Default::default(),
         probe: Default::default(),
         one_device: AtomicBool::new(true),
@@ -4000,6 +4012,7 @@ fn replaced_sessions_are_freed_on_the_ui_thread() {
         playing: AtomicBool::new(false),
         speed: AtomicU32::new(1000),
         meters: Mutex::new(MeterSnapshot::default()),
+        event_start: AtomicI64::new(i64::MIN),
         output_latency: Default::default(),
         probe: Default::default(),
         one_device: AtomicBool::new(true),
@@ -4038,6 +4051,7 @@ fn looping_wraps() {
         playing: AtomicBool::new(false),
         speed: AtomicU32::new(1000),
         meters: Mutex::new(MeterSnapshot::default()),
+        event_start: AtomicI64::new(i64::MIN),
         output_latency: Default::default(),
         probe: Default::default(),
         one_device: AtomicBool::new(true),
@@ -4068,6 +4082,7 @@ fn playing_from_before_a_loop_reaches_its_end_then_stays_inside_it() {
         playing: AtomicBool::new(false),
         speed: AtomicU32::new(1000),
         meters: Mutex::new(MeterSnapshot::default()),
+        event_start: AtomicI64::new(i64::MIN),
         output_latency: Default::default(),
         probe: Default::default(),
         one_device: AtomicBool::new(true),
@@ -4117,6 +4132,7 @@ fn locate_while_playing_drops_the_old_position_audio() {
             playing: AtomicBool::new(false),
             speed: AtomicU32::new(1000),
             meters: Mutex::new(MeterSnapshot::default()),
+            event_start: AtomicI64::new(i64::MIN),
             output_latency: Default::default(),
             probe: Default::default(),
             one_device: AtomicBool::new(true),
@@ -4168,6 +4184,7 @@ fn play_again_from_the_start_hears_nothing_of_the_last_pass() {
             playing: AtomicBool::new(false),
             speed: AtomicU32::new(1000),
             meters: Mutex::new(MeterSnapshot::default()),
+            event_start: AtomicI64::new(i64::MIN),
             output_latency: Default::default(),
             probe: Default::default(),
             one_device: AtomicBool::new(true),
@@ -4464,6 +4481,7 @@ fn only_input_monitored_tracks_are_heard_and_metered_after_playback_stops() {
         playing: AtomicBool::new(false),
         speed: AtomicU32::new(1000),
         meters: Mutex::new(MeterSnapshot::default()),
+        event_start: AtomicI64::new(i64::MIN),
         output_latency: Default::default(),
         probe: Default::default(),
         one_device: AtomicBool::new(true),
@@ -4513,6 +4531,7 @@ fn the_armed_input_option_keeps_a_stopped_armed_track_heard() {
         playing: AtomicBool::new(false),
         speed: AtomicU32::new(1000),
         meters: Mutex::new(MeterSnapshot::default()),
+        event_start: AtomicI64::new(i64::MIN),
         output_latency: Default::default(),
         probe: Default::default(),
         one_device: AtomicBool::new(true),
@@ -4561,6 +4580,7 @@ fn monitoring_turned_off_while_stopped_does_not_replay_rendered_input() {
         playing: AtomicBool::new(false),
         speed: AtomicU32::new(1000),
         meters: Mutex::new(MeterSnapshot::default()),
+        event_start: AtomicI64::new(i64::MIN),
         output_latency: Default::default(),
         probe: Default::default(),
         one_device: AtomicBool::new(true),
@@ -4602,6 +4622,7 @@ fn monitoring_turned_on_while_stopped_starts_with_the_newest_input() {
         playing: AtomicBool::new(false),
         speed: AtomicU32::new(1000),
         meters: Mutex::new(MeterSnapshot::default()),
+        event_start: AtomicI64::new(i64::MIN),
         output_latency: Default::default(),
         probe: Default::default(),
         one_device: AtomicBool::new(true),
@@ -4642,6 +4663,7 @@ fn monitor_session(session_rate: u32, device_rate: u32) -> (AudioState, Sender<C
         playing: AtomicBool::new(false),
         speed: AtomicU32::new(1000),
         meters: Mutex::new(MeterSnapshot::default()),
+        event_start: AtomicI64::new(i64::MIN),
         output_latency: Default::default(),
         probe: Default::default(),
         one_device: AtomicBool::new(true),
@@ -5020,6 +5042,7 @@ fn keyboard_session() -> (AudioState, Sender<Cmd>, Arc<midi::MidiFeed>, soundcra
         playing: AtomicBool::new(false),
         speed: AtomicU32::new(1000),
         meters: Mutex::new(MeterSnapshot::default()),
+        event_start: AtomicI64::new(i64::MIN),
         output_latency: Default::default(),
         probe: Default::default(),
         one_device: AtomicBool::new(true),
@@ -5059,6 +5082,7 @@ fn a_punch_reaches_the_mix_and_ends_with_its_pass() {
         playing: AtomicBool::new(false),
         speed: AtomicU32::new(1000),
         meters: Mutex::new(MeterSnapshot::default()),
+        event_start: AtomicI64::new(i64::MIN),
         output_latency: Default::default(),
         probe: Default::default(),
         one_device: AtomicBool::new(true),
@@ -5944,6 +5968,7 @@ fn live_midi_keeps_its_order_and_its_time_at_another_device_rate() {
         playing: AtomicBool::new(false),
         speed: AtomicU32::new(1000),
         meters: Mutex::new(MeterSnapshot::default()),
+        event_start: AtomicI64::new(i64::MIN),
         output_latency: Default::default(),
         probe: Default::default(),
         one_device: AtomicBool::new(true),
@@ -6115,6 +6140,7 @@ fn the_age_of_a_midi_event_is_counted_at_the_transport_speed() {
         playing: AtomicBool::new(false),
         speed: AtomicU32::new(500),
         meters: Mutex::new(MeterSnapshot::default()),
+        event_start: AtomicI64::new(i64::MIN),
         output_latency: Default::default(),
         probe: Default::default(),
         one_device: AtomicBool::new(true),
@@ -7361,6 +7387,414 @@ fn the_callback_keeps_its_buffers_where_they_are() {
 }
 
 #[test]
+fn wait_for_note_puts_the_first_event_at_the_start_and_keeps_what_follows_in_its_place() {
+    let (mut st, tx, feed, ..) = keyboard_session();
+    let mut out = vec![0.0f32; 2048];
+    let mut ports = [0u64; 16];
+    ports[0] = u64::MAX;
+    feed.wait_for_event(ports, 1 << (0x9 & 7));
+    // Stopped and waiting: a key, and another 10 ms later, both before the UI starts the pass.
+    feed.set_clock(1_000);
+    feed.receive(0, &[0x90, 60, 100]);
+    st.fill(&mut out, 2);
+    feed.set_clock(11_000);
+    feed.receive(0, &[0x90, 64, 100]);
+    st.fill(&mut out, 2);
+    let at = feed.waited_event().unwrap();
+    assert_eq!(at, 1_000);
+    // The UI starts the pass 20 ms after the first key, and stops waiting before the audio
+    // thread reads the command; a key arrives meanwhile.
+    feed.set_clock(21_000);
+    feed.begin_pass_on_event(at);
+    tx.send(Cmd::Recording(true, 0)).unwrap();
+    tx.send(Cmd::PlayFromEvent { id: 0, from: 48_000, end: None, looped: None, at }).unwrap();
+    feed.stop_waiting();
+    feed.receive(0, &[0x90, 67, 100]);
+    st.fill(&mut out, 2);
+    assert_eq!(st.shared.event_start.load(Ordering::Relaxed), 960, "the playhead started 20 ms past the start point");
+    feed.set_clock(31_000);
+    feed.receive(0, &[0x80, 60, 0]);
+    st.fill(&mut out, 2);
+    let mut rec = Vec::new();
+    feed.take_recorded(&mut rec);
+    let got: Vec<(u8, u8, i64)> = rec.iter().map(|e| (e.status, e.data1, e.at)).collect();
+    assert_eq!(got.iter().map(|e| (e.0, e.1)).collect::<Vec<_>>(), [(0x90, 60), (0x90, 64), (0x90, 67), (0x80, 60)], "{got:?}");
+    assert_eq!(got[0].2, 48_000, "the key that started the pass is at its start");
+    assert_eq!(got[1].2, 48_000 + 480, "10 ms later");
+    // It arrived as the pass started: at the playhead, the last place before it.
+    assert!((48_000 + 959..=48_000 + 960).contains(&got[2].2), "20 ms later: {got:?}");
+    assert!(got[3].2 > got[2].2, "and on from there: {got:?}");
+}
+
+/// Retrospective Record keeps what is played while the transport runs without recording. While
+/// it waits for a note the transport stands still: nothing played then is kept for it, nor the
+/// event that starts the pass, which is the take's. The Play that the event starts leaves its
+/// number in that queue, as every Play does.
+#[test]
+fn wait_for_note_keeps_nothing_for_retrospective_record_and_marks_its_play() {
+    let (mut st, tx, feed, ..) = keyboard_session();
+    let mut out = vec![0.0f32; 2048];
+    let mut ports = [0u64; 16];
+    ports[0] = u64::MAX;
+    feed.wait_for_event(ports, 1 << (0x9 & 7));
+    feed.set_clock(500);
+    feed.receive(0, &[0xB0, 1, 64]);
+    feed.set_clock(1_000);
+    feed.receive(0, &[0x90, 60, 100]);
+    st.fill(&mut out, 2);
+    let at = feed.waited_event().unwrap();
+    feed.set_clock(5_000);
+    feed.begin_pass_on_event(at);
+    tx.send(Cmd::Recording(true, 0)).unwrap();
+    tx.send(Cmd::PlayFromEvent { id: 7, from: 48_000, end: None, looped: None, at }).unwrap();
+    feed.stop_waiting();
+    st.fill(&mut out, 2);
+    feed.set_clock(9_000);
+    feed.receive(0, &[0x80, 60, 0]);
+    st.fill(&mut out, 2);
+    let mut retro = Vec::new();
+    assert_eq!(feed.take_retro(&mut retro), 0);
+    assert_eq!(retro.iter().map(|e| e.play()).collect::<Vec<_>>(), [Some(7)], "only the mark of the Play: {retro:?}");
+    let mut rec = Vec::new();
+    feed.take_recorded(&mut rec);
+    assert_eq!(rec.iter().map(|e| (e.status, e.data1)).collect::<Vec<_>>(), [(0x90, 60), (0x80, 60)], "the take has the key and its release");
+}
+
+/// The pass that a note starts is a playback of its own: it starts the counts of a Play afresh
+/// (the loop rounds, where it started), not going on with those of the playback before it, which
+/// Retrospective Record would place what is played after a punch-out by.
+#[test]
+fn a_pass_that_a_note_starts_counts_its_rounds_from_its_own_start() {
+    let (mut st, tx, feed, ..) = keyboard_session();
+    let mut out = vec![0.0f32; 2048];
+    tx.send(Cmd::Play { id: 1, from: 0, end: None, looped: Some(soundcraft_time::Range::new(0, 9_600)) }).unwrap();
+    for _ in 0..24 {
+        st.fill(&mut out, 2);
+    }
+    let (_, _, laps, _) = st.play_counts();
+    assert!(laps >= 2, "the loop went round: {laps}");
+    tx.send(Cmd::Stop).unwrap();
+    st.fill(&mut out, 2);
+    let mut ports = [0u64; 16];
+    ports[0] = u64::MAX;
+    feed.wait_for_event(ports, 1 << (0x9 & 7));
+    feed.set_clock(1_000);
+    feed.receive(0, &[0x90, 60, 100]);
+    st.fill(&mut out, 2);
+    let at = feed.waited_event().unwrap();
+    feed.begin_pass_on_event(at);
+    tx.send(Cmd::Recording(true, 0)).unwrap();
+    tx.send(Cmd::PlayFromEvent { id: 2, from: 48_000, end: None, looped: None, at }).unwrap();
+    feed.stop_waiting();
+    st.fill(&mut out, 2);
+    let (wrapped, started, laps, retro_lap) = st.play_counts();
+    assert_eq!((wrapped, started.1, laps, retro_lap), (false, 0, 0, 0));
+    assert_eq!(started.0, 48_000, "from its start point");
+}
+
+/// The UI turns recording on and starts the transport with two commands, and a callback can run
+/// between them. What arrives meanwhile (the rest of a chord, the first key's release) is still
+/// held for the pass and written at its place after the first key: nothing is lost.
+#[test]
+fn wait_for_note_keeps_what_arrives_between_the_record_and_start_commands() {
+    let (mut st, tx, feed, ..) = keyboard_session();
+    let mut out = vec![0.0f32; 2048];
+    let mut ports = [0u64; 16];
+    ports[0] = u64::MAX;
+    feed.wait_for_event(ports, 1 << (0x9 & 7));
+    feed.set_clock(1_000);
+    feed.receive(0, &[0x90, 60, 100]);
+    st.fill(&mut out, 2);
+    let at = feed.waited_event().unwrap();
+    // The UI begins the pass and turns recording on; a callback reads that alone.
+    feed.set_clock(5_000);
+    feed.begin_pass_on_event(at);
+    tx.send(Cmd::Recording(true, 0)).unwrap();
+    st.fill(&mut out, 2);
+    // Then it stops waiting, a second key goes down and the first comes up, and only then is the
+    // start command read.
+    feed.stop_waiting();
+    feed.set_clock(6_000);
+    feed.receive(0, &[0x90, 64, 100]);
+    feed.set_clock(7_000);
+    feed.receive(0, &[0x80, 60, 0]);
+    tx.send(Cmd::PlayFromEvent { id: 0, from: 48_000, end: None, looped: None, at }).unwrap();
+    feed.set_clock(8_000);
+    st.fill(&mut out, 2);
+    let mut rec = Vec::new();
+    feed.take_recorded(&mut rec);
+    let got: Vec<(u8, u8, i64)> = rec.iter().map(|e| (e.status, e.data1, e.at)).collect();
+    assert_eq!(got, [(0x90, 60, 48_000), (0x90, 64, 48_000 + 240), (0x80, 60, 48_000 + 288)], "5 ms and 6 ms after the first key");
+}
+
+/// The key that starts the pass is played live like any other: it sounds until it is let go,
+/// also once the pass has started.
+#[test]
+fn the_key_that_starts_the_pass_keeps_sounding() {
+    for start in [false, true] {
+        let (mut st, tx, feed, ..) = keyboard_session();
+        let mut out = vec![0.0f32; 2048];
+        // The audio thread has the feed.
+        st.fill(&mut out, 2);
+        let mut ports = [0u64; 16];
+        ports[0] = u64::MAX;
+        feed.wait_for_event(ports, 1 << (0x9 & 7));
+        feed.set_clock(1_000);
+        feed.receive(0, &[0x90, 60, 100]);
+        assert!(heard(&mut st, 4), "the key sounds while the transport is stopped");
+        feed.set_clock(21_000);
+        if start {
+            let at = feed.waited_event().unwrap();
+            feed.begin_pass_on_event(at);
+            tx.send(Cmd::Recording(true, 0)).unwrap();
+            tx.send(Cmd::PlayFromEvent { id: 0, from: 48_000, end: None, looped: None, at }).unwrap();
+            feed.stop_waiting();
+        }
+        st.fill(&mut out, 2);
+        // Still down 20 ms to 100 ms later.
+        assert!(heard(&mut st, 4), "the key is still down, pass started: {start}");
+    }
+}
+
+/// With an output latency, the first live events after a pass that a note started land after
+/// what was held for it, also when the callback that reads them runs late. The playhead starts
+/// the output latency further on, so what the player hears lines up with the note, and the live
+/// events (placed where they were heard) count from the note as the held ones do.
+#[test]
+fn wait_for_note_places_the_first_live_events_after_the_held_ones_with_an_output_latency() {
+    for late in [0i64, 5_000] {
+        let (mut st, tx, feed, ..) = keyboard_session();
+        // 5 ms: 240 frames at 48 kHz.
+        st.shared.output_latency.observe(Some(std::time::Duration::from_millis(5)), 256, 48_000);
+        let mut out = vec![0.0f32; 2048];
+        let mut ports = [0u64; 16];
+        ports[0] = u64::MAX;
+        st.fill(&mut out, 2); // the audio thread has the feed
+        feed.wait_for_event(ports, 1 << (0x9 & 7));
+        feed.set_clock(1_000);
+        feed.receive(0, &[0x90, 60, 100]);
+        st.fill(&mut out, 2);
+        // Held: a key just before the UI starts the pass, 19.9 ms after the first.
+        feed.set_clock(20_900);
+        feed.receive(0, &[0x90, 64, 100]);
+        st.fill(&mut out, 2);
+        let at = feed.waited_event().unwrap();
+        feed.set_clock(21_000);
+        feed.begin_pass_on_event(at);
+        tx.send(Cmd::Recording(true, 0)).unwrap();
+        tx.send(Cmd::PlayFromEvent { id: 0, from: 48_000, end: None, looped: None, at }).unwrap();
+        feed.stop_waiting();
+        st.fill(&mut out, 2);
+        assert_eq!(st.shared.event_start.load(Ordering::Relaxed), 960 + 240, "20 ms after the note, plus the output latency");
+        // Live: a key 0.1 ms after the start, read by the next callback (1024 frames later, and
+        // `late` µs more).
+        feed.set_clock(21_100);
+        feed.receive(0, &[0x90, 67, 100]);
+        feed.set_clock(21_000 + 21_333 + late);
+        st.fill(&mut out, 2);
+        let mut rec = Vec::new();
+        feed.take_recorded(&mut rec);
+        let got: Vec<(u8, i64)> = rec.iter().map(|e| (e.data1, e.at)).collect();
+        assert_eq!(got.iter().map(|e| e.0).collect::<Vec<_>>(), [60, 64, 67], "late {late}: {got:?}");
+        assert_eq!(got[0].1, 48_000, "late {late}: the note that started the pass is at its start");
+        assert_eq!(got[1].1, 48_000 + 955, "late {late}: 19.9 ms later");
+        assert!(got[2].1 >= got[1].1, "late {late}: the live key is not before the held one: {got:?}");
+        if late == 0 {
+            // 20.1 ms after the note, to within a frame.
+            assert!((48_000 + 964..=48_000 + 966).contains(&got[2].1), "{got:?}");
+        }
+    }
+}
+
+/// Waiting, then started: the take of the held events, at 48 000 from the first.
+fn start_waited_pass(st: &mut AudioState, tx: &queue::Sender<Cmd>, feed: &midi::MidiFeed) -> Vec<midi::RecordedMidi> {
+    let mut out = vec![0.0f32; 2048];
+    let at = feed.waited_event().unwrap();
+    feed.set_clock(21_000);
+    feed.begin_pass_on_event(at);
+    tx.send(Cmd::Recording(true, 0)).unwrap();
+    tx.send(Cmd::PlayFromEvent { id: 0, from: 48_000, end: None, looped: None, at }).unwrap();
+    feed.stop_waiting();
+    st.fill(&mut out, 2);
+    let mut rec = Vec::new();
+    feed.take_recorded(&mut rec);
+    rec
+}
+
+/// More events while waiting than the audio thread holds for the pass: the take says that
+/// input was lost after what it held (the key's release may be among it), as for a full queue.
+/// The held room is that of the queue to the UI ([`callback::MIDI_HELD`]), so what it held fills
+/// that queue: the mark that does not fit is counted, and goes in ahead of the next event.
+#[test]
+fn wait_for_note_marks_a_loss_when_more_comes_than_it_holds() {
+    let (mut st, tx, feed, ..) = keyboard_session();
+    let mut out = vec![0.0f32; 2048];
+    let mut ports = [0u64; 16];
+    ports[0] = u64::MAX;
+    st.fill(&mut out, 2); // the audio thread has the feed (it reads the queue from the next callback)
+    feed.wait_for_event(ports, 1 << (0x9 & 7));
+    feed.set_clock(1_000);
+    feed.receive(0, &[0x90, 60, 100]);
+    // In batches the incoming queue takes, so it is the held room that runs out.
+    for i in 0..callback::MIDI_HELD as i64 {
+        feed.set_clock(1_001 + i);
+        feed.receive(0, &[0xB0, 1, 20]);
+        if i % 1000 == 999 {
+            st.fill(&mut out, 2);
+        }
+    }
+    feed.set_clock(20_000);
+    feed.receive(0, &[0x80, 60, 0]);
+    st.fill(&mut out, 2);
+    assert_eq!(feed.dropped(), 0, "the incoming queue never overflowed");
+    let mut rec = start_waited_pass(&mut st, &tx, &feed);
+    assert_eq!((rec[0].status, rec[0].data1, rec[0].at), (0x90, 60, 48_000));
+    assert_eq!(rec.len(), callback::MIDI_HELD, "all it held, and nothing more");
+    assert!(rec.iter().all(|e| !e.is_lost() && e.status != 0x80), "the release did not fit");
+    assert_eq!(feed.take_recorded_lost(), 1, "the loss after it is counted");
+    let held_last = rec[rec.len() - 1].at;
+    feed.set_clock(22_000);
+    feed.receive(0, &[0x90, 62, 100]);
+    st.fill(&mut out, 2);
+    rec.clear();
+    feed.take_recorded(&mut rec);
+    assert!(rec[0].is_lost() && rec[0].at >= held_last, "the mark, after what it held: {:?}", &rec[..rec.len().min(2)]);
+    assert_eq!((rec[1].status, rec[1].data1), (0x90, 62));
+}
+
+/// A burst right after the waited key, read over several callbacks before the pass starts (the
+/// UI starts it a frame later): all of it is in the take, the key's release too, as in a pass
+/// started with Play.
+#[test]
+fn wait_for_note_keeps_a_burst_that_spans_callbacks_before_the_pass_starts() {
+    let (mut st, tx, feed, ..) = keyboard_session();
+    let mut out = vec![0.0f32; 2048];
+    let mut ports = [0u64; 16];
+    ports[0] = u64::MAX;
+    st.fill(&mut out, 2); // the audio thread has the feed (it reads the queue from the next callback)
+    feed.wait_for_event(ports, 1 << (0x9 & 7));
+    feed.set_clock(1_000);
+    feed.receive(0, &[0x90, 60, 100]);
+    for i in 0..2000i64 {
+        feed.set_clock(1_001 + i * 10);
+        feed.receive(0, &[0xB0, 1, (i & 0x7F) as u8]);
+        if i % 500 == 499 {
+            st.fill(&mut out, 2);
+        }
+    }
+    feed.set_clock(20_100);
+    feed.receive(0, &[0x80, 60, 0]);
+    st.fill(&mut out, 2);
+    let rec = start_waited_pass(&mut st, &tx, &feed);
+    assert_eq!(feed.dropped(), 0, "the queue never overflowed");
+    let lost: Vec<_> = rec.iter().filter(|e| e.is_lost()).collect();
+    assert!(lost.is_empty(), "nothing was lost: {lost:?}");
+    assert_eq!((rec[0].status, rec[0].data1, rec[0].at), (0x90, 60, 48_000));
+    let cc: Vec<u8> = rec.iter().filter(|e| e.status == 0xB0).map(|e| e.data2).collect();
+    assert_eq!(cc.len(), 2000, "every controller");
+    assert!(cc.iter().enumerate().all(|(i, v)| usize::from(*v) == i & 0x7F), "in order");
+    let off = rec.iter().find(|e| e.status == 0x80 && e.data1 == 60).expect("the key's release");
+    assert_eq!(off.at, 48_000 + 916, "where it was released: 19.1 ms after the key");
+}
+
+/// A port that loses its input while waiting (its queue overflowed, or it was closed): the take
+/// says so at the place of the loss.
+#[test]
+fn wait_for_note_keeps_a_loss_while_waiting_in_the_take() {
+    let (mut st, tx, feed, ..) = keyboard_session();
+    let mut out = vec![0.0f32; 2048];
+    let mut ports = [0u64; 16];
+    ports[0] = u64::MAX;
+    feed.wait_for_event(ports, 1 << (0x9 & 7));
+    feed.set_clock(1_000);
+    feed.receive(0, &[0x90, 60, 100]);
+    st.fill(&mut out, 2);
+    feed.set_clock(11_000);
+    feed.port_lost(0);
+    st.fill(&mut out, 2);
+    let rec = start_waited_pass(&mut st, &tx, &feed);
+    let got: Vec<(u8, i64)> = rec.iter().map(|e| (e.status, e.at)).collect();
+    assert_eq!(got, [(0x90, 48_000), (midi::RecordedMidi::LOST, 48_000 + 480)], "the loss 10 ms after the key");
+}
+
+/// Waiting, the callback has begun to read the queue when the key that starts the pass comes,
+/// and the queue overflows right after it: the loss is held for the pass with the key, at its
+/// place, though nothing was waited for yet when the callback began.
+#[test]
+fn wait_for_note_keeps_a_loss_that_follows_the_key_read_in_the_same_callback() {
+    let (mut st, tx, feed, ..) = keyboard_session();
+    let mut out = vec![0.0f32; 2048];
+    let mut ports = [0u64; 16];
+    ports[0] = u64::MAX;
+    feed.wait_for_event(ports, 1 << (0x9 & 7));
+    // The audio thread has the feed.
+    st.fill(&mut out, 2);
+    // Controllers do not start the pass: the queue is all but full before the key.
+    feed.set_clock(500);
+    for _ in 0..midi::INCOMING - 1 {
+        feed.receive(0, &[0xB0, 1, 20]);
+    }
+    let reads = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let (f, n) = (Arc::clone(&feed), Arc::clone(&reads));
+    feed.while_read(Some(Box::new(move || match n.fetch_add(1, Ordering::Relaxed) {
+        0 => {
+            // The key takes the last place; what comes 100 us later is dropped.
+            f.set_clock(1_000);
+            f.receive(0, &[0x90, 60, 100]);
+            f.set_clock(1_100);
+            f.receive(0, &[0xB0, 1, 30]);
+        }
+        2 => {
+            // There is room again: the mark of the loss goes in, then the controller.
+            f.set_clock(1_200);
+            f.receive(0, &[0xB0, 1, 40]);
+        }
+        _ => {}
+    })));
+    st.fill(&mut out, 2);
+    feed.while_read(None);
+    assert_eq!(feed.waited_event(), Some(1_000));
+    // The port's flag for that loss, read by the next callback, is the same loss.
+    feed.set_clock(2_000);
+    st.fill(&mut out, 2);
+    let rec = start_waited_pass(&mut st, &tx, &feed);
+    let got: Vec<(u8, u8, i64)> = rec.iter().map(|e| (e.status, e.data1, e.at)).collect();
+    assert_eq!(
+        got,
+        [(0x90, 60, 48_000), (midi::RecordedMidi::LOST, 0, 48_000 + 4), (0xB0, 1, 48_000 + 9)],
+        "the key, the loss 100 us after it, then what fitted again"
+    );
+}
+
+#[test]
+fn events_before_the_one_wait_for_note_waited_for_or_after_a_plain_play_are_not_held() {
+    let (mut st, tx, feed, ..) = keyboard_session();
+    let mut out = vec![0.0f32; 2048];
+    let mut ports = [0u64; 16];
+    ports[0] = u64::MAX;
+    feed.wait_for_event(ports, 1 << (0x9 & 7));
+    feed.set_clock(1_000);
+    // A release of a key pressed before does not start it, and is not in the take.
+    feed.receive(0, &[0x80, 59, 0]);
+    st.fill(&mut out, 2);
+    feed.set_clock(2_000);
+    feed.receive(0, &[0x90, 60, 100]);
+    st.fill(&mut out, 2);
+    // Stop while waiting: the held key goes, and a later plain pass does not get it.
+    feed.stop_waiting();
+    tx.send(Cmd::Stop).unwrap();
+    st.fill(&mut out, 2);
+    feed.set_clock(3_000);
+    feed.begin_pass();
+    tx.send(Cmd::Recording(true, 0)).unwrap();
+    tx.send(Cmd::Play { id: 0, from: 0, end: None, looped: None }).unwrap();
+    st.fill(&mut out, 2);
+    let mut rec = Vec::new();
+    feed.take_recorded(&mut rec);
+    assert!(rec.is_empty(), "{rec:?}");
+}
+
+#[test]
 fn the_output_latency_is_the_last_plausible_report_of_the_stream() {
     let latency = latency::ReportedLatency::default();
     assert_eq!(latency.get(), None, "nothing reported yet: recorded MIDI is not shifted");
@@ -8153,6 +8587,7 @@ fn a_disarmed_frozen_track_is_read_once_the_audio_thread_has_it() {
         playing: AtomicBool::new(false),
         speed: AtomicU32::new(1000),
         meters: Mutex::new(MeterSnapshot::default()),
+        event_start: AtomicI64::new(i64::MIN),
         output_latency: Default::default(),
         probe: Default::default(),
         one_device: AtomicBool::new(true),
@@ -9079,6 +9514,7 @@ pub(super) fn test_shared() -> Arc<Shared> {
         playing: AtomicBool::new(false),
         speed: AtomicU32::new(1000),
         meters: Mutex::new(MeterSnapshot::with_room()),
+        event_start: AtomicI64::new(i64::MIN),
         output_latency: Default::default(),
         probe: Default::default(),
         one_device: AtomicBool::new(true),

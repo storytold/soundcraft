@@ -455,8 +455,17 @@ unsafe fn push_param(out_events: *const clap_output_events, param_id: u32, value
 
 /// Push the host-visible parameter edit and an ignorable note event onto the output queue.
 unsafe fn push_gui_edit(out_events: *const clap_output_events, gain: u32) {
-    unsafe { push_param(out_events, gain, 0.25) };
     let out = unsafe { &*out_events };
+    // The hand on the control: a gesture around the value.
+    let gesture = |type_| {
+        let size = std::mem::size_of::<clap_event_param_gesture>() as u32;
+        let header = clap_event_header { size, time: 0, space_id: CLAP_CORE_EVENT_SPACE_ID, type_, flags: 0 };
+        let e = clap_event_param_gesture { header, param_id: gain };
+        assert!(unsafe { (out.try_push.unwrap())(out_events, &e.header) });
+    };
+    gesture(CLAP_EVENT_PARAM_GESTURE_BEGIN);
+    unsafe { push_param(out_events, gain, 0.25) };
+    gesture(CLAP_EVENT_PARAM_GESTURE_END);
     // Other event types are accepted and ignored by the host.
     let note = clap_event_note {
         header: clap_event_header {
@@ -519,7 +528,15 @@ unsafe fn process_block(f: &Fx, pr: &clap_process) -> clap_process_status {
         Some(unsafe { &*pr.audio_inputs })
     };
     let gain_id = if f.synth { 12 } else { 7 };
-    if f.gui_edit_pending.swap(false, Ordering::SeqCst) {
+    let mut next = 0u32;
+    let mode = f.mode.get();
+    if f.gui_edit_pending.load(Ordering::SeqCst) {
+        // The edit comes after what the host sets at the start of the block.
+        while next < count && unsafe { &*(ev.get.unwrap())(pr.in_events, next) }.time == 0 {
+            apply(f, unsafe { &*(ev.get.unwrap())(pr.in_events, next) });
+            next += 1;
+        }
+        f.gui_edit_pending.store(false, Ordering::SeqCst);
         f.gain.set(0.25);
         unsafe { push_gui_edit(pr.out_events, gain_id) };
     }
@@ -528,8 +545,6 @@ unsafe fn process_block(f: &Fx, pr: &clap_process) -> clap_process_status {
         f.start_reports_due.store(due - 1, Ordering::SeqCst);
         unsafe { push_param(pr.out_events, gain_id, 1.0) };
     }
-    let mode = f.mode.get();
-    let mut next = 0u32;
     let mut last_time = 0u32;
     for i in 0..n {
         while next < count {
@@ -1160,10 +1175,21 @@ unsafe extern "C" fn factory_desc(_f: *const clap_plugin_factory, i: u32) -> *co
     }
 }
 
+/// While the variable `named` names a file, takes a minute, and that file grows as long as the process lives.
+fn hang(named: &str) {
+    if let Some(path) = std::env::var_os(named) {
+        let mut beat = std::fs::OpenOptions::new().create(true).append(true).open(path).expect("fixture beat");
+        for _ in 0..1200 {
+            beat.write_all(b".").expect("fixture beat");
+            std::thread::sleep(std::time::Duration::from_millis(50));
+        }
+    }
+}
+
 /// For the tests of plugins tried in a helper process: a process that makes a plugin adds its process id to the
 /// file `PLUGIN_FIXTURE_LOG` names, and the synth crashes the process making it while `PLUGIN_FIXTURE_CRASH` is set.
 /// While `PLUGIN_FIXTURE_GATE` names a file that isn't there, making a plugin waits for it (a helper is ended after a while).
-/// While `PLUGIN_FIXTURE_HANG` names a file, making a plugin takes a minute, and the file grows as long as the process lives.
+/// While `PLUGIN_FIXTURE_HANG` is set, making a plugin hangs (see [`hang`]). Loading the file does with `PLUGIN_FIXTURE_LOAD_HANG`.
 fn note_made(synth: bool) {
     if let Some(path) = std::env::var_os("PLUGIN_FIXTURE_LOG") {
         let mut log = std::fs::OpenOptions::new().create(true).append(true).open(path).expect("fixture log");
@@ -1174,13 +1200,7 @@ fn note_made(synth: bool) {
             std::thread::sleep(std::time::Duration::from_millis(10));
         }
     }
-    if let Some(path) = std::env::var_os("PLUGIN_FIXTURE_HANG") {
-        let mut beat = std::fs::OpenOptions::new().create(true).append(true).open(path).expect("fixture beat");
-        for _ in 0..1200 {
-            beat.write_all(b".").expect("fixture beat");
-            std::thread::sleep(std::time::Duration::from_millis(50));
-        }
-    }
+    hang("PLUGIN_FIXTURE_HANG");
     if synth && std::env::var_os("PLUGIN_FIXTURE_CRASH").is_some() {
         std::process::abort();
     }
@@ -1274,6 +1294,7 @@ static FACTORY: clap_plugin_factory =
     clap_plugin_factory { get_plugin_count: Some(factory_count), get_plugin_descriptor: Some(factory_desc), create_plugin: Some(factory_create) };
 
 unsafe extern "C" fn entry_init(_path: *const c_char) -> bool {
+    hang("PLUGIN_FIXTURE_LOAD_HANG");
     true
 }
 unsafe extern "C" fn entry_deinit() {}

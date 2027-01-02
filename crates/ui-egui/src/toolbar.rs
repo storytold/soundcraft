@@ -865,12 +865,29 @@ pub(crate) fn record_lit(app: &SoundApp, ctx: &egui::Context) -> bool {
     (phase as i64) % 2 == 0
 }
 
+/// Play and Wait for Note while the transport waits for a MIDI event: they flash with the Record
+/// button. `None` while not waiting.
+pub(crate) fn note_wait_lit(app: &SoundApp, ctx: &egui::Context) -> Option<bool> {
+    app.waiting_for_note().then(|| record_lit(app, ctx))
+}
+
+/// The Wait for Note buttons' tooltip.
+pub(crate) fn wait_for_note_tip() -> &'static str {
+    crate::localization::text("Wait for Note: Record from stop waits, and the first MIDI event you play starts the pass at the start point")
+}
+
 /// The Record buttons' tooltip: they arm the transport; the keys that record at once, named for
 /// the OS the app runs on (asked at runtime, as the shortcuts do, so the web build in a Mac browser
-/// names Cmd+Space), or the keys `transport.record` was given instead.
-pub(crate) fn record_tip(mac: bool) -> std::borrow::Cow<'static, str> {
+/// names Cmd+Space), or the keys `transport.record` was given instead. When the pass waits for a
+/// note (`waits`), the keys wait too.
+pub(crate) fn record_tip(mac: bool, waits: bool) -> std::borrow::Cow<'static, str> {
     // macOS gives Cmd+Space to Spotlight unless the user frees it, so name F12 first.
-    let text = if mac { "Record Ready (record at once: F12 or Cmd+Space)" } else { "Record Ready (record at once: F12 or Ctrl+Space)" };
+    let text = match (mac, waits) {
+        (true, false) => "Record Ready (record at once: F12 or Cmd+Space)",
+        (false, false) => "Record Ready (record at once: F12 or Ctrl+Space)",
+        (true, true) => "Record Ready (F12 or Cmd+Space too, with Wait for Note on)",
+        (false, true) => "Record Ready (F12 or Ctrl+Space too, with Wait for Note on)",
+    };
     let shown = tip_with(text, "transport.record", Some("F12"), mac);
     if shown == crate::localization::text(text) {
         return shown;
@@ -878,6 +895,8 @@ pub(crate) fn record_tip(mac: bool) -> std::borrow::Cow<'static, str> {
     let keys = crate::keymap::shown("transport.record", mac);
     if keys.is_empty() {
         crate::localization::text("Record Ready").into()
+    } else if waits {
+        crate::localized_format!("Record Ready ({keys} too, with Wait for Note on)", keys = keys).into()
     } else {
         crate::localized_format!("Record Ready (record at once: {keys})", keys = keys).into()
     }
@@ -914,6 +933,8 @@ pub(crate) struct KeyFace {
 pub(crate) fn play_button(app: &mut SoundApp, ui: &mut Ui, size: egui::Vec2, face: KeyFace) {
     let t = Tokens::current();
     let playing = app.is_playing();
+    // Waiting for a note, Play flashes with Record.
+    let lit = playing || note_wait_lit(app, ui.ctx()) == Some(true);
     let mut looped = app.engine.session().edit.loop_playback;
     let (r, resp) = ui.allocate_exact_size(size, Sense::click());
     // A bar can measure its contents more than once. Opening a popup there
@@ -923,9 +944,12 @@ pub(crate) fn play_button(app: &mut SoundApp, ui: &mut Ui, size: egui::Vec2, fac
     }
     let name = crate::localization::text(if looped { "Play (Loop Playback)" } else { "Play" });
     resp.widget_info(|| egui::WidgetInfo::selected(egui::Role::Button, ui.is_enabled(), playing, name));
-    (face.paint)(ui.painter(), r, &resp, if playing { t.play_on } else { (face.off)(&resp) });
-    let ink = if playing { t.play_on_mark } else { t.counter_text };
-    if looped {
+    (face.paint)(ui.painter(), r, &resp, if lit { t.play_on } else { (face.off)(&resp) });
+    let ink = if lit { t.play_on_mark } else { t.counter_text };
+    // While it plays, the key pauses: Play then goes on from the playhead.
+    if playing {
+        icons::draw(ui.painter(), r.shrink(3.0), "pause", ink);
+    } else if looped {
         icons::draw(ui.painter(), r, "loop", ink);
         icons::draw(ui.painter(), Rect::from_center_size(r.center(), vec2(12.0, 10.0)), "play", ink);
     } else {
@@ -936,7 +960,7 @@ pub(crate) fn play_button(app: &mut SoundApp, ui: &mut Ui, size: egui::Vec2, fac
     }
     let mac = ui.ctx().os().is_mac();
     let resp = resp.on_hover_ui(|ui| {
-        ui.caption(&*tip("Play (Space)", "transport.play", mac));
+        ui.caption(&*tip(if playing { "Pause (Space)" } else { "Play (Space)" }, "transport.play", mac));
         ui.caption(crate::localization::text("Shift-click for Half-Speed Playback when stopped"));
         if mac {
             ui.caption(crate::localization::text("Control-click to toggle Loop Playback when stopped"));
@@ -963,7 +987,7 @@ pub(crate) fn play_button(app: &mut SoundApp, ui: &mut Ui, size: egui::Vec2, fac
                     let _ = app.run("transport.half_speed", json!({}));
                 }
             } else {
-                let _ = app.run("transport.play", json!({}));
+                let _ = app.run(if playing { "transport.pause" } else { "transport.play" }, json!({}));
             }
         }
     }
@@ -1007,9 +1031,8 @@ fn transport(app: &mut SoundApp, ui: &mut Ui) {
         }
         play_button(app, &mut top, KEY, KeyFace { paint: large_face, off: |resp| off_fill(&Tokens::current(), resp.hovered()) });
         let (id, r) = top.allocate_space(KEY);
-        // macOS gives Cmd+Space to Spotlight unless the user frees it, so name F12 first.
         // Its state for assistive technology holds while the button flashes.
-        let name = record_tip(mac);
+        let name = record_tip(mac, app.pass_waits_for_note());
         let resp = keys::button(id, &name).selected(record_on).show_at(&mut top, r).response;
         face(ui.painter(), r, &resp, if record_lit { t.record_on } else { off_fill(&t, resp.hovered()) }, corners);
         show_focus_round(ui.painter(), r, corners, &resp);
@@ -1020,7 +1043,7 @@ fn transport(app: &mut SoundApp, ui: &mut Ui) {
             egui::Tooltip::always_open(ui.ctx().clone(), resp.layer_id, resp.id, below).show(|ui| ui.caption(why));
         }
         if resp.clicked() {
-            let _ = app.run("transport.record_ready", json!({}));
+            let _ = app.record_ready_from_window();
         }
         let mut bottom = key_row(ui, g, SMALL);
         bottom.spacing_mut().item_spacing.x = PITCH - KEY.x;
@@ -1102,7 +1125,7 @@ fn tempo(app: &mut SoundApp, ui: &mut Ui) {
         let tick = s.tempo.samples_to_ticks(app.position(), s.sample_rate);
         (s.tempo.tempo_at_tick(tick), s.edit.countoff, s.edit.click, s.edit.countoff_bars)
     };
-    section(ui, 133.0, |ui, r| {
+    section(ui, 158.0, |ui, r| {
         let r = readout(ui, r, 0.0, SECTION, t.toolbar_group, t.group_border);
         let (count_y, tempo_y, rule) = (r.min.y + 16.0, r.min.y + 34.0, r.min.y + 48.5);
         let right = r.max.x - 8.0;
@@ -1111,9 +1134,9 @@ fn tempo(app: &mut SoundApp, ui: &mut Ui) {
         countoff_bars(app, ui, Rect::from_min_max(pos2(r.min.x + 60.0, r.min.y + 5.0), pos2(r.max.x - 3.0, r.min.y + 24.5)), right, bars);
         tempo_value(app, ui, [r.min.x + 8.0, right], tempo_y, bpm);
 
-        let row = Rect::from_min_size(r.min + vec2(6.0, 52.0), vec2(121.0, 16.0));
-        let [metronome, quantize, tap, count] = keys::panel_row(ui.painter(), row, [24.0, 24.0, 29.0, 39.0]);
-        let corners = |i| joined(SMALL_CORNER, i, 4);
+        let row = Rect::from_min_size(r.min + vec2(6.0, 52.0), vec2(146.0, 16.0));
+        let [metronome, quantize, tap, wait, count] = keys::panel_row(ui.painter(), row, [24.0, 24.0, 29.0, 24.0, 39.0]);
+        let corners = |i| joined(SMALL_CORNER, i, 5);
         let colours = |on: bool| if on { t.panel_keys.on } else { t.panel_keys.off };
 
         let resp = keys::show_unpainted(ui, keys::button(ui.scope_id().with("click"), crate::localization::text("Click")).selected(click), metronome);
@@ -1125,6 +1148,7 @@ fn tempo(app: &mut SoundApp, ui: &mut Ui) {
 
         crate::input_quantize::toolbar_key(app, ui, quantize);
         tap_key(app, ui, tap);
+        wait_for_note_key(app, ui, wait, corners(3));
 
         let shown = crate::localization::text("Count");
         // What the key says leads its name, in every language.
@@ -1133,7 +1157,7 @@ fn tempo(app: &mut SoundApp, ui: &mut Ui) {
         let button = keys::button(ui.scope_id().with("countoff"), &name).selected(countoff);
         let near = Rect::from_min_max(pos2(count.min.x, rule + 1.5), row.max + vec2(NEAR, 0.0));
         let resp = keys::show_unpainted(ui, button, near);
-        let ink = keys::panel_face(ui.painter(), count, &resp, corners(3), colours(countoff));
+        let ink = keys::panel_face(ui.painter(), count, &resp, corners(4), colours(countoff));
         keys::panel_text(ui.painter(), count, shown, ink);
         if resp.clicked() {
             let _ = app.run("options.countoff", json!({}));
@@ -1160,6 +1184,23 @@ fn countoff_bars(app: &mut SoundApp, ui: &Ui, r: Rect, right: f32, bars: u32) {
         }
     });
     resp.on_hover_text(crate::localization::text("How long to count off before recording"));
+}
+
+/// The Wait for Note key of the MIDI keys, after Tap and before Count: lit while on, flashing while the transport
+/// waits for a MIDI event.
+fn wait_for_note_key(app: &mut SoundApp, ui: &mut Ui, rect: Rect, corners: CornerRadius) {
+    let t = Tokens::current();
+    let on = app.wait_for_note();
+    let lit = note_wait_lit(app, ui.ctx()).unwrap_or(on);
+    // Its state for assistive technology holds while it flashes.
+    let button = keys::button(ui.scope_id().with("wait_for_note"), crate::localization::text("Wait for Note")).selected(on);
+    let resp = keys::show_unpainted(ui, button.tooltip(wait_for_note_tip()), rect).response;
+    let colours = if lit { t.panel_keys.on } else { t.panel_keys.off };
+    let ink = keys::panel_face(ui.painter(), rect, &resp, corners, colours);
+    icons::draw(ui.painter(), Rect::from_center_size(rect.center(), vec2(13.0, 13.0)), "note", ink);
+    if resp.clicked() {
+        let _ = app.run("options.wait_for_note", json!({}));
+    }
 }
 
 /// The size of the tempo's digits.

@@ -23,6 +23,9 @@
 //! (`kAudioUnitProperty_ClassInfo`) as a binary plist; [`Plugin::load_state`] parses it back and
 //! sets it, then re-reads the parameter values.
 //!
+//! Factory presets: [`factory_presets`] lists the ones a unit carries (`kAudioUnitProperty_FactoryPresets`), and
+//! [`factory_preset_state`] gives one as such a state.
+//!
 //! Host callbacks report the session's tempo, meter, position and play state.
 //!
 //! Parameter text and the current value are available on the UI thread through the editor handle
@@ -233,6 +236,12 @@ mod api {
     pub fn preset_codes(data: &[u8]) -> Option<[u32; 3]> {
         crate::ffi::preset_codes(data)
     }
+    pub fn factory_presets(id: &str) -> Result<Vec<(i32, String)>, AuError> {
+        Ok(registry::instantiate_plugin(id)?.factory_presets())
+    }
+    pub fn factory_preset_state(id: &str, number: i32) -> Result<Option<(String, Vec<u8>)>, AuError> {
+        Ok(registry::instantiate_plugin(id)?.factory_preset_state(number))
+    }
     pub fn held_name(id: &str) -> Option<String> {
         registry::held_name(id)
     }
@@ -260,6 +269,12 @@ mod api {
     pub fn preset_codes(_data: &[u8]) -> Option<[u32; 3]> {
         None
     }
+    pub fn factory_presets(_id: &str) -> Result<Vec<(i32, String)>, AuError> {
+        Err(AuError::Unsupported)
+    }
+    pub fn factory_preset_state(_id: &str, _number: i32) -> Result<Option<(String, Vec<u8>)>, AuError> {
+        Err(AuError::Unsupported)
+    }
     pub fn held_name(_id: &str) -> Option<String> {
         None
     }
@@ -268,6 +283,17 @@ mod api {
 /// The id of the plugin an `.aupreset` file (a saved state, [`Plugin::load_state`]) is for; `None` when it isn't one.
 pub fn preset_id(data: &[u8]) -> Option<String> {
     api::preset_codes(data).map(|[ty, subtype, manufacturer]| format_id(ty, subtype, manufacturer))
+}
+
+/// The presets an Audio Unit carries itself, as (number, name) in its own order. Loads the unit, which can take seconds.
+pub fn factory_presets(id: &str) -> Result<Vec<(i32, String)>, AuError> {
+    api::factory_presets(id)
+}
+
+/// The name of an Audio Unit's own preset `number`, and the state ([`Plugin::load_state`]) the unit has with it. `None`
+/// when there is no such preset or the unit refuses it. Loads the unit, which can take seconds.
+pub fn factory_preset_state(id: &str, number: i32) -> Result<Option<(String, Vec<u8>)>, AuError> {
+    api::factory_preset_state(id, number)
 }
 
 /// Every hostable Audio Unit registered on the system (effects, music effects, instruments).

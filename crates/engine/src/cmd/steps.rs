@@ -305,13 +305,13 @@ struct Straight {
 impl Straight {
     fn of(l: &Layout, n: &Note, entry: Option<&SwungNote>) -> Straight {
         match entry {
-            Some(w) => Straight {
-                note: Note { start: w.orig_start, length: w.orig_len, ..*n },
-                line: w.line,
+            Some(w) => {
                 // Of two sixteenths equally near the earlier one, as in `Layout::nearest`.
-                beside: Some((l.since_bar(w.line) + SIXTEENTH / 2 - 1).rem_euclid(SIXTEENTH) - (SIXTEENTH / 2 - 1)),
-                keeps_end: Some(w.keeps_end),
-            },
+                let beside = (l.since_bar(w.line) + SIXTEENTH / 2 - 1).rem_euclid(SIXTEENTH) - (SIXTEENTH / 2 - 1);
+                // The swing counts sixteenths: a wider first step that the clip start cuts begins before the one it was swung from.
+                let line = if beside == 0 && l.on_step(w.orig_start) == Some(0) { l.origin } else { w.line };
+                Straight { note: Note { start: w.orig_start, length: w.orig_len, ..*n }, line, beside: Some(beside), keeps_end: Some(w.keeps_end) }
+            }
             None => {
                 let step = l.on_step(n.start);
                 let line = step.map_or(n.start, |step| l.origin + step * l.len);

@@ -382,6 +382,13 @@ impl SoundApp {
         }
     }
 
+    /// Says what Place Held Takes did, for every way in: the question, the command palette, `ui.menu.invoke`.
+    fn say_placed_takes(&mut self, id: &str, result: &Value) {
+        if id == "transport.place_held_takes" {
+            self.ui.say(crate::dialogs::placed_takes_status(result));
+        }
+    }
+
     /// Capture updates the whole session. For a commit, a preset or a selected-track export, only warn
     /// about unread plugins on tracks that went into the audio or the file. `committed` is what a commit renders,
     /// resolved before it ran: without `tracks` that depends on the selection, which the commit changes.
@@ -852,10 +859,14 @@ impl SoundApp {
         let tool_before = (id == "midi.editor_tool").then(|| soundcraft_engine::cmd::MidiEditorTool::current(self.engine.session()));
         #[cfg(any(unix, windows))]
         let sources_before = self.engine.session().sources.len();
+        self.end_rides_of_moved_plugins(id, &params);
+        // Other settings for the same plugin (a preset, or a state given for it): its knobs' rides go on.
+        let rides_in_place = self.rides_given_settings(id);
         let committed = (id == "track.commit").then(|| soundcraft_engine::cmd::tracks_required(&self.engine, id, &params).ok()).flatten();
         match self.engine.execute(id, &params) {
             Ok(mut v) => {
                 self.clear_command_error(id);
+                self.keep_rides_given_settings(rides_in_place);
                 self.hand_off_audition(id, &mut v);
                 midi_editor::patterns::mark_open_clip(self, id, &mut v);
                 self.dialogs.session_changed(self.engine.session());
@@ -913,6 +924,7 @@ impl SoundApp {
                 midi_editor::follow_focused_note(self, focus_before, &v);
                 self.release_autosave_after(id, replacing, keep_take || keep_recovered);
                 self.say_warning(id, &v);
+                self.say_placed_takes(id, &v);
                 self.follow_solo_mode_after(id, &v);
                 if id == "app.quit" {
                     crate::work::cancel(self);
