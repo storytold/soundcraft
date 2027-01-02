@@ -7685,12 +7685,63 @@ fn clip_bodies(h: &Harness<SoundApp>, x0: f32) -> Vec<(usize, Rect)> {
         .iter()
         .enumerate()
         .filter_map(|(i, c)| match &c.shape {
-            Shape::Rect(b) if (b.rect.min.x - x0).abs() < 1.0 && b.rect.height() > 20.0 && r.contains(b.rect.center()) && b.rect.width() > 4.0 => {
+            Shape::Rect(b)
+                if b.fill.a() > 0
+                    && (b.rect.min.x - x0).abs() < 1.0
+                    && b.rect.height() > 20.0
+                    && r.contains(b.rect.center())
+                    && b.rect.width() > 4.0 =>
+            {
                 Some((i, b.rect))
             }
             _ => None,
         })
         .collect()
+}
+
+#[test]
+fn the_clip_outline_covers_aligned_bar_and_subdivision_lines() {
+    let (mut h, _, _) = trim_harness("slip", 96_000);
+    let s = h.state_mut().engine.session_mut();
+    let quarter = soundcraft_time::TICKS_PER_QUARTER;
+    let end_of_bar = s.tempo.tick_to_samples(4 * quarter, s.sample_rate);
+    let next_beat = s.tempo.tick_to_samples(5 * quarter, s.sample_rate);
+    s.edit.grid = GridValue::Note { value: NoteValue::Quarter, dotted: false, triplet: false };
+    s.edit.grid_lines = true;
+    let clips = &mut s.tracks[0].playlist_mut().unwrap().clips;
+    clips.truncate(1);
+    clips[0].start = end_of_bar;
+    clips[0].length = next_beat - end_of_bar;
+
+    for opacity in [0, 100] {
+        h.state_mut().run("ui.theme.adjust", json!({"setting": "grid_opacity_on_clips", "value": opacity})).unwrap();
+        h.run_steps(2);
+        let s = h.state().engine.session();
+        let track = &s.tracks[0];
+        let tl = timeline(&h);
+        let lane = lane_rect(s, track, row(&h, 0), tl);
+        let r = super::clips::clip_rect(s, tl, lane, &track.clips()[0]);
+        let shapes = &h.output().shapes;
+        let outlines: Vec<_> = shapes
+            .iter()
+            .enumerate()
+            .filter_map(|(i, shape)| {
+                matches!(&shape.shape, Shape::Rect(edge) if edge.rect == r && edge.stroke.color == super::clips::CLIP_OUTLINE).then_some(i)
+            })
+            .collect();
+        assert_eq!(outlines.len(), 1, "one outline at {opacity}%");
+        for x in [r.min.x, r.max.x] {
+            let line = shapes
+                .iter()
+                .rposition(|shape| {
+                    shape.clip_rect.y_range().contains(lane.center().y)
+                        && matches!(&shape.shape, Shape::LineSegment { points: [a, b], .. }
+                        if a.x == x && b.x == x && a.y == lane.min.y && b.y == lane.max.y)
+                })
+                .expect("a grid stroke is aligned with the clip edge");
+            assert!(line < outlines[0], "the outline covers the grid at {x}, {opacity}%");
+        }
+    }
 }
 
 #[test]
@@ -7700,9 +7751,10 @@ fn a_trim_drag_paints_the_clip_it_will_leave_without_changing_the_session() {
     let (old_a, old_b) = (s.find_clip(a).unwrap().1.clone(), s.find_clip(b).unwrap().1.clone());
     let xb = clip_x(&h, old_b.start);
     let seam = |h: &Harness<SoundApp>| {
-        h.output().shapes.iter().any(
-            |c| matches!(&c.shape, Shape::Rect(r) if r.fill == super::clips::CLIP_OUTLINE && (r.rect.min.x - xb).abs() < 0.5 && r.rect.width() <= 1.0),
-        )
+        h.output().shapes.iter().any(|c| {
+            matches!(&c.shape, Shape::Rect(r) if r.stroke.color == super::clips::CLIP_OUTLINE
+                && (r.rect.min.x - xb).abs() < 0.5 && r.corner_radius.nw == 0 && r.corner_radius.sw == 0)
+        })
     };
     assert!(seam(&h), "butted clips share a seam");
     let from = pos2(clip_x(&h, old_a.end()) - 2.0, row(&h, 0).center().y);

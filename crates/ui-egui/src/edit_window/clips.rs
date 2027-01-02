@@ -737,7 +737,9 @@ pub(super) fn draw_clip_background<'a>(cl: &ClipLane<'a>, clip: &Clip, cut: Clip
     };
     let style = audio.then(|| options.render_style()).flatten();
     let drawing = ClipDrawing { geom: g, border, part, covered_style, style };
-    drawing.for_parts(painter, |painter, g, border| draw_clip_body(painter, g.r, g.cut, g.body, border));
+    drawing.for_parts(painter, |painter, g, _| {
+        painter.rect_filled(g.r, g.cut.corners(), g.body);
+    });
     drawing
 }
 
@@ -798,26 +800,29 @@ impl ClipDrawing<'_> {
         });
         let g = &self.geom;
         draw_crossfade_tail(cl, g, self.style);
+        // The lane draws its grid after the bodies. Keep the outline above it and below editing overlays.
+        self.for_parts(cl.painter, |painter, g, border| draw_clip_outline(painter, g.r, g.cut, border));
         draw_gain_line(cl, clip, g);
         draw_fades(cl, clip, g);
-        draw_clip_overlays(cl, clip, g, self.border);
+        draw_clip_overlays(cl, clip, g);
     }
 }
 
 /// How opaque a clip body is with Clip Transparency on.
 pub(super) const CLIP_TRANSPARENCY: f32 = 0.55;
 
-/// The clip's filled body and outline. With a cut on the right, the single line between the two
-/// clips is drawn by the next one.
-fn draw_clip_body(painter: &egui::Painter, r: Rect, cut: ClipCut, body: Color32, outline: Stroke) {
+/// At a shared cut the following clip draws the seam as its left edge.
+fn draw_clip_outline(painter: &egui::Painter, r: Rect, cut: ClipCut, outline: Stroke) {
+    if outline.is_empty() {
+        return;
+    }
     let corners = cut.corners();
     if cut.right {
-        // Stroke past our right edge and clip it away.
-        painter.rect_filled(r, corners, body);
-        let past = Rect::from_min_max(r.min, pos2(r.max.x + outline.width + 1.0, r.max.y));
+        // Extend the right stroke past the scissor so its antialiasing stays outside the clip too.
+        let past = r.with_max_x(r.max.x + outline.width + 1.0);
         painter.with_clip_rect(painter.clip_rect().intersect(r)).rect_stroke(past, corners, outline, StrokeKind::Inside);
     } else {
-        painter.rect(r, corners, body, outline, StrokeKind::Inside);
+        painter.rect_stroke(r, corners, outline, StrokeKind::Inside);
     }
 }
 
@@ -1102,9 +1107,9 @@ fn draw_fades(cl: &ClipLane<'_>, clip: &Clip, g: &ClipGeom<'_>) {
 }
 
 /// Optional clip overlays (View › Clip).
-fn draw_clip_overlays(cl: &ClipLane<'_>, clip: &Clip, g: &ClipGeom<'_>, border: Stroke) {
+fn draw_clip_overlays(cl: &ClipLane<'_>, clip: &Clip, g: &ClipGeom<'_>) {
     let ClipLane { painter, s, clips, sorted, tl, lane, on_top, .. } = *cl;
-    let ClipGeom { r, cut, dim, .. } = *g;
+    let ClipGeom { r, dim, .. } = *g;
     // Optional clip overlays (View › Clip).
     let ov = Color32::from_rgb(16, 16, 16);
     if s.edit.flag("view.clip.sync_point") && clip.sync_point > 0 && clip.sync_point <= clip.length {
@@ -1155,10 +1160,6 @@ fn draw_clip_overlays(cl: &ClipLane<'_>, clip: &Clip, g: &ClipGeom<'_>, border: 
     // Video clips get their pills from `video_track::draw_lane`, after their thumbnails.
     if !clip.is_video() {
         draw_clip_labels(painter, s, tl, lane, clip);
-    }
-    if cut.left && !border.is_empty() {
-        // The cut's one line, on top of the waveform so it runs the full height.
-        painter.rect_filled(Rect::from_min_size(r.min, vec2(border.width.min(r.width()), r.height())), 0.0, border.color);
     }
 }
 
