@@ -33,6 +33,17 @@ impl SoundApp {
         // copy appended last time before appending the still-pending batch again: otherwise a
         // single queued key press would arrive once per hidden tick and run N times on restore.
         self.remove_injected(raw);
+        // An Escape pressed in a native plugin window under a dialog of the main window, which sees only its own keys.
+        if raw.viewport_id == egui::ViewportId::ROOT && std::mem::take(&mut self.escape_for_main) {
+            let key = |pressed| egui::Event::Key {
+                key: egui::Key::Escape,
+                physical_key: Some(egui::Key::Escape),
+                pressed,
+                repeat: false,
+                modifiers: egui::Modifiers::NONE,
+            };
+            raw.events.extend([key(true), key(false)]);
+        }
         if !self.synthetic_pointer_active {
             crate::framework::hold_scripted_button(ctx, None);
         }
@@ -320,10 +331,18 @@ impl SoundApp {
             return;
         }
         let mut claimed = false;
+        // The files of the response this drop loads: a true-stereo set is four, usually dropped
+        // together. Taken or refused, none of them is left to the shell, which would import it.
+        let mut response: Vec<std::path::PathBuf> = Vec::new();
         let mut drops = std::mem::take(&mut self.pending_drops).into_iter();
         while let Some((file, pos)) = drops.next() {
+            let in_response = |file: &std::path::Path| response.iter().any(|part| part == file);
             // (false again with the last one)
-            self.imports.more_dropped = drops.as_slice().iter().any(|(next, _)| crate::edit_window::file_drop::placeable(next.path()));
+            self.imports.more_dropped =
+                drops.as_slice().iter().any(|(next, _)| crate::edit_window::file_drop::placeable(next.path()) && !in_response(next.path()));
+            if in_response(file.path()) {
+                continue;
+            }
             // As before, one dropped audio file goes to the window or track under the pointer;
             // the rest are left to the shell.
             // While a session is being opened, all of them are: they wait for it.
@@ -338,6 +357,7 @@ impl SoundApp {
             let sampler = sampler.map(|(track, _)| track);
             if let Some((track, slot, _)) = reverb {
                 claimed = true;
+                response = soundcraft_engine::cmd::impulse_files(file.path());
                 self.drop_response(track, slot, file.path());
                 continue;
             }

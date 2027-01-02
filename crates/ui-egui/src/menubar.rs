@@ -343,6 +343,13 @@ pub fn model(app: &SoundApp, mac: bool, exists: &[bool]) -> MenuBar {
                 .enabled(on)
                 .tooltip(text("Show Edit and Mix at once, e.g. one per monitor"));
             children.push(Node::Item(item));
+            if menus::plugins_can_separate(app) {
+                let item = Item::new(app_row("plugins_separate", Value::Null), text("Plugins in Separate Windows"))
+                    .check(app.ui.plugins_separate)
+                    .enabled(on)
+                    .tooltip(text("Plugin windows can leave the main window, e.g. for a second monitor"));
+                children.push(Node::Item(item));
+            }
             if crate::video_window::separate_unsupported(app).is_none() {
                 let item = Item::new(app_row("video_separate", Value::Null), text("Video in Separate Window"))
                     .check(app.ui.video_separate)
@@ -557,6 +564,10 @@ pub fn dispatch(app: &mut SoundApp, command: &CommandRef) {
         "mix_separate" => {
             let value = !app.ui.mix_separate;
             let _ = menus::run_ui_command(app, "window.mix_separate", &json!({ "value": value }));
+        }
+        "plugins_separate" => {
+            let value = !app.ui.plugins_separate;
+            let _ = menus::run_ui_command(app, "window.plugins_separate", &json!({ "value": value }));
         }
         "video_separate" => {
             let value = !app.ui.video_separate;

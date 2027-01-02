@@ -26,8 +26,10 @@ mod memory;
 mod plugin_controls;
 pub(crate) mod plugin_dock;
 pub(crate) mod plugin_header;
+pub(crate) mod plugin_native;
 mod plugin_view;
 mod plugins;
+mod reverb_panel;
 pub(crate) use plugins::{
     preset_dir, preset_file, preset_folder_ok, preset_name, preset_names, recallable, rename_preset, save_preset_as, typed_preset_name,
 };

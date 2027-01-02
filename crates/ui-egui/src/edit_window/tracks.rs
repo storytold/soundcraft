@@ -498,11 +498,16 @@ pub(super) fn track_row(app: &mut SoundApp, ui: &mut Ui, id: TrackId, row: Rect,
         grid.draw(&painter, lane);
     }
     if let Some(p) = super::automation::shown_automation(track) {
-        let stroke = match &app.gesture {
-            Some(crate::Gesture::Pencil { track: id, points }) if *id == track.id => Some(points.as_slice()),
+        let preview = match &app.gesture {
+            Some(crate::Gesture::Pencil { track: id, points }) if *id == track.id && !points.is_empty() => {
+                Some(super::automation::preview_stroke(track, &p, points))
+            }
+            Some(crate::Gesture::TrimAutomation { track: id, param, range, delta, .. }) if *id == track.id && *param == p => {
+                soundcraft_engine::cmd::trimmed_automation(track, param, *range, *delta)
+            }
             _ => None,
         };
-        draw_automation(&painter, &s, track, &p, tl, lane, stroke);
+        draw_automation(&painter, &s, track, &p, tl, lane, preview.as_ref());
     }
     // The time selection's edge on this track, over the clips (see `draw_clip` for their colours).
     if let Some(span) = selection_span(app, &s, track, tl, lane) {
@@ -957,6 +962,12 @@ pub(crate) fn track_context_menu_among(app: &mut SoundApp, ui: &mut Ui, id: Trac
         };
         let on = track_menu_item_enabled(app, cmd, &selection);
         if ui.add_enabled(on, crate::controls::Action::new(label)).clicked() {
+            if cmd == "track.duplicate" {
+                if app.dialogs.open_duplicate_tracks(&app.engine, selection.iter().copied().map(TrackId).collect()) {
+                    app.dialogs.return_focus_to(opener);
+                }
+                continue;
+            }
             if cmd == "ui.rename_track" {
                 let name = app.engine.session().track(id).map(|t| t.name.clone()).unwrap_or_default();
                 app.dialogs.open_rename_track(id, &name);
@@ -1036,4 +1047,50 @@ pub(crate) fn track_context_menu_among(app: &mut SoundApp, ui: &mut Ui, id: Trac
             }
         }
     });
+}
+
+#[cfg(test)]
+mod duplicate_tracks_tests {
+    use super::*;
+    use egui::accesskit::Role;
+    use egui_kittest::{Harness, kittest::Queryable};
+
+    #[test]
+    fn track_context_duplicate_preserves_the_clicked_track_or_multiselection() {
+        for (clicked, expected) in [("Kick", vec!["Kick", "Snare"]), ("Bass", vec!["Bass"])] {
+            let mut app = SoundApp::new(soundcraft_engine::demo::demo_engine(), None, crate::Services::default());
+            app.run("edit.select", json!({"tracks": ["Kick", "Snare"]})).unwrap();
+            let id = app.engine.session().track_by_name(clicked).unwrap().id;
+            let before = app.engine.session_arc();
+            let expected: Vec<_> = expected.into_iter().map(|name| before.track_by_name(name).unwrap().id).collect();
+            let opener = egui::Id::unique("context-menu-duplicate");
+            let mut h = Harness::builder()
+                .with_context_setup(|ctx| {
+                    crate::framework::install_headless(ctx);
+                    crate::fonts::install(ctx, false);
+                })
+                .build_ui_state(
+                    move |ui, app| {
+                        let (_, rect) = ui.allocate_space(vec2(80.0, 20.0));
+                        ui.interact(rect, opener, Sense::click());
+                        track_context_menu(app, ui, id, opener);
+                        crate::dialogs::show(app, ui);
+                    },
+                    app,
+                );
+            h.run_steps(3);
+            h.get_by_role_and_label(Role::Button, "Duplicate...").click();
+            h.run_steps(2);
+            let Some(crate::dialogs::Dialog::DuplicateTracks { tracks, .. }) = h.state().dialogs.open.as_ref() else {
+                panic!("expected the Duplicate Tracks dialog");
+            };
+            assert_eq!(tracks, &expected);
+            assert!(!h.ctx.memory(|m| m.has_focus(opener)));
+            h.key_press(egui::Key::Escape);
+            h.run_steps(3);
+            assert_eq!(h.state().dialogs.open_name(), None);
+            assert!(h.ctx.memory(|m| m.has_focus(opener)));
+            assert_eq!(h.state().engine.session(), before.as_ref());
+        }
+    }
 }

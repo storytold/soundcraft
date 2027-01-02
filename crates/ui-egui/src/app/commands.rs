@@ -390,6 +390,43 @@ impl SoundApp {
         }
     }
 
+    /// Says what Place Held Takes did, for every way in: the question, the command palette, `ui.menu.invoke`.
+    fn say_placed_takes(&mut self, id: &str, result: &Value) {
+        if id == "transport.place_held_takes" {
+            self.ui.say(crate::dialogs::placed_takes_status(result));
+        }
+    }
+
+    /// Capture updates the whole session. For a commit, a preset or a selected-track export, only warn
+    /// about unread plugins on tracks that went into the audio or the file. `committed` is what a commit renders,
+    /// resolved before it ran: without `tracks` that depends on the selection, which the commit changes.
+    fn report_unread_in_file(
+        &mut self,
+        id: &str,
+        params: &Value,
+        reply: &mut Value,
+        unread: Option<Vec<(TrackId, usize)>>,
+        committed: Option<&[TrackId]>,
+    ) {
+        let Some(mut unread) = unread else { return };
+        if id == "track.commit" {
+            if let Some(committed) = committed {
+                unread.retain(|(track, _)| committed.contains(track));
+            }
+        } else if id == "track.save_preset" {
+            // The preset names the first requested track in its reply.
+            unread.retain(|(track, _)| reply["track"] == track.0);
+        } else if id == "file.export_selected_tracks_as_session"
+            && !unread.is_empty()
+            && let Ok(keep) = soundcraft_engine::cmd::tracks_required(&self.engine, id, params)
+        {
+            unread.retain(|(track, _)| {
+                keep.contains(track) || self.engine.session().track(*track).is_some_and(|t| t.kind == soundcraft_model::TrackKind::Master)
+            });
+        }
+        self.report_settings_not_saved(id, &unread, reply);
+    }
+
     /// Says what an import or a save that went through could not do.
     pub(crate) fn say_warning(&mut self, id: &str, result: &Value) {
         let says =
@@ -668,6 +705,12 @@ impl SoundApp {
         Ok(())
     }
 
+    /// Drops a held automation trim, for Undo and Redo: after them a later track can have the number of the one
+    /// pressed, with a lane that reads the same.
+    fn drop_held_trim(&mut self) {
+        self.gesture.take_if(|g| matches!(g, crate::Gesture::TrimAutomation { .. }));
+    }
+
     /// Say that a Merge Markers left copied track markers out, on the status line and to screen
     /// readers, and take that warning back when a later paste skips none. It is its own function so
     /// the command dispatcher stays within its complexity budget.
@@ -762,23 +805,27 @@ impl SoundApp {
             // Undo can remove a track and a later one take its id: a MIDI Track Offset still being dragged is the
             // old track's.
             self.ops.forget_offset_drag();
+            self.drop_held_trim();
         }
         let replacing = matches!(id, "session.new" | "session.open" | "session.close" | "session.revert");
         self.settle_take_tail_for(id, replacing);
         let status_before = self.ui.status.clone();
         let stored = self.store_moved_plugin_states(id, &params)?;
-        let mut unread = Vec::new();
+        // None means this command didn't capture settings. A successful capture
+        // with no unread plugins must still clear a previous warning.
         // (not when its result from the background waits: a session changed now would cost that)
-        if !stored && !self.engine.has_offer(id) && stores_plugin_settings(id) {
+        let unread = if !stored && !self.engine.has_offer(id) && stores_plugin_settings(id) {
             // Third-party plugins keep state the session can't see: store it first, so it is
             // saved and heard however the command was reached. An edit made in a plugin's editor
             // since the last poll is taken first, or a queued older value would be stored beside
-            // the newer state.
+            // the newer state. A plain read of the live instances, as autosave makes: a save never builds another
+            // instance on the window's thread.
             self.apply_last_editor_edits();
-            unread = self.capture_plugin_states_checked();
+            Some(self.capture_plugin_states_checked())
         } else {
             self.store_taken_plugin_states(id, &params)?;
-        }
+            None
+        };
         let mut params = self.ready_to_freeze(id, params)?;
         if id == "view.zoom_toggle" {
             crate::edit_window::leave_room_for_gutters(&self.engine, &mut params);
@@ -820,9 +867,14 @@ impl SoundApp {
         let tool_before = (id == "midi.editor_tool").then(|| soundcraft_engine::cmd::MidiEditorTool::current(self.engine.session()));
         #[cfg(any(unix, windows))]
         let sources_before = self.engine.session().sources.len();
+        self.end_rides_of_moved_plugins(id, &params);
+        // Other settings for the same plugin (a preset, or a state given for it): its knobs' rides go on.
+        let rides_in_place = self.rides_given_settings(id);
+        let committed = (id == "track.commit").then(|| soundcraft_engine::cmd::tracks_required(&self.engine, id, &params).ok()).flatten();
         match self.engine.execute(id, &params) {
             Ok(mut v) => {
                 self.clear_command_error(id);
+                self.keep_rides_given_settings(rides_in_place);
                 self.hand_off_audition(id, &mut v);
                 midi_editor::patterns::mark_open_clip(self, id, &mut v);
                 self.dialogs.session_changed(self.engine.session());
@@ -880,6 +932,7 @@ impl SoundApp {
                 midi_editor::follow_focused_note(self, focus_before, &v);
                 self.release_autosave_after(id, replacing, keep_take || keep_recovered);
                 self.say_warning(id, &v);
+                self.say_placed_takes(id, &v);
                 self.follow_solo_mode_after(id, &v);
                 if id == "app.quit" {
                     crate::work::cancel(self);
@@ -913,7 +966,7 @@ impl SoundApp {
                 bounce::explain_what_is_missing(self, id, &v);
                 // Any other edit (or a replaced document) makes the next Undo something else.
                 self.expire_song_start_warning();
-                self.report_settings_not_saved(id, &unread, &mut v);
+                self.report_unread_in_file(id, &params, &mut v, unread, committed.as_deref());
                 self.announce_result(id, &params, &mut v)?;
                 if id == "track.clear_clip_indicators" {
                     self.meters.values_mut().chain([&mut self.main_meter]).for_each(|m| m.clip = false);

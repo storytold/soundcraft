@@ -52,6 +52,8 @@
 //! [`MAX_LIVE_CTRLS`] such values are kept; past that the oldest is forgotten. The strip still
 //! knows which ports and channels it forgot a value of: when one of them goes away the
 //! controllers are set again all the same, and the forgotten one falls back to the clips' value.
+//! It also knows that a forgotten program or bank is still the one the instrument plays, until
+//! the clips choose another: a moved offset must not go over it.
 //!
 //! # Lost events
 //!
@@ -365,7 +367,7 @@ impl LiveCtrl {
 }
 
 /// Which controller a message of live input or of the clips sets. `None` for notes and poly pressure.
-fn ctrl_kind(status: u8, data1: u8) -> Option<CtrlKind> {
+pub(crate) fn ctrl_kind(status: u8, data1: u8) -> Option<CtrlKind> {
     match status & 0xF0 {
         0xB0 => Some(CtrlKind::Cc(data1)),
         0xC0 => Some(CtrlKind::Program),
@@ -390,6 +392,16 @@ fn kept_by_reset(msg: &LiveMidi) -> u8 {
         return 0;
     }
     KEPT_BY_RESET.iter().find(|(cc, ..)| *cc == msg.data1).map_or(0, |(.., bit)| *bit)
+}
+
+/// The bit of a message in [`LiveNotes::forgotten_patch`]: a program, or one of its banks. 0 for the others.
+fn patch_bit(status: u8, data1: u8) -> u8 {
+    match ctrl_kind(status, data1) {
+        Some(CtrlKind::Program) => 1,
+        Some(CtrlKind::Cc(0)) => 2,
+        Some(CtrlKind::Cc(32)) => 4,
+        _ => 0,
+    }
 }
 
 /// Clip note-offs a strip can hold back in one block ([`LiveNotes::clip_off_held_back`]); past
@@ -419,6 +431,9 @@ pub(crate) struct LiveNotes {
     /// full table forgot: the instrument may still have a value of theirs.
     forgotten_ports: u64,
     forgotten_channels: u16,
+    /// Which of the program and the banks ([`patch_bit`]) that the full table forgot are still live input's: the clips
+    /// have not replaced them since.
+    forgotten_patch: u8,
     /// For each of [`KEPT_BY_RESET`], the port and channel that set it last: that is the value
     /// the instrument has. The default is owed when that source goes, not when another does
     /// (one that set it earlier, or one whose value the full table forgot).
@@ -469,6 +484,7 @@ impl Default for LiveNotes {
             clip_ctrls: [0; CHASE_PER_CHANNEL],
             forgotten_ports: 0,
             forgotten_channels: 0,
+            forgotten_patch: 0,
             kept_last: [None; 2],
             clip_offs: [(0, 0, usize::MAX); MAX_CLIP_OFFS],
             clip_offs_len: 0,
@@ -538,6 +554,7 @@ impl LiveNotes {
         for c in self.ctrls.iter_mut().filter(|c| c.msg.status != 0) {
             c.replaced |= ctrl_kind(c.msg.status, c.msg.data1).and_then(chase_slot).is_some_and(sets);
         }
+        self.forgotten_patch &= !patch_bit(status, data1);
     }
 
     /// The clips' note-off for `pitch` at sample `offset` of this block was not sent, as a live
@@ -904,6 +921,9 @@ impl LiveNotes {
             let (i, oldest) = self.ctrls.iter().enumerate().min_by_key(|(_, c)| c.order)?;
             self.forgotten_ports |= midi_port_bit(oldest.msg.port);
             self.forgotten_channels |= 1u16 << oldest.msg.channel();
+            if !oldest.replaced {
+                self.forgotten_patch |= patch_bit(oldest.msg.status, oldest.msg.data1);
+            }
             Some(i)
         });
         if let Some(c) = at.and_then(|i| self.ctrls.get_mut(i)) {
@@ -916,6 +936,11 @@ impl LiveNotes {
         self.ctrls.iter().any(|c| c.msg.status != 0 && ctrl_kind(c.msg.status, c.msg.data1).and_then(chase_slot) == Some(slot))
     }
 
+    /// Whether live input set a program or a bank that the clips have not replaced since.
+    pub(crate) fn has_patch_on_top(&self) -> bool {
+        self.forgotten_patch != 0 || self.ctrls.iter().any(|c| !c.replaced && patch_bit(c.msg.status, c.msg.data1) != 0)
+    }
+
     /// Send the instrument the controller values of the live sources that are left, after its
     /// controllers were reset to what the clips say: in the order they arrived, so that a
     /// controller several sources set ends at the newest of their values. They are on top again, until the clips set that
@@ -923,6 +948,8 @@ impl LiveNotes {
     pub(crate) fn resend_controllers(&mut self, inst: &mut dyn Plugin) {
         self.resend(inst, |_| true);
         self.ctrls.iter_mut().for_each(|c| c.replaced = false);
+        // A forgotten one is not sent: the instrument is on what the clips say.
+        self.forgotten_patch = 0;
     }
 
     /// The same after the clips' controllers were sent again at a moved offset, without a reset. The values that the
@@ -1015,6 +1042,7 @@ impl LiveNotes {
         self.ctrls = [LiveCtrl::default(); MAX_LIVE_CTRLS];
         self.forgotten_ports = 0;
         self.forgotten_channels = 0;
+        self.forgotten_patch = 0;
         self.kept_last = [None; 2];
         std::mem::take(&mut self.controllers)
     }

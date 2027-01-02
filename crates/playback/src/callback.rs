@@ -11,6 +11,15 @@ use soundcraft_mix::{LiveMidi, MAX_CHANNELS, Parts, PartsMaker, PreparedSendSess
 use soundcraft_model::{ChannelFormat, TrackKind, TrackPlugins};
 use std::sync::{Mutex, MutexGuard, TryLockError, Weak};
 
+impl Fault {
+    /// The state of an ASIO output that runs on `record_clock`, the callback clock an input opened
+    /// before it already shares.
+    #[cfg(all(windows, feature = "asio"))]
+    pub(crate) fn with_record_clock(record_clock: std::sync::Arc<crate::record_clock::OutputClock>) -> Fault {
+        Fault { record_clock, ..Fault::default() }
+    }
+}
+
 /// How the audio output is doing, for the UI.
 #[derive(Default)]
 pub(crate) struct Fault {
@@ -993,6 +1002,11 @@ impl AudioState {
             // Place adopted instances now (not only once playback starts), so editors see them;
             // `sync` creates no third-party plugins here.
             self.mix.ensure_synced(&self.session);
+            // `render` sends an insert's values only when it processes it. With the transport
+            // stopped, or for a bypassed or inactive insert, an Undo (or a control) reaches a
+            // hosted plugin here; else a value its own editor moved would stay. Built-ins are not
+            // sent here: they take their values at the playback position when they render.
+            self.mix.apply_insert_params(&self.session, self.pos);
         }
         #[cfg(test)]
         self.send_garbage();
@@ -1140,6 +1154,11 @@ impl AudioState {
             hook();
         }
         self.mix.ensure_synced(&self.session);
+        // `render` sends an insert's values only when it processes it. With the transport stopped,
+        // or for a bypassed or inactive insert, an Undo (or a control) reaches a hosted plugin
+        // here; else a value its own editor moved would stay. Built-ins are not sent here: they
+        // take their values at the playback position when they render.
+        self.mix.apply_insert_params(&self.session, self.pos);
         // The UI can briefly hold this slot while discovering it was consumed.
         // Leave retirement storage with the mix and keep the slot owned until next time.
         if let Ok(mut publication) = slot.try_lock() {
@@ -1553,8 +1572,10 @@ impl AudioState {
     /// Render until the frame at `read` can be played: it waits, and so do the `ahead` frames after
     /// it that the filter reads. `left` more frames, `step` apart, follow it in this callback;
     /// nothing past what they read is rendered, since a frame rendered early is one whose input
-    /// was monitored late. The whole device callback takes `demand` frames.
-    fn render_ahead(&mut self, step: f64, ahead: usize, left: usize, demand: usize, monitoring: bool) {
+    /// was monitored late. The whole device callback takes `demand` frames. Whether any block was
+    /// rendered.
+    fn render_ahead(&mut self, step: f64, ahead: usize, left: usize, demand: usize, monitoring: bool) -> bool {
+        let mut rendered = false;
         while self.read as usize + ahead >= self.pending_len {
             // The frames before the end are all played before the transport stops. The filter reads
             // silence after them.
@@ -1563,8 +1584,9 @@ impl AudioState {
                 break;
             }
             let last = (self.read + step * left as f64) as usize;
-            self.render_next((last + ahead + 1).saturating_sub(self.pending_len), demand);
+            rendered |= self.render_next((last + ahead + 1).saturating_sub(self.pending_len), demand);
         }
+        rendered
     }
 
     /// Add the first `n` frames of `pending` to those that wait, in place of those played.
@@ -1662,8 +1684,9 @@ impl AudioState {
     }
 
     /// Render the next block at the session rate, of `quantum` frames at most, for `line`. The whole
-    /// device callback takes `demand` frames.
-    fn render_next(&mut self, quantum: usize, demand: usize) {
+    /// device callback takes `demand` frames. False when playback ran to its end and there was
+    /// nothing to render, so no plugin was processed.
+    fn render_next(&mut self, quantum: usize, demand: usize) -> bool {
         let mut n = quantum.clamp(1, BLOCK);
         let mut draining = false;
         if let Some(l) = self.looped
@@ -1704,7 +1727,7 @@ impl AudioState {
         }
         if n == 0 {
             self.queue_silence(BLOCK);
-            return;
+            return false;
         }
         if let Some(ring) = &self.input {
             let ch = ring.channels.load(Ordering::Relaxed).max(1);
@@ -1743,6 +1766,7 @@ impl AudioState {
         if self.playing {
             self.next += n as i64;
         }
+        true
     }
 
     /// Drop deleted tracks' meters from the shared snapshot and put the new tracks' in, unless the UI holds it right now.
@@ -1839,8 +1863,13 @@ impl AudioState {
         let at = super::latency::shift(called, lead)?;
         let when = super::latency::Moment { at, clock: self.playback_clock.map(|p| p + into) };
         // The next output frame: `read` frames into the waiting ones, which end at `next`. That may be
-        // in a later round of the loop than the frame.
-        let mut sample = self.next as f64 - (self.pending_len as f64 - self.read).max(0.0);
+        // in a later round of the loop than the frame. Once they are all read at the loop end, the
+        // next block starts at the loop start (`render_next`), so that is where the frame is.
+        let waiting = (self.pending_len as f64 - self.read).max(0.0);
+        let mut sample = match self.looped {
+            Some(l) if waiting == 0.0 && self.next >= l.end => l.start as f64,
+            _ => self.next as f64 - waiting,
+        };
         if let Some(l) = self.looped {
             for _ in 0..self.rounds_ahead {
                 if sample < l.start as f64 {
@@ -2058,6 +2087,9 @@ impl AudioState {
         }
         let monitoring = midi_live || auditioning || audio_monitoring;
         if !self.playing && !monitoring {
+            // Plugins whose editor changed a parameter (CLAP `request_flush`) apply it without
+            // processing audio. Nothing is rendered here, so every plugin that asked is flushed.
+            self.mix.flush_requested();
             self.drop_midi();
             // Edits from a plugin's window reach it in every callback, so a state read finds them.
             // Flushing one may start its instrument (as a block would): then no plugin is started
@@ -2097,8 +2129,9 @@ impl AudioState {
         }
         // The compensation of the block this fill's first frame comes from.
         let mut first_latency = None;
+        let mut rendered = false;
         for (i, frame) in out.chunks_mut(channels).enumerate() {
-            self.render_ahead(step, ahead, callback_frames.saturating_sub(i + 1), demand, monitoring);
+            rendered |= self.render_ahead(step, ahead, callback_frames.saturating_sub(i + 1), demand, monitoring);
             first_latency.get_or_insert(self.waiting_latency());
             let sounding = self.playing || monitoring;
             if sounding {
@@ -2108,6 +2141,13 @@ impl AudioState {
             // The output paths' channels wait behind the main mix's in the same line.
             let nch = self.pending.len();
             write_frame(frame, first..main, nch, sounding, &self.fold, |c| self.line.sample(c), |c| self.line.sample(nch + c));
+        }
+        // After the render, so that only the plugins it did not process (idle, bypassed or
+        // inactive) are flushed: processing answers a request itself, and a flush would stop and
+        // restart the plugin. A callback that rendered nothing leaves the requests to the next one
+        // that does.
+        if rendered {
+            self.mix.flush_requested();
         }
         if self.playing {
             self.move_playhead();
@@ -2702,6 +2742,90 @@ pub(crate) fn play_stored_params(plugin: &mut dyn Plugin, s: &Session, spec: &so
     }
 }
 
+/// Reads a hosted plugin's state. [`PluginStateReader::save_state`] is the plain read of the live instance; every read
+/// the app makes (saves, autosave, the window watch, moving a plugin, freezing) uses it. [`PluginStateReader::save_base_state`]
+/// also puts back the values the mixer holds under lanes the insert doesn't store, on another instance made from the
+/// bytes, so the playing one never moves. That costs the time of making an instance (a second or more for a big
+/// plugin), so no command of the app calls it on the window's thread.
+struct BaseReader {
+    reader: Box<dyn PluginStateReader>,
+    bases: soundcraft_dsp::AutomationBases,
+    info: &'static soundcraft_dsp::PluginInfo,
+    rate: f32,
+    ch: usize,
+}
+
+impl PluginStateReader for BaseReader {
+    fn save_state(&mut self) -> Option<Vec<u8>> {
+        self.reader.save_state()
+    }
+
+    fn save_base_state(&mut self) -> Option<Vec<u8>> {
+        let (info, bases) = (self.info, &self.bases);
+        let held_values = || info.params.iter().enumerate().filter_map(|(i, p)| Some((p.id, bases.get(i)?))).collect::<Vec<_>>();
+        // A hold can end while the plugin writes the bytes, or begin before it finishes, and one can do both in
+        // between with nothing held on either side: the bytes may hold a lane's value that nothing here would put back.
+        let (changes, held) = (bases.changes(), held_values());
+        let data = self.reader.save_state()?;
+        if held != held_values() || changes != bases.changes() {
+            return None;
+        }
+        if held.is_empty() {
+            return Some(data);
+        }
+        put_bases_back(info, self.rate, self.ch, data, held)
+    }
+}
+
+/// Keep the live state when copying is unsupported. Once a copy accepts targets,
+/// a failed batch or an unreadable corrected state must be reported to the caller.
+fn put_bases_back(info: &soundcraft_dsp::PluginInfo, rate: f32, ch: usize, data: Vec<u8>, mut held: Vec<(&'static str, f32)>) -> Option<Vec<u8>> {
+    let Some(mut copy) = soundcraft_mix::create_instance(info.id, Some(&data), rate, BLOCK, ch) else { return Some(data) };
+    if copy.refused_state {
+        return Some(data);
+    }
+    let mut silence = vec![vec![0.; BLOCK]; ch];
+    let mut accepted = false;
+    while !held.is_empty() {
+        let before = held.len();
+        let mut rejected = false;
+        held.retain(|&(id, value)| match copy.plugin.admit_param(id, value) {
+            ParamAdmission::Accepted => {
+                accepted = true;
+                false
+            }
+            ParamAdmission::Retry => true,
+            ParamAdmission::Rejected => {
+                rejected = true;
+                false
+            }
+        });
+        if rejected || before == held.len() {
+            // The original bytes are the fallback only when the copy took no
+            // targets. A partial correction would silently save a driven value.
+            return (!accepted).then_some(data);
+        }
+        for samples in &mut silence {
+            samples.fill(0.);
+        }
+        copy.plugin.process(&mut silence, BLOCK);
+        if !copy.plugin.restored_params_applied() {
+            return None;
+        }
+    }
+    copy.plugin.state_reader()?.save_state()
+}
+
+/// The reader of `plugin`'s state, one that can also give the state without the values held under lanes (see [`BaseReader`])
+/// where the plugin shares them with the mixer.
+pub(crate) fn capture_reader(plugin: &mut dyn Plugin, rate: f32, ch: usize) -> Option<Box<dyn PluginStateReader>> {
+    let reader = plugin.state_reader()?;
+    let info = plugin.info();
+    let Some(shared) = plugin.automation_bases() else { return Some(reader) };
+    *shared = soundcraft_dsp::AutomationBases::new(info.params.len());
+    Some(Box::new(BaseReader { reader, bases: shared.clone(), info, rate, ch }))
+}
+
 /// UI-thread bookkeeping of the third-party instances the audio thread holds.
 pub(crate) struct Side {
     /// What was last created for each slot: (plugin id, channels, created ok).
@@ -3166,10 +3290,11 @@ fn read_state(
     r: &mut dyn PluginStateReader,
     values: Option<&Arc<soundcraft_mix::LiveValues>>,
     captured: &mut Vec<(&'static str, f32)>,
+    base: bool,
 ) -> Option<Vec<u8>> {
     let played = || values.map(|v| v.played()).unwrap_or_default();
     *captured = played();
-    let data = r.save_state();
+    let data = if base { r.save_base_state() } else { r.save_state() };
     let after: HashMap<_, _> = played().into_iter().collect();
     captured.retain(|(id, v)| after.get(id) == Some(v));
     data
@@ -3185,20 +3310,27 @@ impl Side {
         self.states.keys().filter(|k| !matches!(self.refused.get(*k), Some(Refused::Unopened(_)))).copied().collect()
     }
 
-    /// Every live instance's state, and the slots whose instance failed to give one.
+    /// Every live instance's state, and the slots whose instance failed to give one. A plain read of each live
+    /// instance: where the mixer holds a parameter under a lane the insert doesn't store, the state has the lane's value.
     pub(crate) fn capture_states_checked(&mut self) -> (PluginStates, Vec<(TrackId, usize)>) {
-        self.read_states(|_| true)
+        self.read_states(|_| true, false)
+    }
+
+    /// As [`Self::capture_states_checked`], where each state has the value its parameter returns to under such a lane
+    /// (see [`BaseReader`]): it can take long for each such instance, so the app's saves don't use it.
+    pub(crate) fn capture_base_states_checked(&mut self) -> (PluginStates, Vec<(TrackId, usize)>) {
+        self.read_states(|_| true, true)
     }
 
     /// As [`Self::capture_states_checked`], of the instances in `slots`.
     pub(crate) fn capture_states_of_checked(&mut self, slots: &[(TrackId, usize)]) -> (PluginStates, Vec<(TrackId, usize)>) {
-        self.read_states(|k| slots.contains(k))
+        self.read_states(|k| slots.contains(k), false)
     }
 
-    fn read_states(&mut self, wanted: impl Fn(&(TrackId, usize)) -> bool) -> (PluginStates, Vec<(TrackId, usize)>) {
+    fn read_states(&mut self, wanted: impl Fn(&(TrackId, usize)) -> bool, base: bool) -> (PluginStates, Vec<(TrackId, usize)>) {
         let (mut read, mut failed) = (Vec::new(), Vec::new());
         for (&key, r) in self.states.iter_mut().filter(|(k, _)| !matches!(self.refused.get(*k), Some(Refused::Unopened(_))) && wanted(k)) {
-            match read_state(r.as_mut(), self.values.get(&key), self.captured.entry(key).or_default()) {
+            match read_state(r.as_mut(), self.values.get(&key), self.captured.entry(key).or_default(), base) {
                 Some(data) => read.push((key.0, key.1, data)),
                 None => failed.push(key),
             }
@@ -3866,7 +3998,7 @@ impl Side {
             if rewidened
                 && !matches!(self.refused.get(&key), Some(Refused::Unopened(_)))
                 && let Some(live) = self.states.get_mut(&key)
-                && let Some(state) = read(key, &mut || read_state(live.as_mut(), self.values.get(&key), &mut has))
+                && let Some(state) = read(key, &mut || read_state(live.as_mut(), self.values.get(&key), &mut has, false))
                 && !self.unchanged_since_open(key, &state)
             {
                 stored.insert(key, Replaced { state: spec.state.replace(state), has });
@@ -3992,7 +4124,7 @@ impl Side {
                     soundcraft_mix::start_instance(plugin.as_mut(), spec.ch, BLOCK);
                 }
                 slot.editor = plugin.editor();
-                slot.state = plugin.state_reader();
+                slot.state = capture_reader(plugin.as_mut(), rate, spec.ch);
                 if !refused_state
                     && plan.frozen.contains(&spec.track)
                     && plan.plays_input.contains(&spec.track)

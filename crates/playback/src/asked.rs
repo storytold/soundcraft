@@ -84,6 +84,7 @@ mod tests {
                 output_latency: latency::ReportedLatency::default(),
                 probe: Default::default(),
                 one_device: AtomicBool::new(true),
+                moved: Default::default(),
                 audition: Default::default(),
                 heard: Default::default(),
                 preview: Default::default(),
@@ -121,12 +122,14 @@ mod tests {
                 device_id: String::new(),
                 device_rate: 48_000,
                 device_channels: 2,
+                channel_names: Vec::new(),
                 extras: Default::default(),
                 main_device_channels: 2,
                 device_buffer: None,
                 device_buffer_range: None,
                 device_buffer_running: None,
                 silent: false,
+                opened_input: Mutex::new(None),
             };
             Late { player, sent, to_callback, callback }
         }

@@ -2279,8 +2279,193 @@ fn a_moved_offset_keeps_the_bank_of_a_program_change_that_a_restore_sent() {
     }
 }
 
+/// A delay can change the order of overlapping clips, because nothing plays before the start of its clip. The program
+/// that is the latest at the new place stays, and a skipped one from before it is not sent.
+#[test]
+fn a_smaller_delay_leaves_a_later_program_of_an_overlapping_clip() {
+    let bank_and_program = |tick, bank, program| [(tick, CtrlKind::Cc(0), bank), (tick, CtrlKind::Program, program)];
+    // The second clip starts at sample 2000. The change is at 3072, and moves tick 200 from sample 5000 to 1000.
+    for (second, want) in [
+        (bank_and_program(0, 2, 9), vec![]),
+        // The program of the second clip is ahead: its bank waits for it, and the skipped one gets its own.
+        ([(0, CtrlKind::Cc(0), 2), (400, CtrlKind::Program, 9)], vec![[0xB0, 0, 1], [0xC0, 5, 0], [0xB0, 0, 2], [0xC0, 9, 0]]),
+    ] {
+        let mut s = one_midi_clip(&[], &bank_and_program(200, 1, 5));
+        let other = one_midi_clip(&[], &second).tracks[0].clips()[0].clone();
+        let id = s.new_clip_id();
+        s.tracks[0].playlist_mut().unwrap().clips.push(Clip { id, start: 2000, ..other });
+        let key = format!("rtp.{}.delay", s.tracks[0].id.0);
+        let heard = heard_after_a_change(s, "clap:test.wire", 6 * 512, |s| {
+            s.edit.values.insert(key, -160.0);
+        });
+        assert_eq!(heard.into_iter().map(|(_, message)| message).collect::<Vec<_>>(), want);
+    }
+}
+
+/// The instrument is on the program, in the bank, that is the latest at the new place, whatever earlier moves did: one
+/// that was left out, or that was played before another one, is sent. One that the instrument has is not sent again.
+#[test]
+fn a_moved_midi_track_gets_the_program_of_its_new_place_when_it_does_not_have_it() {
+    let (bank, program) = (CtrlKind::Cc(0), CtrlKind::Program);
+    // The second clip starts at sample 2000. A delay of -160 moves tick 200 of the first one from sample 5000 to 1000.
+    let (down, up, late) = ((-160.0, 0.0), (0.0, 0.0), (0.0, 2048.0));
+    let first = [(200, bank, 1), (200, program, 5)];
+    let second = [(0, bank, 2), (0, program, 9)];
+    let (five, nine) = ([[0xB0, 0, 1], [0xC0, 5, 0]], [[0xB0, 0, 2], [0xC0, 9, 0]]);
+    let one = [(0, bank, 1), (0, program, 5), (200, bank, 2), (200, program, 9)];
+    let same = [(0, bank, 1), (0, program, 5), (200, bank, 1), (200, program, 5)];
+    let waits = [(0, bank, 1), (0, program, 5), (200, bank, 2), (400, program, 9)];
+    // (what, the clips, (sample, delay and offset) of each move, what is sent by the moves and after the first one)
+    let cases: [(_, &[_], &[_], &[(i64, (f64, f64))], &[[u8; 3]]); 7] = [
+        ("left out by the first move", &first, &second, &[(6 * 512, down), (12 * 512, up)], &five),
+        ("played before the other one", &first, &second, &[(12 * 512, down)], &nine),
+        ("the first place again", &first, &second, &[(12 * 512, down), (13 * 512, up)], &[nine, five].concat()),
+        ("a skipped bank comes before it", &first[..1], &second[1..], &[(6 * 512, down)], &[five[0], nine[1]]),
+        ("ahead again", &one, &[], &[(12 * 512, late)], &[five, nine].concat()),
+        ("ahead again, but the same", &same, &[], &[(12 * 512, late)], &five),
+        ("only the waiting bank is ahead again", &waits, &[], &[(12 * 512, late)], &[five[0], nine[0], nine[1]]),
+    ];
+    for (what, first, second, moves, want) in cases {
+        let mut s = one_midi_clip(&[], first);
+        let other = one_midi_clip(&[], second).tracks[0].clips()[0].clone();
+        let id = s.new_clip_id();
+        s.tracks[0].playlist_mut().unwrap().clips.push(Clip { id, start: 2000, ..other });
+        let key = format!("rtp.{}.delay", s.tracks[0].id.0);
+        let heard = heard_from(s, "clap:test.wire", moves[0].0, |pos, s, _| {
+            for (_, (delay, offset)) in moves.iter().filter(|(at, _)| *at == pos) {
+                s.edit.values.insert(key.clone(), *delay);
+                set_offset(s, *offset);
+            }
+        });
+        assert_eq!(heard.into_iter().map(|(_, message)| message).collect::<Vec<_>>(), want, "{what}");
+    }
+}
+
+/// An instrument with one part for all channels is on the latest program of them all. When a move sends an older one of
+/// another channel, the latest is sent again after it, with its bank. Otherwise it is not: with a part for each channel
+/// that would be a needless repeat.
+#[test]
+fn a_move_leaves_an_instrument_with_one_part_on_the_latest_program_of_all_channels() {
+    let (bank, program) = (CtrlKind::Cc(0), CtrlKind::Program);
+    // The second clip starts at sample 2000. A delay of -160 moves tick 200 of the first one from sample 5000 to 1000.
+    let (down, up, late) = ((-160.0, 0.0), (0.0, 0.0), (0.0, -2048.0));
+    let (back, skipped) = ([(0, program, 1), (200, program, 5)], [(200, program, 5)]);
+    let second = [(0, bank, 2), (0, program, 9), (20, bank, 3)];
+    let nine = [[0xB1, 0, 2], [0xC1, 9, 0], [0xB1, 0, 3]];
+    // (what, the channels of the clips, the first clip, the places before and after the move at sample 3072, what it sends)
+    let cases: [(_, [u8; 2], &[_], [(f64, f64); 2], &[[u8; 3]]); 5] = [
+        ("the first channel goes back", [0, 1], &back, [down, up], &[&[[0xC0, 1, 0]][..], &nine].concat()),
+        ("the first channel's is skipped", [0, 1], &skipped, [up, down], &[&[[0xC0, 5, 0]][..], &nine].concat()),
+        ("the skipped one is the latest", [0, 1], &skipped, [up, late], &[[0xC0, 5, 0]]),
+        ("nothing is sent", [0, 1], &back, [up, (0.0, -20.0)], &[]),
+        ("live input's program is on top of the latest", [1, 0], &back, [down, up], &[[0xC1, 1, 0]]),
+    ];
+    for (what, channels, first, places, want) in cases {
+        let mut s = one_midi_clip(&[], first);
+        let other = one_midi_clip(&[], &second).tracks[0].clips()[0].clone();
+        let id = s.new_clip_id();
+        s.tracks[0].playlist_mut().unwrap().clips.push(Clip { id, start: 2000, ..other });
+        for (clip, channel) in s.tracks[0].playlist_mut().unwrap().clips.iter_mut().zip(channels) {
+            let ClipContent::Midi { sequence } = &mut clip.content else { panic!("a MIDI clip") };
+            sequence.ctrls.iter_mut().for_each(|c| c.channel = channel);
+        }
+        let key = format!("rtp.{}.delay", s.tracks[0].id.0);
+        let heard = heard_from(s, "clap:test.wire", 6 * 512, |pos, s, eng| {
+            let (delay, offset) = places[usize::from(pos >= 6 * 512)];
+            s.edit.values.insert(key.clone(), delay);
+            set_offset(s, offset);
+            s.tracks[0].mixer.input_monitor = true;
+            // Live input plays the first channel. Only the last case has the latest program there.
+            if channels[1] == 0 && pos == 5 * 512 {
+                eng.midi.push(LiveMidi { status: 0xC0, data1: 7, ..Default::default() });
+            }
+        });
+        let at_move = heard.into_iter().filter(|(at, _)| *at == 6 * 512);
+        assert_eq!(at_move.map(|(_, message)| message).collect::<Vec<_>>(), want, "{what}");
+    }
+}
+
+/// A program that live input chose after the clips' stays when the offset moves the clips back to before theirs.
+#[test]
+fn a_raised_offset_leaves_the_program_that_live_input_chose() {
+    let s = one_midi_clip(&[], &[(0, CtrlKind::Program, 5), (30, CtrlKind::Program, 9)]);
+    let heard = heard_from(s, "clap:test.wire", 3 * 512, |pos, s, eng| {
+        s.tracks[0].mixer.input_monitor = true;
+        if pos == 2 * 512 {
+            eng.midi.push(LiveMidi { status: 0xC0, data1: 7, ..Default::default() });
+        }
+        if pos == 3 * 512 {
+            set_offset(s, 1024.0);
+        }
+    });
+    assert_eq!(heard, [(750 + 1024, [0xC0, 9, 0])]);
+}
+
+/// A program that a move skips takes the place of a live one only if it is sent. One that an older move left out, because a
+/// later one of another clip counts, is still no reason at the next move to go over the live program.
+#[test]
+fn a_move_replaces_a_live_program_only_with_one_that_it_sends() {
+    let (bank, program) = (CtrlKind::Cc(0), CtrlKind::Program);
+    let skipped = [(200, bank, 1), (200, program, 5)];
+    // Live input chooses program 7 at sample 2560. A delay of -160 then moves tick 200 from sample 5000 to 1000.
+    let cases: [(_, &[_], i64, f64, &[[u8; 3]]); 2] = [
+        ("the second clip's program counts, and none is sent", &[(0, bank, 2), (0, program, 9)], 2000, 0.0, &[]),
+        ("the skipped one is sent, and then the one before it", &[(0, program, 9)], 0, 2048.0, &[[0xB0, 0, 1], [0xC0, 5, 0], [0xC0, 9, 0]]),
+    ];
+    for (what, other, start, offset, want) in cases {
+        let mut s = one_midi_clip(&[], &skipped);
+        let other = one_midi_clip(&[], other).tracks[0].clips()[0].clone();
+        let id = s.new_clip_id();
+        s.tracks[0].playlist_mut().unwrap().clips.push(Clip { id, start, ..other });
+        let key = format!("rtp.{}.delay", s.tracks[0].id.0);
+        let heard = heard_from(s, "clap:test.wire", 6 * 512, |pos, s, eng| {
+            s.tracks[0].mixer.input_monitor = true;
+            match pos / 512 {
+                5 => eng.midi.push(LiveMidi { status: 0xC0, data1: 7, ..Default::default() }),
+                6 => drop(s.edit.values.insert(key.clone(), -160.0)),
+                12 => {
+                    s.edit.values.insert(key.clone(), 0.0);
+                    set_offset(s, offset);
+                }
+                _ => {}
+            }
+        });
+        let at_moves = heard.into_iter().filter(|(at, _)| *at < 13 * 512 && at % 512 == 0);
+        assert_eq!(at_moves.map(|(_, message)| message).collect::<Vec<_>>(), want, "{what}");
+    }
+}
+
+/// A live program stays when the clips move, also once so many other controllers came in that its value is forgotten. One
+/// that a clip has replaced since does not.
+#[test]
+fn a_moved_offset_leaves_a_live_program_whose_value_is_forgotten() {
+    let clip = [(0, CtrlKind::Program, 5), (30, CtrlKind::Program, 9), (130, CtrlKind::Program, 11)];
+    // Live input chooses program 7 in the block at 1024, after the clip's second program at sample 750. The offset then moves
+    // the clip back to where its first program counts. The third one sounds at sample 3250.
+    for (moved, offset, want) in [(4, 1536.0, vec![]), (8, 4096.0, vec![[0xC0, 5, 0]])] {
+        let s = one_midi_clip(&[], &clip);
+        let heard = heard_from(s, "clap:test.wire", moved * 512, |pos, s, eng| {
+            s.tracks[0].mixer.input_monitor = true;
+            match pos / 512 {
+                2 => eng.midi.push(LiveMidi { status: 0xC0, data1: 7, ..Default::default() }),
+                3 => {
+                    // The pedal (CC 64) is not one of the values that are kept.
+                    let others = (33..).filter(|cc| *cc != 64).take(crate::live_midi::MAX_LIVE_CTRLS);
+                    eng.midi.extend(others.map(|data1| LiveMidi { status: 0xB0, data1, ..Default::default() }));
+                }
+                _ => {}
+            }
+            if pos == moved * 512 {
+                set_offset(s, offset);
+            }
+        });
+        let at_move = heard.into_iter().filter(|(at, [status, ..])| *at == moved * 512 && *status == 0xC0);
+        assert_eq!(at_move.map(|(_, message)| message).collect::<Vec<_>>(), want, "moved at block {moved}");
+    }
+}
+
 /// What a clip set after live input is what the instrument keeps when the offset moves: the old live value does not go
-/// on top of it again. One that live input set after the clip does. A program or a bank is only sent when it was
+/// on top of it again. One that live input set after the clip does. The clip's only program or bank is sent when it was
 /// skipped, not again.
 #[test]
 fn a_moved_offset_sends_only_the_live_controllers_the_clips_have_not_replaced() {
@@ -2451,6 +2636,8 @@ fn render_block(eng: &mut MixEngine, s: &Session, pos: i64) -> f32 {
     out[0][500]
 }
 
+/// External instances are adopted into their slot, wrong-channel ones are retired, and removing an
+/// insert or leaving an instance unclaimed retires it instead of dropping it on the audio thread.
 #[test]
 fn external_instances_are_adopted_and_retired() {
     let (mut s, t) = session_with_dc(0.5, 48_000);
@@ -2498,6 +2685,169 @@ fn external_instances_are_adopted_and_retired() {
     render_block(&mut eng, &s, 21 * 512);
     assert_eq!(eng.take_retired().len(), 1);
     assert!(eng.drain_plugins().is_empty());
+}
+
+/// Call counts of a [`Flusher`] and whether it has an editor edit to flush.
+#[derive(Default)]
+struct FlushCounts {
+    flush: std::sync::atomic::AtomicUsize,
+    process: std::sync::atomic::AtomicUsize,
+    wants_flush: std::sync::atomic::AtomicBool,
+}
+
+impl FlushCounts {
+    /// Number of `flush` calls the plugin answered.
+    fn flushes(&self) -> usize {
+        self.flush.load(std::sync::atomic::Ordering::Relaxed)
+    }
+    /// Number of `process` calls.
+    fn processes(&self) -> usize {
+        self.process.load(std::sync::atomic::Ordering::Relaxed)
+    }
+    /// Gives the plugin an editor edit to flush (its next `flush` consumes it).
+    fn want(&self) {
+        self.wants_flush.store(true, std::sync::atomic::Ordering::Relaxed);
+    }
+}
+
+/// A hosted plugin that behaves like a CLAP one: it only counts a flush when it asked for one.
+struct Flusher {
+    inner: Box<dyn Plugin>,
+    counts: Arc<FlushCounts>,
+    /// Puts out NaN, which takes the slot out as failed.
+    nan: bool,
+}
+
+impl Plugin for Flusher {
+    /// Delegates to the wrapped plugin.
+    fn info(&self) -> &'static soundcraft_dsp::PluginInfo {
+        self.inner.info()
+    }
+    /// Delegates to the wrapped plugin.
+    fn prepare(&mut self, sr: f32, mb: usize, ch: usize) {
+        self.inner.prepare(sr, mb, ch);
+    }
+    /// Delegates to the wrapped plugin.
+    fn reset(&mut self) {
+        self.inner.reset();
+    }
+    /// Delegates to the wrapped plugin.
+    fn set_param(&mut self, id: &str, v: f32) -> bool {
+        self.inner.set_param(id, v)
+    }
+    /// Delegates to the wrapped plugin.
+    fn param(&self, id: &str) -> Option<f32> {
+        self.inner.param(id)
+    }
+    /// Counts the call and processes through the wrapped plugin; with `nan` the output is then
+    /// overwritten with NaN.
+    fn process(&mut self, io: &mut [Vec<f32>], frames: usize) {
+        self.counts.process.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        self.inner.process(io, frames);
+        if self.nan {
+            io.iter_mut().for_each(|c| c.iter_mut().take(frames).for_each(|x| *x = f32::NAN));
+        }
+    }
+    /// Counts a flush only if an edit was wanted, and consumes the want.
+    fn flush(&mut self) {
+        if self.counts.wants_flush.swap(false, std::sync::atomic::Ordering::Relaxed) {
+            self.counts.flush.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        }
+    }
+}
+
+/// A [`Flusher`] around a `gain` plugin for `slot` of `track`, with its counters.
+fn flusher(track: TrackId, slot: usize, ch: usize) -> (PreparedInstance, Arc<FlushCounts>) {
+    flusher_with(track, slot, ch, false)
+}
+
+/// Like [`flusher`], with `nan` choosing whether the plugin puts out NaN (and so fails its slot).
+fn flusher_with(track: TrackId, slot: usize, ch: usize, nan: bool) -> (PreparedInstance, Arc<FlushCounts>) {
+    let counts = Arc::new(FlushCounts::default());
+    let mut inner = soundcraft_dsp::create("gain").unwrap();
+    inner.prepare(48_000.0, 512, ch);
+    let plugin = Box::new(Flusher { inner, counts: Arc::clone(&counts), nan });
+    (PreparedInstance { track, slot, id: "clap:test.flush".into(), ch, plugin, values: None }, counts)
+}
+
+/// `flush_requested` reaches exactly the plugins that asked (instrument, track, master and aux
+/// inserts), answers each request once, and never processes.
+#[test]
+fn flush_requested_reaches_the_plugins_that_asked_without_processing() {
+    // An instrument, a track insert, a master insert and an aux insert, with the transport
+    // stopped and the input monitored (`monitor_only`: the render skips an instrument strip that
+    // plays no live MIDI).
+    let mut s = synth_session(-6.0);
+    let synth = s.tracks[0].id;
+    s.track_mut(synth).unwrap().instrument = Some(Insert::new("clap:test.flush"));
+    let audio = add_dc_track(&mut s, 0.5, 48_000);
+    s.track_mut(audio).unwrap().mixer.inserts[0] = Some(Insert::new("clap:test.flush"));
+    let master = s.add_track(TrackKind::Master, ChannelFormat::Stereo, None);
+    s.track_mut(master).unwrap().mixer.inserts[0] = Some(Insert::new("clap:test.flush"));
+    let aux = s.add_track(TrackKind::Aux, ChannelFormat::Stereo, None);
+    s.track_mut(aux).unwrap().mixer.inserts[0] = Some(Insert::new("clap:test.flush"));
+    let mut eng = MixEngine::new(48_000.0, 512);
+    eng.set_external_instances(true);
+    eng.monitor_only = true;
+    let mut counts = Vec::new();
+    for (track, slot, ch) in [(synth, INSTRUMENT_SLOT, 2), (audio, 0, 1), (master, 0, 2), (aux, 0, 2)] {
+        let (inst, c) = flusher(track, slot, ch);
+        eng.adopt(vec![inst]);
+        counts.push(c);
+    }
+    // One block places the instances (and processes the inserts, which is not what we count).
+    render_block(&mut eng, &s, 0);
+    let processed: Vec<usize> = counts.iter().map(|c| c.processes()).collect();
+    eng.flush_requested();
+    assert!(counts.iter().all(|c| c.flushes() == 0), "nobody asked");
+    for (i, who) in counts.iter().enumerate() {
+        who.want();
+        eng.flush_requested();
+        for (j, c) in counts.iter().enumerate() {
+            assert_eq!(c.flushes(), usize::from(j <= i), "flush {j} after the request of {i}");
+        }
+        eng.flush_requested();
+        assert_eq!(who.flushes(), 1, "a request is answered once");
+    }
+    let after: Vec<usize> = counts.iter().map(|c| c.processes()).collect();
+    assert_eq!(after, processed, "flushing never processes");
+}
+
+/// A plugin that was just processed is not flushed: `process` answers its request, and a request
+/// raised after it waits for the next call.
+#[test]
+fn a_processed_slot_is_left_alone_until_the_next_flush_call() {
+    let (mut s, a) = session_with_dc(0.5, 48_000);
+    s.track_mut(a).unwrap().mixer.inserts[0] = Some(Insert::new("clap:test.flush"));
+    let mut eng = MixEngine::new(48_000.0, 512);
+    eng.set_external_instances(true);
+    let (inst, counts) = flusher(a, 0, 1);
+    eng.adopt(vec![inst]);
+    render_block(&mut eng, &s, 0);
+    counts.want();
+    eng.flush_requested();
+    assert_eq!(counts.flushes(), 0, "processed since the last call");
+    eng.flush_requested();
+    assert_eq!(counts.flushes(), 1, "not processed since");
+}
+
+/// A slot that failed is skipped by `flush_requested` until `reset` brings it back.
+#[test]
+fn a_failed_slot_is_not_flushed() {
+    let (mut s, a) = session_with_dc(0.5, 48_000);
+    s.track_mut(a).unwrap().mixer.inserts[0] = Some(Insert::new("clap:test.flush"));
+    let mut eng = MixEngine::new(48_000.0, 512);
+    eng.set_external_instances(true);
+    let (inst, counts) = flusher_with(a, 0, 1, true);
+    eng.adopt(vec![inst]);
+    render_block(&mut eng, &s, 0);
+    assert_eq!(eng.meters[&a].plugin_failures.count, 1, "the slot failed");
+    counts.want();
+    eng.flush_requested();
+    assert_eq!(counts.flushes(), 0, "a failed slot is left alone");
+    eng.reset();
+    eng.flush_requested();
+    assert_eq!(counts.flushes(), 1, "after the reset it answers again");
 }
 
 /// Counts the impulse responses its plugin is handed.
@@ -3039,6 +3389,23 @@ fn clip_effects_gain_and_trim_automation_apply() {
 }
 
 /// Changing a track's width leaves no channel without the clip effects.
+#[test]
+fn clip_effects_keep_the_first_filters_of_the_eq() {
+    let x: Vec<f32> = (0..4096).map(|i| if i % 512 == 0 { 0.5 } else { 0.0 }).collect();
+    let mut fx = crate::clips::ClipFx::new(48_000.0, 1);
+    fx.configure([("eq.mid_gain", 12.0), ("eq.mid_freq", 9000.0)].into_iter());
+    fx.reset();
+    let mut clip = [x.clone()];
+    fx.process(&mut clip, x.len());
+    let mut plain = soundcraft_dsp::PlainEq7::new();
+    plain.set_param("mid_gain", 12.0);
+    plain.set_param("mid_freq", 9000.0);
+    plain.prepare(48_000.0, 4096, 1);
+    let mut want = [x.clone()];
+    plain.process(&mut want, x.len());
+    assert!(clip == want);
+}
+
 #[test]
 fn clip_effects_cover_every_channel_after_a_track_gets_wider() {
     for (param, value) in [("eq.output_gain", 12.0), ("comp.makeup", 12.0)] {
@@ -6808,6 +7175,23 @@ fn render_clips_full_span(s: &Session, track: TrackId, range: Range) -> Vec<Vec<
         }
     }
     out
+}
+
+/// A clip stores only the settings that were changed. The others are still what they were when songs were first made with
+/// them, whatever a new Compressor insert starts with.
+#[test]
+fn a_clips_compressor_keeps_the_settings_the_song_does_not_store() {
+    let render = |stored: &[(&str, f64)]| {
+        let (mut s, t) = session_with_dc(0.5, 24_000);
+        let clip = s.track(t).unwrap().clips()[0].id;
+        for (k, v) in stored {
+            s.edit.values.insert(format!("clip_fx.{}.{k}", clip.0), *v);
+        }
+        render_range(&s, Range::new(0, 24_000), 512)
+    };
+    let all = [("comp.attack", 40.0), ("comp.threshold", -20.0), ("comp.ratio", 4.0), ("comp.release", 100.0), ("comp.knee", 6.0)];
+    assert!(render(&all[..1]) == render(&all), "a setting the clip lacks is not what it was");
+    assert!(render(&all[..1]) != render(&[]), "the compressor is heard");
 }
 
 #[test]

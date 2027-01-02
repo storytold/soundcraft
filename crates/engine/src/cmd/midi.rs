@@ -364,7 +364,7 @@ fn grid_ticks(s: &Session, at: i64) -> i64 {
 pub(crate) fn plays_on(e: &Engine) -> bool {
     use crate::TransportRequest as R;
     e.transport_requests.iter().fold(e.transport.playing, |playing, r| match r {
-        R::Play | R::PlayFrom(_) | R::PlaySelection | R::PlayRange(_) | R::HalfSpeed => true,
+        R::Play | R::PlayFrom(_) | R::PlaySelection | R::PlayRange(_) | R::AuditionRange(_) | R::HalfSpeed => true,
         R::Stop | R::CancelTake | R::Pause | R::ResetSession => false,
         R::TogglePlay => !playing,
         _ => playing,
@@ -572,7 +572,8 @@ pub fn midi_editor_scale(s: &Session) -> ScaleChoice {
 
 /// The session key in effect at `at`, if its text reads as a key ("D minor"); otherwise no key.
 pub fn session_key_at(s: &Session, at: Samples) -> Option<KeyScale> {
-    s.key_signatures.iter().rev().find(|(t, _)| *t <= at).and_then(|(_, k)| KeyScale::parse(k))
+    // A session file may list its key changes in any order; of several at one position the last is in force.
+    s.key_signatures.iter().filter(|(t, _)| *t <= at).max_by_key(|(t, _)| *t).and_then(|(_, k)| KeyScale::parse(k))
 }
 
 /// Set (or, without `scale`, report) the scale the MIDI Editor highlights. The reply names it as the
@@ -1931,6 +1932,15 @@ mod tests {
         assert_eq!(session_key_at(s, 48000), None, "unreadable key text is no key");
         assert_eq!(ScaleChoice::Follow.resolve(s, 96000), Some(KeyScale::new(10, Scale::Major)));
         assert_eq!(ScaleChoice::Off.resolve(s, 96000), None);
+    }
+
+    #[test]
+    fn following_reads_key_changes_stored_out_of_order_in_time_order() {
+        let mut e = Engine::default();
+        e.session_mut().key_signatures = [(48000, "C major"), (48000, "E minor"), (0, "A minor")].map(|(at, k)| (at, k.to_owned())).to_vec();
+        let s = e.session();
+        assert_eq!(session_key_at(s, 47999), Some(KeyScale::new(9, Scale::NaturalMinor)));
+        assert_eq!(session_key_at(s, 48000), Some(KeyScale::new(4, Scale::NaturalMinor)), "the last of two at one position");
     }
 
     #[test]

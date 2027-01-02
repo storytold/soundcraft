@@ -1345,7 +1345,7 @@ fn add_marker(e: &mut Engine, p: &Value) -> Result<Value> {
         (None, Some(p), None) | (None, None, Some(p)) => (p, p),
         _ if kind == MarkerKind::Selection => (sel.start, sel.end),
         _ => {
-            let point = if e.transport.playing { e.transport.position } else { crate::playback_range(e.session()).start };
+            let point = e.transport_position();
             (point, point)
         }
     };
@@ -1555,26 +1555,35 @@ fn after_requests(e: &Engine) -> (bool, i64, bool) {
     let (mut playing, mut moving) = (e.transport.playing, e.transport.playing);
     // By one of the requests: a jump after it is still to come, also when Stop leaves the insertion point elsewhere.
     let mut stopped = false;
-    let mut at = if playing { e.transport.position } else { insertion };
+    // Whether the playback is an audition, which a Stop leaves the insertion point alone after.
+    let mut auditioning = false;
+    // A paused transport is where its playhead is, not at the insertion it paused away from.
+    let mut at = if playing || e.is_paused() { e.transport.position } else { insertion };
     for r in &e.transport_requests {
         let was = (playing, at);
         match r {
-            R::Play | R::TogglePlay if !playing => playing = true,
-            R::PlaySelection | R::HalfSpeed => (playing, at) = (true, if playing { insertion } else { at }),
-            R::PlayFrom(to) => (playing, at) = (true, *to),
-            R::PlayRange(range) => (playing, at) = (true, range.start),
+            R::Play | R::TogglePlay if !playing => (playing, auditioning) = (true, false),
+            R::PlaySelection | R::HalfSpeed => {
+                (playing, at, auditioning) = (true, if playing { insertion } else { at }, false);
+            }
+            R::PlayFrom(to) => (playing, at, auditioning) = (true, *to, false),
+            R::PlayRange(range) => (playing, at, auditioning) = (true, range.start, false),
+            R::AuditionRange(range) if !playing => (playing, at, auditioning) = (true, range.start, true),
             R::Locate(to) | R::Step(to) | R::GoToEnd(to) | R::Cue(to) if playing || stopped => at = *to,
             R::ReturnToZero if playing || stopped => at = 0,
             R::Stop | R::CancelTake | R::Pause | R::TogglePlay if playing => {
                 (playing, stopped) = (false, true);
-                // Play starts at the insertion point again, unless that stays where playback stopped.
-                if edit.insertion_follows_playback {
+                // Play starts at the insertion point again, unless that stays where playback stopped. An audition
+                // never moves it.
+                // A pause stays where playback stopped: Play goes on from there.
+                if edit.insertion_follows_playback && !auditioning {
                     insertion = at;
-                } else {
+                } else if !matches!(r, R::Pause | R::TogglePlay) {
                     at = insertion;
                 }
+                auditioning = false;
             }
-            R::ResetSession => (playing, at) = (false, insertion),
+            R::ResetSession => (playing, at, auditioning) = (false, insertion, false),
             _ => {}
         }
         moving &= was == (playing, at);
@@ -1582,7 +1591,7 @@ fn after_requests(e: &Engine) -> (bool, i64, bool) {
     (playing, at, moving)
 }
 
-/// Goes to the next (`dir` > 0) or previous marker, counted from the playhead while playing and
+/// Goes to the next (`dir` > 0) or previous marker, counted from the playhead while playing or paused and
 /// from the insertion point while stopped. Playback goes on from there, past the end of the
 /// selection or loop it started with. Refused while recording, where a jump would end the take.
 fn step_marker(e: &mut Engine, dir: i64) -> Result<Value> {
@@ -2497,7 +2506,7 @@ mod tests {
             e.transport_requests = vec![waiting];
             assert_eq!(e.execute("markers.next", &json!({})).unwrap()["at"], 10_000, "{said}");
         }
-        for waiting in [R::Record, R::RecordInto(range)] {
+        for waiting in [R::Record(Default::default()), R::RecordInto(range, Default::default())] {
             let said = format!("{waiting:?}");
             e.transport_requests = vec![waiting];
             assert!(e.execute("markers.next", &json!({})).is_err(), "{said}");
@@ -2517,6 +2526,26 @@ mod tests {
             assert_eq!(e.transport_requests.last(), Some(&R::PlayFrom(10_000)), "{said}");
             assert!(e.will_play(), "{said}");
         }
+    }
+
+    /// An audition never moves the insertion point, so a Stop after one still counts the next marker from it, also with
+    /// Insertion Follows Playback on.
+    #[test]
+    fn next_marker_after_an_audition_and_a_stop_counts_from_the_insertion_point() {
+        use crate::TransportRequest as R;
+        use soundcraft_time::Range;
+        let mut e = crate::Engine::default();
+        let second = e.session().sample_rate.samples(1.0);
+        for at in [2, 6, 10] {
+            e.execute("markers.add", &json!({"at": at * second})).unwrap();
+        }
+        e.session_mut().edit.insertion_follows_playback = true;
+        e.session_mut().edit.selection = Range::point(4 * second);
+        e.transport_requests = vec![R::AuditionRange(Range::new(8 * second, 9 * second)), R::Stop];
+        assert_eq!(e.execute("markers.next", &json!({})).unwrap()["at"].as_i64(), Some(6 * second));
+        // A Play after the audition's Stop is an ordinary one, and a Stop after that follows it.
+        e.transport_requests = vec![R::AuditionRange(Range::new(8 * second, 9 * second)), R::Stop, R::PlayFrom(8 * second), R::Stop];
+        assert_eq!(e.execute("markers.next", &json!({})).unwrap()["at"].as_i64(), Some(10 * second));
     }
 
     /// #2893: while playing, Next and Previous Marker count from what is heard, not from the edit cursor.
@@ -2580,7 +2609,7 @@ mod tests {
         assert_eq!(e.transport_requests.last(), Some(&crate::TransportRequest::Cue(6 * second)));
 
         // A take isn't moved, whatever the call passes.
-        e.transport_requests = vec![crate::TransportRequest::Record];
+        e.transport_requests = vec![crate::TransportRequest::Record(Default::default())];
         for id in ["markers.next", "markers.previous"] {
             assert!(e.execute(id, &json!({"at": 0})).is_err());
         }
@@ -2609,7 +2638,7 @@ mod tests {
         e.transport.recording = true;
         assert!(e.execute("markers.next", &json!({})).is_err());
         e.transport.recording = false;
-        e.transport_requests.push(crate::TransportRequest::Record);
+        e.transport_requests.push(crate::TransportRequest::Record(Default::default()));
         assert!(e.execute("markers.next", &json!({})).is_err());
         e.transport_requests.clear();
 

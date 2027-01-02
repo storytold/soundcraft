@@ -9,6 +9,9 @@ use serde_json::{Value, json};
 use soundcraft_engine::cmd::{BEAT_ANALYSIS_MAX_MINUTES, MIDI_OFFSET_SECONDS, MidiEditorView};
 use soundcraft_time::{MAX_POSITION, SampleRate, Samples, TICKS_PER_QUARTER};
 
+mod beat_preview;
+use beat_preview::BeatPreview;
+
 #[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
 #[serde(default)]
 pub struct OpsState {
@@ -18,6 +21,8 @@ pub struct OpsState {
     pub beat_separate: bool,
     pub beat_set_tempo: bool,
     pub beat_result: String,
+    #[serde(skip)]
+    beat_preview: Option<BeatPreview>,
     #[serde(skip)]
     beat_start: String,
     #[serde(skip)]
@@ -106,6 +111,7 @@ impl Default for OpsState {
             beat_separate: true,
             beat_set_tempo: false,
             beat_result: String::new(),
+            beat_preview: None,
             beat_start: String::new(),
             beat_end: String::new(),
             beat_capture: None,
@@ -226,6 +232,7 @@ impl OpsState {
         self.beat_end.clear();
         self.beat_capture = None;
         self.beat_result.clear();
+        self.beat_preview = None;
         self.beat_range_initialized = false;
     }
 
@@ -233,6 +240,12 @@ impl OpsState {
         self.beat_start = start.to_string();
         self.beat_end = end.to_string();
         self.beat_result.clear();
+    }
+
+    fn cancel_beat_preview_refresh(&mut self) {
+        if let Some(preview) = &mut self.beat_preview {
+            preview.cancel_keyboard_refresh();
+        }
     }
 }
 
@@ -340,6 +353,7 @@ fn checked_beat_analysis_range(bounds: Option<(Samples, Samples)>, sample_rate: 
 fn beat_detective(app: &mut SoundApp, ctx: &egui::Context) {
     let mut open = app.ui.show_beat_detective;
     if !open {
+        app.ops.cancel_beat_preview_refresh();
         app.ops.beat_capture = None;
         app.ops.beat_window_shown = false;
         return;
@@ -359,35 +373,11 @@ fn beat_detective(app: &mut SoundApp, ctx: &egui::Context) {
             }
         }
     }
-    let window = egui::Window::new(crate::localization::text("Beat Analysis")).id(egui::Id::unique("Beat Analysis")).default_size(vec2(360.0, 220.0));
-    crate::os_dialog::tool(ctx, window, &mut open, "Beat Analysis", crate::os_dialog::Size::Free(vec2(360.0, 220.0), egui::Vec2::ZERO), |ui| {
+    let mut keyboard_refresh_due = None;
+    let mut body = |ui: &mut egui::Ui| {
         ui.caption(crate::localization::text("Analyses the captured range on the selected tracks."));
         let range = beat_analysis_range(ui, app);
-        if crate::controls::slider(ui, &mut app.ops.beat_sensitivity, 0.0..=1.0, crate::localization::text("Sensitivity")).changed() {
-            app.ops.beat_result.clear();
-        }
-        if subdivision_menu(ui, &mut app.ops.beat_subdivision) {
-            app.ops.beat_result.clear();
-        }
-        crate::widgets::checkbox(ui, &mut app.ops.beat_separate, crate::localization::text("Separate clips at detected beats"));
-        crate::widgets::checkbox(ui, &mut app.ops.beat_set_tempo, crate::localization::text("Set the session tempo from the beats"));
-        ui.horizontal(|ui| {
-            let analyze = ui.add_enabled_control(range.is_some(), crate::controls::Action::new(crate::localization::text("Analyze"))).clicked();
-            let apply = ui
-                .add_enabled_control(range.is_some(), crate::controls::Action::new(egui::RichText::new(crate::localization::text("Apply")).strong()))
-                .clicked();
-            if let Some((start, end)) = range.filter(|_| analyze || apply) {
-                let mut p = json!({
-                    "start": start, "end": end, "sensitivity": app.ops.beat_sensitivity,
-                    "separate": apply && app.ops.beat_separate, "set_tempo": apply && app.ops.beat_set_tempo,
-                });
-                if !app.ops.beat_subdivision.is_empty() {
-                    p["subdivision"] = json!(app.ops.beat_subdivision);
-                }
-                let r = app.run("event.beat_detective", p);
-                app.ops.beat_result = r.map_or_else(|e| e, |v| v.to_string());
-            }
-        });
+        keyboard_refresh_due = beat_preview::controls(ui, app, range).then(|| ui.ctx().viewport_id());
         ui.rule();
         // The meter fields mirror the meter where the measured span starts (on open and whenever
         // that start or that meter changes), so untouched controls send the meter already
@@ -425,8 +415,24 @@ fn beat_detective(app: &mut SoundApp, ctx: &egui::Context) {
             let s = app.ops.beat_result.clone();
             ui.add(crate::controls::report_text(egui::RichText::new(clip(s, 300)).small()));
         }
+    };
+    let window = egui::Window::new(crate::localization::text("Beat Analysis")).id(egui::Id::unique("Beat Analysis")).default_size(vec2(360.0, 220.0));
+    let native = crate::os_dialog::native(ctx);
+    crate::os_dialog::tool(ctx, window, &mut open, "Beat Analysis", crate::os_dialog::Size::Free(vec2(360.0, 220.0), egui::Vec2::ZERO), |ui| {
+        if native {
+            egui::ScrollArea::vertical().show(ui, &mut body);
+        } else {
+            body(ui);
+        }
     });
     app.ui.show_beat_detective = open;
+    if !open {
+        app.ops.cancel_beat_preview_refresh();
+    } else if let Some(viewport) = keyboard_refresh_due {
+        // Closing the title bar can still run the contents in the closing frame.
+        beat_preview::refresh_keyboard(app);
+        ctx.request_repaint_of(viewport);
+    }
 }
 
 /// Which hits Beat Analysis keeps: every one, or those on a note value, straight, dotted or triplet.

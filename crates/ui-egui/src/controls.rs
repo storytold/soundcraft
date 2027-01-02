@@ -1031,7 +1031,7 @@ fn picker_moves_focus_and_activates_the_focused_choice() {
 }
 
 mod number;
-pub use number::{Number, duration_slider, slider};
+pub use number::{Number, duration_slider, slider, slider_parts};
 pub(crate) use number::{number_escaped, number_escaped_on_layer};
 
 const DISABLED_CONTROLS: &str = "disabled_craft_controls";

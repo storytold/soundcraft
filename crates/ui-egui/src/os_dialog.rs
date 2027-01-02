@@ -54,6 +54,22 @@ pub fn main_window_blocked(ctx: &Context) -> bool {
     ctx.data(|data| data.get_temp::<bool>(main_blocked_key())).unwrap_or(false)
 }
 
+fn in_front_key() -> Id {
+    Id::unique("soundcraft.os_dialog.in_front")
+}
+
+/// Notes that windows over the main window are drawn in this pass (the native plugin windows): a tool window that opens
+/// where one stands must not open underneath it.
+pub(crate) fn note_windows_in_front(ctx: &Context) {
+    let pass = ctx.cumulative_pass_nr_for(ViewportId::ROOT);
+    ctx.data_mut(|data| data.insert_temp(in_front_key(), pass));
+}
+
+fn windows_in_front(ctx: &Context) -> bool {
+    let pass = ctx.cumulative_pass_nr_for(ViewportId::ROOT);
+    ctx.data(|data| data.get_temp::<u64>(in_front_key())).is_some_and(|noted| noted + 1 >= pass)
+}
+
 /// Notes `viewport` as the modal dialog's window in this pass.
 fn note_modal(ctx: &Context, viewport: ViewportId) {
     let pass = ctx.cumulative_pass_nr_for(ViewportId::ROOT);
@@ -119,9 +135,9 @@ pub(crate) fn show(ctx: &Context, window: egui::Window<'_>, title: &str, modal: 
     // (`WindowLevel::standing`): a press on a blocked window leaves it in front, not raised again after. With the app
     // away it is an ordinary window, behind the other app's.
     let active = ctx.input(|input| input.raw.viewports.values().any(|info| info.focused == Some(true)));
-    if modal {
-        builder = builder.with_window_level(if active { egui::WindowLevel::AlwaysOnTop } else { egui::WindowLevel::Normal });
-    }
+    // A tool window stands level with the plugin windows while those are over the main window, so the one used last is in front.
+    let above = active && (modal || windows_in_front(ctx));
+    builder = builder.with_window_level(if above { egui::WindowLevel::AlwaysOnTop } else { egui::WindowLevel::Normal });
     if let Size::Free(_, min) = size {
         builder = builder.with_min_inner_size(min);
     }

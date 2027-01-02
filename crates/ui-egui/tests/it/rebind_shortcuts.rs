@@ -11,7 +11,7 @@ use soundcraft_engine::file_access::AutomationRoots;
 use soundcraft_ui_egui::control::AgentScope;
 use soundcraft_ui_egui::{ControlRequest, Services, SoundApp, keymap, windows};
 
-fn harness(app: SoundApp) -> Harness<'static, SoundApp> {
+pub(crate) fn harness(app: SoundApp) -> Harness<'static, SoundApp> {
     let mut h =
         Harness::builder().with_context_setup(soundcraft_ui_egui::framework::install_headless).with_size(vec2(1600.0, 1000.0)).build_ui_state(
             |ui, app: &mut SoundApp| {
@@ -20,20 +20,23 @@ fn harness(app: SoundApp) -> Harness<'static, SoundApp> {
             },
             app,
         );
+    // SoundCraft's own theme is in force before the first click, as in the app: its buttons have another width.
+    let ctx = h.ctx.clone();
+    h.state_mut().before_input(&ctx, &egui::RawInput::default());
     h.run_steps(3);
     h
 }
 
-fn demo() -> SoundApp {
+pub(crate) fn demo() -> SoundApp {
     SoundApp::new(soundcraft_engine::demo::demo_engine(), None, Services::default())
 }
 
-fn press(h: &mut Harness<'_, SoundApp>, mods: Modifiers, key: Key) {
+pub(crate) fn press(h: &mut Harness<'_, SoundApp>, mods: Modifiers, key: Key) {
     h.key_press_modifiers(mods, key);
     h.run_steps(3);
 }
 
-const CMD_ALT: Modifiers = Modifiers { alt: true, ctrl: false, shift: false, mac_cmd: false, command: true };
+pub(crate) const CMD_ALT: Modifiers = Modifiers { alt: true, ctrl: false, shift: false, mac_cmd: false, command: true };
 
 #[test]
 fn a_command_runs_from_the_keys_it_was_given() {
@@ -147,7 +150,7 @@ fn what_cannot_be_a_shortcut_is_refused_and_changes_nothing() {
 }
 
 /// `app` with the Keyboard Shortcuts dialog open and its list narrowed to the command `id`.
-fn dialog(mut app: SoundApp, id: &str) -> Harness<'static, SoundApp> {
+pub(crate) fn dialog(mut app: SoundApp, id: &str) -> Harness<'static, SoundApp> {
     app.ui.show_shortcuts = true;
     let mut h = harness(app);
     search(&mut h, id);
@@ -174,13 +177,13 @@ fn cell(h: &Harness<'_, SoundApp>, id: &str) -> String {
     format!("{}: {keys}", keymap::label_of(id))
 }
 
-fn click(h: &mut Harness<'_, SoundApp>, label: &str) {
+pub(crate) fn click(h: &mut Harness<'_, SoundApp>, label: &str) {
     h.get_by_label(label).click();
     h.run_steps(4);
 }
 
 /// Choose a command's shortcut: the dialog waits for its new keys.
-fn edit(h: &mut Harness<'_, SoundApp>, id: &str) {
+pub(crate) fn edit(h: &mut Harness<'_, SoundApp>, id: &str) {
     let cell = cell(h, id);
     click(h, &cell);
     assert!(h.query_by_label(&waiting(id)).is_some(), "{cell} waits for keys");
@@ -997,7 +1000,7 @@ fn keys_that_copy_given_to_another_command_do_not_copy_selected_text() {
 }
 
 /// The answer to a request an agent sends by the channel `tx`, once the passes it takes have run.
-fn agent_sends(
+pub(crate) fn agent_sends(
     h: &mut Harness<'_, SoundApp>,
     tx: &std::sync::mpsc::Sender<ControlRequest>,
     method: &str,

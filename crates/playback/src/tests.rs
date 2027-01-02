@@ -399,6 +399,7 @@ pub(crate) fn spike_session(spike_at: usize) -> (Arc<Shared>, AudioState, Sender
         output_latency: Default::default(),
         probe: Default::default(),
         one_device: AtomicBool::new(true),
+        moved: Default::default(),
         heard: Default::default(),
         audition: Default::default(),
         preview: Default::default(),
@@ -698,6 +699,7 @@ fn tone_session() -> (Arc<Shared>, AudioState, Sender<Cmd>) {
         output_latency: Default::default(),
         probe: Default::default(),
         one_device: AtomicBool::new(true),
+        moved: Default::default(),
         heard: Default::default(),
         audition: Default::default(),
         preview: Default::default(),
@@ -942,6 +944,7 @@ fn a_block_that_panics_goes_silent_and_is_reported_once() {
         output_latency: Default::default(),
         probe: Default::default(),
         one_device: AtomicBool::new(true),
+        moved: Default::default(),
         heard: Default::default(),
         audition: Default::default(),
         preview: Default::default(),
@@ -1243,6 +1246,7 @@ fn audio_state_plays_and_stops_at_end() {
         output_latency: Default::default(),
         probe: Default::default(),
         one_device: AtomicBool::new(true),
+        moved: Default::default(),
         heard: Default::default(),
         audition: Default::default(),
         preview: Default::default(),
@@ -1269,6 +1273,7 @@ fn short_device_callbacks_render_short_mix_blocks() {
         output_latency: Default::default(),
         probe: Default::default(),
         one_device: AtomicBool::new(true),
+        moved: Default::default(),
         heard: Default::default(),
         audition: Default::default(),
         preview: Default::default(),
@@ -1316,6 +1321,7 @@ fn audio_output_state_with(
         output_latency: Default::default(),
         probe: Default::default(),
         one_device: AtomicBool::new(true),
+        moved: Default::default(),
         heard: Default::default(),
         audition: Default::default(),
         preview: Default::default(),
@@ -1603,6 +1609,26 @@ fn a_punch_during_loop_playback_keeps_the_round_it_began_in() {
     // Projected from the latest callback, the record start falls in a later round.
     let (later, _) = st.shared.heard.heard_at(start as f64, 48_000.0).unwrap();
     assert!(later.at > want + Duration::from_millis(100), "{later:?}");
+}
+
+/// A callback that starts where the loop wraps outputs the loop start first, so that is the
+/// sample its stamp names, not the loop end.
+#[test]
+fn a_callback_at_the_loop_end_stamps_the_loop_start() {
+    use std::time::{Duration, Instant};
+    let (mut st, tx) = audio_output_state_and_commands(soundcraft_model::ChannelFormat::Stereo, vec![vec![0.0; 4_800]; 2]);
+    st.shared.output_latency.observe(Some(Duration::from_micros(6_750)), 256, 48_000);
+    tx.send(Cmd::Play { id: 0, from: 0, end: None, looped: Some(Range::new(0, 1_024)) }).unwrap();
+    // 256 frames a callback at 48 kHz: four play the whole loop, the fifth starts at its start.
+    let t0 = Instant::now();
+    let at = |k: u32| t0 + Duration::from_micros(u64::from(k) * 16_000 / 3);
+    for k in 0..5 {
+        st.callback_at = Some(at(k));
+        st.fill(&mut [0.0; 512], 2);
+    }
+    let (heard, _) = st.shared.heard.heard_at(128.0, 48_000.0).unwrap();
+    let want = at(4) + Duration::from_micros(6_750) + Duration::from_secs_f64(128.0 / 48_000.0);
+    assert!(heard.at.max(want).duration_since(heard.at.min(want)) < Duration::from_micros(2), "{heard:?} vs {want:?}");
 }
 
 #[test]
@@ -2068,6 +2094,7 @@ fn surround_main_maps_to_device_channels_or_folds_down() {
         output_latency: Default::default(),
         probe: Default::default(),
         one_device: AtomicBool::new(true),
+        moved: Default::default(),
         heard: Default::default(),
         audition: Default::default(),
         preview: Default::default(),
@@ -2109,6 +2136,7 @@ fn instances_arrive_with_the_session_and_leave_through_the_return_channel() {
         output_latency: Default::default(),
         probe: Default::default(),
         one_device: AtomicBool::new(true),
+        moved: Default::default(),
         heard: Default::default(),
         audition: Default::default(),
         preview: Default::default(),
@@ -2441,6 +2469,7 @@ fn the_audio_state_comes_back_even_when_the_callback_is_released_late_on_another
         output_latency: Default::default(),
         probe: Default::default(),
         one_device: AtomicBool::new(true),
+        moved: Default::default(),
         heard: Default::default(),
         audition: Default::default(),
         preview: Default::default(),
@@ -2473,6 +2502,7 @@ fn sessions_stop_going_out_once_the_audio_state_has_come_back_but_removed_editor
             output_latency: Default::default(),
             probe: Default::default(),
             one_device: AtomicBool::new(true),
+            moved: Default::default(),
             heard: Default::default(),
             audition: Default::default(),
             preview: Default::default(),
@@ -2554,6 +2584,7 @@ fn dropping_the_player_closes_its_editors_on_the_dropping_thread() {
         output_latency: Default::default(),
         probe: Default::default(),
         one_device: AtomicBool::new(true),
+        moved: Default::default(),
         heard: Default::default(),
         audition: Default::default(),
         preview: Default::default(),
@@ -3354,6 +3385,7 @@ fn the_silent_clock_hands_its_audio_state_back_when_stopped() {
         output_latency: Default::default(),
         probe: Default::default(),
         one_device: AtomicBool::new(true),
+        moved: Default::default(),
         heard: Default::default(),
         audition: Default::default(),
         preview: Default::default(),
@@ -3971,6 +4003,7 @@ fn replaced_sessions_are_freed_on_the_ui_thread() {
         output_latency: Default::default(),
         probe: Default::default(),
         one_device: AtomicBool::new(true),
+        moved: Default::default(),
         heard: Default::default(),
         audition: Default::default(),
         preview: Default::default(),
@@ -4008,6 +4041,7 @@ fn looping_wraps() {
         output_latency: Default::default(),
         probe: Default::default(),
         one_device: AtomicBool::new(true),
+        moved: Default::default(),
         heard: Default::default(),
         audition: Default::default(),
         preview: Default::default(),
@@ -4037,6 +4071,7 @@ fn playing_from_before_a_loop_reaches_its_end_then_stays_inside_it() {
         output_latency: Default::default(),
         probe: Default::default(),
         one_device: AtomicBool::new(true),
+        moved: Default::default(),
         heard: Default::default(),
         audition: Default::default(),
         preview: Default::default(),
@@ -4085,6 +4120,7 @@ fn locate_while_playing_drops_the_old_position_audio() {
             output_latency: Default::default(),
             probe: Default::default(),
             one_device: AtomicBool::new(true),
+            moved: Default::default(),
             heard: Default::default(),
             audition: Default::default(),
             preview: Default::default(),
@@ -4135,6 +4171,7 @@ fn play_again_from_the_start_hears_nothing_of_the_last_pass() {
             output_latency: Default::default(),
             probe: Default::default(),
             one_device: AtomicBool::new(true),
+            moved: Default::default(),
             heard: Default::default(),
             audition: Default::default(),
             preview: Default::default(),
@@ -4430,6 +4467,7 @@ fn only_input_monitored_tracks_are_heard_and_metered_after_playback_stops() {
         output_latency: Default::default(),
         probe: Default::default(),
         one_device: AtomicBool::new(true),
+        moved: Default::default(),
         heard: Default::default(),
         audition: Default::default(),
         preview: Default::default(),
@@ -4478,6 +4516,7 @@ fn the_armed_input_option_keeps_a_stopped_armed_track_heard() {
         output_latency: Default::default(),
         probe: Default::default(),
         one_device: AtomicBool::new(true),
+        moved: Default::default(),
         heard: Default::default(),
         audition: Default::default(),
         preview: Default::default(),
@@ -4525,6 +4564,7 @@ fn monitoring_turned_off_while_stopped_does_not_replay_rendered_input() {
         output_latency: Default::default(),
         probe: Default::default(),
         one_device: AtomicBool::new(true),
+        moved: Default::default(),
         heard: Default::default(),
         audition: Default::default(),
         preview: Default::default(),
@@ -4565,6 +4605,7 @@ fn monitoring_turned_on_while_stopped_starts_with_the_newest_input() {
         output_latency: Default::default(),
         probe: Default::default(),
         one_device: AtomicBool::new(true),
+        moved: Default::default(),
         heard: Default::default(),
         audition: Default::default(),
         preview: Default::default(),
@@ -4604,6 +4645,7 @@ fn monitor_session(session_rate: u32, device_rate: u32) -> (AudioState, Sender<C
         output_latency: Default::default(),
         probe: Default::default(),
         one_device: AtomicBool::new(true),
+        moved: Default::default(),
         heard: Default::default(),
         audition: Default::default(),
         preview: Default::default(),
@@ -4615,6 +4657,37 @@ fn monitor_session(session_rate: u32, device_rate: u32) -> (AudioState, Sender<C
     let ring = record::InputRing::new(1, device_rate);
     tx.send(Cmd::Input(Arc::clone(&ring), false)).unwrap();
     (st, tx, ring, s, t)
+}
+
+/// The input runs first in each device cycle (it opened before the output on the device) while a
+/// loop plays: a callback at the loop's wrap renders a short block and then the rest, and the
+/// monitor still reads what the whole callback needs. No gap at any wrap, at a few buffer sizes
+/// and with the session at another rate than the device (the mix resamples).
+#[test]
+fn monitoring_an_input_that_runs_first_has_no_gap_at_the_loop_wraps() {
+    for (session_rate, device_rate) in [(48_000, 48_000), (44_100, 48_000)] {
+        for n in [64usize, 256, 512, 1024] {
+            let (mut st, tx, ring, mut s, t) = monitor_session(session_rate, device_rate);
+            s.track_mut(t).unwrap().mixer.input_monitor = true;
+            tx.send(Cmd::Session(Arc::new(s), Vec::new(), None)).unwrap();
+            // A loop that is not a whole number of callbacks, so the wraps fall inside them.
+            tx.send(Cmd::Play { id: 0, from: 0, end: None, looped: Some(Range::new(0, 1_000)) }).unwrap();
+            let mut out = vec![0.0f32; n * 2];
+            let seconds = 3 * device_rate as usize;
+            let mut started = None;
+            for k in 0..seconds / n {
+                ring.delivery(n);
+                ring.push(&vec![0.5; n]);
+                st.fill(&mut out, 2);
+                if started.is_none() && out.iter().any(|x| x.abs() > 0.1) {
+                    started = Some((k, ring.underruns()));
+                }
+            }
+            let (at, before) = started.unwrap_or_else(|| panic!("{session_rate}/{device_rate} Hz, {n}: the input is never heard"));
+            assert!(at < 8, "{session_rate}/{device_rate} Hz, {n}: heard only from callback {at}");
+            assert_eq!(ring.underruns(), before, "{session_rate}/{device_rate} Hz, {n}: the monitor ran dry at a loop wrap");
+        }
+    }
 }
 
 /// Loop Record with the input left to the interface: every round, also across the callback in which the loop goes round,
@@ -4708,6 +4781,18 @@ fn low_latency_monitoring_lasts_through_another_sample_rate_and_ends_with_the_in
     assert!(silent(&mut st), "a dropout moves nothing");
     stream::note_reroute(&st.shared, &cpal::Error::new(cpal::ErrorKind::DeviceChanged));
     assert!(!silent(&mut st), "the new output isn't the input's interface");
+}
+
+/// The output's channel names are those of the device it opened on: once the stream has moved to
+/// a new default output, none are given.
+#[test]
+fn a_moved_output_gives_no_channel_names() {
+    let mut player = Player::lost_for_tests(Arc::new(Session::default()), "UFX", false);
+    player.channel_names = vec!["Analog 1".into()];
+    stream::note_reroute(&player.shared, &cpal::Error::new(cpal::ErrorKind::Xrun));
+    assert_eq!(player.device_channel_names(), ["Analog 1"], "a dropout moves nothing");
+    stream::note_reroute(&player.shared, &cpal::Error::new(cpal::ErrorKind::DeviceChanged));
+    assert!(player.device_channel_names().is_empty());
 }
 
 /// Muting the software copy of an input takes nothing from the mix's delay, though the muted track is the slowest one:
@@ -4938,6 +5023,7 @@ fn keyboard_session() -> (AudioState, Sender<Cmd>, Arc<midi::MidiFeed>, soundcra
         output_latency: Default::default(),
         probe: Default::default(),
         one_device: AtomicBool::new(true),
+        moved: Default::default(),
         heard: Default::default(),
         audition: Default::default(),
         preview: Default::default(),
@@ -4976,6 +5062,7 @@ fn a_punch_reaches_the_mix_and_ends_with_its_pass() {
         output_latency: Default::default(),
         probe: Default::default(),
         one_device: AtomicBool::new(true),
+        moved: Default::default(),
         heard: Default::default(),
         audition: Default::default(),
         preview: Default::default(),
@@ -5860,6 +5947,7 @@ fn live_midi_keeps_its_order_and_its_time_at_another_device_rate() {
         output_latency: Default::default(),
         probe: Default::default(),
         one_device: AtomicBool::new(true),
+        moved: Default::default(),
         heard: Default::default(),
         audition: Default::default(),
         preview: Default::default(),
@@ -6030,6 +6118,7 @@ fn the_age_of_a_midi_event_is_counted_at_the_transport_speed() {
         output_latency: Default::default(),
         probe: Default::default(),
         one_device: AtomicBool::new(true),
+        moved: Default::default(),
         heard: Default::default(),
         audition: Default::default(),
         preview: Default::default(),
@@ -8067,6 +8156,7 @@ fn a_disarmed_frozen_track_is_read_once_the_audio_thread_has_it() {
         output_latency: Default::default(),
         probe: Default::default(),
         one_device: AtomicBool::new(true),
+        moved: Default::default(),
         heard: Default::default(),
         audition: Default::default(),
         preview: Default::default(),
@@ -8629,10 +8719,12 @@ fn opened_output(closed: &Arc<AtomicBool>) -> (Tried, Receiver<Cmd>, Sender<Vec<
         name: "Slow Interface".into(),
         audio_system: None,
         id: "slow".into(),
+        channel_names: Vec::new(),
         extras: Default::default(),
         config: cpal::StreamConfig { channels: 2, sample_rate: 48_000, buffer_size: cpal::BufferSize::Default },
         buffer_range: None,
         running: Some(512),
+        input: None,
         #[cfg(all(windows, feature = "asio"))]
         asio_device: None,
         #[cfg(all(windows, feature = "asio"))]
@@ -8732,6 +8824,32 @@ fn an_output_that_answers_late_is_taken_up_then() {
     assert!(player.late_output(session, &Default::default()).is_none());
     drop(player);
     assert!(!closed.load(Ordering::Relaxed), "the stream belongs to the new player");
+}
+
+/// The input opened before the output comes with the player, once: also with an output that
+/// answered after the time limit (the open thread opened both).
+#[test]
+fn the_input_opened_first_comes_with_the_player_also_when_the_output_answers_late() {
+    let session = Arc::new(Session::default());
+    let closed = Arc::new(AtomicBool::new(false));
+    let (mut tried, _rx, _gtx) = opened_output(&closed);
+    if let Tried::Opened(output) = &mut tried {
+        let mut input = record::Recorder::detached("Interface", 48_000, 2);
+        input.opened_first = true;
+        output.input = Some(input);
+    }
+    let (release, held) = channel::<()>();
+    let player = Player::open_within(Arc::clone(&session), SHORT_LIMIT, &Default::default(), move || {
+        let _ = held.recv();
+        tried
+    })
+    .started(Arc::clone(&session), &Default::default());
+    assert!(player.take_opened_input().is_none(), "the silent clock has no input");
+    drop(release);
+    let late = within_five_seconds(|| player.late_output(Arc::clone(&session), &Default::default())).expect("the device answered");
+    let input = late.take_opened_input().expect("the input opened first comes with the late output");
+    assert!(input.opened_first && input.device_name == "Interface");
+    assert!(late.take_opened_input().is_none(), "taken once");
 }
 
 /// A knob's first move while the device still keeps the player waiting: Undo gives the plugin its own value back on the
@@ -8964,6 +9082,7 @@ pub(super) fn test_shared() -> Arc<Shared> {
         output_latency: Default::default(),
         probe: Default::default(),
         one_device: AtomicBool::new(true),
+        moved: Default::default(),
         heard: Default::default(),
         audition: Default::default(),
         preview: Default::default(),
@@ -10662,6 +10781,149 @@ fn no_built_in_plugin_takes_memory_in_the_callback() {
 }
 
 #[test]
+fn a_queued_clap_release_keeps_the_base_until_the_plugin_receives_it() {
+    clap_fixture::fixture_dir();
+    let mut instance = soundcraft_mix::create_instance("clap:org.soundcraft.test.gain", Some(&gain_state(0.5)), 48_000., BLOCK, 2).unwrap();
+    let plugin = instance.plugin.as_mut();
+    let mut reader = callback::capture_reader(plugin, 48_000., 2).unwrap();
+    let index = plugin.info().params.iter().position(|p| p.id == "7").unwrap();
+    plugin.publish_automation_base(index, Some(0.5));
+    assert!(plugin.set_param("7", 1.5));
+    assert_eq!(gain_of(plugin), 1.5);
+    assert!(plugin.set_param("7", 0.5));
+    plugin.publish_automation_base(index, None);
+    assert_eq!(reader.save_state(), Some(gain_state(1.5)));
+    assert_eq!(reader.save_base_state(), Some(gain_state(0.5)));
+    assert_eq!(gain_of(plugin), 0.5);
+    assert!(plugin.set_param("7", 0.75));
+    assert_eq!(gain_of(plugin), 0.75);
+    assert_eq!(reader.save_base_state(), Some(gain_state(0.75)));
+}
+
+#[test]
+fn captured_state_restores_the_gain_under_an_unstored_lane() {
+    use soundcraft_model::{AutoParam, AutomationMode, Insert};
+    clap_fixture::fixture_dir();
+    let (_, mut audio, tx) = tone_session();
+    let mut s = audio.session.source().clone();
+    let first = s.tracks[0].id;
+    let second = s.add_track(soundcraft_model::TrackKind::Audio, soundcraft_model::ChannelFormat::Mono, None);
+    let id = "clap:org.soundcraft.test.gain";
+    for (t, base) in [(first, 0.5), (second, 0.75)] {
+        let track = s.track_mut(t).unwrap();
+        let mut ins = Insert::new(id);
+        ins.set_state_bytes(&gain_state(base));
+        track.mixer.inserts[0] = Some(ins);
+        track.mixer.automation_mode = AutomationMode::Read;
+        track.lane_mut(&AutoParam::Plugin { slot: 0, param: "7".into() }).set_point(0, 1.5);
+    }
+    let mut side = Side::new(48_000.0, channel().1);
+    let mut made = side.prepare(&s, &StateGenerations::new());
+    let mut live = made.iter_mut().find(|p| p.track == first).unwrap().plugin.state_reader().unwrap();
+    tx.send(Cmd::Session(Arc::new(s.clone()), made, None)).unwrap();
+    tx.send(Cmd::Play { id: 0, from: 0, end: None, looped: None }).unwrap();
+    audio.fill(&mut [0.; 1024], 2);
+    assert_eq!(live.save_state(), Some(gain_state(1.5)));
+    let (routine, failed) = side.capture_states_checked();
+    assert!(failed.is_empty());
+    assert_eq!(routine, vec![(first, 0, gain_state(1.5)), (second, 0, gain_state(1.5))], "a routine read is the live state, with no copy made");
+    let (states, failed) = side.capture_base_states_checked();
+    assert!(failed.is_empty());
+    assert_eq!(states, vec![(first, 0, gain_state(0.5)), (second, 0, gain_state(0.75))]);
+    assert_eq!(live.save_state(), Some(gain_state(1.5)), "capture left the playing instance alone");
+    let mut restored = soundcraft_mix::create_instance(id, Some(&states[0].2), 48_000., BLOCK, 2).unwrap();
+    assert!(!restored.refused_state);
+    assert_eq!(gain_of(restored.plugin.as_mut()), 0.5);
+    s.tracks[0].automation.clear();
+    let made = side.prepare(&s, &StateGenerations::new());
+    tx.send(Cmd::Session(Arc::new(s), made, None)).unwrap();
+    audio.fill(&mut [0.; 1024], 2);
+    assert_eq!(live.save_state(), Some(gain_state(0.5)));
+}
+
+/// A hosted plugin whose id no host makes, so a copy of it can't be.
+struct NoCopy {
+    bases: soundcraft_dsp::AutomationBases,
+    /// Where the reader finds the bases the plugin was given, to change them while it reads.
+    churn: Option<Arc<Mutex<Option<soundcraft_dsp::AutomationBases>>>>,
+}
+
+static NO_COPY: soundcraft_dsp::PluginInfo = soundcraft_dsp::PluginInfo {
+    id: "clap:org.soundcraft.test.nobody-makes-this",
+    name: "No copy",
+    short_name: "No copy",
+    category: soundcraft_dsp::Category::Other,
+    params: &[soundcraft_dsp::ParamInfo {
+        id: "7",
+        name: "Gain",
+        min: 0.,
+        max: 2.,
+        default: 1.,
+        unit: soundcraft_dsp::Unit::Ratio,
+        taper: soundcraft_dsp::Taper::Linear,
+        choices: &[],
+        automatable: true,
+    }],
+    is_instrument: false,
+    audiosuite: false,
+};
+
+impl Plugin for NoCopy {
+    fn automation_bases(&mut self) -> Option<&mut soundcraft_dsp::AutomationBases> {
+        Some(&mut self.bases)
+    }
+    fn info(&self) -> &'static soundcraft_dsp::PluginInfo {
+        &NO_COPY
+    }
+    fn prepare(&mut self, _: f32, _: usize, _: usize) {}
+    fn reset(&mut self) {}
+    fn set_param(&mut self, _: &str, _: f32) -> bool {
+        false
+    }
+    fn param(&self, _: &str) -> Option<f32> {
+        None
+    }
+    fn process(&mut self, _: &mut [Vec<f32>], _: usize) {}
+    fn state_reader(&mut self) -> Option<Box<dyn PluginStateReader>> {
+        let churn = self.churn.clone();
+        Some(Box::new(move || {
+            if let Some(bases) = churn.as_ref().and_then(|c| c.lock().unwrap().clone()) {
+                // A hold begins and ends while the bytes are written.
+                bases.set(0, Some(0.5));
+                bases.set(0, None);
+            }
+            Some(b"live".to_vec())
+        }))
+    }
+}
+
+/// A plugin that can't be copied must not make a save fail that a plain read gives: moves, presets and freezes would be
+/// refused for as long as a lane holds one of its parameters.
+#[test]
+fn a_save_gives_the_live_state_of_a_plugin_that_cannot_be_copied() {
+    soundcraft_clap_host::set_system_folders(false);
+    let mut plugin = NoCopy { bases: Default::default(), churn: None };
+    let mut reader = callback::capture_reader(&mut plugin, 48_000., 2).unwrap();
+    assert_eq!(reader.save_base_state(), Some(b"live".to_vec()), "nothing is held");
+    plugin.bases.set(0, Some(0.5));
+    assert_eq!(reader.save_base_state(), Some(b"live".to_vec()), "held, and no copy can be made");
+    assert_eq!(reader.save_state(), Some(b"live".to_vec()));
+}
+
+/// A hold that began and ended while the bytes were written leaves the same holds before and after, but the bytes can
+/// have the lane's value in them.
+#[test]
+fn a_save_is_unread_when_a_hold_came_and_went_while_the_state_was_read() {
+    let churn = Arc::new(Mutex::new(None));
+    let mut plugin = NoCopy { bases: Default::default(), churn: Some(Arc::clone(&churn)) };
+    let mut reader = callback::capture_reader(&mut plugin, 48_000., 2).unwrap();
+    assert_eq!(reader.save_base_state(), Some(b"live".to_vec()), "no hold came");
+    *churn.lock().unwrap() = Some(plugin.bases.clone());
+    assert_eq!(reader.save_base_state(), None);
+    assert_eq!(reader.save_state(), Some(b"live".to_vec()), "a plain read doesn't look at holds");
+}
+
+#[test]
 fn a_backlog_of_ordered_edits_bounds_send_indexes_and_resumes_after_drain() {
     use soundcraft_model::{AutoParam, AutomationLane, ChannelFormat, TrackKind};
     let (tx, rx) = channel();
@@ -10722,6 +10984,62 @@ fn a_reset_reopened_player_does_not_ask_the_input_for_the_chosen_rate() {
     let opened = Player::with_config(session, &cfg);
     assert_eq!(opened.input_config(&cfg).sample_rate, cfg.sample_rate);
     opened.stop();
+}
+
+#[test]
+fn an_inactive_copy_cannot_confirm_the_queued_clap_restore() {
+    clap_fixture::fixture_dir();
+    let mut live = soundcraft_mix::create_instance("clap:org.soundcraft.test.gain", Some(&gain_state(1.5)), 48_000., BLOCK, 2).unwrap();
+    let plugin = live.plugin.as_mut();
+    // The fixture refuses activation above 768 kHz. Only the temporary copy sees this rate.
+    let mut reader = callback::capture_reader(plugin, 800_000., 2).unwrap();
+    let index = plugin.info().params.iter().position(|p| p.id == "7").unwrap();
+    plugin.publish_automation_base(index, Some(0.5));
+    assert_eq!(reader.save_base_state(), None);
+    assert_eq!(reader.save_state(), Some(gain_state(1.5)));
+}
+
+/// The live parameter list and the copy's can differ. Model a copy that will
+/// take Mode but not the other held parameter, using the fixture's invalid ID.
+#[test]
+fn a_partly_accepted_copy_does_not_report_the_driven_state_as_corrected() {
+    clap_fixture::fixture_dir();
+    let data = gain_state(1.5);
+    let mut live = soundcraft_mix::create_instance("clap:org.soundcraft.test.invalid_id", Some(&data), 48_000., BLOCK, 2).unwrap();
+    let plugin = live.plugin.as_mut();
+    let mut reader = callback::capture_reader(plugin, 48_000., 2).unwrap();
+    let params = plugin.info().params;
+    let invalid = u32::MAX.to_string();
+    let refused = params.iter().position(|p| p.id == invalid).unwrap();
+    let mode = params.iter().position(|p| p.id == "3").unwrap();
+    plugin.publish_automation_base(refused, Some(0.5));
+    assert_eq!(reader.save_base_state(), Some(data.clone()), "no accepted targets keeps the old fallback");
+    plugin.publish_automation_base(mode, Some(1.0));
+    assert_eq!(reader.save_base_state(), None, "only one base would be applied");
+    assert_eq!(reader.save_state(), Some(data), "the live plugin is untouched");
+}
+
+#[test]
+fn an_applied_base_the_copy_cannot_serialize_is_unread() {
+    clap_fixture::fixture_dir();
+    let data = gain_state(1.5);
+    let mut control = soundcraft_mix::create_instance("clap:org.soundcraft.test.invalid_id", Some(&data), 48_000., BLOCK, 2).unwrap();
+    let p = control.plugin.as_mut();
+    assert_eq!(p.admit_param("3", 2.0), ParamAdmission::Accepted);
+    p.process(&mut [vec![0.0; BLOCK], vec![0.0; BLOCK]], BLOCK);
+    assert!(p.restored_params_applied());
+    assert_eq!(p.state_reader().unwrap().save_state(), None, "the fixture fails only at serialization");
+    let mut live = soundcraft_mix::create_instance("clap:org.soundcraft.test.invalid_id", Some(&data), 48_000., BLOCK, 2).unwrap();
+    let plugin = live.plugin.as_mut();
+    let mut reader = callback::capture_reader(plugin, 48_000., 2).unwrap();
+    let mode = plugin.info().params.iter().position(|p| p.id == "3").unwrap();
+    plugin.publish_automation_base(mode, Some(1.0));
+    // The fixture's Mode B saves half the gain it plays.
+    let expected: Vec<u8> = [0.75, 1.0].into_iter().flat_map(f64::to_le_bytes).collect();
+    assert_eq!(reader.save_base_state(), Some(expected), "Mode B can be applied and serialized");
+    plugin.publish_automation_base(mode, Some(2.0));
+    assert_eq!(reader.save_base_state(), None, "the copy accepts Mode C but refuses to save it");
+    assert_eq!(reader.save_state(), Some(data), "live state is still readable");
 }
 
 /// A record-enabled mono audio track holding a one-second clip, with an input ring set as it is
@@ -10966,4 +11284,421 @@ fn a_late_click_recorded_by_another_device_lands_on_itself() {
         let off = at as i64 - offset - CLICK as i64;
         assert!(take[at] > 0.3 && off.abs() < 48, "buffers of {buffer}, {ppm} ppm: the click lands {off} samples off");
     }
+}
+
+/// Counts the `process` and `flush` calls of a hosted plugin; `wants_flush` is its pending editor
+/// edit (consumed by `flush` or `process`). `flush` counts the flushes that answered it, `invoked`
+/// every call. `in_call` catches a `flush` and a `process` that overlap.
+#[derive(Default)]
+struct Calls {
+    process: std::sync::atomic::AtomicUsize,
+    flush: std::sync::atomic::AtomicUsize,
+    invoked: std::sync::atomic::AtomicUsize,
+    wants_flush: AtomicBool,
+    in_call: AtomicBool,
+}
+
+/// A hosted plugin wrapping `inner` that records its calls in `calls`.
+struct Flusher {
+    inner: Box<dyn soundcraft_dsp::Plugin>,
+    calls: Arc<Calls>,
+}
+
+impl soundcraft_dsp::Plugin for Flusher {
+    /// Delegates to the wrapped plugin.
+    fn info(&self) -> &'static soundcraft_dsp::PluginInfo {
+        self.inner.info()
+    }
+    /// Delegates to the wrapped plugin.
+    fn prepare(&mut self, sr: f32, mb: usize, ch: usize) {
+        self.inner.prepare(sr, mb, ch);
+    }
+    /// Delegates to the wrapped plugin.
+    fn reset(&mut self) {
+        self.inner.reset();
+    }
+    /// Delegates to the wrapped plugin.
+    fn set_param(&mut self, id: &str, v: f32) -> bool {
+        self.inner.set_param(id, v)
+    }
+    /// Delegates to the wrapped plugin.
+    fn param(&self, id: &str) -> Option<f32> {
+        self.inner.param(id)
+    }
+    /// Counts the call, clears the pending want and processes through the wrapped plugin; asserts it
+    /// does not overlap `flush`.
+    fn process(&mut self, io: &mut [Vec<f32>], frames: usize) {
+        assert!(!self.calls.in_call.swap(true, Ordering::SeqCst), "process overlapped another call");
+        self.calls.process.fetch_add(1, Ordering::Relaxed);
+        // Like a CLAP plugin, applying its edit here answers the request.
+        self.calls.wants_flush.store(false, Ordering::Relaxed);
+        self.inner.process(io, frames);
+        self.calls.in_call.store(false, Ordering::SeqCst);
+    }
+    /// Counts the call, and as answered only if an edit was wanted, which it consumes; asserts it
+    /// does not overlap `process`.
+    fn flush(&mut self) {
+        assert!(!self.calls.in_call.swap(true, Ordering::SeqCst), "flush overlapped another call");
+        self.calls.invoked.fetch_add(1, Ordering::Relaxed);
+        if self.calls.wants_flush.swap(false, Ordering::Relaxed) {
+            self.calls.flush.fetch_add(1, Ordering::Relaxed);
+        }
+        self.calls.in_call.store(false, Ordering::SeqCst);
+    }
+}
+
+impl Calls {
+    /// Number of `process` calls.
+    fn processes(&self) -> usize {
+        self.process.load(Ordering::Relaxed)
+    }
+    /// Number of `flush` calls that found an edit to answer.
+    fn flushes(&self) -> usize {
+        self.flush.load(Ordering::Relaxed)
+    }
+    /// Number of `flush` calls, with or without an edit to answer.
+    fn invocations(&self) -> usize {
+        self.invoked.load(Ordering::Relaxed)
+    }
+    /// Gives the plugin an editor edit to flush.
+    fn want(&self) {
+        self.wants_flush.store(true, Ordering::Relaxed);
+    }
+}
+
+/// A stereo audio track with two `Flusher` inserts (`clap:test.flush`), the callback state that
+/// plays it, and the counters of both inserts. `bypass` bypasses the second one.
+fn flush_rig(arm: bool, bypass: bool) -> (AudioState, Sender<Cmd>, Arc<Shared>, [Arc<Calls>; 2]) {
+    use soundcraft_model::{ChannelFormat, Insert, TrackKind};
+    let mut s = soundcraft_model::Session::default();
+    let t = s.add_track(TrackKind::Audio, ChannelFormat::Stereo, None);
+    for slot in 0..2 {
+        s.track_mut(t).unwrap().mixer.inserts[slot] = Some(Insert::new("clap:test.flush"));
+    }
+    s.track_mut(t).unwrap().mixer.record_arm = arm;
+    s.track_mut(t).unwrap().mixer.input_monitor = arm;
+    s.track_mut(t).unwrap().mixer.inserts[1].as_mut().unwrap().bypass = bypass;
+    let shared = test_shared();
+    let (tx, rx) = channel();
+    let mut st = AudioState::new(rx, Arc::clone(&shared), Arc::new(soundcraft_model::Session::default()), 48_000.0, channel().0);
+    let calls = [Arc::new(Calls::default()), Arc::new(Calls::default())];
+    let instances = calls
+        .iter()
+        .enumerate()
+        .map(|(slot, c)| {
+            let mut inner = soundcraft_dsp::create("gain").unwrap();
+            inner.prepare(48_000.0, BLOCK, 2);
+            PreparedInstance {
+                track: t,
+                slot,
+                id: "clap:test.flush".into(),
+                ch: 2,
+                plugin: Box::new(Flusher { inner, calls: Arc::clone(c) }),
+                values: None,
+            }
+        })
+        .collect();
+    tx.send(Cmd::Session(Arc::new(s), instances, None)).unwrap();
+    st.fill(&mut vec![0.0f32; 256], 2);
+    (st, tx, shared, calls)
+}
+
+/// With the transport stopped, a requested flush is answered once without processing or sound.
+#[test]
+fn stopped_transport_serves_flush_requests() {
+    let (mut st, _tx, shared, calls) = flush_rig(false, false);
+    assert!(!shared.playing.load(Ordering::Relaxed));
+    assert_eq!((calls[0].processes(), calls[0].flushes()), (0, 0), "placed, nothing happened yet");
+    calls[0].want();
+    // Pre-filled with garbage: the stopped output must still be zeroed.
+    let mut out = vec![1.0f32; 2 * 256];
+    st.fill(&mut out, 2);
+    assert_eq!(calls[0].flushes(), 1, "the request is answered although nothing plays");
+    assert_eq!(calls[0].processes(), 0, "without processing any audio");
+    assert!(out.iter().all(|x| *x == 0.0), "and without a sound");
+    st.fill(&mut out, 2);
+    assert_eq!(calls[0].flushes(), 1, "once per request");
+    assert_eq!((calls[1].flushes(), calls[1].processes()), (0, 0), "a plugin that did not ask is left alone");
+}
+
+/// While playing, `process` answers the request and no `flush` call is made.
+#[test]
+fn playing_does_not_flush_because_processing_answers() {
+    let (mut st, tx, _shared, calls) = flush_rig(false, false);
+    tx.send(Cmd::Play { id: 0, from: 0, end: None, looped: None }).unwrap();
+    calls[0].want();
+    let mut out = vec![0.0f32; 2 * 256];
+    let before = calls[0].invocations();
+    st.fill(&mut out, 2);
+    assert!(calls[0].processes() > 0, "playing processes");
+    assert_eq!(calls[0].invocations(), before, "and process() applied the edit, no flush call");
+}
+
+/// While playing, a bypassed insert is not processed, so it is flushed; the active one beside it
+/// is left to `process`.
+#[test]
+fn playing_flushes_only_the_bypassed_insert() {
+    let (mut st, tx, _shared, calls) = flush_rig(false, true);
+    tx.send(Cmd::Play { id: 0, from: 0, end: None, looped: None }).unwrap();
+    let mut out = vec![0.0f32; 2 * 256];
+    st.fill(&mut out, 2);
+    calls.iter().for_each(|c| c.want());
+    let active = calls[0].invocations();
+    st.fill(&mut out, 2);
+    assert_eq!((calls[0].invocations() - active, calls[0].flushes()), (0, 0), "active: process answers");
+    assert_eq!((calls[1].flushes(), calls[1].processes()), (1, 0), "bypassed: flushed");
+}
+
+/// Input monitoring with the transport stopped: `process` answers the requests of the plugins it
+/// renders, which are never flushed; an idle (bypassed) one beside them still is.
+#[test]
+fn monitoring_but_stopped_still_flushes() {
+    let (mut st, tx, shared, calls) = flush_rig(true, true);
+    let ring = record::InputRing::new(2, 48_000);
+    tx.send(Cmd::Input(Arc::clone(&ring), false)).unwrap();
+    ring.push(&[0.5; 4096]);
+    calls.iter().for_each(|c| c.want());
+    let mut out = vec![0.0f32; 2 * 256];
+    let (p0, i0) = (calls[0].processes(), calls[0].invocations());
+    st.fill(&mut out, 2);
+    assert!(!shared.playing.load(Ordering::Relaxed));
+    assert!(calls[0].processes() > p0, "monitored: processed");
+    assert_eq!(calls[0].invocations(), i0, "monitored: no flush, which would restart it");
+    assert_eq!((calls[1].flushes(), calls[1].processes()), (1, 0), "idle: flushed");
+}
+
+/// Over alternating play and stop blocks, each stopped request gets exactly one flush and no
+/// process, and each playing block processes without flushing.
+#[test]
+fn alternating_play_and_stop_answers_each_stopped_request_once_and_never_flushes_playing() {
+    let (mut st, tx, _shared, calls) = flush_rig(false, false);
+    let mut out = vec![0.0f32; 2 * 256];
+    for i in 0..40 {
+        let stopping = i % 2 == 1;
+        if stopping {
+            tx.send(Cmd::Stop).unwrap();
+        } else {
+            tx.send(Cmd::Play { id: 0, from: 0, end: None, looped: None }).unwrap();
+        }
+        calls[0].want();
+        calls[1].want();
+        let before: Vec<(usize, usize, usize)> = calls.iter().map(|c| (c.flushes(), c.processes(), c.invocations())).collect();
+        st.fill(&mut out, 2);
+        for (c, (f, p, i)) in calls.iter().zip(before) {
+            if stopping {
+                assert_eq!((c.flushes() - f, c.processes() - p), (1, 0), "stopped: one flush, no process");
+            } else {
+                assert_eq!(c.invocations() - i, 0, "playing: process answers the request, no flush");
+                assert!(c.processes() > p, "playing: processed");
+            }
+        }
+    }
+}
+
+/// A stopped engine with two instrument tracks whose instruments are `Flusher`s
+/// (`clap:test.flush`): the first record-armed, so that with a MIDI feed with one open port it
+/// plays live MIDI while stopped, the second idle. Also its command sender and their counters.
+fn flush_instrument_rig() -> (AudioState, Sender<Cmd>, [Arc<Calls>; 2]) {
+    use soundcraft_model::{ChannelFormat, Insert, TrackKind};
+    let mut s = soundcraft_model::Session::default();
+    let calls = [Arc::new(Calls::default()), Arc::new(Calls::default())];
+    let mut instances = Vec::new();
+    for (c, armed) in calls.iter().zip([true, false]) {
+        let t = s.add_track(TrackKind::Instrument, ChannelFormat::Stereo, None);
+        let tr = s.track_mut(t).unwrap();
+        tr.instrument = Some(Insert::new("clap:test.flush"));
+        tr.mixer.record_arm = armed;
+        let mut inner = soundcraft_dsp::create("gain").unwrap();
+        inner.prepare(48_000.0, BLOCK, 2);
+        instances.push(PreparedInstance {
+            track: t,
+            slot: soundcraft_mix::INSTRUMENT_SLOT,
+            id: "clap:test.flush".into(),
+            ch: 2,
+            plugin: Box::new(Flusher { inner, calls: Arc::clone(c) }),
+            values: None,
+        });
+    }
+    let shared = test_shared();
+    let (tx, rx) = channel();
+    let mut st = AudioState::new(rx, shared, Arc::new(soundcraft_model::Session::default()), 48_000.0, channel().0);
+    let feed = Arc::new(midi::MidiFeed::default());
+    feed.set_connected(1);
+    tx.send(Cmd::Midi(feed)).unwrap();
+    tx.send(Cmd::Session(Arc::new(s), instances, None)).unwrap();
+    st.fill(&mut vec![0.0f32; 256], 2);
+    (st, tx, calls)
+}
+
+/// A stopped transport still renders a MIDI-thru instrument track (#493): `process` answers its
+/// requests and it is never flushed, so never taken out of processing. The idle instrument beside
+/// it is flushed, and so is the first one, once, when the keyboard goes and it is not rendered.
+#[test]
+fn midi_thru_instrument_while_stopped_is_flushed_once_and_never_overlaps_process() {
+    let (mut st, tx, [thru, idle]) = flush_instrument_rig();
+    let (p0, i0) = (thru.processes(), thru.invocations());
+    assert!(p0 > 0, "the MIDI-thru instrument is rendered while stopped");
+    let mut out = vec![0.0f32; 2 * 256];
+    thru.want();
+    idle.want();
+    st.fill(&mut out, 2);
+    assert!(thru.processes() > p0, "the render processes the monitored instrument");
+    assert_eq!((idle.flushes(), idle.processes()), (1, 0), "the idle one is flushed");
+    for _ in 0..8 {
+        st.fill(&mut out, 2);
+    }
+    assert_eq!(thru.invocations(), i0, "the monitored instrument is never flushed");
+    assert_eq!(idle.flushes(), 1, "no new request, no new flush");
+    // A feed with no open port: nothing plays live, so nothing is rendered.
+    tx.send(Cmd::Midi(Arc::new(midi::MidiFeed::default()))).unwrap();
+    st.fill(&mut out, 2);
+    let (p1, f1) = (thru.processes(), thru.flushes());
+    thru.want();
+    st.fill(&mut out, 2);
+    st.fill(&mut out, 2);
+    assert_eq!((thru.flushes() - f1, thru.processes() - p1), (1, 0), "no longer rendered: flushed once");
+}
+
+/// A hosted plugin whose own editor can move its gain: `flush` or `process` applies the pending
+/// edit, as a CLAP plugin does, and `process` notes the gain it ran at (`ran_at`, f32 bits).
+struct Knob {
+    inner: Box<dyn soundcraft_dsp::Plugin>,
+    edit: Arc<Mutex<Option<f32>>>,
+    ran_at: Arc<AtomicU32>,
+}
+
+impl Knob {
+    /// Applies the editor's pending edit, if any.
+    fn apply_edit(&mut self) {
+        if let Some(v) = self.edit.lock().unwrap().take() {
+            self.inner.set_param("gain", v);
+        }
+    }
+}
+
+impl soundcraft_dsp::Plugin for Knob {
+    /// Delegates to the wrapped plugin.
+    fn info(&self) -> &'static soundcraft_dsp::PluginInfo {
+        self.inner.info()
+    }
+    /// Delegates to the wrapped plugin.
+    fn prepare(&mut self, sr: f32, mb: usize, ch: usize) {
+        self.inner.prepare(sr, mb, ch);
+    }
+    /// Delegates to the wrapped plugin.
+    fn reset(&mut self) {
+        self.inner.reset();
+    }
+    /// Delegates to the wrapped plugin.
+    fn set_param(&mut self, id: &str, v: f32) -> bool {
+        self.inner.set_param(id, v)
+    }
+    /// Delegates to the wrapped plugin.
+    fn param(&self, id: &str) -> Option<f32> {
+        self.inner.param(id)
+    }
+    /// Applies a pending edit, notes the gain and processes.
+    fn process(&mut self, io: &mut [Vec<f32>], frames: usize) {
+        self.apply_edit();
+        self.ran_at.store(self.inner.param("gain").unwrap().to_bits(), Ordering::Relaxed);
+        self.inner.process(io, frames);
+    }
+    /// Applies a pending edit.
+    fn flush(&mut self) {
+        self.apply_edit();
+    }
+}
+
+/// A stopped engine playing `s`, with a `Knob` (`clap:test.knob`) adopted for `slot` of `track`:
+/// its sender, its editor's pending edit and the gain it last ran at.
+fn knob_rig(
+    s: &soundcraft_model::Session,
+    track: soundcraft_model::TrackId,
+    slot: usize,
+) -> (AudioState, Sender<Cmd>, Arc<Mutex<Option<f32>>>, Arc<AtomicU32>) {
+    let shared = test_shared();
+    let (tx, rx) = channel();
+    let mut st = AudioState::new(rx, shared, Arc::new(soundcraft_model::Session::default()), 48_000.0, channel().0);
+    let edit = Arc::new(Mutex::new(None));
+    let ran_at = Arc::new(AtomicU32::new(f32::NAN.to_bits()));
+    let mut inner = soundcraft_dsp::create("gain").unwrap();
+    inner.prepare(48_000.0, BLOCK, 2);
+    let plugin = Box::new(Knob { inner, edit: Arc::clone(&edit), ran_at: Arc::clone(&ran_at) });
+    let instance = PreparedInstance { track, slot, id: "clap:test.knob".into(), ch: 2, plugin, values: None };
+    tx.send(Cmd::Session(Arc::new(s.clone()), vec![instance], None)).unwrap();
+    st.fill(&mut vec![0.0f32; 512], 2);
+    (st, tx, edit, ran_at)
+}
+
+/// An edit made in the plugin's editor, stored in the session and then undone, is undone in the
+/// plugin too: with the transport stopped, and for a bypassed insert during playback, neither of
+/// which `render` sends values to. Sessions arrive as a publication (`Cmd::Publish`, as in the
+/// app) or as `Cmd::Session`.
+#[test]
+fn undoing_an_editor_edit_reaches_a_plugin_that_is_not_processed() {
+    use soundcraft_model::{ChannelFormat, Insert, TrackKind};
+    for (bypass, published) in [(false, false), (true, false), (false, true), (true, true)] {
+        let new_session = |s: soundcraft_model::Session| {
+            if published {
+                Cmd::Publish(Arc::new(Mutex::new(callback::Publication::bringing(Arc::new(s), Vec::new()))))
+            } else {
+                Cmd::Session(Arc::new(s), Vec::new(), None)
+            }
+        };
+        let mut a = soundcraft_model::Session::default();
+        let t = a.add_track(TrackKind::Audio, ChannelFormat::Stereo, None);
+        let mut ins = Insert::new("clap:test.knob");
+        ins.params.insert("gain".into(), -6.0);
+        a.track_mut(t).unwrap().mixer.inserts[0] = Some(ins);
+        let (mut st, tx, edit, ran_at) = knob_rig(&a, t, 0);
+        let mut out = vec![0.0f32; 512];
+        // One callback, after the command if there is one.
+        let mut callback = |c: Option<Cmd>| {
+            if let Some(c) = c {
+                tx.send(c).unwrap();
+            }
+            st.fill(&mut out, 2);
+        };
+        let ran = || f32::from_bits(ran_at.load(Ordering::Relaxed));
+        let play = || Cmd::Play { id: 0, from: 0, end: None, looped: None };
+        callback(Some(play()));
+        assert_eq!(ran(), -6.0);
+        // The plugin is now not processed: the transport is stopped, or the insert bypassed.
+        let mut idle = a.clone();
+        idle.track_mut(t).unwrap().mixer.inserts[0].as_mut().unwrap().bypass = bypass;
+        if bypass {
+            callback(Some(new_session(idle.clone())));
+        } else {
+            callback(Some(Cmd::Stop));
+        }
+        let mut edited = idle.clone();
+        edited.track_mut(t).unwrap().mixer.inserts[0].as_mut().unwrap().params.insert("gain".into(), -24.0);
+        *edit.lock().unwrap() = Some(-24.0);
+        // The flush, then the session with the edit (the UI stores it), then Undo.
+        callback(None);
+        assert!(edit.lock().unwrap().is_none(), "bypass {bypass}, published {published}: the flush took the edit");
+        callback(Some(new_session(edited)));
+        callback(Some(new_session(idle)));
+        callback(Some(if bypass { new_session(a.clone()) } else { play() }));
+        assert_eq!(ran(), -6.0, "bypass {bypass}, published {published}: the plugin runs at the undone value");
+    }
+}
+
+/// A hosted instrument as `mix.instrument` stores it (no values) that has not rendered yet keeps
+/// an edit flushed while stopped when playback starts.
+#[test]
+fn a_new_hosted_instrument_keeps_an_edit_made_before_its_first_block() {
+    use soundcraft_model::{ChannelFormat, Insert, TrackKind};
+    let mut s = soundcraft_model::Session::default();
+    let t = s.add_track(TrackKind::Instrument, ChannelFormat::Stereo, None);
+    s.track_mut(t).unwrap().instrument = Some(Insert::new("clap:test.knob"));
+    let (mut st, tx, edit, ran_at) = knob_rig(&s, t, soundcraft_mix::INSTRUMENT_SLOT);
+    assert!(f32::from_bits(ran_at.load(Ordering::Relaxed)).is_nan(), "not rendered yet");
+    let mut out = vec![0.0f32; 512];
+    *edit.lock().unwrap() = Some(-24.0);
+    st.fill(&mut out, 2);
+    assert!(edit.lock().unwrap().is_none(), "flushed while stopped");
+    tx.send(Cmd::Play { id: 0, from: 0, end: None, looped: None }).unwrap();
+    st.fill(&mut out, 2);
+    assert_eq!(f32::from_bits(ran_at.load(Ordering::Relaxed)), -24.0);
 }

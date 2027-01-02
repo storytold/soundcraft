@@ -717,7 +717,8 @@ fn note_grid_key(key: Key) -> bool {
 /// The keys a focused control in a floating window keeps from the shortcuts: the plain arrows
 /// (they move a slider) and, while a value box is being typed in, the keys that edit a number
 /// (with Shift too, to select) and the box's own chords: copy, cut, paste, select all, undo and
-/// redo. Every other chord (Ctrl+Tab, Ctrl+Up, Ctrl+S) still runs its shortcut.
+/// redo, and Left and Right with any modifiers, which move the caret by a word or to the line's end. Every other chord
+/// (Ctrl+Tab, Ctrl+Up, Ctrl+S) still runs its shortcut.
 fn kept_by_focus(key: Key, mods: Modifiers, typing: bool) -> bool {
     let chord = mods.command || mods.ctrl || mods.alt;
     let arrow = matches!(key, Key::ArrowLeft | Key::ArrowRight | Key::ArrowUp | Key::ArrowDown);
@@ -742,7 +743,8 @@ fn kept_by_focus(key: Key, mods: Modifiers, typing: bool) -> bool {
             | Key::Home
             | Key::End
     );
-    (arrow && !chord) || (typing && (text_chord(key, mods) || (!chord && edits_number)))
+    let caret = matches!(key, Key::ArrowLeft | Key::ArrowRight);
+    (arrow && !chord) || (typing && (text_chord(key, mods) || caret || (!chord && edits_number)))
 }
 
 /// The chords a text field acts on itself: copy, cut, paste, select all, undo and redo.
@@ -1038,7 +1040,8 @@ fn fixed(app: &mut SoundApp, key: Key, m: Modifiers, mac: bool) -> bool {
     if key == Key::Space
         && let Some(id) = space_command(m, mac)
     {
-        let _ = app.run(id, json!({}));
+        // Record from the window asks about takes over edit-locked clips.
+        let _ = if id == "transport.record" { app.record_from_window() } else { app.run(id, json!({})) };
         return true;
     }
     let plain = !m.command && !m.alt && !m.ctrl && !m.shift;
@@ -1090,7 +1093,7 @@ fn fixed(app: &mut SoundApp, key: Key, m: Modifiers, mac: bool) -> bool {
             true
         }
         Key::F12 if plain && keeps_default("transport.record") => {
-            let _ = app.run("transport.record", json!({}));
+            let _ = app.record_from_window();
             true
         }
         Key::F1 | Key::F2 | Key::F3 | Key::F4 if plain => {
@@ -1131,8 +1134,37 @@ fn fixed(app: &mut SoundApp, key: Key, m: Modifiers, mac: bool) -> bool {
     }
 }
 
+/// Audition chords use Command on macOS and Control on other platforms.
+fn audition_part(key: Key, mods: Modifiers, mac: bool) -> Option<&'static str> {
+    if mods.shift || (mac && mods.ctrl) {
+        return None;
+    }
+    match (key, mods.alt, mods.command) {
+        (Key::ArrowLeft, true, false) => Some("pre_roll"),
+        (Key::ArrowRight, false, true) => Some("post_roll"),
+        (Key::ArrowLeft, false, true) => Some("start"),
+        (Key::ArrowLeft, true, true) => Some("start_with_pre_roll"),
+        (Key::ArrowRight, true, false) => Some("end"),
+        (Key::ArrowRight, true, true) => Some("end_with_post_roll"),
+        _ => None,
+    }
+}
+
 /// The rest of [`fixed`]'s keys.
 fn fixed_more(app: &mut SoundApp, key: Key, m: Modifiers, mac: bool) -> bool {
+    if let Some(part) = audition_part(key, m, mac) {
+        // Alt+Left and Alt+Right change the length of the notes selected in the MIDI editor, as +/- nudge them: the
+        // editor acts on the press when it is drawn, and it must not also start an audition.
+        if matches!(part, "pre_roll" | "end")
+            && notes_take_keys(app)
+            && !app.midi.selected.is_empty()
+            && crate::panels::midi_editor::target_clip(app).is_some()
+        {
+            return true;
+        }
+        let _ = app.run("transport.audition", json!({"part": part}));
+        return true;
+    }
     let plain = !m.command && !m.alt && !m.ctrl && !m.shift;
     match key {
         // `=` is what a bare press of the unlabeled +/- key reports (it has no shift held, so it
@@ -2329,19 +2361,45 @@ mod tests {
     }
 
     #[test]
-    fn plain_arrows_centre_the_locators_but_modified_arrows_do_not() {
-        for mac in [false, true] {
+    fn plain_arrows_centre_selection_and_unbound_arrow_chords_do_nothing() {
+        for (mac, command) in [(false, PC_CTRL), (true, MAC_CMD)] {
+            let mut app = app_with_selection();
             for (key, expected) in [(Key::ArrowLeft, 1500), (Key::ArrowRight, 3500)] {
-                let mut app = app_with_selection();
                 assert!(super::fixed_more(&mut app, key, Modifiers::NONE, mac));
                 assert_eq!(app.engine.session().edit.zoom.scroll, expected);
-                for modifiers in [Modifiers::SHIFT, Modifiers::ALT, Modifiers::CTRL, Modifiers::COMMAND, PC_CTRL, MAC_CMD] {
-                    app.run("view.scroll", serde_json::json!({"to": 123})).unwrap();
-                    assert!(!super::fixed_more(&mut app, key, modifiers, mac));
-                    assert_eq!(app.engine.session().edit.zoom.scroll, 123, "{key:?} {modifiers:?}");
+                app.run("view.scroll", serde_json::json!({"to": 123})).unwrap();
+                for modifiers in
+                    [Modifiers::SHIFT, Modifiers::CTRL, Modifiers { shift: true, ..Modifiers::ALT }, Modifiers { shift: true, ..command }]
+                {
+                    assert!(!super::fixed_more(&mut app, key, modifiers, mac), "{key:?} {modifiers:?}");
                 }
+                if mac {
+                    assert!(!super::fixed_more(&mut app, key, Modifiers { ctrl: true, ..MAC_CMD }, mac));
+                    assert!(!super::fixed_more(&mut app, key, Modifiers { ctrl: true, ..Modifiers::ALT }, mac));
+                }
+                assert_eq!(app.engine.session().edit.zoom.scroll, 123);
+                assert!(app.engine.transport_requests.is_empty());
             }
         }
+    }
+
+    #[test]
+    fn audition_in_mix_ignores_the_last_edit_piano_roll_bounds() {
+        let ctx = egui::Context::default();
+        let mut app = app_with_selection();
+        app.ui.show_midi_editor = true;
+        app.docking_context = Some(ctx.clone());
+        let body = egui::Rect::from_min_max(egui::pos2(10.0, 10.0), egui::pos2(100.0, 100.0));
+        ctx.data_mut(|d| d.insert_temp(egui::Id::unique("soundcraft-midi-body"), body));
+        app.engine.session_mut().edit.post_roll = 20;
+        app.ui.window = crate::MainWindow::Mix;
+        let mut output = ctx.run_ui(egui::RawInput { events: vec![egui::Event::PointerMoved(body.center())], ..Default::default() }, |_| {
+            assert!(super::piano_roll_has_pointer(&app), "the last Edit bounds still contain the pointer");
+            assert!(super::fixed_more(&mut app, Key::ArrowRight, PC_CTRL, false));
+            assert_eq!(app.engine.transport_requests, [soundcraft_engine::TransportRequest::AuditionRange(soundcraft_time::Range::new(4000, 4020))]);
+            assert_eq!(app.engine.session().edit.zoom.scroll, 0);
+        });
+        output.textures_delta.clear();
     }
 
     #[test]
@@ -2480,6 +2538,19 @@ mod tests {
             });
             output.textures_delta.clear();
         }
+    }
+
+    /// Record from a key bound to it (a rebound key, or one a plugin window or the Step Sequencer forwards) asks about
+    /// a take over an edit-locked clip, as the Record button does.
+    #[test]
+    fn a_record_shortcut_asks_about_edit_locked_clips() {
+        let mut app = crate::SoundApp::new(soundcraft_engine::Engine::default(), None, crate::Services::default());
+        app.run("track.new", serde_json::json!({"count": 1})).unwrap();
+        super::run_shortcut(&mut app, "transport.record");
+        assert_eq!(
+            app.engine.transport_requests.last(),
+            Some(&soundcraft_engine::TransportRequest::Record(soundcraft_engine::io::OverEditLocked::Ask))
+        );
     }
 
     /// #1969: Down puts the left locator and Up the right one at the playhead, stopped (where Play

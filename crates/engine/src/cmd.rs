@@ -81,7 +81,7 @@ pub(crate) fn plugin_slots_taken(e: &Engine, id: &str, p: &Value) -> Vec<(TrackI
     mix::plugin_slots_taken(e, id, p)
 }
 
-pub use mix::{send_level_target, send_slot_target};
+pub use mix::{current_value, send_level_target, send_slot_target, trimmable, trimmed_automation};
 
 #[cfg(test)]
 mod panic_probe {
@@ -112,8 +112,12 @@ pub use clip::{elastic_ratio, selected_gain_is_bypassed};
 pub use clip_more::is_looped;
 pub use event::humanize_preview;
 pub use event::{notes_past_end, notes_past_end_in};
-pub use event_more::{BEAT_ANALYSIS_MAX_MINUTES, MIDI_OFFSET_SECONDS, identify_start_tick, note_value_name, note_value_ticks, select_split_preview};
+pub use event_more::{
+    BEAT_ANALYSIS_MAX_MINUTES, BEAT_ANALYSIS_PREVIEW_LIMIT, MIDI_OFFSET_SECONDS, identify_start_tick, note_value_name, note_value_ticks,
+    select_split_preview,
+};
 pub use file::{bounce_job, stems_job};
+pub use impulse::impulse_files;
 pub(crate) use impulse_library::Run as ImpulseRun;
 pub use insert_sections::{INSERT_SECTIONS, InsertSection, SECTION_SLOTS};
 pub use key_names::midi_key_names;
@@ -135,7 +139,7 @@ pub use query::name_holds;
 pub(crate) use edit::remember_selection;
 pub(crate) use edit::set_locator_values;
 pub use edit::{locator_values, locators};
-pub(crate) use mix::{LinkedMoves, current_value, linked_inserts};
+pub(crate) use mix::{LinkedMoves, linked_inserts};
 pub use mix::{output_routes_to_track, route_to_track_destinations, route_to_track_refusal};
 pub(crate) use plugin_state::insert_mut;
 pub use strip_silence::strip_silence_scan;
@@ -307,6 +311,7 @@ const STARTS_TRANSPORT: &[&str] = &[
     "transport.record_ready",
     "transport.half_speed",
     "transport.play_selection",
+    "transport.audition",
     "edit.play_timeline",
 ];
 
@@ -912,7 +917,14 @@ mod tests {
                     if null {
                         params[key] = Value::Null;
                     }
-                    let answer = e.execute(c.id, &params).map_err(|e| e.to_string());
+                    let mut answer = e.execute(c.id, &params).map_err(|e| e.to_string());
+                    if c.id == "event.beat_detective_apply"
+                        && let Ok(preview) = &mut answer
+                    {
+                        // The comparison runs in two engines. Each preview must identify its own session.
+                        assert_eq!(preview["preview_context"]["session_serial"], json!(e.session_serial()));
+                        preview["preview_context"]["session_serial"] = Value::Null;
+                    }
                     let _ = std::fs::remove_dir_all(&dir);
                     let clips = |t: &soundcraft_model::Track| t.clips().iter().map(soundcraft_model::Clip::range).collect::<Vec<_>>();
                     (answer, e.session().tracks.iter().map(clips).collect::<Vec<_>>())

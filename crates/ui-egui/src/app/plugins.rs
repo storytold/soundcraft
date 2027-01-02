@@ -1204,9 +1204,11 @@ impl SoundApp {
             self.editor_states.clear();
             self.unstored_plugins.clear();
             self.panel_corrections.clear();
+            self.note_editor_gestures(Vec::new());
             return;
         };
         reports.extend(p.idle());
+        let gestures = p.gestures();
         let mut changed = p.changed_states();
         // Read only in case something changed: one of these that gives no state left no edit that anyone knows of.
         let known = |k: &(TrackId, usize)| changed.contains(k) || self.editor_states.contains(k) || reports.iter().any(|e| (e.0, e.1) == *k);
@@ -1242,6 +1244,7 @@ impl SoundApp {
             let answered = states.iter().any(|(t, slot, _)| (*t, *slot) == *k);
             !answered && !settled.contains(k) && !self.is_unanswering(*k) && self.player.as_ref().is_some_and(|p| p.reads_state(k.0, k.1))
         });
+        self.note_editor_gestures(gestures);
         self.finish_editor_capture(edits, states, &missed, asked);
     }
 
@@ -1279,15 +1282,21 @@ impl SoundApp {
         }
     }
 
+    /// Drops the echoes no report can be of any more: call before asking [`LinkEchoes::is_echo`].
+    pub(crate) fn prune_linked_echoes(&mut self) {
+        let now = self.clock_now();
+        let session = self.engine.session();
+        self.linked_echoes.prune(now, |(t, slot, param)| insert_value(session, *t, *slot, param));
+    }
+
     /// Returns the slots whose state couldn't be stored.
     pub(crate) fn store_editor_changes(
         &mut self,
         edits: Vec<soundcraft_playback::EditorEdit>,
         states: soundcraft_playback::PluginStates,
     ) -> Vec<(TrackId, usize)> {
+        self.prune_linked_echoes();
         let now = self.clock_now();
-        let session = self.engine.session();
-        self.linked_echoes.prune(now, |(t, slot, param)| insert_value(session, *t, *slot, param));
         for (t, slot, param, value) in edits {
             // A plugin can report NaN or infinity. JSON has no such number, so the value would be
             // sent as null: an insert command fails, and a queued instrument value would fail on

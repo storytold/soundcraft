@@ -256,7 +256,7 @@ fn a_clip_effect_says_its_value_with_its_unit() {
     h.state_mut().run("edit.select", json!({"clips": [clip.0]})).unwrap();
     h.state_mut().run("window.clip_effects", json!({"value": true})).unwrap();
     h.run_steps(4);
-    let threshold = soundcraft_dsp::plugin_info("compressor").unwrap().params.iter().find(|p| p.unit == soundcraft_dsp::Unit::Db).unwrap();
+    let threshold = soundcraft_dsp::CLIP_COMP_INFO.params.iter().find(|p| p.unit == soundcraft_dsp::Unit::Db).unwrap();
     assert_eq!(value(&h, Role::Slider, threshold.name), threshold.format(threshold.default));
     // The gain below them says its decibels the way the compressor's decibel values do.
     assert_eq!(value(&h, Role::Slider, "Clip effects gain (dB)"), "0.0 dB");

@@ -85,7 +85,7 @@ pub enum MidiPass {
 /// What a record pass made of the MIDI that was played.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct MidiTake {
-    /// The clips made, one per track that received something.
+    /// The clips made, or the edit-locked clips recorded into, for each track that received something.
     pub clips: Vec<ClipId>,
     /// Places within the pass where input was dropped ([`MidiTakeEvent::LOST`]): the take is
     /// incomplete when this is not zero.
@@ -484,7 +484,9 @@ pub const MAX_MIDI_TAKE_EVENTS: usize = 1 << 20;
 /// MIDI and instrument track that is record-enabled now, each taking the events of its MIDI input
 /// (device and channel). `devices` names the devices by [`MidiTakeEvent::device`]. A track that
 /// received nothing gets no clip. One undo step ("Record"); with `same_pass` the clips join the
-/// step the audio takes of this pass already made. The result says where input was dropped
+/// step the audio takes of this pass already made. A take cuts a time-locked clip around itself and
+/// is recorded into an edit-locked MIDI clip ([`crate::edit::record_midi_take`]); it is never held.
+/// The result says where input was dropped
 /// during the pass.
 pub fn add_midi_recording(e: &mut Engine, range: Range, events: &[MidiTakeEvent], devices: &[String], same_pass: bool) -> MidiTake {
     let inputs = midi_record_inputs(e);
@@ -522,22 +524,28 @@ impl MidiRecordInput {
 /// `Vec<MidiRecordInput>` intact and pass it by slice. The pairs alone cannot recover the filter
 /// in effect at pass start. The `setup.midi_input_filter` command still accepts `filter` and `allow`.
 pub fn midi_record_inputs(e: &Engine) -> Vec<MidiRecordInput> {
-    let s = e.session();
-    let filter = midi_filter(s);
-    let quantize = crate::cmd::event_more::input_quantize_options(s);
-    let input = |t: &soundcraft_model::Track| MidiRecordInput {
-        track: t.id,
-        route: t.mixer.input.clone(),
-        filter,
-        quantize,
-        output: MidiOutput::of(&s.edit, t.id).map(|o| (o.device.to_owned(), o.channel)),
-    };
-    s.tracks.iter().filter(|t| records_midi_on(t)).map(input).collect()
+    midi_inputs_where(e, records_midi_on)
 }
 
 /// [`midi_record_inputs`] for the MIDI and instrument tracks among `tracks`, record-enabled or
 /// not: what Retrospective Record puts the notes of the last playback on.
 pub fn midi_inputs_of(e: &Engine, tracks: &[TrackId]) -> Vec<MidiRecordInput> {
+    midi_inputs_where(e, |t| tracks.contains(&t.id) && matches!(t.kind, TrackKind::Instrument | TrackKind::Midi))
+}
+
+/// [`midi_record_inputs`] for the MIDI and instrument tracks Record Safe took out of record during
+/// the pass under way ([`Engine::safe_takes`]), active ones as with [`midi_record_inputs`]: their
+/// takes go on to its end, from these inputs.
+pub fn midi_safe_take_inputs(e: &Engine) -> Vec<MidiRecordInput> {
+    let kept = e.safe_takes();
+    if kept.is_empty() {
+        return Vec::new();
+    }
+    midi_inputs_where(e, |t| kept.contains(&t.id) && !t.inactive && matches!(t.kind, TrackKind::Instrument | TrackKind::Midi))
+}
+
+/// The MIDI inputs of the tracks `pick` picks, as they are now.
+fn midi_inputs_where(e: &Engine, pick: impl Fn(&soundcraft_model::Track) -> bool) -> Vec<MidiRecordInput> {
     let s = e.session();
     let filter = midi_filter(s);
     let quantize = crate::cmd::event_more::input_quantize_options(s);
@@ -548,7 +556,7 @@ pub fn midi_inputs_of(e: &Engine, tracks: &[TrackId]) -> Vec<MidiRecordInput> {
         quantize,
         output: MidiOutput::of(&s.edit, t.id).map(|o| (o.device.to_owned(), o.channel)),
     };
-    s.tracks.iter().filter(|t| tracks.contains(&t.id) && matches!(t.kind, TrackKind::Instrument | TrackKind::Midi)).map(input).collect()
+    s.tracks.iter().filter(|t| pick(t)).map(input).collect()
 }
 
 /// Input Quantize `seq`, recorded over `range`, to the grid Quantize uses: it counts from the bar the take begins in.
@@ -712,15 +720,21 @@ pub fn add_midi_recording_parts(e: &mut Engine, range: Range, parts: &[MidiTakeP
             .filter(|(_, _, seq, _)| !seq.notes.is_empty() || !seq.ctrls.is_empty() || !seq.sysex.is_empty())
             .collect()
     };
+    let mut report = std::mem::take(&mut e.locked_takes);
+    let mut locks = super::TakesOverLocked { over: e.over_edit_locked, report: &mut report };
     for (tid, name, seq, played) in takes {
         let s = e.session_mut();
         let cid = s.new_clip_id();
-        crate::edit::place_midi_take(s, tid, Clip::midi(cid, name, range.start, range.len(), seq));
+        // A note still held where the take begins ends there, rather than ringing over what was just played.
+        crate::edit::end_held_notes(s, tid, range.start, true);
+        // Restore Performance keeps the notes as played by the clip's id; a take recorded into an edit-locked
+        // clip hands them on to that clip ([`crate::edit::record_midi_take`]).
         if let Some(played) = played {
             s.midi_originals.insert(cid.0, played);
         }
-        out.clips.push(cid);
+        out.clips.extend(super::place_take_clips(s, tid, vec![Clip::midi(cid, name, range.start, range.len(), seq)], &mut locks));
     }
+    e.locked_takes = report;
     if !out.clips.is_empty() && !same_pass {
         e.push_undo("Record", before);
     }
@@ -788,9 +802,11 @@ fn set_edit_locked(e: &mut Engine, clips: &[ClipId], on: bool) {
 
 /// Put into the new clip `cid` what the clips of `made` on its track held within its range in
 /// `before`, the session without it: placing it cleared that. The first of them also gives it its
-/// name and colour. Muted and locked clips were not cleared.
+/// name and colour. Muted and locked clips were not cleared. An edit-locked `cid` is no new clip but one
+/// the take was recorded into, which keeps its own name and material.
 fn keep_made(s: &mut Session, before: &Session, cid: ClipId, made: &[ClipId]) {
-    let Some((track, range, ClipContent::Midi { sequence })) = s.find_clip(cid).map(|(t, c)| (t, c.range(), c.content.clone())) else { return };
+    let new = s.find_clip(cid).filter(|(_, c)| !c.edit_locked);
+    let Some((track, range, ClipContent::Midi { sequence })) = new.map(|(t, c)| (t, c.range(), c.content.clone())) else { return };
     let earlier: Vec<&Clip> = before
         .track(track)
         .into_iter()
