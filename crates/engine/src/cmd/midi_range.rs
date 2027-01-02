@@ -518,6 +518,39 @@ mod tests {
         assert_eq!(seq(&mut e, clip).ctrls, [cc(0, 64, 127), cc(end - 101, 64, 0), cc(end - 1, 64, 0)]);
     }
 
+    // An insert on another clip leaves this clip's controllers in its Undo snapshot. It is no
+    // proof of anything about this clip, before or after the paste that added the look-alike.
+    #[test]
+    fn an_insert_on_another_clip_does_not_hide_a_paste_from_the_close() {
+        for other_first in [true, false] {
+            let (mut e, clip) = clip_with(&[]);
+            let track = e.session().find_clip(ClipId(clip)).unwrap().0;
+            e.execute("event.midi_rtp", &json!({"tracks": [track.0], "delay": 200})).unwrap();
+            let end = played_before(&e, ClipId(clip));
+            seq(&mut e, clip).ctrls = vec![cc(0, 64, 127), cc(end - 1, 64, 0)];
+            let other_track = e.session_mut().add_track(TrackKind::Instrument, ChannelFormat::Stereo, Some("Other"));
+            let other = e.execute("midi.new_clip", &json!({"track": other_track.0})).unwrap()["clip"].as_u64().unwrap();
+            e.execute("midi.note_add", &json!({"clip": other, "pitch": 60, "start_ticks": 300, "length_ticks": 50})).unwrap();
+            let insert_elsewhere = |e: &mut Engine| {
+                e.execute("midi.range_insert", &json!({"clip": other, "at_ticks": 0, "length_ticks": 100})).unwrap();
+            };
+            if other_first {
+                insert_elsewhere(&mut e);
+            }
+            let before = e.session_arc();
+            seq(&mut e, clip).ctrls.push(cc(end + 99, 64, 0));
+            e.push_undo("Paste", before);
+            if !other_first {
+                insert_elsewhere(&mut e);
+            }
+            e.execute("midi.range_delete", &json!({"clip": clip, "start_ticks": 100, "end_ticks": 200, "shift": true})).unwrap();
+            assert_eq!(seq(&mut e, clip).ctrls, [cc(0, 64, 127), cc(end - 101, 64, 0), cc(end - 1, 64, 0)], "other clip first: {other_first}");
+        }
+    }
+
+    // The events are set directly, so the only step in history is the clip's creation. Only
+    // history that shows a paste or an import keeps both releases otherwise: the tests for those
+    // commands cover that; this one covers a clip with nothing earlier to explain the events.
     #[test]
     fn closing_an_unrelated_gap_keeps_a_real_last_tick_pedal() {
         let (mut e, clip) = clip_with(&[]);
