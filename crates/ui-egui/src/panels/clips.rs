@@ -239,7 +239,10 @@ pub fn clip_list(app: &mut SoundApp, ui: &mut Ui) {
                 .collect()
         };
         for (id, name, own, whole, color, selected) in items {
-            let (r, resp) = ui.allocate_exact_size(vec2(ui.available_width(), row_h), if whole { Sense::click_and_drag() } else { Sense::click() });
+            // (by the clip's or file's id, not by its place: the keyboard and a tour stay with it when rows above it go)
+            let (_, r) = ui.allocate_space(vec2(ui.available_width(), row_h));
+            let sense = if whole { Sense::click_and_drag() } else { Sense::click() };
+            let resp = ui.interact(r, ui.scope_id().with(("row", whole, id)), sense);
             // A painted row: screen readers get its shown name and whether it is selected (a list option is
             // selected, not toggled, so the state is set on the node itself).
             resp.widget_info(|| egui::WidgetInfo::labeled(egui::Role::ListBoxOption, true, &name));

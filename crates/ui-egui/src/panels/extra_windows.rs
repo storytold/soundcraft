@@ -81,12 +81,17 @@ pub fn show(app: &mut SoundApp, ctx: &egui::Context) {
     }
 }
 
-fn apply_customization(app: &mut SoundApp, ctx: &egui::Context) {
-    let reduce = match app.ui.reduce_visual_effects {
+/// Whether things on screen are to stand still now (Preferences › Reduce Visual Effects).
+pub(crate) fn reduce_motion(app: &SoundApp) -> bool {
+    match app.ui.reduce_visual_effects {
         crate::preferences::ReduceVisualEffects::Never => false,
         crate::preferences::ReduceVisualEffects::Playback => app.is_playing(),
         crate::preferences::ReduceVisualEffects::Always => true,
-    };
+    }
+}
+
+fn apply_customization(app: &mut SoundApp, ctx: &egui::Context) {
+    let reduce = reduce_motion(app);
     let want = (app.extra.ui_scale.clamp(0.75, 1.5), reduce);
     // Rescaling mid-drag would move the Interface scale slider out from under the pointer.
     if app.extra.applied == Some(want) || ctx.input(|i| i.pointer.any_down()) {

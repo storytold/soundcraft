@@ -7,6 +7,7 @@
 pub(crate) mod common;
 
 mod aaf_export_dialog;
+mod agent_tour;
 mod appearance;
 mod audio_device;
 mod audio_load;

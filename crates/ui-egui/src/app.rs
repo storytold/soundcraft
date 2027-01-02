@@ -234,6 +234,7 @@ impl SoundApp {
             cancel_synthetic_pointer: false,
             held_press: HeldPress::default(),
             injected_acks: VecDeque::new(),
+            tour: crate::agent_tour::Tour::default(),
             cancel_synthetic_keys: false,
             cancel_synthetic_scroll: false,
             input_before_scroll: None,
@@ -873,6 +874,7 @@ impl SoundApp {
         if let Some(keys) = held {
             ctx.input_mut(|i| i.keys_down = keys);
         }
+        crate::agent_tour::take_enter(self, &ctx);
         self.sample_drop_targets.clear();
         self.file_drops.begin_frame();
         self.impulse_drop_targets.clear();
@@ -925,6 +927,7 @@ impl SoundApp {
         opening::show(self, &ctx, window_open);
         updates_ui::show(self, &ctx);
         crate::scan_overlay::show(&ctx);
+        crate::agent_tour::show(self, &ctx);
         self.run_framework_dialogs(ui);
         crate::panels::midi_editor::patterns::keep_hidden_name(self);
         mix_window::announce_send_pre_fader_changes(self, &ctx);

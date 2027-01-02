@@ -95,6 +95,7 @@ pub use panels::score_editor;
 pub use panels::video_window;
 pub use panels::windows;
 
+mod agent_tour;
 mod app;
 mod capture;
 mod scan_overlay;
@@ -1359,6 +1360,8 @@ pub struct SoundApp {
     held_press: app::HeldPress,
     /// `ui.key` requests waiting for the framework's injected input to run.
     injected_acks: VecDeque<control::InjectedAck>,
+    /// The tour the person's agent gives (`ui.tour.*`).
+    tour: agent_tour::Tour,
     /// A key/text batch crossed its deadline after [`Self::raw_input_hook`] had already appended it
     /// to the pass. Do not dispatch that stale copy through shortcuts or widgets.
     cancel_synthetic_keys: bool,
