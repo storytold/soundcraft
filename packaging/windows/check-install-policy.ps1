@@ -83,6 +83,9 @@ try {
     throw 'Policy regression: new packages must default to the per-user dual-scope context.'
   }
   if ($properties['UpgradeCode'].Trim('{}') -ne $policy.upgradeCode) { throw 'The existing upgrade identity must not change.' }
+  if ('WINDOWSBUILDNUMBER' -notin $secureProperties) {
+    throw 'The operating-system build number must survive elevation (secure WINDOWSBUILDNUMBER).'
+  }
   $directories = @{}
   foreach ($row in (Read-Rows $database 'SELECT `Directory`, `Directory_Parent`, `DefaultDir` FROM `Directory`' 3)) {
     $directories[$row[0]] = @($row[1], $row[2])
@@ -97,6 +100,29 @@ try {
   $guards = @(Read-Rows $database 'SELECT `Condition`, `Description` FROM `LaunchCondition`' 2 |
     Where-Object { $_[0] -match 'CRAFT_(USER|MACHINE)_DIR' })
   if ($guards.Count -ne 2) { throw 'Expected both duplicate-installation guards.' }
+  $osGuards = @(Read-Rows $database 'SELECT `Condition`, `Description` FROM `LaunchCondition`' 2 |
+    Where-Object { $_[0] -match 'WINDOWSBUILDNUMBER' })
+  if ($osGuards.Count -ne 1) { throw 'Expected one Windows 10 minimum launch guard.' }
+  if ($osGuards[0][1] -notmatch 'Windows 10') { throw 'The operating-system guard must name the Windows 10 minimum.' }
+  $searches = @(Read-Rows $database 'SELECT `Signature_`, `Property` FROM `AppSearch` WHERE `Property` = ''WINDOWSBUILDNUMBER''' 2)
+  if ($searches.Count -ne 1) { throw 'The Windows build number must come from one AppSearch row.' }
+  $locators = @(Read-Rows $database ('SELECT `Root`, `Key`, `Name` FROM `RegLocator` WHERE `Signature_` = ''{0}''' -f $searches[0][0]) 3)
+  if ($locators.Count -ne 1 -or $locators[0][0] -ne '2' -or
+      $locators[0][1] -ne 'SOFTWARE\Microsoft\Windows NT\CurrentVersion' -or $locators[0][2] -ne 'CurrentBuildNumber') {
+    throw 'The Windows build number must come from the native Windows NT CurrentVersion registry key.'
+  }
+  foreach ($case in @(
+    @('9600', '', $false), @('9600', '1', $true),
+    @('10239', '', $false), @('10240', '', $true), @('22000', '', $true)
+  )) {
+    Set-SessionProperty $session 'WINDOWSBUILDNUMBER' $case[0]
+    Set-SessionProperty $session 'Installed' $case[1]
+    $value = $session.EvaluateCondition($osGuards[0][0])
+    if ($value -notin 0, 1 -or [bool]$value -ne $case[2]) {
+      throw "Windows build $($case[0]) must$(if (-not $case[2]) { ' not' }) pass the operating-system launch guard."
+    }
+  }
+  Set-SessionProperty $session 'Installed' ''
   $cases = 0
   foreach ($scope in @('', '2', '1')) {
     foreach ($user in @('', 'D:\Existing user app')) {
