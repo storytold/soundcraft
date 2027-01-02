@@ -795,7 +795,9 @@ impl SoundApp {
         };
         match &mut self.midi_inputs {
             None => {
-                let m = MidiInputs::open(self.ui.midi_inputs_off.clone());
+                let feed = std::sync::Arc::new(soundcraft_playback::midi::MidiFeed::default());
+                feed.set_control_sources(self.midi_sources(), self.midi_learn_target.is_some());
+                let m = MidiInputs::open_with_feed(self.ui.midi_inputs_off.clone(), feed);
                 // The window may be open already: the audio thread gets a feed that says so.
                 m.feed().set_keyboard_open(self.ui.show_midi_keyboard);
                 p.set_midi(std::sync::Arc::clone(m.feed()));
