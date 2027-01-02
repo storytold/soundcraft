@@ -1,6 +1,7 @@
 use super::{Align2, SoundApp, Tokens, Ui, json, mono, pos2, vec2};
 use crate::controls::EditorUi as _;
 use crate::keymap::tip;
+use egui::{Rect, Sense};
 use soundcraft_model::Session;
 use soundcraft_time::{Samples, TimeFormat, format_length};
 
