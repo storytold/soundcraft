@@ -48,21 +48,13 @@ fn key(h: &mut Harness<'_, SoundApp>, key: Key, modifiers: Modifiers) {
 }
 
 fn click(h: &mut Harness<'_, SoundApp>, label: &str) {
-    // The Play buttons (the toolbar's and the Transport window's) are named by what they do.
-    // The others by the Transport window's names, which are the toolbar's tooltips: Record arms
-    // the transport (Record Ready).
-    let named = match label {
-        "transport.record_ready" => Some("Record Ready"),
-        "transport.stop" => Some("Stop"),
-        "transport.rtz" => Some("Return to Zero"),
-        _ => None,
-    };
-    if label == "transport.play" {
-        h.query_all_by_label("Play").next().expect("a Play button").click();
-    } else if let Some(name) = named {
-        h.get_by_label("Transport controls").get_by_label_contains(name).click();
-    } else {
-        h.get_by_label(label).click();
+    // The Transport window's buttons are named as the Edit toolbar's tooltips: found by command,
+    // Record by its name on any system. The toolbar's and the window's Play run the same command.
+    match label {
+        "transport.play" => h.query_all_by_label("Play").next().unwrap().click(),
+        "transport.stop" => h.get_by_label("Transport controls").get_by_label("Stop (Space)").click(),
+        "transport.record_ready" => h.get_by_label("Transport controls").get_by_label_contains("Record Ready (record at once: ").click(),
+        _ => h.get_by_label(label).click(),
     }
     h.run_steps(3);
 }
@@ -136,12 +128,14 @@ fn record_while_playing_still_punches_in() {
 #[test]
 fn play_from_record_ready_honours_the_punch_range_and_pre_roll() {
     let mut h = armed();
+    click(&mut h, "transport.record_ready");
+    // Set after arming: the pass uses the configuration as it is at Play time.
     let app = h.state_mut();
     app.run("edit.select", json!({"start": 2 * RATE, "end": 3 * RATE})).unwrap();
     app.run("options.pre_post_roll", json!({"value": true})).unwrap();
     app.run("options.pre_roll", json!({"length": RATE / 2})).unwrap();
     h.run_steps(2);
-    click(&mut h, "transport.record_ready");
+    assert!(h.state().record_ready(), "still armed");
     click(&mut h, "transport.play");
     assert_eq!(state(&mut h), (false, true, true));
     let at = h.state().position();
@@ -192,7 +186,10 @@ fn the_record_buttons_say_record_ready_to_assistive_technology_while_they_flash(
         let mut h = armed_on(os);
         // The toolbar's Record key and the Transport window's Record button have the same name.
         let selected = |h: &Harness<'_, SoundApp>| {
-            h.query_all_by_label(tip).map(|n| n.accesskit_node().toggled() == Some(egui::accesskit::Toggled::True)).collect::<Vec<_>>()
+            // The Edit toolbar's key and the Transport window's button, both named by the tooltip.
+            let on: Vec<bool> = h.query_all_by_label(tip).map(|b| b.accesskit_node().toggled() == Some(egui::accesskit::Toggled::True)).collect();
+            assert_eq!(on.len(), 2, "both Record buttons are named {tip}");
+            [on[0], on[1]]
         };
         assert_eq!(selected(&h), [false, false], "{os:?}");
         click(&mut h, "transport.record_ready");
@@ -204,4 +201,60 @@ fn the_record_buttons_say_record_ready_to_assistive_technology_while_they_flash(
         click(&mut h, "transport.stop");
         assert_eq!(selected(&h), [false, false], "{os:?}");
     }
+}
+
+#[test]
+fn half_speed_in_record_ready_keeps_it_and_says_half_speed_recording_is_not_available() {
+    for start in ["command", "key"] {
+        let mut h = armed();
+        click(&mut h, "transport.record_ready");
+        if start == "key" {
+            key(&mut h, Key::Space, Modifiers::SHIFT);
+        } else {
+            let refused = h.state_mut().run("transport.half_speed", json!({}));
+            assert!(refused.as_ref().is_err_and(|e| e.contains("half-speed recording is not available")), "scripts see the refusal: {refused:?}");
+            h.run_steps(2);
+        }
+        assert_eq!(state(&mut h), (true, false, false), "{start}: nothing plays or records, Record Ready stays");
+        let status = h.state().ui.status.clone();
+        assert!(status.contains("half-speed recording is not available") && status.contains("Record again or Stop cancels"), "{start}: {status}");
+        click(&mut h, "transport.play");
+        assert_eq!(state(&mut h), (false, true, true), "{start}: Play still records");
+        assert!(!h.state().ui.status.contains("half-speed"), "{start}: the message goes with Record Ready: {}", h.state().ui.status);
+    }
+}
+
+/// Record is refused while a bounce renders: so is the same pass through Record Ready, whether the Record button or
+/// Play comes after the bounce began. Record Ready stays, and Play starts the pass once the bounce is gone.
+#[test]
+fn no_pass_starts_from_record_ready_while_a_bounce_renders() {
+    let dir = std::env::temp_dir().join(format!("soundcraft-record-ready-bounce-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let bounce = |h: &mut Harness<'_, SoundApp>| {
+        let path = dir.join("Mix.wav");
+        assert!(soundcraft_ui_egui::bounce::start(h.state_mut(), &json!({"path": path, "start": 0, "end": RATE * 3600})));
+        h.run_steps(2);
+        assert!(h.state().bounce.is_some(), "{}", h.state().ui.status);
+    };
+    let refused = "Finish or cancel the bounce before recording";
+    let mut h = armed();
+    click(&mut h, "transport.record_ready");
+    bounce(&mut h);
+    key(&mut h, Key::Space, Modifiers::NONE);
+    assert_eq!(state(&mut h), (true, false, false), "Play waits for the bounce: {}", h.state().ui.status);
+    assert_eq!(h.state().ui.status, refused);
+    assert!(h.state().bounce.is_some(), "the bounce goes on");
+    h.state_mut().bounce = None;
+    key(&mut h, Key::Space, Modifiers::NONE);
+    assert_eq!(state(&mut h), (false, true, true), "{}", h.state().ui.status);
+
+    let mut h = armed();
+    bounce(&mut h);
+    h.state_mut().run("transport.record_ready", json!({})).unwrap();
+    h.run_steps(2);
+    assert_eq!(state(&mut h), (false, false, false), "not armed for a pass that can't start");
+    assert_eq!(h.state().ui.status, refused);
+    h.state_mut().bounce = None;
+    drop(h);
+    let _ = std::fs::remove_dir_all(&dir);
 }

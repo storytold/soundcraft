@@ -54,6 +54,12 @@ pub const UI_COMMANDS: &[(&str, &str, &str, Option<&str>)] = &[
     ("window.plugin", "Show Plugin Window", "", None),
     ("window.plugin_close", "Close Plugin Window", "", None),
     ("window.plugin_keep", "Keep Plugin Window", "", None),
+    ("window.plugin_compare", "Compare Plugin Settings", "", None),
+    ("window.plugin_copy_settings", "Copy Plugin Settings", "", None),
+    ("window.plugin_paste_settings", "Paste Plugin Settings", "", None),
+    ("window.plugin_presets", "Show Plugin Preset List", "", None),
+    ("window.plugin_preset", "Load Plugin Preset", "", None),
+    ("window.plugin_ask_again", "Ask Plugin for Its Settings Again", "", None),
     ("window.midi_editor", "MIDI Editor", "Window > MIDI Editor", None),
     // The MIDI Editor's view. With the pointer over the piano roll, the keys of the Edit window's zoom commands run
     // these instead (`shortcuts::roll_zoom`), so they have none of their own.
@@ -120,6 +126,7 @@ pub const UI_COMMANDS: &[(&str, &str, &str, Option<&str>)] = &[
     ("window.io_setup", "I/O Setup", "", None),
     ("window.shortcuts", "Keyboard Shortcuts", "", None),
     ("ui.shortcut", "Set Keyboard Shortcut", "", None),
+    ("ui.shortcut_set", "Use Keyboard Shortcut Set", "", None),
     ("view.mix_section", "Mix Window View", "", None),
     ("view.scroll_into_view", "Scroll Into View", "", None),
     ("view.clip_list_files", "Show Files in Clip List", "", None),
@@ -140,12 +147,14 @@ pub const UI_COMMANDS: &[(&str, &str, &str, Option<&str>)] = &[
     ("ui.theme.import", "Import Look", "", None),
     ("ui.theme.look", "Choose Look", "", None),
     ("ui.plugin_skin", "Plugin Skin", "", None),
+    ("ui.plugin_display", "Plugin Meter or Graph", "", None),
     ("ui.reduce_visual_effects", "Reduce Visual Effects", "", None),
     ("ui.midi_output_compensation", "Delay Compensation for External MIDI Notes", "", None),
     ("ui.insert_slots", "Insert Slots Layout", "", None),
     ("ui.undo_levels", "Levels of Undo", "", None),
     ("ui.sends_default", "Sends Default to", "", None),
     ("ui.f11_wait_for_note", "Use F11 for Wait for Note", "", None),
+    ("ui.link_record_play_faders", "Link Record and Play Faders", "", None),
     ("ui.src_quality", "Sample Rate Conversion Quality", "", None),
     ("ui.loop_record_new_playlists", "Create New Playlists when Loop Recording", "", None),
     ("ui.agent_settings", "Agent Settings", "", None),
@@ -225,13 +234,15 @@ const DIALOG_COMMANDS: &[&str] = &[
     "clip.clear",
     "clip.unloop",
     "track.delete",
+    "track.commit",
+    "track.bounce",
     "track.scroll_to",
     "track.playlist_delete_unused",
     "markers.add",
     "track.new",
+    "track.duplicate",
     "track.batch_rename",
     "file.bounce_mix",
-    "track.bounce",
     "session.new",
     "file.import_audio",
     "file.import_midi",
@@ -366,7 +377,7 @@ pub fn tree() -> Vec<MenuNode> {
     {
         let at = ops.children.iter().position(|n| n.path == "Event > MIDI Operations > Transpose...").map_or(ops.children.len(), |i| i + 1);
         let leaf = |label: &str| MenuNode { label: label.into(), path: format!("Event > MIDI Operations > {label}"), children: Vec::new() };
-        ops.children.splice(at..at, [leaf("Reverse Notes"), leaf("Invert Pitches")]);
+        ops.children.splice(at..at, [leaf("Reverse Notes"), leaf("Invert Pitches"), leaf("Double Length"), leaf("Halve Length")]);
     }
     // Not in the incumbent catalog, but the only UI path to an empty MIDI clip (#282).
     // It creates a clip rather than acting on the selected ones, so it leads the Clip menu.
@@ -642,6 +653,7 @@ fn checked_state(app: &SoundApp, path: &str, id: Option<&str>) -> bool {
         Some("options.delay_compensation") => e.delay_compensation,
         Some("options.low_latency_monitoring") => e.flag("options.low_latency_monitoring"),
         Some("options.pre_fader_metering") => e.pre_fader_metering,
+        Some("options.midi_thru") => soundcraft_mix::midi_thru_enabled(app.engine.session()),
         Some("options.monitor_record_enabled_input") => soundcraft_mix::monitors_armed_input(app.engine.session()),
         Some("options.solo_mode_afl") => soundcraft_mix::listen_mode(app.engine.session()) == Some(soundcraft_mix::ListenMode::Afl),
         Some("options.solo_mode_pfl") => soundcraft_mix::listen_mode(app.engine.session()) == Some(soundcraft_mix::ListenMode::Pfl),
@@ -786,6 +798,7 @@ fn agent_settings(_: &mut SoundApp, _: &Value) -> Result<Value, String> {
 pub(crate) const MENU_WINDOWS: &[(&str, &str)] = &[
     ("Setup > Appearance", "window.ui_customization"),
     ("File > Import > Session Data...", "file.import_aaf"),
+    ("File > Export > Selected Tracks as New AAF/OMF...", "file.export_aaf"),
     ("Setup > Hardware...", "window.playback_engine"),
     ("Setup > Playback Engine...", "window.playback_engine"),
     ("Setup > MIDI > MIDI Input Devices...", "window.playback_engine"),
@@ -869,7 +882,7 @@ pub fn invoke_menu(app: &mut SoundApp, id: &str, path: &str) {
     if id == "app.quit" && crate::bounce::defer_close(app) {
         return;
     }
-    if crate::bounce::publication_command(app, id).is_some() {
+    if crate::bounce::publication_command(app, id).is_some() || crate::work::refuses(app, id) {
         return;
     }
     if let Some((item, why)) = unavailable_parts(id, path) {
@@ -921,6 +934,11 @@ pub fn invoke_menu(app: &mut SoundApp, id: &str, path: &str) {
             app.playback_engine_section = section;
             app.playback_engine_section_request = Some(section);
         }
+        return;
+    }
+    // The menu item asks which notes first; a programmatic call runs the command as given.
+    if id == "event.select_split_notes" {
+        crate::ops_windows::open_select_split(app);
         return;
     }
     if id == "audiosuite.process" {
@@ -995,6 +1013,16 @@ fn menu_only(app: &mut SoundApp, id: &str) -> bool {
         "file.get_info" => app.ui.show_session_info = true,
         // Its dialog had no clip to show, and without one the command would reset the clips.
         "clip.elastic_properties" => app.ui.say(app.ui.language.text("Select an audio clip.").to_owned()),
+        // On the notes selected in the MIDI Editor while it shows them, otherwise on the selected clips. What they
+        // leave undone is said.
+        "event.double_length" | "event.halve_length" => {
+            let params = crate::panels::midi_editor::selected_notes(app).unwrap_or_else(|| json!({}));
+            if let Ok(reply) = app.run(id, params)
+                && let Some(said) = crate::panels::midi_editor::scale_result_words(&reply)
+            {
+                app.ui.say(said);
+            }
+        }
         // The amount is chosen in the MIDI Operations window.
         "event.change_velocity" => {
             app.ops.midi_op = "change velocity".into();
@@ -1029,7 +1057,7 @@ fn open_tempo_op(app: &mut SoundApp, curve: &str) {
 /// open its dialog, or do it. Returns true when handled, also when the command must wait for the take being recorded.
 pub fn invoke_shortcut_dialog(app: &mut SoundApp, id: &str) -> bool {
     // Cmd+Q waits for a publication, as the menu's Quit does.
-    if id == "app.quit" && crate::bounce::defer_close(app) {
+    if (id == "app.quit" && crate::bounce::defer_close(app)) || crate::work::refuses(app, id) {
         return true;
     }
     // Keys saved for one of these before it was refused (or typed into the state): the menu item says it is not available.
@@ -1107,7 +1135,7 @@ fn plugin_slot_command(app: &mut SoundApp, p: &Value) -> Result<Value, String> {
 }
 
 /// The commands that are kept beside the window they act on: a plugin's window and thumbnail, the Video window, and Keyboard
-/// Shortcuts with `ui.shortcut`; and `ui.src_quality`. `None` for any other id.
+/// Shortcuts with what it changes; and `ui.src_quality`. `None` for any other id.
 fn window_command(app: &mut SoundApp, id: &str, p: &Value) -> Option<Result<Value, String>> {
     if id == "ui.plugin_thumbnail" {
         return Some(crate::plugin_thumbnails::command(app, p));
@@ -1115,7 +1143,6 @@ fn window_command(app: &mut SoundApp, id: &str, p: &Value) -> Option<Result<Valu
     crate::plugin_windows::command(app, id, p)
         .or_else(|| crate::video_window::command(app, id, p))
         .or_else(|| crate::panels::keyboard_shortcuts::command(app, id, p))
-        .or_else(|| (id == "ui.shortcut").then(|| crate::keymap::command(app, p)))
         .or_else(|| (id == "ui.src_quality").then(|| src_quality_command(app, p)))
 }
 
@@ -1198,6 +1225,19 @@ fn reset_playback_engine_section(app: &mut SoundApp, toggled: bool) {
         app.playback_engine_section = crate::PlaybackEngineSection::Combined;
         app.playback_engine_section_request = None;
     }
+}
+
+/// `ui.link_record_play_faders`: no `value` reads the setting back; a `value` that is not a boolean is an error.
+fn link_record_play_faders(app: &mut SoundApp, p: &Value) -> Result<Value, String> {
+    match p.get("value") {
+        None => {}
+        Some(Value::Bool(on)) => {
+            app.ui.link_record_play_faders = *on;
+            app.engine.set_link_record_play_faders(*on);
+        }
+        Some(other) => return Err(format!("`value` must be true or false, not {other}")),
+    }
+    Ok(json!({"value": app.ui.link_record_play_faders}))
 }
 
 fn run_delegated_ui_command(app: &mut SoundApp, id: &str, p: &Value) -> Option<Result<Value, String>> {
@@ -1419,6 +1459,7 @@ pub fn run_ui_command(app: &mut SoundApp, id: &str, p: &Value) -> Option<Result<
             }
             let mut snap = app.ui.clone();
             snap.configurations.clear();
+            snap.loopback_profile = None;
             snap.docking_version = crate::docking::LAYOUT_VERSION;
             let v = serde_json::to_value(&snap).unwrap_or_default();
             if id == "window.config_update" && !app.ui.configurations.is_empty() {
@@ -1522,6 +1563,7 @@ pub fn run_ui_command(app: &mut SoundApp, id: &str, p: &Value) -> Option<Result<
             json!({"mode": mode.id()})
         }
         "ui.plugin_skin" => return Some(crate::skin::command(app, p)),
+        "ui.plugin_display" => return Some(crate::skin::display_command(app, p)),
         "ui.reduce_visual_effects" => {
             let Some(mode) = p.get("mode").and_then(Value::as_str) else {
                 return Some(Ok(json!({"mode": app.ui.reduce_visual_effects.id()})));
@@ -1575,6 +1617,7 @@ pub fn run_ui_command(app: &mut SoundApp, id: &str, p: &Value) -> Option<Result<
             }
             json!({"value": app.ui.f11_wait_for_note})
         }
+        "ui.link_record_play_faders" => return Some(link_record_play_faders(app, p)),
         "ui.loop_record_new_playlists" => {
             // No `value` reads the setting back; a `value` that is not a boolean is an error.
             match p.get("value") {
@@ -1583,6 +1626,9 @@ pub fn run_ui_command(app: &mut SoundApp, id: &str, p: &Value) -> Option<Result<
                 Some(other) => return Some(Err(format!("`value` must be true or false, not {other}"))),
             }
             json!({"value": app.ui.loop_record_new_playlists})
+        }
+        "ui.set" if p.get("loopback_profile").is_some() => {
+            return Some(Err("Save a measured loopback profile through ui.audio_device.".into()));
         }
         "ui.set" => match serde_json::to_value(&app.ui) {
             Ok(mut cur) => {
@@ -1594,7 +1640,7 @@ pub fn run_ui_command(app: &mut SoundApp, id: &str, p: &Value) -> Option<Result<
                 match serde_json::from_value::<crate::UiState>(cur) {
                     Ok(mut ns) => {
                         if let Err(error) = validate_ui(&ns)
-                            .and_then(|()| crate::panels::keyboard_shortcuts::check_state(app, &mut ns, p.get("shortcuts").is_some()))
+                            .and_then(|()| crate::panels::keyboard_shortcuts::check_state(app, &mut ns, p))
                             .and_then(|()| check_src_quality(&ns, p))
                         {
                             return Some(Err(error));
@@ -1622,7 +1668,7 @@ pub fn run_ui_command(app: &mut SoundApp, id: &str, p: &Value) -> Option<Result<
                         let palette = (app.ui.color_palette_hold, app.ui.color_palette_held, app.ui.color_palette_target, app.ui.color_palette_item);
                         // Not a setting, so not in `cur`: the command whose error the status line shows.
                         let status_error = app.ui.status_error.take();
-                        crate::panels::keyboard_shortcuts::put_state(app, ns, p.get("shortcuts").is_some());
+                        crate::panels::keyboard_shortcuts::put_state(app, ns, p);
                         app.ui.status_error = status_error;
                         #[cfg(any(unix, windows))]
                         {
@@ -1634,6 +1680,7 @@ pub fn run_ui_command(app: &mut SoundApp, id: &str, p: &Value) -> Option<Result<
                         reset_playback_engine_section(app, toggled_playback_engine);
                         app.ui.undo_levels = app.ui.undo_levels.clamp(1, 64);
                         app.engine.set_history_limit(app.ui.undo_levels);
+                        app.engine.set_link_record_play_faders(app.ui.link_record_play_faders);
                         // At once, so a sampler load later in the same batch converts at it.
                         app.sync_src_quality();
                         // The list is newest first, so this keeps the newest, as `recent::note` does.
@@ -1663,6 +1710,29 @@ pub fn parity() -> Value {
 mod tests {
     use super::*;
     use crate::{Services, SoundApp};
+
+    /// One Record mode at a time: choosing Loop Record or Punch Recording from the Options menu
+    /// clears the other's check mark, and choosing Destructive Record, TrackPunch or
+    /// DestructivePunch clears both.
+    #[test]
+    fn record_mode_check_marks_are_exclusive() {
+        let mut app = SoundApp::new(soundcraft_engine::Engine::default(), None, Services::default());
+        let marks = |app: &SoundApp| {
+            [("Options > Loop Record", "options.loop_record"), ("Options > QuickPunch", "options.quickpunch")]
+                .map(|(path, id)| item_state(app, path, Some(id)).1)
+        };
+        app.run("options.loop_record", serde_json::json!({})).unwrap();
+        assert_eq!(marks(&app), [true, false]);
+        app.run("options.quickpunch", serde_json::json!({})).unwrap();
+        assert_eq!(marks(&app), [false, true]);
+        app.run("options.loop_record", serde_json::json!({})).unwrap();
+        assert_eq!(marks(&app), [true, false]);
+        for id in ["options.destructive_record", "options.trackpunch", "options.destructive_punch"] {
+            app.run("options.quickpunch", serde_json::json!({"value": true})).unwrap();
+            app.run(id, serde_json::json!({})).unwrap();
+            assert_eq!(marks(&app), [false, false], "{id}");
+        }
+    }
 
     #[test]
     fn settings_menu_follows_the_platform() {
@@ -1763,6 +1833,15 @@ mod tests {
         assert!(!item_state(&app, "File > Save Session", Some("session.save")).0);
     }
 
+    /// Options › MIDI Thru is on by default and its check mark follows the option.
+    #[test]
+    fn the_midi_thru_menu_item_shows_whether_thru_is_on() {
+        let mut app = SoundApp::new(soundcraft_engine::Engine::default(), None, Services::default());
+        assert!(item_state(&app, "Options > MIDI Thru", Some("options.midi_thru")).1);
+        app.run("options.midi_thru", json!({})).unwrap();
+        assert!(!item_state(&app, "Options > MIDI Thru", Some("options.midi_thru")).1);
+    }
+
     /// A Nightly launch has no in-app updater: the command says where its updates come from instead
     /// of reporting a check that can never run, whichever surface (menu, palette, automation) sent it.
     #[test]
@@ -1854,6 +1933,20 @@ mod tests {
             assert!(app.run("ui.sends_default", json!({"level": bad})).is_err(), "{bad} accepted");
             assert_eq!(app.ui.sends_default, SendsDefault::NegativeInfinity, "{bad} changed the setting");
         }
+    }
+
+    #[test]
+    fn link_record_play_faders_sets_reads_and_rejects_non_booleans() {
+        let mut app = crate::SoundApp::new(soundcraft_engine::Engine::default(), None, crate::Services::default());
+        assert_eq!(app.run("ui.link_record_play_faders", json!({})).unwrap(), json!({"value": false}));
+        assert_eq!(app.run("ui.link_record_play_faders", json!({"value": true})).unwrap(), json!({"value": true}));
+        assert!(app.engine.link_record_play_faders());
+        for bad in [json!("yes"), json!(1)] {
+            assert!(app.run("ui.link_record_play_faders", json!({"value": bad})).is_err(), "{bad} accepted");
+            assert!(app.ui.link_record_play_faders, "{bad} changed the setting");
+        }
+        app.run("ui.set", json!({"link_record_play_faders": false})).unwrap();
+        assert!(!app.engine.link_record_play_faders(), "ui.set reaches the engine too");
     }
 
     /// `ui.set` takes the same `-inf` and `0` as `ui.sends_default`, and a bad value changes nothing.

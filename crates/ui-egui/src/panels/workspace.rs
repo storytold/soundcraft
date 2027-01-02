@@ -12,6 +12,8 @@ mod thumbs;
 
 use super::windows::WorkspaceListing;
 use crate::SoundApp;
+#[cfg(not(target_arch = "wasm32"))]
+use crate::controls::EditorUi as _;
 use crate::localization::text;
 use crate::theme::Tokens;
 use details::Details;
@@ -323,7 +325,7 @@ pub(super) fn content(app: &mut SoundApp, ui: &mut Ui, dir: &str, listing: Optio
                 ui.set_max_width(places::WIDTH);
                 to = places::show(app, ui, dir);
             });
-            ui.separator();
+            ui.rule();
             ui.vertical(|ui| files(app, ui, listing.as_ref(), 0.0));
         });
         // Only now: the list drawn here is still that of the folder before.
@@ -380,7 +382,7 @@ fn position(app: &SoundApp, path: &Path) -> Option<f64> {
 fn waveform(app: &mut SoundApp, ui: &mut Ui, audio: Option<&Path>) {
     let t = Tokens::current();
     let (rect, r) = ui.allocate_exact_size(vec2(ui.available_width(), WAVEFORM), Sense::click());
-    ui.painter().rect(rect, 3.0, t.playlist_bg, egui::Stroke::new(1.0, t.border_light), egui::StrokeKind::Inside);
+    ui.painter().rect(rect, 3.0, t.waveform_ground, egui::Stroke::new(1.0, t.border_light), egui::StrokeKind::Inside);
     let Some(path) = audio else {
         // The last file, which may be long and on a slow drive, isn't read on.
         app.workspace.overview.leave();

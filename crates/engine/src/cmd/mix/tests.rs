@@ -418,9 +418,9 @@ fn volume_absolute_on_a_whole_group_keeps_offsets() {
 fn volume_held_at_the_fader_stop_is_reported() {
     let mut e = grouped_demo();
     let r = e.execute("mix.volume", &json!({"tracks": [3], "db": -6.0})).unwrap();
-    assert_eq!((r["volumes"].clone(), r["clamped"].clone()), (json!([{"track": 3, "db": -6.0}]), json!(false)));
+    assert_eq!((r["volumes"].clone(), r["clamped"].clone()), (json!([{"track": 3, "db": -6.0, "level": "play"}]), json!(false)));
     let r = e.execute("mix.volume", &json!({"tracks": [3], "db": 15.0})).unwrap();
-    assert_eq!((r["volumes"].clone(), r["clamped"].clone()), (json!([{"track": 3, "db": 12.0}]), json!(true)));
+    assert_eq!((r["volumes"].clone(), r["clamped"].clone()), (json!([{"track": 3, "db": 12.0, "level": "play"}]), json!(true)));
     assert_eq!(volumes(&e), [12.0, 12.0]);
     // A group member held at the stop counts too.
     let mut e = grouped_demo();
@@ -432,7 +432,7 @@ fn volume_held_at_the_fader_stop_is_reported() {
     let mut e = grouped_demo();
     e.session_mut().track_mut(TrackId(6)).unwrap().mixer.volume_db = -2.0;
     let r = e.execute("mix.volume", &json!({"tracks": [3, 6], "db": -10.0})).unwrap();
-    assert_eq!(r["volumes"], json!([{"track": 3, "db": -10.0}, {"track": 6, "db": -12.0}]));
+    assert_eq!(r["volumes"], json!([{"track": 3, "db": -10.0, "level": "play"}, {"track": 6, "db": -12.0, "level": "play"}]));
 }
 
 #[test]
@@ -769,6 +769,81 @@ fn live_input_states_of_restored_tracks_start_disabled() {
     let mixer = &e.session().track(c).unwrap().mixer;
     assert!(!mixer.record_arm && !mixer.input_monitor);
     assert!(e.session().track(b).unwrap().mixer.input_monitor);
+}
+
+fn two_tracks() -> (Engine, TrackId, TrackId) {
+    let mut s = Session::default();
+    let a = s.add_track(TrackKind::Audio, ChannelFormat::Mono, Some("A"));
+    let b = s.add_track(TrackKind::Audio, ChannelFormat::Mono, Some("B"));
+    s.edit.selected_tracks = vec![a];
+    (Engine::new(s), a, b)
+}
+
+fn copied_insert_at(e: &Engine, t: TrackId, slot: usize) -> Option<Insert> {
+    e.session().track(t).and_then(|tr| tr.mixer.inserts.get(slot).cloned().flatten())
+}
+
+#[test]
+fn a_copied_insert_brings_its_settings_and_the_original_stays() {
+    let (mut e, a, b) = two_tracks();
+    let info = soundcraft_dsp::plugins().iter().copied().find(|p| !p.is_instrument && !p.params.is_empty()).unwrap();
+    let param = &info.params[0];
+    e.execute("mix.insert", &json!({"track": a.0, "slot": 0, "plugin": info.id})).unwrap();
+    e.execute("mix.insert_param", &json!({"track": a.0, "slot": 0, "param": param.id, "value": param.max})).unwrap();
+    e.execute("mix.insert_bypass", &json!({"track": a.0, "slot": 0, "value": true})).unwrap();
+    e.session_mut().track_mut(a).unwrap().mixer.inserts[0].as_mut().unwrap().set_state_bytes(&[7, 8, 9]);
+    let original = copied_insert_at(&e, a, 0).unwrap();
+
+    let r = e.execute("mix.insert_copy", &json!({"track": a.0, "from": 0, "to_track": b.0, "to": 2})).unwrap();
+    assert_eq!((r["track"].as_u64(), r["slot"].as_u64()), (Some(b.0), Some(2)));
+    let copy = copied_insert_at(&e, b, 2).expect("the copy is in the target slot");
+    assert_eq!(copy.plugin, original.plugin);
+    assert_eq!(copy.params, original.params, "parameters come along");
+    assert_eq!(copy.bypass, original.bypass, "bypass comes along");
+    assert_eq!(copy.state_bytes(), original.state_bytes(), "a hosted plugin's stored state comes along");
+    assert!(copied_insert_at(&e, a, 0).is_some(), "the original stays");
+    assert!(copied_insert_at(&e, b, 0).is_none(), "nothing lands elsewhere");
+}
+
+#[test]
+fn a_copied_insert_replaces_the_one_in_the_slot_and_defaults_to_the_first_free_slot() {
+    let (mut e, a, b) = two_tracks();
+    let mut plugins = soundcraft_dsp::plugins().iter().copied().filter(|p| !p.is_instrument);
+    let (first, second) = (plugins.next().unwrap(), plugins.next().unwrap());
+    e.execute("mix.insert", &json!({"track": a.0, "slot": 0, "plugin": first.id})).unwrap();
+    e.execute("mix.insert", &json!({"track": b.0, "slot": 0, "plugin": second.id})).unwrap();
+    e.execute("mix.insert_copy", &json!({"track": a.0, "from": 0, "to_track": b.0, "to": 0})).unwrap();
+    assert_eq!(copied_insert_at(&e, b, 0).unwrap().plugin, first.id, "the plugin that was there is replaced");
+    e.execute("mix.insert_copy", &json!({"track": a.0, "from": 0, "to_track": b.0})).unwrap();
+    assert!(copied_insert_at(&e, b, 1).is_some(), "without `to` the copy takes the first free slot");
+}
+
+#[test]
+fn an_insert_cannot_be_copied_onto_itself_or_from_an_empty_slot() {
+    let (mut e, a, b) = two_tracks();
+    let info = soundcraft_dsp::plugins().iter().copied().find(|p| !p.is_instrument).unwrap();
+    e.execute("mix.insert", &json!({"track": a.0, "slot": 0, "plugin": info.id})).unwrap();
+    assert!(e.execute("mix.insert_copy", &json!({"track": a.0, "from": 0, "to": 0})).is_err());
+    assert!(e.execute("mix.insert_copy", &json!({"track": a.0, "from": 3, "to_track": b.0})).is_err());
+    assert!(e.execute("mix.insert_copy", &json!({"track": a.0, "from": 0, "to_track": b.0, "to": 40})).is_err());
+    assert!(copied_insert_at(&e, b, 0).is_none(), "a refused copy changes nothing");
+}
+
+#[test]
+fn a_copied_send_brings_its_level_pan_and_mute() {
+    let (mut e, a, b) = two_tracks();
+    e.session_mut().add_bus("Verb", ChannelFormat::Stereo);
+    e.execute("mix.send", &json!({"track": a.0, "slot": 0, "bus": "Verb", "level_db": -6.0, "pre_fader": true})).unwrap();
+    e.execute("mix.send_level", &json!({"track": a.0, "slot": 0, "pan": 0.5, "mute": true})).unwrap();
+    let sends = |e: &Engine, t: TrackId| e.session().track(t).unwrap().mixer.sends.clone();
+    let original = sends(&e, a)[0].clone().unwrap();
+
+    e.execute("mix.send_copy", &json!({"track": a.0, "from": 0, "to_track": b.0, "to": 3})).unwrap();
+    let copy = sends(&e, b)[3].clone().expect("the copy is in the target slot");
+    assert_eq!(copy.target, original.target, "same destination");
+    assert_eq!((copy.level_db, copy.pan, copy.mute, copy.pre_fader), (original.level_db, original.pan, original.mute, original.pre_fader));
+    assert!(sends(&e, a)[0].is_some(), "the original stays");
+    assert!(e.execute("mix.send_copy", &json!({"track": a.0, "from": 0, "to": 0})).is_err(), "not onto itself");
 }
 
 /// During a record pass an audio track keeps its record enable, and a record-enabled one its input
@@ -3775,6 +3850,21 @@ fn a_mono_aux_becomes_stereo_with_a_mono_in_stereo_out_plugin() {
     assert_eq!((format(&e, other), &r["widened"]), (ChannelFormat::Stereo, &json!(true)), "one dragged onto a mono aux too");
 }
 
+/// The Convolution Reverb is a reverb like the others: on a mono aux a room recorded in stereo comes out in stereo.
+#[test]
+fn a_mono_aux_becomes_stereo_with_the_ir_reverb() {
+    let mut e = Engine::new(Session::default());
+    let aux = e.session_mut().add_track(TrackKind::Aux, ChannelFormat::Mono, Some("Verb"));
+    let audio = e.session_mut().add_track(TrackKind::Audio, ChannelFormat::Mono, Some("Vox"));
+    let format = |e: &Engine, t: TrackId| e.session().track(t).unwrap().format;
+    let r = e.execute("mix.insert", &json!({"track": aux, "slot": 0, "plugin": "ir_reverb"})).unwrap();
+    assert_eq!((format(&e, aux), &r["widened"]), (ChannelFormat::Stereo, &json!(true)));
+    assert!(e.undo());
+    assert_eq!(format(&e, aux), ChannelFormat::Mono, "one undo takes back the width too");
+    let r = e.execute("mix.insert", &json!({"track": audio, "slot": 0, "plugin": "ir_reverb"})).unwrap();
+    assert_eq!((format(&e, audio), &r["widened"]), (ChannelFormat::Mono, &json!(false)), "an audio track keeps its width");
+}
+
 /// Making a mono aux stereo makes its other plugins again from their stored state, so a host must hear of them first.
 #[test]
 fn widening_a_mono_aux_names_the_plugins_made_again() {
@@ -4369,6 +4459,92 @@ fn moving_gain_between_clips_and_volume_leaves_instruments_and_buses_at_their_le
     }
 }
 
+fn volume_curve(e: &Engine, t: TrackId) -> Vec<(i64, f32)> {
+    e.session().track(t).unwrap().lane(&AutoParam::Volume).map(|l| l.points.iter().map(|p| (p.at, p.value)).collect()).unwrap_or_default()
+}
+
+/// #1261: a trim moves the whole line, or only what lies between two places, with breakpoints at both.
+#[test]
+fn trimming_automation_moves_the_line_or_a_part_of_it() {
+    let mut e = Engine::default();
+    let t = e.session_mut().add_track(TrackKind::Audio, ChannelFormat::Mono, None);
+    let trim = |e: &mut Engine, p: Value| {
+        let mut all = json!({"track": t.0, "param": "volume"});
+        for (k, v) in p.as_object().unwrap() {
+            all[k] = v.clone();
+        }
+        e.execute("automation.trim", &all)
+    };
+    for (at, value) in [(1000, -10.0), (3000, -20.0)] {
+        e.execute("automation.set_point", &json!({"track": t.0, "param": "volume", "at": at, "value": value})).unwrap();
+    }
+    let before = e.session().clone();
+    // Whatever is selected, the whole line moves without a start and an end.
+    e.execute("edit.select", &json!({"tracks": [t.0], "start": 1500, "end": 2000})).unwrap();
+    trim(&mut e, json!({"delta": 4.0})).unwrap();
+    assert_eq!(volume_curve(&e, t), [(1000, -6.0), (3000, -16.0)]);
+    assert!(e.undo());
+    trim(&mut e, json!({"delta": -5.0, "start": 1500, "end": 2000})).unwrap();
+    let points = volume_curve(&e, t);
+    assert_eq!(points.iter().map(|p| p.0).collect::<Vec<_>>(), [1000, 1499, 1500, 2000, 2001, 3000]);
+    let old = before.track(t).unwrap().lane(&AutoParam::Volume).unwrap();
+    for at in [0, 1000, 1200, 1499, 1500, 1750, 2000, 2001, 2500, 3000, 5000] {
+        let now = e.session().track(t).unwrap().lane(&AutoParam::Volume).unwrap().value_at(at, 0.0);
+        let want = old.value_at(at, 0.0) - if (1500..=2000).contains(&at) { 5.0 } else { 0.0 };
+        assert!((now - want).abs() < 1e-3, "at {at}: {now}, not {want}");
+    }
+    assert!(e.undo());
+    // Held to the range, and back from there without a jump.
+    trim(&mut e, json!({"delta": 100.0})).unwrap();
+    assert_eq!(volume_curve(&e, t), [(1000, 12.0), (3000, 12.0)]);
+    for bad in [json!({}), json!({"delta": 1.0, "start": 5}), json!({"delta": 1.0, "start": 9, "end": 5}), json!({"delta": 1.0, "param": "mute"})] {
+        assert!(trim(&mut e, bad.clone()).is_err(), "{bad}");
+    }
+}
+
+/// A lane with no breakpoints runs at the fader: a trim starts from there.
+#[test]
+fn trimming_an_empty_lane_starts_from_the_control() {
+    let mut e = Engine::default();
+    let t = e.session_mut().add_track(TrackKind::Audio, ChannelFormat::Mono, None);
+    e.session_mut().track_mut(t).unwrap().mixer.volume_db = -8.0;
+    e.execute("automation.trim", &json!({"track": t.0, "param": "volume", "delta": 3.0})).unwrap();
+    assert_eq!(volume_curve(&e, t), [(0, -5.0)]);
+    assert!(e.undo());
+    e.execute("automation.trim", &json!({"track": t.0, "param": "volume", "delta": 3.0, "start": 0, "end": 100})).unwrap();
+    assert_eq!(volume_curve(&e, t), [(0, -5.0), (100, -5.0), (101, -8.0)]);
+    // A range from before the song's start is cut there; one that ends there has nothing to trim.
+    assert!(e.undo());
+    e.execute("automation.trim", &json!({"track": t.0, "param": "volume", "delta": 3.0, "start": -50, "end": 100})).unwrap();
+    assert_eq!(volume_curve(&e, t), [(0, -5.0), (100, -5.0), (101, -8.0)]);
+    assert!(e.undo());
+    for end in [-10, 0] {
+        assert!(e.execute("automation.trim", &json!({"track": t.0, "param": "volume", "delta": 3.0, "start": -50, "end": end})).is_err());
+    }
+    assert_eq!(volume_curve(&e, t), []);
+}
+
+/// A host shows a trim only where `automation.trim` writes the lane it names.
+#[test]
+fn only_a_lane_the_trim_writes_is_trimmable() {
+    let mut e = Engine::default();
+    let t = e.session_mut().add_track(TrackKind::Audio, ChannelFormat::Mono, None);
+    e.execute("mix.insert", &json!({"track": t.0, "slot": 0, "plugin": "gain"})).unwrap();
+    let gain = soundcraft_dsp::plugin_info("gain").unwrap().params[0].id;
+    let lanes = [
+        ("volume".to_string(), true),
+        (format!("plugin:a:{gain}"), true),
+        ("plugin:a:gone".to_string(), false),
+        ("plugin:instrument:cutoff".to_string(), false),
+        ("mute".to_string(), false),
+    ];
+    for (name, takes) in lanes {
+        let param = soundcraft_model::parse_auto_param(&name).unwrap();
+        assert_eq!(super::trimmable(&e, t, &param), takes, "{name}");
+        assert_eq!(e.execute("automation.trim", &json!({"track": t.0, "param": name, "delta": 1.0})).is_ok(), takes, "{name}");
+    }
+}
+
 /// Issue 871: a track named in the command, but outside the edit selection, lost only the points
 /// inside the selection. The one left at its end then set the level of the whole track.
 #[test]
@@ -4426,4 +4602,118 @@ fn insert_active_flips_or_sets_one_plugin_and_keeps_the_rest_of_it() {
     }
     assert!(!held(&e).active);
     e.execute("mix.insert_active", &json!({"tracks": ["Vox"], "slot": 1, "value": true})).unwrap();
+}
+
+#[test]
+fn a_linked_delay_moves_both_sides_and_unlinks_without_a_change() {
+    let mut e = Engine::new(Session::default());
+    let t = e.session_mut().add_track(TrackKind::Audio, ChannelFormat::Stereo, Some("Delay"));
+    e.execute("mix.insert", &json!({"track": t.0, "slot": 0, "plugin": "mod_delay"})).unwrap();
+    // As an old song has it: only the settings there were.
+    let ins = e.session_mut().track_mut(t).unwrap().mixer.inserts[0].as_mut().unwrap();
+    ins.params = [("time".to_string(), 400.0)].into();
+    let value = |e: &Engine, id: &str| e.session().track(t).unwrap().mixer.inserts[0].as_ref().unwrap().params.get(id).copied();
+    let r = e.execute("mix.insert_params", &json!({"track": t.0, "slot": 0, "params": {"feedback": 60}})).unwrap();
+    assert_eq!((r["set"].as_u64(), value(&e, "right_feedback")), (Some(1), Some(60.0)));
+    e.execute("mix.insert_param", &json!({"track": t.0, "slot": 0, "param": "link", "value": "Off"})).unwrap();
+    assert_eq!((value(&e, "right_time"), value(&e, "right_feedback")), (Some(400.0), Some(60.0)));
+    e.execute("mix.insert_param", &json!({"track": t.0, "slot": 0, "param": "right_time", "value": 100})).unwrap();
+    assert_eq!((value(&e, "time"), value(&e, "right_time")), (Some(400.0), Some(100.0)));
+    e.execute("edit.undo", &json!({})).unwrap();
+    e.execute("edit.undo", &json!({})).unwrap();
+    assert_eq!((value(&e, "link"), value(&e, "right_time")), (None, None), "one step for both sides");
+}
+
+#[test]
+fn a_linked_delay_is_inserted_with_both_sides_alike() {
+    let mut e = Engine::new(Session::default());
+    let t = e.session_mut().add_track(TrackKind::Audio, ChannelFormat::Stereo, Some("Delay"));
+    let mut times = |params: Value| {
+        e.execute("mix.insert", &json!({"track": t.0, "slot": 0, "plugin": "mod_delay", "params": params})).unwrap();
+        let ins = e.session().track(t).unwrap().mixer.inserts[0].as_ref().unwrap();
+        (ins.params["time"], ins.params["right_time"])
+    };
+    assert_eq!(times(json!({"time": 500})), (500.0, 500.0));
+    assert_eq!(times(json!({"right_time": 500})), (500.0, 500.0));
+    assert_eq!(times(json!({"time": 500, "link": 0})), (500.0, 500.0));
+    assert_eq!(times(json!({"time": 500, "right_time": 100, "link": 0})), (500.0, 100.0));
+}
+
+#[test]
+fn a_grouped_delay_keeps_its_own_right_side_unless_it_is_linked_itself() {
+    let mut e = Engine::new(Session::default());
+    let tracks = [0, 1].map(|_| e.session_mut().add_track(TrackKind::Audio, ChannelFormat::Stereo, None));
+    for (t, params) in tracks.iter().zip([json!({}), json!({"link": 0, "right_time": 100})]) {
+        e.execute("mix.insert", &json!({"track": t.0, "slot": 0, "plugin": "mod_delay", "params": params})).unwrap();
+    }
+    e.execute("track.group", &json!({"tracks": [tracks[0].0, tracks[1].0], "attributes": ["insert_a_controls"]})).unwrap();
+    e.execute("mix.insert_param", &json!({"track": tracks[0].0, "slot": 0, "param": "time", "value": 500})).unwrap();
+    let times = tracks.map(|t| {
+        let ins = e.session().track(t).unwrap().mixer.inserts[0].as_ref().unwrap();
+        (ins.params["time"], ins.params["right_time"])
+    });
+    assert_eq!(times, [(500.0, 500.0), (500.0, 100.0)]);
+}
+
+#[test]
+fn opening_a_legacy_mod_delay_fills_in_missing_right_settings() {
+    let legacy_session = || {
+        let mut s = Session::default();
+        let t = s.add_track(TrackKind::Audio, ChannelFormat::Stereo, Some("Delay"));
+        let mut ins = soundcraft_model::Insert::new("mod_delay");
+        ins.params = [("time".to_string(), 400.0)].into();
+        s.track_mut(t).unwrap().mixer.inserts[0] = Some(ins);
+        // An insert that already stores `link` is not a pre-PR insert and is left alone.
+        let mut unlinked = soundcraft_model::Insert::new("mod_delay");
+        unlinked.params = [("time".to_string(), 400.0), ("link".to_string(), 0.0)].into();
+        s.track_mut(t).unwrap().mixer.inserts[1] = Some(unlinked);
+        // A missing right id is filled while an existing right id is preserved.
+        let mut partial = soundcraft_model::Insert::new("mod_delay");
+        partial.params = [("time".to_string(), 400.0), ("feedback".to_string(), 55.0), ("right_time".to_string(), 125.0)].into();
+        s.track_mut(t).unwrap().mixer.inserts[2] = Some(partial);
+        (s, t)
+    };
+    let check = |e: &Engine, t: TrackId| {
+        let val = |slot: usize, id: &str| e.session().track(t).unwrap().mixer.inserts[slot].as_ref().unwrap().params.get(id).copied();
+        assert_eq!((val(0, "time"), val(0, "right_time"), val(0, "link")), (Some(400.0), Some(400.0), None));
+        assert_eq!((val(1, "time"), val(1, "right_time"), val(1, "link")), (Some(400.0), None, Some(0.0)));
+        assert_eq!((val(2, "right_time"), val(2, "right_feedback")), (Some(125.0), Some(55.0)));
+    };
+    // Engine::new
+    let (s, t) = legacy_session();
+    let mut e = Engine::new(s);
+    check(&e, t);
+    // Engine::replace_session
+    let (s2, t2) = legacy_session();
+    e.replace_session(s2);
+    check(&e, t2);
+    // file.import_session_data
+    let (donor, _) = legacy_session();
+    let dir = std::env::temp_dir().join(format!("soundcraft-legacy-mod-delay-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let path = dir.join("donor.json");
+    std::fs::write(&path, serde_json::to_string(&donor).unwrap()).unwrap();
+    let mut target = Engine::new(Session::default());
+    target.execute("file.import_session_data", &json!({"path": path.to_string_lossy()})).unwrap();
+    let imported = target.session().track_by_name("Delay").unwrap().id;
+    check(&target, imported);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// A new EQ 1-Band has the newer filters. One from a session saved before them has no `shape`, and keeps the sound it had.
+#[test]
+fn a_new_eq_1_band_has_the_analog_filters_and_an_older_sessions_keeps_its_own() {
+    let mut e = Engine::default();
+    let t = e.execute("track.new", &json!({"kind": "audio"})).unwrap()["tracks"][0].as_u64().unwrap();
+    e.execute("mix.insert", &json!({"track": t, "slot": 0, "plugin": "eq_1band", "params": {"type": "Low Pass", "freq": 12000.0}})).unwrap();
+    let shape = |e: &Engine| {
+        let ins = e.session().track(soundcraft_model::TrackId(t)).unwrap().mixer.inserts[0].clone().unwrap();
+        let curve = |params: &[(&str, f32)]| soundcraft_dsp::eq1_response(params, &[19_000.0], 48_000.0)[0];
+        curve(&ins.params.iter().map(|(k, v)| (k.as_str(), *v)).collect::<Vec<_>>())
+    };
+    let new = shape(&e);
+    let ins = e.session_mut().track_mut(soundcraft_model::TrackId(t)).unwrap().mixer.inserts[0].as_mut().unwrap();
+    ins.params.remove("shape");
+    ins.params.remove("slope");
+    assert!(shape(&e) < new - 3.0, "squeezed: {} against {new}", shape(&e));
 }

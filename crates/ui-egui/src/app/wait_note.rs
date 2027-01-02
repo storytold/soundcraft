@@ -299,6 +299,7 @@ mod tests {
             rate: 48_000,
             takes: vec![take],
             new_playlists: false,
+            placed: Vec::new(),
         });
         // As `plan_recording` does when the pass starts.
         app.queue_autosave(dir.clone());

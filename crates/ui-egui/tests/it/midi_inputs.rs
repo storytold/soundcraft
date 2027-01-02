@@ -183,18 +183,21 @@ fn recording_harness() -> (Harness<'static, SoundApp>, u64, u64) {
     (h, synth, vox)
 }
 
-/// Record from stop: the Record button arms the transport, Play starts the pass.
-fn record(h: &mut Harness<'_, SoundApp>) {
-    h.get_by_label("Transport controls").get_by_label_contains("Record Ready").click();
-    h.run_steps(3);
-    // The Play buttons are named by what they do.
-    h.query_all_by_label("Play").next().expect("a Play button").click();
-    h.run_steps(3);
-}
-
 /// A button of the Transport window, whose names the toolbar's buttons have too.
 fn transport_button<'h>(h: &'h Harness<'_, SoundApp>, name: &'h str) -> egui_kittest::Node<'h> {
     h.get_by_label("Transport controls").get_by_label(name)
+}
+
+/// The Record button's name off macOS (this harness): the Edit toolbar's tooltip.
+const RECORD: &str = "Record Ready (record at once: F12 or Ctrl+Space)";
+
+/// Record in two steps: the Record button arms the transport, Play starts the pass.
+fn record(h: &mut Harness<'_, SoundApp>) {
+    transport_button(h, RECORD).click();
+    h.run_steps(3);
+    // The Edit toolbar's and the Transport window's Play run the same command.
+    h.query_all_by_label("Play").next().unwrap().click();
+    h.run_steps(3);
 }
 
 fn arm(h: &mut Harness<'_, SoundApp>, track: u64, on: bool) {
