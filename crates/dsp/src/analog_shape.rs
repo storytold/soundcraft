@@ -123,10 +123,10 @@ impl Prototype {
 }
 
 /// The sections of `kind` with the level of its analog prototype, which is exact at `freq`. The inputs are kept in the
-/// ranges [`Coeffs::design`] keeps them in, and the frequency above 20 Hz. A first-order filter leaves its second section empty.
+/// ranges [`Coeffs::design`] keeps them in, and the frequency above 10 Hz. A first-order filter leaves its second section empty.
 pub(crate) fn design(kind: FilterType, freq: f32, q: f32, gain_db: f32, sample_rate: f32) -> [Coeffs; 2] {
     let sr = f64::from(sane_sr(sample_rate));
-    let f = if freq.is_finite() { f64::from(freq).clamp(20.0, sr * 0.49) } else { 1000.0 };
+    let f = if freq.is_finite() { f64::from(freq).clamp(10.0, sr * 0.49) } else { 1000.0 };
     let q = if q.is_finite() { f64::from(q).clamp(0.025, 100.0) } else { std::f64::consts::FRAC_1_SQRT_2 };
     let g = if gain_db.is_finite() { f64::from(gain_db).clamp(-48.0, 48.0) } else { 0.0 };
     let (proto, warp) = (Prototype::new(kind, q, g), Warp::new(sr));

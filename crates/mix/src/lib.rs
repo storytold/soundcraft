@@ -928,6 +928,20 @@ impl MixEngine {
         self.fresh = true;
     }
 
+    /// Start playback at `pos` from a stopped transport without [`Self::reset`]: the instruments
+    /// are not silenced and the notes played live go on sounding, as do the plugins. A record
+    /// pass that the first note played starts this way, with that key still down. The rest is as
+    /// after a seek to `pos`: clip notes are chased from there and faders start at their level.
+    pub fn start_at(&mut self, pos: Samples) {
+        for s in self.strips.values_mut() {
+            s.chase = true;
+            s.forget_faders();
+            (s.running, s.joins_frozen, s.held_latency) = (false, false, 0);
+        }
+        self.moved_to = pos;
+        self.last_end = pos;
+    }
+
     /// While stopped: lets one hosted plugin that isn't processing start ([`Plugin::start_ahead`]), whether
     /// a reset stopped it or it hasn't played yet,
     /// so that the first block of the next pass does not have to start them all. One per call,
@@ -2060,6 +2074,9 @@ impl MixEngine {
                 }
                 strip.readings = meter::InsertReadings::default();
                 for (i, ins) in t.mixer.inserts.iter().enumerate() {
+                    if let Some(at) = strip.insert_ages.get_mut(i) {
+                        *at = age;
+                    }
                     if let (Some(ins), Some(Some(slot))) = (ins, strip.plugins.get_mut(i)) {
                         if !slot.plays(ins) {
                             if strip::is_watched(strip.watched, i) && slot.is_bypassed(ins) {
@@ -2091,7 +2108,7 @@ impl MixEngine {
                 let m = self.meters.entry(t.id).or_default();
                 m.measure(&self.main, frames, &strip.readings);
                 m.plugin_failures = strip.failures;
-                m.late = Late { fader: clock.late(), ..Late::default() };
+                m.late = Late { fader: clock.late(), inserts: strip.insert_ages.map(|age| blk.clock(age).late()), ..Late::default() };
             }
         }
     }
@@ -2593,6 +2610,7 @@ impl MixEngine {
             fader: strip.clock.late(),
             pre_fader_sends: blk.clock(strip.send_pre_age).late(),
             post_fader_sends: blk.clock(strip.send_post_age).late(),
+            inserts: strip.insert_ages.map(|age| blk.clock(age).late()),
         };
         let src_fmt = strip_format(t, strip.buf.len());
         let law = self.pan_law;
@@ -2879,16 +2897,21 @@ impl MixEngine {
                     send_automation::apply_mono_stereo(src, span, &mut *dst, gain, law, clock, pan, mute);
                     continue;
                 }
+                // Keep gated and potentially filtered sends on the general path.
+                if mute.is_none()
+                    && (lfe_hz <= 0.0 || (snd.surround.is_none() && !snd.follow_main_pan))
+                    && add_matching_send(src, src_fmt, dst, dst_fmt, span.clone(), gain)
+                {
+                    continue;
+                }
                 // Mono sends use the send's own pan; stereo sends go straight to L/R.
                 let stereo = if src.len() == 1 { [snd.pan, 0.0] } else { [-1.0, 1.0] };
                 let surround = snd.surround.as_ref().or(if snd.follow_main_pan { t.mixer.surround.as_ref() } else { None });
                 let spec = PanSpec { stereo, surround };
                 // With the session's LFE low-pass on, the panner's LFE send goes through it apart.
                 let lfe_send = (lfe_hz > 0.0).then(|| lfe::split(src_fmt, src.len(), dst_fmt, dst.len(), &spec, law)).flatten();
-                let m = match &lfe_send {
-                    Some(split) => split.rest,
-                    None => build_matrix(src_fmt, src.len(), dst_fmt, dst.len(), &spec, law),
-                };
+                let whole = || build_matrix(src_fmt, src.len(), dst_fmt, dst.len(), &spec, law);
+                let m = lfe_send.as_ref().map_or_else(whole, |split| split.rest);
                 let filtered = match (&lfe_send, strip.lfe.sends.get_mut(i)) {
                     (Some(split), Some(feed)) => {
                         feed.aim(route_number(&snd.target));
@@ -2975,6 +2998,30 @@ pub(crate) fn has_strip(t: &Track) -> bool {
 /// basic folder pass no audio at all.
 pub fn has_pan_and_sends(kind: TrackKind) -> bool {
     !matches!(kind, TrackKind::Master | TrackKind::Vca | TrackKind::BasicFolder)
+}
+
+/// Stereo sends are hard left/right and wider equal layouts map channel for
+/// channel. Return false when the send still needs a conversion matrix.
+fn add_matching_send(
+    src: &[Vec<f32>],
+    src_fmt: ChannelFormat,
+    dst: &mut [Vec<f32>],
+    dst_fmt: ChannelFormat,
+    span: std::ops::Range<usize>,
+    gain: f32,
+) -> bool {
+    if src.len() != dst.len() || src_fmt != dst_fmt || !(src.len() > 2 || (src.len() == 2 && src_fmt == ChannelFormat::Stereo)) {
+        return false;
+    }
+    for (input, output) in src.iter().zip(dst.iter_mut()).take(MAX_CHANNELS) {
+        if let (Some(input), Some(output)) = (input.get(span.clone()), output.get_mut(span.clone())) {
+            for (x, y) in input.iter().zip(output) {
+                // Match the matrix accumulator, including signed zero.
+                *y += 0.0 + *x * gain;
+            }
+        }
+    }
+    true
 }
 
 /// Whether a send waits as a track output to the main mix or an output path does.

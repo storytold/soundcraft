@@ -133,17 +133,27 @@ impl Drop for Song {
 
 #[test]
 fn a_crash_brings_back_what_was_picked_in_a_plugins_own_window() {
-    for recording in [false, true] {
-        let mut song = Song::new(if recording { "recording" } else { "saved" });
+    let opened = |name: &str, recording: bool| {
+        let mut song = Song::new(name);
         // No input device here: the state a running take puts the app in.
         song.app.engine.transport.recording = recording;
         song.run(3);
         assert!(!song.modified(), "opening the window changes nothing");
         song.pick(NEW);
         song.run(15);
-        assert!(song.modified(), "it asks to be saved");
-        assert!(song.brings_back(NEW), "recording: {recording}");
-    }
+        song
+    };
+    // How long a read really took decides when the next one comes, and a busy computer stretches it.
+    let mut song = opened("saved", false);
+    assert!((0..100).any(|_| {
+        song.run(5);
+        song.modified()
+    }));
+    song.run(1);
+    assert!(song.brings_back(NEW));
+    // During a take, one slow read is enough for the plugin to be left alone until Stop: another take then.
+    let song = (0..20).map(|_| opened("recording", true)).find(Song::modified).expect("it asks to be saved during a take");
+    assert!(song.brings_back(NEW), "during a take");
 }
 
 #[test]

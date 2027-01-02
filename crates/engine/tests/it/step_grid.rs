@@ -2603,3 +2603,26 @@ fn an_inverted_row_takes_no_note_that_the_clip_end_hides() {
     length(&mut e, 2 * CLIP_LEN);
     assert!(starts(&mut e, clip, 38).contains(&(18 * S)), "{:?}", starts(&mut e, clip, 38));
 }
+
+#[test]
+fn a_swing_taken_off_after_another_step_width_leaves_no_note_late() {
+    // The clip starts on a sixteenth inside the row's first step, so that step begins before it.
+    for (from_bar, wide) in [(S, "1/8"), (3 * S, "1/8"), (S, "1/4"), (5 * S, "1/4")] {
+        for size in ["1/16", "1/32", "1/4", "1/2"].into_iter().filter(|size| *size != wide) {
+            let play = |amount: i64| {
+                let (mut e, clip) = fixture_at(from_bar * 25, CLIP_LEN);
+                row(&mut e, clip, json!({"length": 1, "step_size": wide}));
+                set(&mut e, clip, 36, 0, true);
+                swing(&mut e, clip, amount);
+                row(&mut e, clip, json!({"length": 2, "step_size": size}));
+                swing(&mut e, clip, 0);
+                places(&mut e, clip)
+            };
+            let straight = play(0);
+            assert!(!straight.is_empty());
+            for amount in [50, 100] {
+                assert_eq!(play(amount), straight, "{amount} %, clip {from_bar} ticks after the bar, {wide} to {size}");
+            }
+        }
+    }
+}

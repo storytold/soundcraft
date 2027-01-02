@@ -706,10 +706,11 @@ fn arming_and_recording_name_a_track_that_would_record_its_own_output() {
         e.execute("track.output", &json!({"tracks": tracks, "output": "Mix"})).unwrap();
         answers
     };
-    assert_eq!(answers(true), [json!({"value": true, "record_safe": []}), json!({})]);
+    let kept = json!({"over_edit_locked": "keep"});
+    assert_eq!(answers(true), [json!({"value": true, "record_safe": []}), kept.clone()]);
     let why = json!(["“Vox” can't record “Mix”: its output or a send leads back into that bus"]);
-    assert_eq!(answers(true), [json!({"value": true, "record_safe": [], "warnings": why}), json!({"warnings": why})]);
-    assert_eq!(answers(false), [json!({"value": false, "record_safe": []}), json!({})]);
+    assert_eq!(answers(true), [json!({"value": true, "record_safe": [], "warnings": why}), json!({"over_edit_locked": "keep", "warnings": why})]);
+    assert_eq!(answers(false), [json!({"value": false, "record_safe": []}), kept]);
 }
 
 /// Returning to a saved point stays clean with independently enabled live flags on each track.
@@ -2930,10 +2931,15 @@ fn inserts_that_change_places_keep_their_automation() {
     e.session_mut().track_mut(id).unwrap().lane_mut(&AutoParam::Plugin { slot: 4, param: "threshold".into() }).set_point(400, -50.0);
     let gate = lanes(&e, "Gtr", 4);
     e.execute("track.view", &json!({"tracks": ["Gtr"], "view": "plugin:b:ratio"})).unwrap();
+    let seen = [1, 4].map(|k| e.lanes_moved(id, k));
     e.execute("mix.insert_move", &json!({"track": "Gtr", "from": "b", "to": "e"})).unwrap();
     assert_eq!(insert_at(&e, "Gtr", 4), Some(b));
     assert_eq!((lanes(&e, "Gtr", 4), lanes(&e, "Gtr", 1)), (gtr, gate));
     assert_eq!(view_of(&e, "Gtr"), "plugin:e:ratio", "the shown lane follows its insert");
+    let moved = [1, 4].map(|k| e.lanes_moved(id, k));
+    assert!(moved[0] != seen[0] && moved[1] != seen[1], "a ride written before belongs to neither slot now");
+    e.execute("mix.insert_move", &json!({"track": "Gtr", "from": "c", "to": "d"})).unwrap();
+    assert_eq!([2, 3].map(|k| e.lanes_moved(id, k)), [0, 0], "nothing moved between empty slots");
 }
 
 /// Nothing is taken out of a slot that is empty: a curve a script wrote for it stays.
@@ -4622,6 +4628,50 @@ fn a_linked_delay_moves_both_sides_and_unlinks_without_a_change() {
     e.execute("edit.undo", &json!({})).unwrap();
     e.execute("edit.undo", &json!({})).unwrap();
     assert_eq!((value(&e, "link"), value(&e, "right_time")), (None, None), "one step for both sides");
+}
+
+#[test]
+fn a_reverb_type_or_size_brings_its_starting_knobs_in_one_undo_step() {
+    let mut e = Engine::new(Session::default());
+    let t = e.session_mut().add_track(TrackKind::Aux, ChannelFormat::Stereo, Some("Verb"));
+    let held = |e: &Engine| e.session().track(t).unwrap().mixer.inserts[0].as_ref().unwrap().params.clone();
+    let set = |e: &mut Engine, params: Value| e.execute("mix.insert_params", &json!({"track": t.0, "slot": 0, "params": params})).unwrap();
+    let plugin = |params: Value| json!({"track": t.0, "slot": 0, "plugin": "reverb", "params": params});
+    let brought = ["decay", "pre_delay", "damping", "lpf"];
+
+    // Back at the type and size a new Reverb has, its knobs are the ones it was added with.
+    e.execute("mix.insert", &plugin(json!({}))).unwrap();
+    let new = held(&e);
+    set(&mut e, json!({"type": "Church"}));
+    let church = held(&e);
+    assert!(brought.iter().all(|id| church[*id] != new[*id]), "{church:?}");
+    set(&mut e, json!({"type": "Hall"}));
+    assert_eq!(held(&e), new);
+
+    // The knobs dialed in come back with one Undo, and the others never move.
+    let mine =
+        json!({"decay": 9, "pre_delay": 33, "damping": 3000, "lpf": 4000, "input_gain": -3, "diffusion": 20, "low_cut": 90, "width": 40, "mix": 60});
+    set(&mut e, mine);
+    let dialed = held(&e);
+    for (param, value) in [("type", "Plate"), ("size", "Large")] {
+        e.execute("mix.insert_param", &json!({"track": t.0, "slot": 0, "param": param, "value": value})).unwrap();
+        let now = held(&e);
+        assert!(now.iter().all(|(id, v)| id == param || (dialed[id] == *v) != brought.contains(&id.as_str())), "{param}: {now:?}");
+        e.execute("edit.undo", &json!({})).unwrap();
+        assert_eq!(held(&e), dialed, "{param}");
+    }
+
+    // The same type again changes nothing, and neither does opening the song.
+    set(&mut e, json!({"type": "Hall", "size": "Medium"}));
+    assert_eq!(held(&e), dialed);
+    let reopened = Session::from_json(&e.session().to_json().unwrap()).unwrap();
+    assert_eq!(reopened.track(t).unwrap().mixer.inserts[0].as_ref().unwrap().params, dialed);
+
+    // Values given with the type win over its own, as in a preset or a new insert.
+    set(&mut e, json!({"type": "Ambient", "decay": 5}));
+    assert_eq!((held(&e)["decay"], held(&e)["lpf"] != dialed["lpf"]), (5.0, true));
+    e.execute("mix.insert", &plugin(json!({"type": "Church", "lpf": 9000}))).unwrap();
+    assert_eq!((held(&e)["decay"], held(&e)["lpf"]), (church["decay"], 9000.0));
 }
 
 #[test]

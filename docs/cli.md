@@ -250,11 +250,15 @@ cargo run --release -p soundcraft-cli --example phase1-runner -- --app target/re
 | `dropouts` | Opens the output at 48 kHz and 256 samples, plays the session, calls `audio.health {reset: true}` five seconds into playback and reads it a second before the end (or after `--seconds`) | `xruns` and `late_callbacks` are both 0 and the output ran callbacks; `worst_load` and the device are printed. A run counts as `FAIL` when the output did not open at 256 frames and 48 kHz (or fell back to the silent clock), or when at the end of the reading the transport stands still, the playhead moved over 1 s less than the clock (as after a longer stop or a loop) or the output asked for less than 98% of that time's audio (as after it was opened again). A shorter stop or jump back, or a jump forward, can go unnoticed, so leave the app alone while it reads |
 
 Both steps run on the typical test project (#2880), which the runner builds itself: 2 minutes, 10
-tracks and a Master fader. `--tracks 100` builds the big one from the same parts (the Master is not
-counted), and `--session FILE` takes a session of your own.
+tracks and a Master fader. `--tracks 100` builds the big one (the Master is not counted), and
+`--session FILE` takes a session of your own. With more than 10 tracks, each audio track plays its own
+file through three plugins (CleanQ with four bands, compressor, saturator) and sends to a reverb and a
+delay, so the load is that of a real mix. The runner stops if the temp folder's disk has no room for
+it: 100 tracks take about 4 GB while it runs.
+The first line names the computer (processor, cores, memory, system): post it with your result.
 The built project plays quietly (a Master fader at -40 dB); a session of your own plays as loud as it is.
 For the packaged macOS app, `--app` is `SoundCraft.app/Contents/MacOS/SoundCraft`. Ctrl-C leaves the
-scratch folder (`soundcraft-phase1…`, a few hundred MB) in the temp folder, and ending only the runner
+scratch folder (`soundcraft-phase1…`, a few hundred MB, or about 4 GB with 100 tracks) in the temp folder, and ending only the runner
 leaves the app open.
 On Windows, ASIO4ALL and WASAPI can report 0 `xruns` while
 callbacks run late: read `late_callbacks`, not only `xruns`. Close other audio programs first and

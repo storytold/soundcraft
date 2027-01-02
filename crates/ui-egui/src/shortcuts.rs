@@ -1040,7 +1040,8 @@ fn fixed(app: &mut SoundApp, key: Key, m: Modifiers, mac: bool) -> bool {
     if key == Key::Space
         && let Some(id) = space_command(m, mac)
     {
-        let _ = app.run(id, json!({}));
+        // Record from the window asks about takes over edit-locked clips.
+        let _ = if id == "transport.record" { app.record_from_window() } else { app.run(id, json!({})) };
         return true;
     }
     let plain = !m.command && !m.alt && !m.ctrl && !m.shift;
@@ -1091,8 +1092,13 @@ fn fixed(app: &mut SoundApp, key: Key, m: Modifiers, mac: bool) -> bool {
             let _ = app.run(if m.alt { "view.nudge" } else { "view.grid" }, json!({"step": step}));
             true
         }
+        // Preferences › MIDI › Use F11 for Wait for Note.
+        Key::F11 if plain && app.ui.f11_wait_for_note => {
+            let _ = app.run("options.wait_for_note", json!({}));
+            true
+        }
         Key::F12 if plain && keeps_default("transport.record") => {
-            let _ = app.run("transport.record", json!({}));
+            let _ = app.record_from_window();
             true
         }
         Key::F1 | Key::F2 | Key::F3 | Key::F4 if plain => {
@@ -2537,6 +2543,19 @@ mod tests {
             });
             output.textures_delta.clear();
         }
+    }
+
+    /// Record from a key bound to it (a rebound key, or one a plugin window or the Step Sequencer forwards) asks about
+    /// a take over an edit-locked clip, as the Record button does.
+    #[test]
+    fn a_record_shortcut_asks_about_edit_locked_clips() {
+        let mut app = crate::SoundApp::new(soundcraft_engine::Engine::default(), None, crate::Services::default());
+        app.run("track.new", serde_json::json!({"count": 1})).unwrap();
+        super::run_shortcut(&mut app, "transport.record");
+        assert_eq!(
+            app.engine.transport_requests.last(),
+            Some(&soundcraft_engine::TransportRequest::Record(soundcraft_engine::io::OverEditLocked::Ask))
+        );
     }
 
     /// #1969: Down puts the left locator and Up the right one at the playhead, stopped (where Play

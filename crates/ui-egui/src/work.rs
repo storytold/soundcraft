@@ -388,7 +388,7 @@ mod tests {
     #[test]
     fn no_command_goes_to_the_background_once_record_was_asked_for() {
         let mut app = app_with_a_clip();
-        app.engine.transport_requests.push(TransportRequest::Record);
+        app.engine.transport_requests.push(TransportRequest::Record(Default::default()));
         assert_ne!(run(&mut app, "audiosuite.process", shift()), Ok(Value::Null));
         assert!(!app.work.busy());
     }

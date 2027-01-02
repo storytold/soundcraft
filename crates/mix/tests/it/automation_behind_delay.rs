@@ -484,6 +484,12 @@ fn the_meters_tell_how_late_the_sound_is_at_the_fader_and_at_the_sends() {
             // The return follows its bus plus its own insert even during preroll.
             assert_eq!(late(m.aux)[0], 2 * delay);
             assert_eq!(late(m.master)[0], 3 * delay);
+            // An insert gets the sound the plugins before it made late; its own delay comes after its knobs.
+            let inserts = |id| eng.meters[&id].late.inserts[..2].to_vec();
+            assert_eq!(inserts(m.vox), [0, delay]);
+            assert_eq!(inserts(dry), [0, 0]);
+            assert_eq!(inserts(m.aux), [delay, 2 * delay]);
+            assert_eq!(inserts(m.master), [2 * delay, 3 * delay]);
         }
     }
 }

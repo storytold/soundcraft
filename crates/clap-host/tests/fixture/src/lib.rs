@@ -15,7 +15,8 @@
 //!   `process` writes 1.0 into every output channel it was given when the host's buffers match the
 //!   advertised layout (2.0 once the host set the offline render mode through `clap.render`), -1.0
 //!   when they do not.
-//! - `org.soundcraft.test.invalid_id`: the gain, but its "Gain" parameter reports `CLAP_INVALID_ID`.
+//! - `org.soundcraft.test.invalid_id`: the gain, but its "Gain" parameter reports `CLAP_INVALID_ID`,
+//!   and it refuses to save its state when set to Mode C.
 //! - `org.soundcraft.test.mono_in`: the gain with a mono input port and a stereo output port.
 //! - `org.soundcraft.test.menu_isolation_a` and `.menu_isolation_b`: instruments with a shared
 //!   menu-search-only name token, so UI tests can match two controlled instruments and no effects.
@@ -36,6 +37,11 @@
 //! plays, and plays gains twice as loud once it was restored: it sounds the same after its state
 //! alone, but not with the gain it was once set to on top (as a synth that saves its octave one
 //! lower than it takes it).
+//!
+//! - `org.soundcraft.test.embedded`: the gain plugin with an embedded-only `clap.gui` instead
+//!   (Cocoa on macOS): `set_parent` adds a child `NSView` to the host's view, `get_size` starts at
+//!   400×300, `can_resize` is true, `adjust_size` clamps to 200..=800 × 150..=600 and `set_size`
+//!   resizes the child view, so a test can read the negotiated size off the view.
 #![allow(clippy::missing_safety_doc, non_upper_case_globals)]
 
 use clap_sys::audio_buffer::clap_audio_buffer;
@@ -60,7 +66,7 @@ use clap_sys::stream::*;
 use clap_sys::version::CLAP_VERSION;
 use std::ffi::{CStr, c_char, c_void};
 use std::sync::Mutex;
-use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU32, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicPtr, AtomicU8, AtomicU32, AtomicU64, Ordering};
 
 /// Set while `process` runs; `params.flush` must never see it.
 static IN_PROCESS: AtomicBool = AtomicBool::new(false);
@@ -134,6 +140,19 @@ static GAIN_DESC: clap_plugin_descriptor = clap_plugin_descriptor {
     support_url: c"".as_ptr(),
     version: c"1.0.0".as_ptr(),
     description: c"test gain".as_ptr(),
+    features: GAIN_FEATURES.0.as_ptr(),
+};
+
+static EMBEDDED_DESC: clap_plugin_descriptor = clap_plugin_descriptor {
+    clap_version: CLAP_VERSION,
+    id: c"org.soundcraft.test.embedded".as_ptr(),
+    name: c"Fixture Embedded".as_ptr(),
+    vendor: c"SoundCraft tests".as_ptr(),
+    url: std::ptr::null(),
+    manual_url: std::ptr::null(),
+    support_url: std::ptr::null(),
+    version: c"1.0.0".as_ptr(),
+    description: std::ptr::null(),
     features: GAIN_FEATURES.0.as_ptr(),
 };
 
@@ -221,8 +240,6 @@ struct Fx {
     active: AtomicBool,
     processing: AtomicBool,
     gui_created: AtomicBool,
-    /// The thread that created the GUI (the host's main thread).
-    gui_thread: Mutex<Option<std::thread::ThreadId>>,
     /// The thread that made it, which must also destroy it.
     made_on: std::thread::ThreadId,
     gui_visible: AtomicBool,
@@ -233,6 +250,10 @@ struct Fx {
     start_reports_due: AtomicU8,
     /// `clap.render` set the offline mode (wide fixtures only).
     offline: AtomicBool,
+    /// The embedded-only GUI variant.
+    embedded: bool,
+    /// The embedded GUI's child view (macOS), owned (one retain) until `gui_destroy`.
+    gui_view: AtomicPtr<c_void>,
 }
 
 unsafe fn fx<'a>(p: *const clap_plugin) -> &'a Fx {
@@ -266,10 +287,10 @@ unsafe extern "C" fn init(p: *const clap_plugin) -> bool {
 
 unsafe extern "C" fn destroy(p: *const clap_plugin) {
     let f = unsafe { fx(p) };
-    // A host destroying the plugin off the GUI's thread can't destroy the GUI there (clap.gui is
-    // main-thread only), so it may leave it; on the GUI's thread it must destroy it first.
-    let here = Some(std::thread::current().id());
-    assert!(!f.gui_created.load(Ordering::SeqCst) || *f.gui_thread.lock().unwrap() != here, "plugin destroyed with its GUI alive");
+    // The GUI goes first, always: a host that can't destroy it (dropped off the GUI's thread;
+    // clap.gui is main-thread only) must not destroy the plugin either, as the GUI may still draw
+    // or run timers into it. (A panic here aborts the test process.)
+    assert!(!f.gui_created.load(Ordering::SeqCst), "plugin destroyed with its GUI alive");
     let here = if f.made_on == std::thread::current().id() { c"destroyed on its own thread" } else { c"destroyed on another thread" };
     let log = unsafe { ((*f.host).get_extension.unwrap())(f.host, CLAP_EXT_LOG.as_ptr()) } as *const clap_host_log;
     if let Some(l) = unsafe { log.as_ref() }.and_then(|l| l.log) {
@@ -434,8 +455,17 @@ unsafe fn push_param(out_events: *const clap_output_events, param_id: u32, value
 
 /// Push the host-visible parameter edit and an ignorable note event onto the output queue.
 unsafe fn push_gui_edit(out_events: *const clap_output_events, gain: u32) {
-    unsafe { push_param(out_events, gain, 0.25) };
     let out = unsafe { &*out_events };
+    // The hand on the control: a gesture around the value.
+    let gesture = |type_| {
+        let size = std::mem::size_of::<clap_event_param_gesture>() as u32;
+        let header = clap_event_header { size, time: 0, space_id: CLAP_CORE_EVENT_SPACE_ID, type_, flags: 0 };
+        let e = clap_event_param_gesture { header, param_id: gain };
+        assert!(unsafe { (out.try_push.unwrap())(out_events, &e.header) });
+    };
+    gesture(CLAP_EVENT_PARAM_GESTURE_BEGIN);
+    unsafe { push_param(out_events, gain, 0.25) };
+    gesture(CLAP_EVENT_PARAM_GESTURE_END);
     // Other event types are accepted and ignored by the host.
     let note = clap_event_note {
         header: clap_event_header {
@@ -498,7 +528,15 @@ unsafe fn process_block(f: &Fx, pr: &clap_process) -> clap_process_status {
         Some(unsafe { &*pr.audio_inputs })
     };
     let gain_id = if f.synth { 12 } else { 7 };
-    if f.gui_edit_pending.swap(false, Ordering::SeqCst) {
+    let mut next = 0u32;
+    let mode = f.mode.get();
+    if f.gui_edit_pending.load(Ordering::SeqCst) {
+        // The edit comes after what the host sets at the start of the block.
+        while next < count && unsafe { &*(ev.get.unwrap())(pr.in_events, next) }.time == 0 {
+            apply(f, unsafe { &*(ev.get.unwrap())(pr.in_events, next) });
+            next += 1;
+        }
+        f.gui_edit_pending.store(false, Ordering::SeqCst);
         f.gain.set(0.25);
         unsafe { push_gui_edit(pr.out_events, gain_id) };
     }
@@ -507,8 +545,6 @@ unsafe fn process_block(f: &Fx, pr: &clap_process) -> clap_process_status {
         f.start_reports_due.store(due - 1, Ordering::SeqCst);
         unsafe { push_param(pr.out_events, gain_id, 1.0) };
     }
-    let mode = f.mode.get();
-    let mut next = 0u32;
     let mut last_time = 0u32;
     for i in 0..n {
         while next < count {
@@ -725,6 +761,11 @@ fn hold_file() -> std::path::PathBuf {
 
 unsafe extern "C" fn state_save(p: *const clap_plugin, stream: *const clap_ostream) -> bool {
     let f = unsafe { fx(p) };
+    // The invalid-ID fixture also models a plugin that accepts Mode C but
+    // cannot serialize that setting. Its original Mode A remains readable.
+    if std::ptr::eq(f.plugin.desc, &INVALID_ID_DESC) && f.mode.get() == 2.0 {
+        return false;
+    }
     while std::fs::read_to_string(hold_file()).is_ok_and(|gain| gain.parse() == Ok(f.gain.get())) {
         std::thread::sleep(std::time::Duration::from_millis(5));
     }
@@ -771,28 +812,93 @@ unsafe extern "C" fn state_load(p: *const clap_plugin, stream: *const clap_istre
 
 static STATE: clap_plugin_state = clap_plugin_state { save: Some(state_save), load: Some(state_load) };
 
-unsafe extern "C" fn gui_is_api_supported(_p: *const clap_plugin, api: *const c_char, floating: bool) -> bool {
+unsafe extern "C" fn gui_is_api_supported(p: *const clap_plugin, api: *const c_char, floating: bool) -> bool {
     assert!(!api.is_null());
-    floating
+    if unsafe { fx(p) }.embedded {
+        let api = unsafe { CStr::from_ptr(api) };
+        !floating && (api == CLAP_WINDOW_API_COCOA || api == CLAP_WINDOW_API_WIN32 || api == CLAP_WINDOW_API_X11)
+    } else {
+        floating
+    }
 }
 
 unsafe extern "C" fn gui_create(p: *const clap_plugin, _api: *const c_char, floating: bool) -> bool {
     let f = unsafe { fx(p) };
-    assert!(floating && !f.gui_created.load(Ordering::SeqCst), "create");
+    assert!(floating != f.embedded && !f.gui_created.load(Ordering::SeqCst), "create");
     f.gui_created.store(true, Ordering::SeqCst);
-    *f.gui_thread.lock().unwrap() = Some(std::thread::current().id());
     true
 }
 
 unsafe extern "C" fn gui_destroy(p: *const clap_plugin) {
     let f = unsafe { fx(p) };
     assert!(f.gui_created.load(Ordering::SeqCst), "destroy without create");
+    let view = f.gui_view.swap(std::ptr::null_mut(), Ordering::SeqCst);
+    if !view.is_null() {
+        unsafe { cocoa::remove_and_release(view) };
+    }
     f.gui_created.store(false, Ordering::SeqCst);
     f.gui_visible.store(false, Ordering::SeqCst);
 }
 
-unsafe extern "C" fn gui_set_scale(_p: *const clap_plugin, scale: f64) -> bool {
+unsafe extern "C" fn gui_set_scale(p: *const clap_plugin, scale: f64) -> bool {
+    // CLAP: Cocoa uses logical pixels, so a host never sets a scale there.
+    assert!(!(cfg!(target_os = "macos") && unsafe { fx(p) }.embedded), "set_scale on Cocoa");
     scale > 0.0
+}
+
+/// The embedded GUI's height: 300, or `FIXTURE_HEIGHT` (a test of an editor taller than the screen).
+fn gui_height() -> u32 {
+    std::env::var("FIXTURE_HEIGHT").ok().and_then(|v| v.parse().ok()).unwrap_or(300)
+}
+
+unsafe extern "C" fn gui_get_size(p: *const clap_plugin, w: *mut u32, h: *mut u32) -> bool {
+    assert!(unsafe { fx(p) }.gui_created.load(Ordering::SeqCst));
+    unsafe {
+        *w = 400;
+        *h = gui_height();
+    }
+    true
+}
+
+unsafe extern "C" fn gui_can_resize(_p: *const clap_plugin) -> bool {
+    true
+}
+
+unsafe extern "C" fn gui_adjust_size(_p: *const clap_plugin, w: *mut u32, h: *mut u32) -> bool {
+    unsafe {
+        *w = (*w).clamp(200, 800);
+        *h = (*h).clamp(150, gui_height().max(600));
+    }
+    true
+}
+
+unsafe extern "C" fn gui_set_size(p: *const clap_plugin, w: u32, h: u32) -> bool {
+    let f = unsafe { fx(p) };
+    assert!(f.gui_created.load(Ordering::SeqCst), "set_size without a GUI");
+    if !(200..=800).contains(&w) || !(150..=gui_height().max(600)).contains(&h) {
+        return false;
+    }
+    let view = f.gui_view.load(Ordering::SeqCst);
+    if !view.is_null() {
+        unsafe { cocoa::set_size(view, f64::from(w), f64::from(h)) };
+    }
+    true
+}
+
+unsafe extern "C" fn gui_set_parent(p: *const clap_plugin, window: *const clap_window) -> bool {
+    let f = unsafe { fx(p) };
+    assert!(f.gui_created.load(Ordering::SeqCst) && f.gui_view.load(Ordering::SeqCst).is_null(), "set_parent");
+    let window = unsafe { &*window };
+    if cfg!(target_os = "macos") {
+        assert_eq!(unsafe { CStr::from_ptr(window.api) }, CLAP_WINDOW_API_COCOA);
+        let parent = unsafe { window.specific.cocoa };
+        assert!(!parent.is_null(), "no parent view");
+        let view = unsafe { cocoa::add_child(parent, 400.0, f64::from(gui_height())) };
+        f.gui_view.store(view, Ordering::SeqCst);
+        !view.is_null()
+    } else {
+        true
+    }
 }
 
 unsafe extern "C" fn gui_suggest_title(p: *const clap_plugin, title: *const c_char) {
@@ -850,7 +956,7 @@ unsafe extern "C" fn gui_show(p: *const clap_plugin) -> bool {
     }
     let hg = unsafe { (host.get_extension.unwrap())(f.host, CLAP_EXT_GUI.as_ptr()) } as *const clap_host_gui;
     let hg = unsafe { hg.as_ref() }.expect("host gui extension");
-    assert!(unsafe { (hg.request_resize.unwrap())(f.host, 300, 200) });
+    assert!(unsafe { (hg.request_resize.unwrap())(f.host, 300, gui_height() - 100) });
     assert!(unsafe { (hg.request_show.unwrap())(f.host) });
     true
 }
@@ -866,6 +972,88 @@ unsafe extern "C" fn gui_hide(p: *const clap_plugin) -> bool {
     assert!(unsafe { (hg.request_hide.unwrap())(f.host) });
     unsafe { (hg.closed.unwrap())(f.host, false) };
     !f.gui_visible.load(Ordering::SeqCst)
+}
+
+static GUI_EMBEDDED: clap_plugin_gui = clap_plugin_gui {
+    is_api_supported: Some(gui_is_api_supported),
+    get_preferred_api: None,
+    create: Some(gui_create),
+    destroy: Some(gui_destroy),
+    set_scale: Some(gui_set_scale),
+    get_size: Some(gui_get_size),
+    can_resize: Some(gui_can_resize),
+    get_resize_hints: None,
+    adjust_size: Some(gui_adjust_size),
+    set_size: Some(gui_set_size),
+    set_parent: Some(gui_set_parent),
+    set_transient: None,
+    suggest_title: None,
+    show: Some(gui_show),
+    hide: Some(gui_hide),
+};
+
+/// Just enough AppKit, through the Objective-C runtime, for the embedded GUI's child view.
+#[cfg(target_os = "macos")]
+mod cocoa {
+    use std::ffi::{c_char, c_void};
+
+    #[repr(C)]
+    #[derive(Clone, Copy)]
+    struct Rect {
+        x: f64,
+        y: f64,
+        w: f64,
+        h: f64,
+    }
+
+    #[link(name = "objc")]
+    unsafe extern "C" {
+        fn objc_getClass(name: *const c_char) -> *mut c_void;
+        fn sel_registerName(name: *const c_char) -> *mut c_void;
+        fn objc_msgSend();
+    }
+
+    #[link(name = "AppKit", kind = "framework")]
+    unsafe extern "C" {}
+
+    /// A new `NSView` of `w`×`h` added to `parent` (one retain, owned by the caller).
+    pub unsafe fn add_child(parent: *mut c_void, w: f64, h: f64) -> *mut c_void {
+        unsafe {
+            let send0: unsafe extern "C" fn(*mut c_void, *mut c_void) -> *mut c_void = std::mem::transmute(objc_msgSend as unsafe extern "C" fn());
+            let init: unsafe extern "C" fn(*mut c_void, *mut c_void, Rect) -> *mut c_void =
+                std::mem::transmute(objc_msgSend as unsafe extern "C" fn());
+            let send1: unsafe extern "C" fn(*mut c_void, *mut c_void, *mut c_void) = std::mem::transmute(objc_msgSend as unsafe extern "C" fn());
+            let view = send0(objc_getClass(c"NSView".as_ptr()), sel_registerName(c"alloc".as_ptr()));
+            let view = init(view, sel_registerName(c"initWithFrame:".as_ptr()), Rect { x: 0.0, y: 0.0, w, h });
+            send1(parent, sel_registerName(c"addSubview:".as_ptr()), view);
+            view
+        }
+    }
+
+    pub unsafe fn set_size(view: *mut c_void, w: f64, h: f64) {
+        unsafe {
+            let send: unsafe extern "C" fn(*mut c_void, *mut c_void, f64, f64) = std::mem::transmute(objc_msgSend as unsafe extern "C" fn());
+            send(view, sel_registerName(c"setFrameSize:".as_ptr()), w, h);
+        }
+    }
+
+    pub unsafe fn remove_and_release(view: *mut c_void) {
+        unsafe {
+            let send0: unsafe extern "C" fn(*mut c_void, *mut c_void) = std::mem::transmute(objc_msgSend as unsafe extern "C" fn());
+            send0(view, sel_registerName(c"removeFromSuperview".as_ptr()));
+            send0(view, sel_registerName(c"release".as_ptr()));
+        }
+    }
+}
+
+#[cfg(not(target_os = "macos"))]
+mod cocoa {
+    use std::ffi::c_void;
+    pub unsafe fn add_child(_parent: *mut c_void, _w: f64, _h: f64) -> *mut c_void {
+        std::ptr::null_mut()
+    }
+    pub unsafe fn set_size(_view: *mut c_void, _w: f64, _h: f64) {}
+    pub unsafe fn remove_and_release(_view: *mut c_void) {}
 }
 
 static GUI: clap_plugin_gui = clap_plugin_gui {
@@ -912,6 +1100,8 @@ unsafe extern "C" fn get_extension(p: *const clap_plugin, id: *const c_char) -> 
         &NOTES as *const _ as *const c_void
     } else if id == CLAP_EXT_STATE && (!synth || unsafe { fx(p) }.tells_starts || unsafe { fx(p) }.reporter) {
         &STATE as *const _ as *const c_void
+    } else if id == CLAP_EXT_GUI && unsafe { fx(p) }.embedded {
+        &GUI_EMBEDDED as *const _ as *const c_void
     } else if id == CLAP_EXT_GUI && (!synth || unsafe { fx(p) }.reporter) {
         &GUI as *const _ as *const c_void
     } else if id == CLAP_EXT_TRACK_INFO && !synth {
@@ -963,7 +1153,7 @@ unsafe extern "C" fn on_main_thread(p: *const clap_plugin) {
 // ---- factory + entry ----
 
 unsafe extern "C" fn factory_count(_f: *const clap_plugin_factory) -> u32 {
-    12
+    13
 }
 
 unsafe extern "C" fn factory_desc(_f: *const clap_plugin_factory, i: u32) -> *const clap_plugin_descriptor {
@@ -976,18 +1166,30 @@ unsafe extern "C" fn factory_desc(_f: *const clap_plugin_factory, i: u32) -> *co
         5 => &MONO_IN_DESC,
         6 => &MENU_ISOLATION_A_DESC,
         7 => &MENU_ISOLATION_B_DESC,
-        8 => &WIDE49_DESC,
-        9 => &REPORTER_DESC,
-        10 => &REPORTER_SYNTH_DESC,
-        11 => &INVALID_ID_DESC,
+        8 => &EMBEDDED_DESC,
+        9 => &WIDE49_DESC,
+        10 => &REPORTER_DESC,
+        11 => &REPORTER_SYNTH_DESC,
+        12 => &INVALID_ID_DESC,
         _ => std::ptr::null(),
+    }
+}
+
+/// While the variable `named` names a file, takes a minute, and that file grows as long as the process lives.
+fn hang(named: &str) {
+    if let Some(path) = std::env::var_os(named) {
+        let mut beat = std::fs::OpenOptions::new().create(true).append(true).open(path).expect("fixture beat");
+        for _ in 0..1200 {
+            beat.write_all(b".").expect("fixture beat");
+            std::thread::sleep(std::time::Duration::from_millis(50));
+        }
     }
 }
 
 /// For the tests of plugins tried in a helper process: a process that makes a plugin adds its process id to the
 /// file `PLUGIN_FIXTURE_LOG` names, and the synth crashes the process making it while `PLUGIN_FIXTURE_CRASH` is set.
 /// While `PLUGIN_FIXTURE_GATE` names a file that isn't there, making a plugin waits for it (a helper is ended after a while).
-/// While `PLUGIN_FIXTURE_HANG` names a file, making a plugin takes a minute, and the file grows as long as the process lives.
+/// While `PLUGIN_FIXTURE_HANG` is set, making a plugin hangs (see [`hang`]). Loading the file does with `PLUGIN_FIXTURE_LOAD_HANG`.
 fn note_made(synth: bool) {
     if let Some(path) = std::env::var_os("PLUGIN_FIXTURE_LOG") {
         let mut log = std::fs::OpenOptions::new().create(true).append(true).open(path).expect("fixture log");
@@ -998,13 +1200,7 @@ fn note_made(synth: bool) {
             std::thread::sleep(std::time::Duration::from_millis(10));
         }
     }
-    if let Some(path) = std::env::var_os("PLUGIN_FIXTURE_HANG") {
-        let mut beat = std::fs::OpenOptions::new().create(true).append(true).open(path).expect("fixture beat");
-        for _ in 0..1200 {
-            beat.write_all(b".").expect("fixture beat");
-            std::thread::sleep(std::time::Duration::from_millis(50));
-        }
-    }
+    hang("PLUGIN_FIXTURE_HANG");
     if synth && std::env::var_os("PLUGIN_FIXTURE_CRASH").is_some() {
         std::process::abort();
     }
@@ -1014,9 +1210,12 @@ fn note_made(synth: bool) {
 /// an unknown id.
 unsafe extern "C" fn factory_create(_f: *const clap_plugin_factory, host: *const clap_host, id: *const c_char) -> *const clap_plugin {
     let id = unsafe { CStr::from_ptr(id) };
+    let embedded = id == c"org.soundcraft.test.embedded";
     let reporter = id == c"org.soundcraft.test.reporter" || id == c"org.soundcraft.test.reporter-synth";
     let (desc, synth, wide) = if id == c"org.soundcraft.test.gain" {
         (&GAIN_DESC as *const _, false, None)
+    } else if embedded {
+        (&EMBEDDED_DESC as *const _, false, None)
     } else if id == c"org.soundcraft.test.synth" {
         (&SYNTH_DESC as *const _, true, None)
     } else if id == c"org.soundcraft.test.reporter" {
@@ -1073,7 +1272,6 @@ unsafe extern "C" fn factory_create(_f: *const clap_plugin_factory, host: *const
         active: AtomicBool::new(false),
         processing: AtomicBool::new(false),
         gui_created: AtomicBool::new(false),
-        gui_thread: Mutex::new(None),
         made_on: std::thread::current().id(),
         gui_visible: AtomicBool::new(false),
         gui_edit_pending: AtomicBool::new(false),
@@ -1082,6 +1280,8 @@ unsafe extern "C" fn factory_create(_f: *const clap_plugin_factory, host: *const
         reporter,
         start_reports_due: AtomicU8::new(if reporter { 2 } else { 0 }),
         offline: AtomicBool::new(false),
+        embedded,
+        gui_view: AtomicPtr::new(std::ptr::null_mut()),
     });
     let raw = Box::into_raw(b);
     unsafe {
@@ -1094,6 +1294,7 @@ static FACTORY: clap_plugin_factory =
     clap_plugin_factory { get_plugin_count: Some(factory_count), get_plugin_descriptor: Some(factory_desc), create_plugin: Some(factory_create) };
 
 unsafe extern "C" fn entry_init(_path: *const c_char) -> bool {
+    hang("PLUGIN_FIXTURE_LOAD_HANG");
     true
 }
 unsafe extern "C" fn entry_deinit() {}

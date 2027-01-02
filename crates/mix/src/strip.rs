@@ -17,7 +17,7 @@ use super::{
     TrackKind, Transport, db_to_gain,
 };
 use soundcraft_dsp::ParamAdmission;
-use soundcraft_model::{AutomationLane, INSTRUMENT_AUTO_SLOT, SEND_SLOTS};
+use soundcraft_model::{AutomationLane, INSERT_SLOTS, INSTRUMENT_AUTO_SLOT, SEND_SLOTS};
 use std::collections::HashMap;
 use std::sync::Arc;
 
@@ -429,6 +429,8 @@ pub(crate) struct Strip {
     /// Sample ages of the selected send taps after their actual applied alignment.
     /// How late the sound was that the inserts got in the last block.
     pub(crate) input_age: SignalAge,
+    /// How late the sound was that each insert slot got in the last block.
+    pub(crate) insert_ages: [SignalAge; INSERT_SLOTS],
     /// How late the sound was that went into an Aux last. It may still play that.
     pub(crate) fed_age: SignalAge,
     /// An Aux that nothing goes into in this block: all it can play is what went in before.
@@ -1144,6 +1146,7 @@ impl Strip {
             clipbuf: Vec::new(),
             latency: 0,
             input_age: SignalAge::Known(0),
+            insert_ages: [SignalAge::Known(0); INSERT_SLOTS],
             fed_age: SignalAge::Known(0),
             resting: false,
             send_pre_age: SignalAge::Known(0),
@@ -1752,6 +1755,9 @@ fn run_inserts(t: &Track, strip: &mut Strip, blk: Block, transport: &Transport, 
     let mut latency = inst_latency;
     let mut send_age = input_age.delayed(inst_latency);
     for (i, ins) in t.mixer.inserts.iter().enumerate() {
+        if let Some(age) = strip.insert_ages.get_mut(i) {
+            *age = send_age;
+        }
         let (Some(ins), Some(Some(slot))) = (ins, strip.plugins.get_mut(i)) else { continue };
         if !slot.plays(ins) {
             if is_watched(strip.watched, i) && slot.is_bypassed(ins) {
@@ -2557,6 +2563,7 @@ fn release_inactive_holds(slot: &mut PluginSlot, ins: &soundcraft_model::Insert,
         if plugin_param_id(slot, param).is_some_and(|id| !ins.params.contains_key(id)) && !give_back(slot, param) {
             return false;
         }
+        slot.plugin.publish_automation_base(param, None);
         slot.holds.swap_remove(i);
         if let Some(state) = slot.params.get_mut(param) {
             state.hold = None;
@@ -2583,6 +2590,9 @@ fn drive_unstored_lane(slot: &mut PluginSlot, name: &str, lane: &AutomationLane,
             }
             // Before the first write, so the lane can give the parameter back.
             note_own(slot, param);
+            if let Some(Own::Value(base)) = slot.params.get(param).map(|p| p.own) {
+                slot.plugin.publish_automation_base(param, Some(base));
+            }
             slot.holds.push(LaneHold { param, last: f32::NAN, settled: f32::NAN });
             if let Some(state) = slot.params.get_mut(param) {
                 state.hold = Some(i);

@@ -16,7 +16,8 @@ use windows_sys::Win32::System::LibraryLoader::{
 };
 use windows_sys::Win32::System::Threading::{GetCurrentProcess, GetCurrentThreadId, GetProcessIoCounters, IO_COUNTERS};
 use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
-    GetActiveWindow, GetFocus, GetKeyState, SetActiveWindow, SetFocus, VK_CONTROL, VK_SHIFT, VK_SPACE,
+    GetActiveWindow, GetAsyncKeyState, GetFocus, GetKeyState, SetActiveWindow, SetFocus, VK_CONTROL, VK_LBUTTON, VK_MBUTTON, VK_RBUTTON, VK_SHIFT,
+    VK_SPACE,
 };
 use windows_sys::Win32::UI::WindowsAndMessaging::{
     AdjustWindowRectEx, CS_GLOBALCLASS, CS_HREDRAW, CS_VREDRAW, CallNextHookEx, CallWindowProcA, CallWindowProcW, CreateWindowExW, DefWindowProcA,
@@ -30,7 +31,7 @@ use windows_sys::Win32::UI::WindowsAndMessaging::{
     UnhookWindowsHookEx, WH_GETMESSAGE, WH_KEYBOARD, WM_APP, WM_CLOSE, WM_CREATE, WM_IME_COMPOSITION, WM_IME_COMPOSITIONFULL, WM_IME_ENDCOMPOSITION,
     WM_IME_NOTIFY, WM_IME_SELECT, WM_IME_SETCONTEXT, WM_IME_STARTCOMPOSITION, WM_LBUTTONDOWN, WM_MBUTTONDOWN, WM_NCDESTROY, WM_PARENTNOTIFY, WM_QUIT,
     WM_RBUTTONDOWN, WM_SIZE, WM_SIZING, WM_TIMER, WNDCLASSEXW, WNDPROC, WS_CAPTION, WS_CHILD, WS_CLIPCHILDREN, WS_MAXIMIZEBOX, WS_MINIMIZEBOX,
-    WS_OVERLAPPED, WS_POPUP, WS_SYSMENU, WS_THICKFRAME,
+    WS_OVERLAPPED, WS_POPUP, WS_SYSMENU, WS_THICKFRAME, WindowFromPoint,
 };
 use windows_sys::core::{PCWSTR, w};
 
@@ -40,6 +41,27 @@ pub const PLATFORM_TYPE: Option<*const c_char> = Some(vst3::Steinberg::kPlatform
 /// can be called "main", while plugin callbacks documented as UI-thread calls must not follow it.
 pub fn on_main_thread() -> bool {
     super::on_registered_ui_thread()
+}
+
+/// Whether a mouse button is down with the pointer on one of these host windows: taking hold of a
+/// control in a plugin's window begins so.
+pub fn mouse_down() -> bool {
+    // SAFETY: reads the state of three keys; no pointers.
+    [VK_LBUTTON, VK_RBUTTON, VK_MBUTTON].into_iter().any(|key| unsafe { GetAsyncKeyState(i32::from(key)) } < 0) && pointer_on_host_window()
+}
+
+fn pointer_on_host_window() -> bool {
+    let (mut at, mut name) = (POINT { x: 0, y: 0 }, [0u16; 64]);
+    // SAFETY: `at` and `name` are valid, writable and live through the calls, and `name`'s length is
+    // passed along; the window functions accept a null or stale handle.
+    let len = unsafe {
+        if GetCursorPos(&mut at) == 0 {
+            return false;
+        }
+        GetClassNameW(GetAncestor(WindowFromPoint(at), GA_ROOT), name.as_mut_ptr(), name.len() as i32)
+    };
+    let name = usize::try_from(len).ok().and_then(|len| name.get(..len)).unwrap_or_default();
+    !name.is_empty() && class_name().is_some_and(|class| class.strip_suffix(&[0]) == Some(name))
 }
 
 fn wide(s: &str) -> Vec<u16> {

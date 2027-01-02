@@ -20,6 +20,8 @@ pub(crate) struct HostContext {
     pub program_params_changed: AtomicBool,
     /// `performEdit` values (normalized), bounded by `EDIT_CAP`.
     pub edits: Mutex<Vec<(u32, f64)>>,
+    /// The parameters held in the plugin's editor (`beginEdit` to `endEdit`), normalized.
+    pub gestures: Mutex<soundcraft_dsp::GestureTracker>,
 }
 
 impl Default for HostContext {
@@ -29,6 +31,7 @@ impl Default for HostContext {
             restart_requested: AtomicBool::new(false),
             program_params_changed: AtomicBool::new(false),
             edits: Mutex::new(Vec::with_capacity(EDIT_CAP)),
+            gestures: Mutex::default(),
         }
     }
 }
@@ -40,6 +43,10 @@ impl HostContext {
         let out = e.clone();
         e.clear();
         out
+    }
+
+    pub fn gestures(&self) -> std::sync::MutexGuard<'_, soundcraft_dsp::GestureTracker> {
+        self.gestures.lock().unwrap_or_else(PoisonError::into_inner)
     }
 }
 
@@ -149,13 +156,18 @@ fn wayland_host(_wants: impl Fn([u8; 16]) -> bool) -> Option<*mut c_void> {
 }
 
 impl IComponentHandlerTrait for HostContext {
-    unsafe fn beginEdit(&self, _id: sv::ParamID) -> sb::tresult {
+    unsafe fn beginEdit(&self, id: sv::ParamID) -> sb::tresult {
+        // Asked before the lock is taken: it can send the plugin's window a message, and an edit
+        // reported from there takes the lock too.
+        let pressed = super::window::mouse_down();
+        self.gestures().begin(id, pressed);
         sb::kResultOk
     }
     unsafe fn performEdit(&self, id: sv::ParamID, value: sv::ParamValue) -> sb::tresult {
         if value.is_finite() {
             let mut e = self.edits.lock().unwrap_or_else(PoisonError::into_inner);
             let v = value.clamp(0.0, 1.0);
+            self.gestures().change(id, v);
             if let Some(x) = e.iter_mut().find(|(i, _)| *i == id) {
                 x.1 = v;
             } else if e.len() < EDIT_CAP {
@@ -164,12 +176,16 @@ impl IComponentHandlerTrait for HostContext {
         }
         sb::kResultOk
     }
-    unsafe fn endEdit(&self, _id: sv::ParamID) -> sb::tresult {
+    unsafe fn endEdit(&self, id: sv::ParamID) -> sb::tresult {
+        self.gestures().end(id);
         sb::kResultOk
     }
     /// `kLatencyChanged` needs nothing here: every `idle` asks for the latency, since some plugins
     /// announce a new one late or never.
     unsafe fn restartComponent(&self, flags: sb::int32) -> sb::tresult {
+        if flags as u32 & sv::RestartFlags_::kParamValuesChanged as u32 != 0 {
+            self.gestures().values_replaced();
+        }
         let programs = sv::RestartFlags_::kMidiCCAssignmentChanged as u32 | sv::RestartFlags_::kParamTitlesChanged as u32;
         if flags as u32 & programs != 0 {
             self.program_params_changed.store(true, Ordering::Relaxed);
