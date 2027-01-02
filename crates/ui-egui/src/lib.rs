@@ -26,6 +26,7 @@ pub mod control;
 mod controls;
 pub mod credits;
 pub mod dialogs;
+mod didnt_load;
 pub mod docking;
 pub mod edit_window;
 mod export;

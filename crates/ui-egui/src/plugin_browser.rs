@@ -183,6 +183,8 @@ pub struct PluginBrowser {
     /// The last read was started by a change from elsewhere, with the warnings it gave: the live region says how many
     /// lines match the search now, beside them.
     recount: Option<Vec<String>>,
+    /// The files no scan could load, read with the list.
+    pub(crate) failed: Arc<Vec<crate::didnt_load::Failed>>,
     /// The lines the list drew last frame, so the keyboard scrolls only to a line out of view.
     shown: std::ops::Range<usize>,
     /// The name typed for a preset being saved or renamed.
@@ -536,6 +538,7 @@ pub(crate) fn refresh(app: &mut SoundApp) {
             Ok(v) => {
                 plugins.extend(v["plugins"].as_array().into_iter().flatten().filter_map(Plugin::from_value));
                 app.plugin_browser.saved = v["saved"] == true;
+                app.plugin_browser.failed = crate::didnt_load::read(&v);
             }
             Err(e) => app.plugin_browser.note = crate::localization::error_text(&e),
         }

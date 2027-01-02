@@ -78,6 +78,7 @@ pub struct SlotPanel {
     pub view: View,
     /// Groups folded shut, by title.
     folded: BTreeSet<String>,
+    didnt_load: crate::didnt_load::Fold,
     /// The selected plugin's id, and the preset line picked under it.
     pub selected: Option<String>,
     selected_preset: Option<String>,
@@ -223,6 +224,8 @@ enum Ask {
     View(View),
     Fold(String),
     FullBrowser,
+    /// The Plugin Manager, with the files that didn't load.
+    Failed,
     ControlFocused,
     Close,
 }
@@ -248,6 +251,9 @@ pub(crate) fn show(app: &mut SoundApp, ui: &mut Ui) {
     let header = Rect::from_min_size(rect.min, vec2(rect.width(), 40.0));
     let footer = Rect::from_min_max(pos2(rect.min.x, rect.max.y - 52.0), rect.max);
     let body = Rect::from_min_max(pos2(rect.min.x, header.max.y), pos2(rect.max.x, footer.min.y));
+    let failed = Arc::clone(&app.plugin_browser.failed);
+    let note = app.plugin_slot.didnt_load.area(body, &failed);
+    let body = Rect::from_min_max(body.min, pos2(body.max.x, note.min.y));
     let p = ui.painter();
     p.rect_filled(header, 0.0, t.panel_bg2);
     p.hline(rect.x_range(), header.max.y, egui::Stroke::new(1.0, t.border));
@@ -255,6 +261,16 @@ pub(crate) fn show(app: &mut SoundApp, ui: &mut Ui) {
     p.hline(rect.x_range(), footer.min.y, egui::Stroke::new(1.0, t.border));
     ui.scope_builder(egui::UiBuilder::new().max_rect(header.shrink2(vec2(12.0, 4.0))), |ui| title_bar(app, ui, &t, aim, &mut asks));
     ui.scope_builder(egui::UiBuilder::new().max_rect(body.shrink2(vec2(12.0, 10.0))), |ui| contents(app, ui, &t, &mut asks));
+    if !failed.is_empty() {
+        ui.painter().hline(rect.x_range(), note.min.y, egui::Stroke::new(1.0, t.border));
+        ui.scope_builder(egui::UiBuilder::new().max_rect(note.shrink2(vec2(12.0, 6.0))), |ui| {
+            let (manager, controls) = app.plugin_slot.didnt_load.show(ui, &failed);
+            controls.iter().for_each(|control| note_focus(&mut asks, control));
+            if manager {
+                asks.push(Ask::Failed);
+            }
+        });
+    }
     ui.scope_builder(egui::UiBuilder::new().max_rect(footer.shrink2(vec2(12.0, 10.0))), |ui| buttons(app, ui, &t, &mut asks));
     app.plugin_slot.item_focused |= control_focused(ui, rect);
     ui.allocate_rect(rect, Sense::hover());
@@ -905,6 +921,7 @@ fn act(app: &mut SoundApp, ask: Ask) {
             // The floating browser takes over the pick; the docked panel stays where it is.
             app.ui.show_plugin_browser = true;
         }
+        Ask::Failed => crate::didnt_load::show_in_manager(app),
         Ask::ControlFocused => app.plugin_slot.item_focused = true,
         Ask::Close => {
             SlotPanel::close(app);
