@@ -177,10 +177,15 @@ fn sidebar(app: &mut SoundApp, ui: &mut egui::Ui, current: Option<usize>) {
 
 fn basic_settings(app: &mut SoundApp, ui: &mut egui::Ui) {
     ui.spacing_mut().slider_width = 96.0;
+    ui.heading(text("Track headers"));
+    egui::Grid::new("track_header_settings").num_columns(3).max_col_width(184.0).spacing(vec2(12.0, 6.0)).show(ui, |ui| {
+        adjustment_row(app, ui, "track_tint", "Track tint in the Edit window");
+        adjustment_row(app, ui, "folder_indentation_and_spacing", "Folder indentation and spacing");
+    });
+    ui.separator();
     ui.heading(text("Timeline"));
     egui::Grid::new("basic_track_tint").num_columns(3).max_col_width(184.0).spacing(vec2(12.0, 6.0)).show(ui, |ui| {
         adjustment_row(app, ui, "custom_appearance", "Customize timeline and clips");
-        adjustment_row(app, ui, "track_tint", "Track tint in the Edit window");
         adjustment_row(app, ui, "timeline_tint", "Timeline tint");
         adjustment_row(app, ui, "grid_opacity_on_clips", "Grid opacity on clips");
     });

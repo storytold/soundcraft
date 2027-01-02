@@ -6,10 +6,10 @@ use super::{Gesture, Pos2, Rect, Samples, Sense, SoundApp, Tokens, Track, TrackI
 /// The tracks the Edit window shows, each with its top in the content and the gutter below it,
 /// and the content's height: the layout the next frame will draw, worked out from the session
 /// rather than from the rows the last frame drew.
-fn content_rows(e: &soundcraft_engine::Engine) -> (Vec<(&Track, f32, f32)>, f32) {
+pub(super) fn content_rows(e: &soundcraft_engine::Engine, folder_spacing: bool) -> (Vec<(&Track, f32, f32)>, f32) {
     let s = e.session();
     let shown: Vec<&Track> = s.tracks.iter().filter(|t| in_edit_window(s, t)).collect();
-    let (above, below) = gutters(s, &shown);
+    let (above, below) = gutters(s, &shown, folder_spacing);
     let mut y = above;
     let rows = shown
         .into_iter()
@@ -26,7 +26,7 @@ fn content_rows(e: &soundcraft_engine::Engine) -> (Vec<(&Track, f32, f32)>, f32)
 /// Scroll Into View: track `id` to the top, as far as the scroll bar reaches. A track the Edit
 /// window doesn't show (hidden, or in a closed folder) leaves the view where it is.
 pub(super) fn scroll_into_view(app: &mut SoundApp, id: TrackId, view_h: f32) {
-    let (rows, total) = content_rows(&app.engine);
+    let (rows, total) = content_rows(&app.engine, app.ui.theme_adjustments.folder_indentation_and_spacing);
     if let Some(top) = rows.iter().find(|(t, ..)| t.id == id).map(|(_, top, _)| *top) {
         let l = &mut app.edit_layout;
         l.content_h = total;
@@ -641,7 +641,7 @@ pub fn zoom_toggle(app: &mut SoundApp) {
 pub fn zoom_toggle_to_track_area(app: &mut SoundApp) {
     let l = &app.edit_layout;
     let [x0, y0, x1, y1] = if l.body != [0.0; 4] {
-        let tl = super::track_area(app.engine.session(), rect(l.body));
+        let tl = super::track_area(app, rect(l.body));
         [tl.min.x, tl.min.y, tl.max.x, tl.max.y]
     } else if l.timeline != [0.0; 4] {
         l.timeline
@@ -660,10 +660,10 @@ pub fn zoom_toggle_to_track_area(app: &mut SoundApp) {
 /// channel) gets the selection inside the height it asked for, as long as that height leaves each
 /// selected track at least the engine's smallest fitted height: below that the engine still fits
 /// each track at its minimum, and the selection runs past the height asked for.
-pub(crate) fn leave_room_for_gutters(e: &soundcraft_engine::Engine, params: &mut serde_json::Value) {
+pub(crate) fn leave_room_for_gutters(e: &soundcraft_engine::Engine, folder_spacing: bool, params: &mut serde_json::Value) {
     let Some(height) = params.get("height_px").and_then(serde_json::Value::as_f64) else { return };
     let s = e.session();
-    let (rows, _) = content_rows(e);
+    let (rows, _) = content_rows(e, folder_spacing);
     let selected = |t: &Track| s.edit.selected_tracks.contains(&t.id);
     let (Some(first), Some(last)) = (rows.iter().position(|(t, ..)| selected(t)), rows.iter().rposition(|(t, ..)| selected(t))) else { return };
     let between = &rows[first..last];
@@ -686,14 +686,14 @@ pub(super) fn follow_zoom_toggle(app: &mut SoundApp) {
             // last frame drew under rulers a queued command may since have changed. A toggle set on
             // the document directly may list the fitted tracks in `heights`.
             let fitted = |id: TrackId| app.engine.zoom_toggle_tracks().iter().chain(z.heights.iter().map(|(t, _)| t)).any(|t| *t == id);
-            let (rows, _) = content_rows(&app.engine);
+            let (rows, _) = content_rows(&app.engine, app.ui.theme_adjustments.folder_indentation_and_spacing);
             if let Some((_, top, _)) = rows.iter().find(|(t, ..)| fitted(t.id)) {
                 l.scroll_y = *top;
             }
         }
         (None, Some(y)) => {
             // The tracks may have changed since (another session opened), so stay within them.
-            let (_, content) = content_rows(&app.engine);
+            let (_, content) = content_rows(&app.engine, app.ui.theme_adjustments.folder_indentation_and_spacing);
             let view_h = l.timeline[3] - l.timeline[1];
             (l.scroll_y, l.zoom_back) = (y.clamp(0.0, (content - view_h + 40.0).max(0.0)), None);
         }

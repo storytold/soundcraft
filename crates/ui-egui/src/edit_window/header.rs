@@ -26,8 +26,9 @@ pub(super) fn track_header(app: &mut SoundApp, ui: &mut Ui, track: &Track, head:
     bg.context_menu(|ui| track_context_menu(app, ui, id, name));
     // A nested track's strip and controls sit right of its folder lines; the background above and the resize edge span both.
     let row_head = head;
-    let head = own_head(app.engine.session(), track, head);
-    let strip = strip_rect(app.engine.session(), track, row_head);
+    let folder_spacing = app.ui.theme_adjustments.folder_indentation_and_spacing;
+    let head = own_head(app.engine.session(), track, head, folder_spacing);
+    let strip = strip_rect(app.engine.session(), track, row_head, folder_spacing);
     color_strip(app, ui, id, strip);
     resize_edge(app, ui, track, row_head);
     strip_buttons(app, ui, track, strip);

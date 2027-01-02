@@ -53,9 +53,9 @@ pub use input::{CLIP_FADER_TRAVEL, clip_gain_icon};
 #[cfg(test)]
 use input::{clip_at, fade_midpoint};
 pub(crate) use key_ruler::key_at;
+use layout::COLUMN_TITLES_H;
 #[cfg(test)]
 use layout::lane_rect;
-use layout::{COLUMN_TITLES_H, gutters};
 pub use layout::{
     COLUMN_W, EditLayout, HEADER_W, LANE_H, RULER_H, edit_columns, header_width, meter_channels, meter_width, rect, sample_at, track_header_width,
     track_height, x_of,
@@ -77,8 +77,8 @@ pub(crate) use track_markers::marker_band;
 pub(crate) use track_markers::position_line;
 #[cfg(test)]
 pub(crate) use tracks::track_menu_item_enabled;
+use tracks::track_row;
 pub(crate) use tracks::{click_track, height_targets, track_context_menu_among};
-use tracks::{in_edit_window, track_row};
 use universe::universe;
 
 pub fn show(app: &mut SoundApp, ui: &mut Ui) {
@@ -245,7 +245,9 @@ pub(crate) fn main_area(app: &mut SoundApp, ui: &mut Ui) {
     if session.edit.flag("view.ruler.tempo_editor") && session.edit.rulers.iter().any(|ruler| ruler == "tempo") {
         ruler_height_total += ruler_height("tempo_editor");
     }
-    let minimum = vec2(header_width(session, &edit_columns(session)) + 64.0, ruler_height_total + COLUMN_TITLES_H + 100.0);
+    let full = ui.max_rect();
+    let header = track_area(app, full).min.x - full.min.x;
+    let minimum = vec2(header + 64.0, ruler_height_total + COLUMN_TITLES_H + 100.0);
     crate::docking::minimum_body(ui, minimum, |ui| main_area_content(app, ui));
 }
 
@@ -263,11 +265,13 @@ fn edit_rulers(s: &soundcraft_model::Session) -> Vec<String> {
 /// The track area inside the Edit window's body `full`: below the rulers and column titles, right of the track
 /// headers and columns, above the horizontal scrollbar. Read from the session, so it follows rulers and columns a
 /// command has just changed.
-pub(crate) fn track_area(s: &soundcraft_model::Session, full: Rect) -> Rect {
+pub(crate) fn track_area(app: &SoundApp, full: Rect) -> Rect {
+    let s = app.engine.session();
     let cols = edit_columns(s);
     let rulers_h = edit_rulers(s).iter().map(|r| ruler_height(r)).sum::<f32>() + 6.0 + COLUMN_TITLES_H;
     let hscroll_h = 14.0;
-    let hw = track_header_width(s) + cols.iter().map(|c| c.3).sum::<f32>();
+    let hw =
+        layout::track_header_width_with_folders(s, app.ui.theme_adjustments.folder_indentation_and_spacing) + cols.iter().map(|c| c.3).sum::<f32>();
     Rect::from_min_max(pos2(full.min.x + hw, full.min.y + rulers_h), pos2(full.max.x - 12.0, full.max.y - hscroll_h))
 }
 
@@ -277,7 +281,7 @@ fn main_area_content(app: &mut SoundApp, ui: &mut Ui) {
     let full = ui.max_rect();
     let rulers = edit_rulers(app.engine.session());
     let cols = edit_columns(app.engine.session());
-    let tl = track_area(app.engine.session(), full);
+    let tl = track_area(app, full);
     let header = Rect::from_min_max(full.min, pos2(tl.min.x, tl.max.y));
     let rulers_rect = Rect::from_min_max(pos2(full.min.x, full.min.y), pos2(full.max.x, tl.min.y));
     app.edit_layout.body = [full.min.x, full.min.y, full.max.x, full.max.y];
@@ -295,27 +299,26 @@ fn main_area_content(app: &mut SoundApp, ui: &mut Ui) {
     show_stopped(app, ui);
     follow_playhead(app, tl);
     draw_rulers(app, ui, rulers_rect, tl, &rulers);
-    column_titles(ui, app.engine.session(), rulers_rect, &cols, app.ui.insert_slots == crate::mix_window::InsertLayout::List);
+    column_titles(ui, rulers_rect, tl.min.x, &cols, app.ui.insert_slots == crate::mix_window::InsertLayout::List);
     views_button(app, ui, rulers_rect);
     if let Some(id) = app.edit_scroll_into_view.take() {
         scroll_into_view(app, id, tl.height());
     }
     // Tracks.
-    let mut y = tl.min.y - app.edit_layout.scroll_y;
+    let folder_spacing = app.ui.theme_adjustments.folder_indentation_and_spacing;
+    let (rows, content_h) = scroll::content_rows(&app.engine, folder_spacing);
+    app.edit_layout.content_h = content_h;
+    if !folder_spacing {
+        app.edit_layout.scroll_by(0.0, tl.height());
+    }
+    let top = tl.min.y - app.edit_layout.scroll_y;
     app.edit_layout.rows.clear();
-    let mut content_h = 0.0;
-    let s = app.engine.session();
-    let shown: Vec<&Track> = s.tracks.iter().filter(|x| in_edit_window(s, x)).collect();
-    let (above, below) = gutters(s, &shown);
-    y += above;
-    content_h += above;
-    for (t, gutter) in shown.iter().zip(below) {
+    for (t, offset, _) in rows {
+        let y = top + offset;
         let h = track_height(&app.engine, t);
         app.edit_layout.rows.push((t.id.0, [full.min.x, y, tl.max.x, y + h]));
-        y += h + gutter;
-        content_h += h + gutter;
     }
-    app.edit_layout.content_h = content_h;
+    let y = top + content_h;
     let clip_rect = Rect::from_min_max(pos2(full.min.x, tl.min.y), pos2(full.max.x, tl.max.y));
     let grid_color = crate::look::grid_color_override(app, crate::look::chosen(app));
     let grid = clips::GridLines::new(app.engine.session(), tl, grid_color);

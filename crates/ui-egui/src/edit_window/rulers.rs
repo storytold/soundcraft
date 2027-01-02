@@ -1,5 +1,5 @@
 use super::input::{snap, snapping};
-use super::layout::{COLUMN_TITLES_H, Column, RULER_H, columns, edit_columns, is_insert_column, sample_at, track_header_width, x_of};
+use super::layout::{COLUMN_TITLES_H, Column, RULER_H, columns, edit_columns, is_insert_column, sample_at, x_of};
 use super::{
     Align2, Color32, GridValue, NoteValue, Range, Rect, Samples, Sense, Session, Shape, SoundApp, Stroke, TimeFormat, Tokens, Ui, bold,
     format_position, json, pos2, regular, rgb, vec2,
@@ -1649,11 +1649,10 @@ fn timebase_ruler(painter: &egui::Painter, s: &Session, place: &RulerRow, f: Tim
 
 /// The strip under the rulers: room for the view selector over the track headers, then the titles over the optional
 /// columns; with `list` the insert columns hold one scrolling list.
-pub(super) fn column_titles(ui: &Ui, s: &Session, rulers: Rect, cols: &[Column], list: bool) {
+pub(super) fn column_titles(ui: &Ui, rulers: Rect, end: f32, cols: &[Column], list: bool) {
     let t = Tokens::current();
     let line = Stroke::new(1.0, t.border);
-    let mut x = rulers.min.x + track_header_width(s);
-    let end = x + cols.iter().map(|c| c.3).sum::<f32>();
+    let mut x = end - cols.iter().map(|c| c.3).sum::<f32>();
     let row = strip(rulers).with_max_x(end);
     // The view selector's ink is for a panel; only the titles stand on the columns' ground.
     ui.painter().rect_filled(row, 0.0, t.panel_bg2);

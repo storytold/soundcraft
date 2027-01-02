@@ -908,7 +908,7 @@ fn the_track_height_button_fits_tracks_to_the_window() {
         s.edit.selected_tracks = selected.iter().map(|&i| s.tracks[i].id).collect();
         let name = s.tracks[0].name.clone();
         h.run_steps(4);
-        let view_h = super::track_area(h.state().engine.session(), super::layout::rect(h.state().edit_layout.body)).height();
+        let view_h = super::track_area(h.state(), super::layout::rect(h.state().edit_layout.body)).height();
         let want = ((view_h - changed.len() as f32 * super::layout::GUTTER) / changed.len() as f32).floor();
         h.get_by_label(&format!("Track height for {name}")).click();
         h.run_steps(8);
@@ -952,7 +952,7 @@ fn fit_to_window_with_a_row_between_the_targets_fits_them_in_the_view() {
     s.edit.selected_tracks = vec![s.tracks[1].id, s.tracks[3].id];
     let (ids, name) = ([s.tracks[0].id, s.tracks[1].id, s.tracks[2].id, s.tracks[3].id], s.tracks[1].name.clone());
     h.run_steps(4);
-    let view_h = super::track_area(h.state().engine.session(), super::layout::rect(h.state().edit_layout.body)).height();
+    let view_h = super::track_area(h.state(), super::layout::rect(h.state().edit_layout.body)).height();
     h.get_by_label(&format!("Track height for {name}")).click();
     h.run_steps(8);
     h.get_by_label("Fit to Window").click();
@@ -1743,15 +1743,57 @@ fn a_nested_tracks_color_strip_shifts_right_and_still_opens_the_palette() {
     h.run_steps(2);
     let i = row_ids(&h).iter().position(|id| *id == child).unwrap();
     let (s, head) = (h.state().engine.session(), row(&h, i));
-    let strip = tracks::strip_rect(s, s.track(child).unwrap(), head);
+    let strip = tracks::strip_rect(s, s.track(child).unwrap(), head, true);
     let outer = s.track(s.track(child).unwrap().folder.unwrap()).unwrap();
-    assert!(strip.min.x >= tracks::strip_rect(s, outer, head).max.x, "the nested track's strip is not clear of its folder's");
+    assert!(strip.min.x >= tracks::strip_rect(s, outer, head, true).max.x, "the nested track's strip is not clear of its folder's");
     let at = pos2(head.min.x + layout::STRIP_W + 1.0, head.center().y);
     assert!(strip.contains(at), "the shifted strip should reach past an unnested strip's edge");
     click(&mut h, at);
     click(&mut h, at);
     assert_eq!(h.state().engine.session().edit.selected_tracks, [child]);
     assert!(h.state().ui.show_color_palette, "a double click where the shifted strip is drawn opens the palette");
+}
+
+#[test]
+fn compact_folder_layout_keeps_rows_and_strips_aligned() {
+    let mut h = harness(3);
+    let ids = row_ids(&h);
+    let e = &mut h.state_mut().engine;
+    let inner = e.execute("track.move_to_new_folder", &json!({"tracks": [ids[0].0]})).unwrap()["folder"].as_u64().unwrap();
+    e.execute("track.move_to_new_folder", &json!({"tracks": [inner]})).unwrap();
+    e.execute("track.move_to_new_folder", &json!({"tracks": [ids[2].0]})).unwrap();
+    h.run_steps(2);
+    let order = row_ids(&h);
+    let before: Vec<_> = (0..order.len()).map(|i| row(&h, i)).collect();
+    let before_tl = timeline(&h);
+    assert!(before[0].min.y > before_tl.min.y, "the first folder starts a group");
+    assert!(before.windows(2).any(|rows| rows[1].min.y - rows[0].max.y > layout::GUTTER));
+
+    let setting = "folder_indentation_and_spacing";
+    h.state_mut().run("ui.theme.adjust", json!({"setting": setting, "value": false})).unwrap();
+    h.run_steps(2);
+    let compact: Vec<_> = (0..order.len()).map(|i| row(&h, i)).collect();
+    let tl = timeline(&h);
+    assert_eq!(row_ids(&h), order);
+    assert!(tl.min.x < before_tl.min.x, "nested headers reserve no extra width in compact mode");
+    assert!((compact[0].min.y - tl.min.y).abs() < 0.1);
+    for rows in compact.windows(2) {
+        assert!((rows[1].min.y - rows[0].max.y - layout::GUTTER).abs() < 0.1);
+    }
+    for (id, (r, old)) in order.iter().zip(compact.iter().zip(before.iter())) {
+        assert!((r.height() - old.height()).abs() < 0.1);
+        let app = h.state();
+        let s = app.engine.session();
+        let strip = tracks::strip_rect(s, s.track(*id).unwrap(), *r, app.ui.theme_adjustments.folder_indentation_and_spacing);
+        assert_eq!(strip.min.x, r.min.x);
+    }
+    let last = compact.last().unwrap();
+    assert!((h.state().edit_layout.content_h - (last.max.y - tl.min.y + layout::GUTTER)).abs() < 0.1);
+
+    h.state_mut().run("ui.theme.adjust", json!({"setting": setting, "value": null})).unwrap();
+    h.run_steps(2);
+    assert_eq!(timeline(&h).min.x, before_tl.min.x);
+    assert_eq!(row(&h, 0).min.y, before[0].min.y);
 }
 
 /// #2020: three folders deep, a tall audio track's shifted strip and automation-lane toggle stay
@@ -1774,7 +1816,7 @@ fn a_deeply_nested_tracks_strip_and_lane_toggle_are_not_covered_by_the_controls_
         h.run_steps(2);
         let i = row_ids(&h).iter().position(|id| *id == child).unwrap();
         let (s, head) = (h.state().engine.session(), row(&h, i));
-        let strip = tracks::strip_rect(s, s.track(child).unwrap(), head);
+        let strip = tracks::strip_rect(s, s.track(child).unwrap(), head, true);
         assert!(head.height() >= 76.0, "the track is too short to show Freeze");
 
         // The automation-lane toggle in the strip's bottom corner, near its right edge, where it came
@@ -6909,7 +6951,7 @@ fn a_nested_tracks_alternate_playlist_names_stay_clear_of_its_strip() {
             _ => None,
         })
         .expect("the alternate playlist's name");
-    assert!(x >= tracks::strip_rect(&s, track, r).max.x, "the name at {x} is on the strip or the folder lines");
+    assert!(x >= tracks::strip_rect(&s, track, r, true).max.x, "the name at {x} is on the strip or the folder lines");
 }
 
 /// The edit cursor stands still beside the moving playback line while playing: in both themes

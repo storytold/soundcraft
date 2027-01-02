@@ -57,6 +57,7 @@ fn recalling_a_window_configuration_keeps_appearance_preferences() {
     app.run("ui.theme.adjust", serde_json::json!({"setting": "selection_strength", "value": 42})).unwrap();
     app.ui.pin_appearance = true;
     app.ui.track_tint = 0.25;
+    app.run("ui.theme.adjust", serde_json::json!({"setting": "folder_indentation_and_spacing", "value": false})).unwrap();
     let current = serde_json::to_value(&app.ui).unwrap();
     soundcraft_ui_egui::panels::windows::recall_configuration(app, &saved).unwrap();
     let restored = serde_json::to_value(&app.ui).unwrap();

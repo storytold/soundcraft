@@ -63,8 +63,12 @@ pub fn meter_channels(s: &Session, t: &Track) -> usize {
 /// The width of the track headers (without the optional columns). Like Pro Tools, it widens to fit
 /// the widest meter of the tracks shown, and the deepest nested one, so a track in folders has as much room as any other.
 pub fn track_header_width(s: &Session) -> f32 {
+    track_header_width_with_folders(s, true)
+}
+
+pub(super) fn track_header_width_with_folders(s: &Session, folder_spacing: bool) -> f32 {
     let shown = s.tracks.iter().filter(|t| super::tracks::in_edit_window(s, t));
-    let extra = shown.map(|t| super::tracks::nest_inset(s, t) + meter_width(meter_channels(s, t)) - METER_W);
+    let extra = shown.map(|t| super::tracks::nest_inset(s, t, folder_spacing) + meter_width(meter_channels(s, t)) - METER_W);
     HEADER_W + extra.fold(0.0, f32::max)
 }
 
@@ -234,7 +238,10 @@ pub(super) const FOLDER_GUTTER: f32 = 7.0;
 /// The gutters of `rows` (the tracks the Edit window shows, top to bottom): the one above the first row, then the one
 /// below each row. A gutter is [`FOLDER_GUTTER`] where an outermost folder's block starts or ends, and [`GUTTER`]
 /// between other rows, those inside one block included. Nothing goes above a first row outside folders.
-pub(super) fn gutters(s: &Session, rows: &[&Track]) -> (f32, Vec<f32>) {
+pub(super) fn gutters(s: &Session, rows: &[&Track], folder_spacing: bool) -> (f32, Vec<f32>) {
+    if !folder_spacing {
+        return (0.0, vec![GUTTER; rows.len()]);
+    }
     let parents: std::collections::HashMap<_, _> = s.tracks.iter().map(|t| (t.id, t.folder)).collect();
     // The outermost folder a track is or sits in. Bounded by the track count, so a folder chain that loops can't hang
     // the frame.

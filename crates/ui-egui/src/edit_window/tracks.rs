@@ -47,7 +47,10 @@ const NEST_BANDS: usize = 6;
 
 /// The colours of the outermost folders a track sits in, outermost first, at most [`NEST_BANDS`]:
 /// one line each, left of the track's colour strip, where that folder's own strip starts.
-pub(super) fn nest_bands(s: &Session, track: &Track) -> Vec<[u8; 3]> {
+fn nest_bands(s: &Session, track: &Track, folder_spacing: bool) -> Vec<[u8; 3]> {
+    if !folder_spacing {
+        return Vec::new();
+    }
     let mut colors = Vec::new();
     let mut current = track.folder;
     // Bounded by the track count, so a folder chain that loops cannot hang the frame.
@@ -63,26 +66,31 @@ pub(super) fn nest_bands(s: &Session, track: &Track) -> Vec<[u8; 3]> {
 }
 
 /// How far a track's header moves in for the folders it sits in.
-pub(super) fn nest_inset(s: &Session, track: &Track) -> f32 {
-    nest_bands(s, track).len() as f32 * NEST_STEP
+pub(super) fn nest_inset(s: &Session, track: &Track, folder_spacing: bool) -> f32 {
+    nest_bands(s, track, folder_spacing).len() as f32 * NEST_STEP
 }
 
 /// The part of the header `head` that is the track's own: right of its folder lines.
-pub(super) fn own_head(s: &Session, track: &Track, head: Rect) -> Rect {
-    head.with_min_x(head.min.x + nest_inset(s, track))
+pub(super) fn own_head(s: &Session, track: &Track, head: Rect, folder_spacing: bool) -> Rect {
+    head.with_min_x(head.min.x + nest_inset(s, track, folder_spacing))
 }
 
 /// Where a track header's colour strip sits: at the left of its own part.
-pub(super) fn strip_rect(s: &Session, track: &Track, head: Rect) -> Rect {
-    own_head(s, track, head).with_max_x(own_head(s, track, head).min.x + STRIP_W)
+pub(super) fn strip_rect(s: &Session, track: &Track, head: Rect, folder_spacing: bool) -> Rect {
+    let own = own_head(s, track, head, folder_spacing);
+    own.with_max_x(own.min.x + STRIP_W)
 }
 
 /// Paint the space left of a nested track's header with a line for each of its folders, over the gutter below too so the
 /// lines run on unbroken.
-fn paint_nesting(ui: &Ui, s: &Session, track: &Track, head: Rect) {
-    let space = head.with_max_x(own_head(s, track, head).min.x).with_max_y(head.max.y + GUTTER);
+fn paint_nesting(ui: &Ui, s: &Session, track: &Track, head: Rect, folder_spacing: bool) {
+    let bands = nest_bands(s, track, folder_spacing);
+    if bands.is_empty() {
+        return;
+    }
+    let space = head.with_max_x(head.min.x + bands.len() as f32 * NEST_STEP).with_max_y(head.max.y + GUTTER);
     ui.painter().rect_filled(space, 0.0, Tokens::current().window_bg);
-    for (i, color) in nest_bands(s, track).into_iter().enumerate() {
+    for (i, color) in bands.into_iter().enumerate() {
         let line = Rect::from_min_size(pos2(head.min.x + i as f32 * NEST_STEP, space.min.y), vec2(NEST_LINE_W, space.height()));
         ui.painter().rect_filled(line, 0.0, rgb(color));
     }
@@ -418,14 +426,16 @@ pub(super) fn track_row(app: &mut SoundApp, ui: &mut Ui, id: TrackId, row: Rect,
         (fit_folder_preview(&s, members, view, lane, bounds), view)
     });
 
+    let folder_spacing = app.ui.theme_adjustments.folder_indentation_and_spacing;
+    let strip = strip_rect(&s, track, head, folder_spacing);
     ui.painter().rect_filled(head, 0.0, head_bg);
-    ui.painter().rect_filled(strip_rect(&s, track, head), 0.0, rgb(track.color));
+    ui.painter().rect_filled(strip, 0.0, rgb(track.color));
     ui.painter().hline(head.min.x..=tl.min.x, row.max.y + 0.5, Stroke::new(1.0, t.column_line));
-    paint_nesting(ui, &s, track, head);
+    paint_nesting(ui, &s, track, head, folder_spacing);
     ui.painter().hline(tl.min.x..=tl.max.x, row.max.y + 0.5, Stroke::new(1.0, t.border));
-    ui.painter().hline(strip_rect(&s, track, head).max.x..=head.max.x, head.min.y + 0.5, Stroke::new(1.0, t.edge_light));
+    ui.painter().hline(strip.max.x..=head.max.x, head.min.y + 0.5, Stroke::new(1.0, t.edge_light));
     if track.is_folder() {
-        paint_folder_shape(ui, own_head(&s, track, head), strip_rect(&s, track, head).max.x, head_bg);
+        paint_folder_shape(ui, own_head(&s, track, head, folder_spacing), strip.max.x, head_bg);
     }
     let omitted_rows = folder.as_ref().map_or(0, |(preview, _)| preview.omitted.len());
     track_header(app, ui, track, head, selected, head_bg, omitted_rows);
@@ -665,7 +675,7 @@ fn playlist_lanes(app: &mut SoundApp, ui: &mut Ui, track: &Track, row: Rect, mai
         ui.painter().rect_filled(lane, 0.0, backdrop);
         // A file dragged in from outside and released on an alternate lane lands on its track's active playlist.
         app.file_drops.alternate_lane(track, lane);
-        let name_at = pos2(strip_rect(&s, track, row).max.x + 2.0, lane.center().y);
+        let name_at = pos2(strip_rect(&s, track, row, app.ui.theme_adjustments.folder_indentation_and_spacing).max.x + 2.0, lane.center().y);
         ui.painter().text(name_at, Align2::LEFT_CENTER, &pl.name, regular(10.5), t.text);
         let painter = ui.painter().with_clip_rect(lane.intersect(ui.clip_rect()));
         app.edit_layout.marker_lines.draw(&painter, lane);
@@ -852,14 +862,14 @@ fn fit_track_height(app: &SoundApp, targets: &[u64]) -> f32 {
     let s = e.session();
     let l = &app.edit_layout;
     let view_h = if l.body != [0.0; 4] {
-        super::track_area(s, super::layout::rect(l.body)).height()
+        super::track_area(app, super::layout::rect(l.body)).height()
     } else if l.timeline != [0.0; 4] {
         l.timeline[3] - l.timeline[1]
     } else {
         600.0
     };
     let shown: Vec<&Track> = s.tracks.iter().filter(|t| in_edit_window(s, t)).collect();
-    let (above, below) = super::layout::gutters(s, &shown);
+    let (above, below) = super::layout::gutters(s, &shown, app.ui.theme_adjustments.folder_indentation_and_spacing);
     let rows: Vec<(&Track, f32)> = shown.into_iter().zip(below).collect();
     let targeted = |t: &Track| targets.contains(&t.id.0);
     let (Some(first), Some(last)) = (rows.iter().position(|(t, _)| targeted(t)), rows.iter().rposition(|(t, _)| targeted(t))) else {

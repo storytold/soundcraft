@@ -770,7 +770,7 @@ impl SoundApp {
         }
         let mut params = self.ready_to_freeze(id, params)?;
         if id == "view.zoom_toggle" {
-            crate::edit_window::leave_room_for_gutters(&self.engine, &mut params);
+            crate::edit_window::leave_room_for_gutters(&self.engine, self.ui.theme_adjustments.folder_indentation_and_spacing, &mut params);
         }
         // The plan of a take still waiting to be placed: it goes with the open session, so it stays when that one does.
         let waiting_take = replacing.then(|| self.take_plan.clone()).flatten();

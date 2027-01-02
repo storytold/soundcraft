@@ -39,6 +39,7 @@ pub struct ThemeAdjustments {
     pub(crate) light_clip_inversion: bool,
     pub(crate) waveform_tint: u8,
     pub(crate) insert_tint: u8,
+    pub(crate) folder_indentation_and_spacing: bool,
     track_display: Option<[u8; 3]>,
     transport_display: Option<[u8; 3]>,
     track_palette: Option<DisplayPalette>,
@@ -173,6 +174,7 @@ impl Default for ThemeAdjustments {
             light_clip_inversion: false,
             waveform_tint: 0,
             insert_tint: 0,
+            folder_indentation_and_spacing: true,
             track_display: None,
             transport_display: None,
             track_palette: None,
@@ -276,6 +278,9 @@ pub(crate) fn adjustment(app: &mut SoundApp, setting: &str, value: Option<&Value
         }
         "waveform_tint" => adjust_percent(&mut adjustments.waveform_tint, defaults.waveform_tint, 0..=100, value),
         "insert_tint" => adjust_percent(&mut adjustments.insert_tint, defaults.insert_tint, 0..=100, value),
+        "folder_indentation_and_spacing" => {
+            crate::waveform_appearance::adjust_toggle(&mut adjustments.folder_indentation_and_spacing, defaults.folder_indentation_and_spacing, value)
+        }
         "inserts_brightness" => adjust_percent(&mut adjustments.surfaces_mut(mode).inserts, 0, -100..=100, value),
         "active_slot_brightness" => adjust_percent(&mut adjustments.surfaces_mut(mode).active_slots, 0, -100..=100, value),
         "empty_slot_brightness" => adjust_percent(&mut adjustments.surfaces_mut(mode).empty_slots, 0, -100..=100, value),
@@ -725,7 +730,7 @@ pub(crate) fn params_doc(id: &str) -> Option<&'static str> {
             "\"light_clip_inversion\"|\"selection_strength\"|\"insert_tint\"|\"toolbar_hue\"|\"toolbar_saturation\"|\"toolbar_lightness\"|",
             "\"toolbar_contrast\"|\"tcp_hue\"|\"tcp_saturation\"|\"tcp_lightness\"|\"tcp_contrast\"|",
             "\"inserts_brightness\"|\"active_slot_brightness\"|\"ruler_brightness\"|\"tcp_background_brightness\"|\"toolbar_background_brightness\", ",
-            "Additional settings: empty_slot_brightness, apply_active_brightness_to_tcp, custom_appearance, timeline_tint, timeline_saturation, grid_color, grid_opacity_on_clips (0..100), ",
+            "Additional settings: folder_indentation_and_spacing (bool), empty_slot_brightness, apply_active_brightness_to_tcp, custom_appearance, timeline_tint, timeline_saturation, grid_color, grid_opacity_on_clips (0..100), ",
             "original_rendering, waveform_thickness. ",
             "Renderer and navigation: pixel_coverage, gpu_pixel_coverage, peak_window (1..6 px), ",
             "zoom_granularity and scroll_granularity (smooth or stepped). ",
