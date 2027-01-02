@@ -7,10 +7,10 @@ use soundcraft_time::{Range, Samples};
 
 use super::more_util::{activate_playlist, new_playlist_name, toggle_flag};
 use crate::edit as ops;
-use crate::{Clipboard, Engine, Result, cmd};
+use crate::{Clipboard, Engine, Result, ZoomMode, cmd};
 use serde_json::{Value, json};
 use soundcraft_dsp::follow::part;
-use soundcraft_model::{Clip, ClipContent, ClipId, EditMode, Fade, FadeShape, Session, TrackId, TrackKind};
+use soundcraft_model::{Clip, ClipContent, ClipId, EditMode, EditState, Fade, FadeShape, Session, Tool, TrackId, TrackKind};
 
 pub fn specs() -> Vec<CommandSpec> {
     vec![
@@ -81,6 +81,8 @@ pub fn specs() -> Vec<CommandSpec> {
         ),
         cmd!(noundo "edit.select_all", "Select All", ["Edit"], Some("Cmd+A"), "{}", always, select_all),
         cmd!(noundo "edit.select", "Set Edit Selection", [], None, "{tracks?: [id|name], start?, end?, clips?: [id], sources?: [id] (Clip List files), exact?: bool (ignore edit groups, and with start, clips don't change the tracks and the range to their own), add?: bool (keep the selected clips as they are; only `clips` follow their edit groups), timeline?: bool (start and end set the timeline selection, and the edit selection only while they are linked), keep_clips?: bool (keep clips, files and tracks when setting the range)}", always, select),
+        cmd!(noundo "edit.left_locator_at_playhead", "Set Left Locator at Playhead", [], None, "{} — moves the left locator (L) to the playhead", always, |e, _| locator_at_playhead(e, false)),
+        cmd!(noundo "edit.right_locator_at_playhead", "Set Right Locator at Playhead", [], None, "{} — moves the right locator (R) to the playhead", always, |e, _| locator_at_playhead(e, true)),
         cmd!(noundo "edit.select_none", "Deselect All", [], None, "{}", always, |e, _| {
             let s = e.session_mut();
             s.edit.selected_tracks.clear();
@@ -147,9 +149,33 @@ pub fn specs() -> Vec<CommandSpec> {
         ),
         cmd!("edit.shift", "Shift...", ["Edit"], Some("Alt+H"), "{by: samples|{seconds}, later?: bool}", has_range, shift),
         cmd!("edit.insert_silence", "Insert Silence", ["Edit"], Some("Cmd+Shift+E"), "{tracks?, start?, end?}", has_range, insert_silence),
-        cmd!("edit.separate", "At Selection", ["Edit", "Separate"], Some("Cmd+E"), "{tracks?, at?|start/end}", has_selection, separate),
-        cmd!("edit.separate_on_grid", "On Grid", ["Edit", "Separate"], None, "{tracks?, start?, end?}", has_range, separate_on_grid),
-        cmd!("edit.separate_at_transients", "At Transients", ["Edit", "Separate"], None, "{sensitivity?: 0..1}", has_range, separate_at_transients),
+        cmd!(
+            "edit.separate",
+            "At Selection",
+            ["Edit", "Separate"],
+            Some("Cmd+E"),
+            "{tracks?, at?|start/end} — returns separated count and skipped_locked (locked clips left whole)",
+            has_selection,
+            separate
+        ),
+        cmd!(
+            "edit.separate_on_grid",
+            "On Grid",
+            ["Edit", "Separate"],
+            None,
+            "{tracks?, start?, end?} — returns separated count and skipped_locked",
+            has_range,
+            separate_on_grid
+        ),
+        cmd!(
+            "edit.separate_at_transients",
+            "At Transients",
+            ["Edit", "Separate"],
+            None,
+            "{sensitivity?: 0..1} — returns separated count and skipped_locked",
+            has_range,
+            separate_at_transients
+        ),
         cmd!(
             "edit.heal",
             "Heal Separation",
@@ -244,11 +270,9 @@ pub fn specs() -> Vec<CommandSpec> {
             always,
             shuffle_lock
         ),
-        cmd!(noundo "edit.tool", "Edit Tool", [], Some("F5-F9, F6+F7, F7+F8, Cmd+6-7"), "{tool: zoom|trim|selector|grabber|scrubber|pencil|smart}", always, |e, p| {
-            let t = str_param(p, "tool").and_then(soundcraft_model::Tool::from_id).ok_or_else(|| bad("edit.tool", "unknown tool"))?;
-            e.session_mut().edit.tool = t;
-            Ok(json!({"tool": t}))
-        }),
+        cmd!(noundo "edit.tool", "Edit Tool", [], Some("F5-F9, F6+F7, F7+F8, Cmd+6-7"), "{tool: zoom|trim|selector|grabber|scrubber|pencil|smart}", always, set_tool),
+        cmd!(noundo "edit.zoom_mode", "Zoom Tool Mode", [], None, "{mode: normal|single}", always, set_zoom_mode),
+        cmd!(noundo "edit.zoom_complete", "Complete Zoom Tool Gesture", [], None, "{}", always, complete_zoom),
         cmd!(
             "edit.move_clips",
             "Move Clips",
@@ -273,6 +297,36 @@ pub fn specs() -> Vec<CommandSpec> {
 
 fn shuffle(s: &Session) -> bool {
     s.edit.edit_mode == EditMode::Shuffle
+}
+
+/// Select an edit tool and remember which tool Single Zoom should restore.
+fn set_tool(e: &mut Engine, p: &Value) -> Result<Value> {
+    let tool = str_param(p, "tool").and_then(Tool::from_id).ok_or_else(|| bad("edit.tool", "unknown tool"))?;
+    let previous = e.session().edit.tool;
+    if tool == Tool::Zoom && previous != Tool::Zoom {
+        e.zoom_return_tool = Some(previous);
+    } else if tool != Tool::Zoom {
+        e.zoom_return_tool = None;
+    }
+    e.session_mut().edit.tool = tool;
+    Ok(json!({"tool": tool}))
+}
+
+/// Set whether the Zoom tool remains selected after completing a zoom gesture.
+fn set_zoom_mode(e: &mut Engine, p: &Value) -> Result<Value> {
+    let mode = str_param(p, "mode").and_then(ZoomMode::from_id).ok_or_else(|| bad("edit.zoom_mode", "mode must be normal|single"))?;
+    e.zoom_mode = mode;
+    Ok(json!({"mode": mode.id()}))
+}
+
+/// Finish a zoom gesture and restore the previous tool when Single Zoom is active.
+fn complete_zoom(e: &mut Engine, _: &Value) -> Result<Value> {
+    let mode = e.zoom_mode();
+    if e.session().edit.tool == Tool::Zoom && mode == ZoomMode::Single {
+        let tool = e.zoom_return_tool.take().filter(|tool| *tool != Tool::Zoom).unwrap_or_else(|| soundcraft_model::EditState::default().tool);
+        e.session_mut().edit.tool = tool;
+    }
+    Ok(json!({"tool": e.session().edit.tool.id(), "mode": mode.id()}))
 }
 
 fn set_mode(e: &mut Engine, p: &Value) -> Result<Value> {
@@ -911,6 +965,9 @@ pub(super) fn select(e: &mut Engine, p: &Value) -> Result<Value> {
         ids_param(p, "edit.select", "clips", "clip ids (numbers)")?.map(|ids| ids.into_iter().map(soundcraft_model::ClipId).collect::<Vec<_>>());
     let sources = ids_param(p, "edit.select", "sources", "audio file ids (numbers)")?
         .map(|ids| ids.into_iter().map(soundcraft_model::SourceId).collect::<Vec<_>>());
+    // A click or drag that sets the selection ends a pause (Play then starts from the selection),
+    // also when it lands on the selection that is already there.
+    let sets_selection = st.is_some() || clips.is_some();
     let exact = bool_or(p, "exact", false);
     let add = bool_or(p, "add", false);
     let s = e.session();
@@ -1008,7 +1065,47 @@ pub(super) fn select(e: &mut Engine, p: &Value) -> Result<Value> {
     if ed != s.edit {
         e.session_mut().edit = ed;
     }
+    if sets_selection {
+        e.transport.paused = false;
+        e.transport.paused_selection = None;
+    }
     Ok(out)
+}
+
+/// `EditState::values` keys of the left and right locators, in samples.
+const LEFT_LOCATOR: &str = "locator.left";
+const RIGHT_LOCATOR: &str = "locator.right";
+
+/// The left and right locators (L, R): two session-wide positions of their own, saved with the
+/// session, which neither the edit selection, the timeline selection nor their link moves. L may
+/// lie after R. Both are at 0 until set.
+pub fn locators(edit: &EditState) -> (Samples, Samples) {
+    let at = |id| soundcraft_time::to_samples(edit.value(id, 0.0)).max(0);
+    (at(LEFT_LOCATOR), at(RIGHT_LOCATOR))
+}
+
+/// The stored values of L and R as they are, absent until set (which [`locators`] reads as 0).
+pub fn locator_values(edit: &EditState) -> [Option<f64>; 2] {
+    [LEFT_LOCATOR, RIGHT_LOCATOR].map(|id| edit.values.get(id).copied())
+}
+
+pub(crate) fn set_locator_values(edit: &mut EditState, values: [Option<f64>; 2]) {
+    for (id, v) in [LEFT_LOCATOR, RIGHT_LOCATOR].into_iter().zip(values) {
+        match v {
+            Some(v) => edit.values.insert(id.into(), v),
+            None => edit.values.remove(id),
+        };
+    }
+}
+
+/// Moves the left locator (or the `right` one) to the playhead: the play position while playing, where
+/// Play starts while stopped ([`crate::playback_range`]). Only that locator moves.
+fn locator_at_playhead(e: &mut Engine, right: bool) -> Result<Value> {
+    let at = if e.transport.playing { e.transport.position } else { crate::playback_range(e.session()).start }.max(0);
+    let edit = &mut e.session_mut().edit;
+    edit.values.insert((if right { RIGHT_LOCATOR } else { LEFT_LOCATOR }).into(), at as f64);
+    let (left, right) = locators(edit);
+    Ok(json!({"left": left, "right": right}))
 }
 
 fn shift_selection(e: &mut Engine, dir: i64) -> Result<Value> {
@@ -1077,18 +1174,14 @@ fn insert_silence(e: &mut Engine, p: &Value) -> Result<Value> {
     let tracks = tracks_required(e, "edit.insert_silence", p)?;
     let range = range_param(e, "edit.insert_silence", p)?;
     let sh = shuffle(e.session());
-    let follow = e.session().edit.automation_follows_edit;
     let s = e.session_mut();
     for t in &tracks {
         if sh {
             ops::make_room(s, *t, range.start, range.len()).map_err(|why| bad("edit.insert_silence", why))?;
         } else {
+            // As in `clear`: the curve around the range and under a locked clip plays as it did.
+            ops::flatten_unlocked(s, *t, range.start, range.end);
             ops::clear_range(s, *t, range, false);
-            if follow && let Some(tr) = s.track_mut(*t) {
-                for l in &mut tr.automation {
-                    l.clear_range(range.start, range.end);
-                }
-            }
         }
     }
     Ok(json!({"inserted": range.len()}))
@@ -1102,31 +1195,45 @@ fn separate(e: &mut Engine, p: &Value) -> Result<Value> {
         let r = range_param(e, "edit.separate", p)?;
         if r.is_empty() { vec![r.start] } else { vec![r.start, r.end] }
     };
+    let cut = |s: &mut Session, t: TrackId, ats: &[Samples]| ats.iter().map(|&at| ops::separate_at(s, t, at)).sum();
+    Ok(separate_tracks(e, tracks.into_iter().map(|t| (t, points.as_slice())).collect(), cut))
+}
+
+/// Separates each track at its points. A time- or edit-locked clip stays whole and counts once in
+/// `skipped_locked`, however many points fall inside it. When nothing would be cut, the session is
+/// left as it was, so no undo step is made. `cut` separates one track at its points. The check visits
+/// each clip once per track, not once per point.
+fn separate_tracks<P: AsRef<[Samples]>>(e: &mut Engine, cuts: Vec<(TrackId, P)>, cut: impl Fn(&mut Session, TrackId, &[Samples]) -> usize) -> Value {
+    let s = e.session();
+    let mut left = std::collections::HashSet::new();
+    let mut any = false;
+    for (t, ats) in &cuts {
+        let (locked, would_cut) = ops::separate_preview(s, *t, ats.as_ref());
+        left.extend(locked);
+        any |= would_cut;
+    }
+    if !any {
+        return json!({"separated": 0, "skipped_locked": left.len()});
+    }
     let s = e.session_mut();
     let mut n = 0;
-    for t in &tracks {
-        for at in &points {
-            n += ops::separate_at(s, *t, *at);
-        }
+    for (t, ats) in &cuts {
+        n += cut(s, *t, ats.as_ref());
     }
-    Ok(json!({"separated": n}))
+    json!({"separated": n, "skipped_locked": left.len()})
 }
 
 /// Separates selected clips at every active Grid boundary in the requested range.
 fn separate_on_grid(e: &mut Engine, p: &Value) -> Result<Value> {
     let tracks = tracks_required(e, "edit.separate_on_grid", p)?;
     let r = range_param(e, "edit.separate_on_grid", p)?;
-    let s = e.session_mut();
+    let s = e.session();
     let max = if s.edit.grid_clips_markers { usize::MAX } else { 10_001 };
     let lines = s.grid_lines(r.start, r.end, max);
     if lines.len() > 10_000 {
         return Err(bad("edit.separate_on_grid", "the range contains more than 10,000 grid boundaries"));
     }
-    let mut n = 0;
-    for t in &tracks {
-        n += ops::separate_at_each(s, *t, &lines);
-    }
-    Ok(json!({"separated": n}))
+    Ok(separate_tracks(e, tracks.into_iter().map(|t| (t, lines.as_slice())).collect(), ops::separate_at_each))
 }
 
 fn separate_at_transients(e: &mut Engine, p: &Value) -> Result<Value> {
@@ -1137,12 +1244,7 @@ fn separate_at_transients(e: &mut Engine, p: &Value) -> Result<Value> {
     let all = tracks.len().max(1) as f32;
     let find = |(i, t): (usize, &TrackId)| part(i as f32 / all, (i + 1) as f32 / all, || crate::io::transients_in(e.session(), *t, r, sens));
     let hits = tracks.iter().enumerate().map(find).collect::<Result<Vec<_>>>()?;
-    let s = e.session_mut();
-    let mut n = 0;
-    for (t, hits) in tracks.iter().zip(hits) {
-        n += ops::separate_at_each(s, *t, &hits);
-    }
-    Ok(json!({"separated": n}))
+    Ok(separate_tracks(e, tracks.into_iter().zip(hits).collect(), ops::separate_at_each))
 }
 
 fn heal(e: &mut Engine, p: &Value) -> Result<Value> {
@@ -1159,16 +1261,18 @@ fn heal(e: &mut Engine, p: &Value) -> Result<Value> {
 fn trim_to_selection(e: &mut Engine, p: &Value) -> Result<Value> {
     let tracks = tracks_required(e, "edit.trim_to_selection", p)?;
     let r = range_param(e, "edit.trim_to_selection", p)?;
+    let sh = shuffle(e.session());
     let s = e.session_mut();
-    let n: usize = tracks.iter().map(|t| ops::trim_to(s, *t, r)).sum();
+    let n: usize = tracks.iter().map(|t| ops::trim_to(s, *t, r, sh)).sum();
     Ok(json!({"trimmed": n}))
 }
 
 fn trim_edge(e: &mut Engine, p: &Value, start: bool) -> Result<Value> {
     let tracks = tracks_required(e, "edit.trim", p)?;
     let at = position_param(e, "edit.trim", p, "at")?.unwrap_or(e.session().edit.selection.start);
+    let sh = shuffle(e.session());
     let s = e.session_mut();
-    let n: usize = tracks.iter().map(|t| if start { ops::trim_start_to(s, *t, at) } else { ops::trim_end_to(s, *t, at) }).sum();
+    let n: usize = tracks.iter().map(|t| if start { ops::trim_start_to(s, *t, at, sh) } else { ops::trim_end_to(s, *t, at, sh) }).sum();
     Ok(json!({"trimmed": n}))
 }
 
@@ -1455,8 +1559,9 @@ fn fade_to(e: &mut Engine, p: &Value, to_start: bool) -> Result<Value> {
                 .find(|c| c.range().contains(at))
                 .map(|c| if to_start { soundcraft_time::Range::new(c.start, at) } else { soundcraft_time::Range::new(at, c.end()) })
         });
-        if let Some(r) = range {
-            n += ops::create_fades(s, *t, r, FadeShape::EqualPower).made;
+        // Up to one edge of a clip: a crossfade there keeps its length.
+        if let (Some(r), Some(pl)) = (range, s.track_mut(*t).and_then(|t| t.playlist_mut())) {
+            n += ops::fade_edges(&mut pl.clips, r, FadeShape::EqualPower, &[]);
         }
     }
     Ok(json!({"fades": n}))
@@ -2049,6 +2154,90 @@ mod tests {
     use super::*;
     use soundcraft_model::{ChannelFormat, Clip, ClipContent, TrackId, TrackKind};
     use soundcraft_time::Range;
+
+    #[test]
+    fn single_zoom_restores_the_tool_selected_before_zoom() {
+        let mut e = crate::demo::demo_engine();
+        assert_eq!(e.session().edit.tool, Tool::Smart);
+        assert_eq!(e.zoom_mode(), ZoomMode::Normal);
+
+        e.execute("edit.zoom_mode", &json!({"mode": "single"})).unwrap();
+        e.execute("edit.tool", &json!({"tool": "zoom"})).unwrap();
+        assert_eq!(e.zoom_return_tool, Some(Tool::Smart));
+        assert_eq!(e.execute("edit.zoom_complete", &json!({})).unwrap(), json!({"tool": "smart", "mode": "single"}));
+        assert_eq!(e.session().edit.tool, Tool::Smart);
+        assert_eq!(e.zoom_return_tool, None);
+
+        e.execute("edit.tool", &json!({"tool": "trim"})).unwrap();
+        e.execute("edit.tool", &json!({"tool": "zoom"})).unwrap();
+        e.execute("edit.zoom_complete", &json!({})).unwrap();
+        assert_eq!(e.session().edit.tool, Tool::Trim);
+    }
+
+    #[test]
+    fn zoom_complete_only_touches_the_document_when_single_zoom_changes_the_tool() {
+        let mut e = crate::demo::demo_engine();
+        e.execute("edit.tool", &json!({"tool": "zoom"})).unwrap();
+        let revision = e.revision;
+        e.execute("edit.zoom_complete", &json!({})).unwrap();
+        assert_eq!(e.revision, revision);
+
+        e.execute("edit.zoom_mode", &json!({"mode": "single"})).unwrap();
+        let revision = e.revision;
+        e.execute("edit.zoom_complete", &json!({})).unwrap();
+        assert_ne!(e.revision, revision);
+        assert_eq!(e.session().edit.tool, Tool::Smart);
+    }
+
+    #[test]
+    fn single_zoom_without_a_remembered_tool_returns_to_the_default_tool() {
+        let mut e = crate::demo::demo_engine();
+        e.execute("edit.zoom_mode", &json!({"mode": "single"})).unwrap();
+        e.execute("edit.tool", &json!({"tool": "zoom"})).unwrap();
+        e.zoom_return_tool = None;
+        e.execute("edit.zoom_complete", &json!({})).unwrap();
+        assert_eq!(e.session().edit.tool, soundcraft_model::EditState::default().tool);
+    }
+
+    #[test]
+    fn undo_and_redo_keep_the_zoom_mode_and_return_tool() {
+        let mut e = crate::demo::demo_engine();
+        let clip = e.session().track_by_name("Kick").unwrap().clips()[0].clone();
+        e.execute("edit.fades_create", &json!({"clip": clip.id.0, "side": "in", "length": clip.length / 2, "shape": "s-curve"})).unwrap();
+        e.execute("edit.zoom_mode", &json!({"mode": "single"})).unwrap();
+        e.execute("edit.tool", &json!({"tool": "zoom"})).unwrap();
+        let (mode, ret) = (e.zoom_mode(), e.zoom_return_tool);
+        assert_eq!((mode, ret), (ZoomMode::Single, Some(Tool::Smart)));
+        assert!(e.undo());
+        assert_eq!((e.zoom_mode(), e.zoom_return_tool), (mode, ret));
+        assert!(e.redo());
+        assert_eq!((e.zoom_mode(), e.zoom_return_tool), (mode, ret));
+    }
+
+    #[test]
+    fn normal_zoom_stays_selected_and_zoom_mode_round_trips() {
+        let mut e = crate::demo::demo_engine();
+        e.execute("edit.tool", &json!({"tool": "zoom"})).unwrap();
+        e.execute("edit.zoom_complete", &json!({})).unwrap();
+        assert_eq!(e.session().edit.tool, Tool::Zoom);
+        assert!(e.zoom_return_tool.is_some());
+        let saved = e.session().to_json().unwrap();
+
+        e.execute("edit.tool", &json!({"tool": "trim"})).unwrap();
+        e.execute("edit.tool", &json!({"tool": "zoom"})).unwrap();
+        e.execute("edit.zoom_mode", &json!({"mode": "single"})).unwrap();
+        assert!(e.execute("edit.zoom_mode", &json!({"mode": "other"})).is_err());
+        assert_eq!(e.zoom_mode(), ZoomMode::Single);
+        assert_eq!(e.zoom_return_tool, Some(Tool::Trim));
+        let resaved = e.session().to_json().unwrap();
+        assert_eq!(resaved, saved);
+
+        let reopened = Session::from_json(&resaved).unwrap();
+        e.replace_session(reopened);
+        assert_eq!(e.session().edit.tool, Tool::Zoom);
+        assert_eq!(e.zoom_mode(), ZoomMode::Normal);
+        assert_eq!(e.zoom_return_tool, None);
+    }
 
     #[test]
     fn targeted_fade_curvature_saves_reopens_and_undoes_without_changing_lengths() {

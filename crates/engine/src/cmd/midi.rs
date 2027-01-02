@@ -5,7 +5,7 @@ use super::more_util::{set_text, text};
 use crate::{Engine, Result, cmd};
 use serde_json::{Value, json};
 use soundcraft_midi::{KeyScale, Note, Scale, Sequence, parse_pitch_class, pitch_class_name};
-use soundcraft_model::{Clip, ClipContent, ClipId, EditState, Session, TrackId};
+use soundcraft_model::{ChannelFormat, Clip, ClipContent, ClipId, EditState, Insert, Route, Session, TrackId, TrackKind};
 use soundcraft_time::{Samples, TICKS_PER_QUARTER};
 use std::collections::BTreeSet;
 
@@ -26,7 +26,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Add Note",
             [],
             None,
-            "{clip, pitch, start_ticks, length_ticks?: 480, velocity?: 100, channel?: 0} — 960 ticks per quarter note",
+            "{clip, pitch, start_ticks, length_ticks?: 480, velocity?: 100, channel?: 0, to_scale?: false} (to_scale: the nearest pitch in the MIDI Editor's scale) — 960 ticks per quarter note",
             always,
             note_add
         ),
@@ -45,7 +45,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Move Notes",
             [],
             None,
-            "{clip, indices: [n], ticks?: 0, semitones?: 0, copy?: false} — 960 ticks per quarter note",
+            "{clip, indices: [n], ticks?: 0, semitones?: 0 | scale_steps?: 0, copy?: false} (scale_steps: degrees of the MIDI Editor's scale) — 960 ticks per quarter note",
             always,
             notes_move
         ),
@@ -106,6 +106,24 @@ pub fn specs() -> Vec<CommandSpec> {
             "{scale?: 'follow'|'none'|'major'|'natural_minor'|…, root?: 'C'…'B' or 0–11} (without scale: the current one) — rows the MIDI Editor highlights; 'follow' uses the session key at the edited clip's start",
             always,
             editor_scale
+        ),
+        cmd!(
+            noundo "midi.scale_snap",
+            "Snap to Scale",
+            [],
+            None,
+            "{on?: bool} (toggles when omitted) — notes added with the pencil, dragged or moved with Up/Down in the MIDI Editor stay in its scale",
+            always,
+            set_scale_snap
+        ),
+        cmd!(
+            "midi.notes_to_new_track",
+            "Move Notes to New Track",
+            [],
+            None,
+            "{clip, indices: [n], copy?: false} — moves (or copies) the notes to a new instrument track under the clip's track",
+            always,
+            notes_to_new_track
         ),
     ]
 }
@@ -346,7 +364,7 @@ fn grid_ticks(s: &Session, at: i64) -> i64 {
 pub(crate) fn plays_on(e: &Engine) -> bool {
     use crate::TransportRequest as R;
     e.transport_requests.iter().fold(e.transport.playing, |playing, r| match r {
-        R::Play | R::PlayFrom(_) | R::PlaySelection | R::PlayRange(_) | R::HalfSpeed => true,
+        R::Play | R::PlayFrom(_) | R::PlaySelection | R::PlayRange(_) | R::AuditionRange(_) | R::HalfSpeed => true,
         R::Stop | R::CancelTake | R::Pause | R::ResetSession => false,
         R::TogglePlay => !playing,
         _ => playing,
@@ -376,10 +394,8 @@ fn fret_write(e: &mut Engine, p: &Value) -> Result<Value> {
     let len_ticks = s.tempo.samples_to_ticks(clip_end, sr) - base;
     let at_insertion = p.get("start_ticks").is_none();
     let start = if at_insertion {
-        // Also a Record still waiting in this pass: it starts the take before this write is done.
-        if e.transport.recording
-            || e.transport_requests.iter().any(|r| matches!(r, crate::TransportRequest::Record | crate::TransportRequest::RecordInto(_)))
-        {
+        // Also a Record, or a Play in Record Ready, still waiting in this pass: it starts the take before this write is done.
+        if e.transport.recording || e.records_on() {
             return Err(bad(CMD, "can't write at the insertion point while recording: stop recording first, or pass start_ticks"));
         }
         // Check the sample position first: rounding to ticks can pull a point just outside an
@@ -493,6 +509,49 @@ impl ScaleChoice {
     }
 }
 
+/// `edit.flags` flag: the MIDI Editor snaps new and moved notes to its scale.
+pub(crate) const SCALE_SNAP: &str = "midi_editor.scale_snap";
+
+/// Whether the MIDI Editor snaps new and moved notes to its scale (when it shows one).
+pub fn midi_editor_scale_snap(s: &Session) -> bool {
+    s.edit.flag(SCALE_SNAP)
+}
+
+/// The scale the MIDI Editor highlights for clip `id`, if any.
+fn clip_scale(s: &Session, id: ClipId) -> Option<KeyScale> {
+    let (_, c) = s.find_clip(id)?;
+    midi_editor_scale(s).resolve(s, c.start)
+}
+
+/// The scale of clip `id` for a command that needs one.
+fn scale_for(e: &Engine, id: ClipId, cmd: &str) -> Result<KeyScale> {
+    clip_scale(e.session(), id).ok_or_else(|| bad(cmd, "the MIDI Editor highlights no scale for this clip; choose one with midi.scale"))
+}
+
+fn set_scale_snap(e: &mut Engine, p: &Value) -> Result<Value> {
+    const CMD: &str = "midi.scale_snap";
+    let on = match p.get("on") {
+        None | Some(Value::Null) => !midi_editor_scale_snap(e.session()),
+        Some(v) => v.as_bool().ok_or_else(|| bad(CMD, "`on` must be true or false"))?,
+    };
+    if midi_editor_scale_snap(e.session()) != on {
+        e.session_mut().edit.set_flag(SCALE_SNAP, on);
+    }
+    let choice = midi_editor_scale(e.session());
+    // The scale is named as `midi.scale` names it.
+    let mut out = scale_reply(choice);
+    out["on"] = json!(on);
+    if on && choice == ScaleChoice::Off {
+        out["note"] = json!("no scale is highlighted, so notes are not snapped until one is chosen");
+    } else if on && choice == ScaleChoice::Follow && !e.session().key_signatures.iter().any(|(_, k)| KeyScale::parse(k).is_some()) {
+        // The command takes no clip, so a key that starts after a given clip can't be told here.
+        out["note"] = json!(
+            "the scale follows the session key, but the session has no key, so notes are not snapped until a key is added or a scale is chosen"
+        );
+    }
+    Ok(out)
+}
+
 /// The stored scale setting as it is, absent when following; Undo and Redo carry it over.
 pub(crate) fn scale_setting(edit: &EditState) -> Option<String> {
     text(edit, SCALE_SETTING)
@@ -513,7 +572,8 @@ pub fn midi_editor_scale(s: &Session) -> ScaleChoice {
 
 /// The session key in effect at `at`, if its text reads as a key ("D minor"); otherwise no key.
 pub fn session_key_at(s: &Session, at: Samples) -> Option<KeyScale> {
-    s.key_signatures.iter().rev().find(|(t, _)| *t <= at).and_then(|(_, k)| KeyScale::parse(k))
+    // A session file may list its key changes in any order; of several at one position the last is in force.
+    s.key_signatures.iter().filter(|(t, _)| *t <= at).max_by_key(|(t, _)| *t).and_then(|(_, k)| KeyScale::parse(k))
 }
 
 /// Set (or, without `scale`, report) the scale the MIDI Editor highlights. The reply names it as the
@@ -584,6 +644,50 @@ pub(super) fn seq_mut<'a>(e: &'a mut Engine, id: ClipId, cmd: &str) -> Result<&'
     }
 }
 
+/// A new instrument track with the default instrument, named after `source` plus `suffix` and
+/// placed right under it. It keeps the source's timebase, so notes moved there stay on the same
+/// beats when the tempo changes, its key names and colour, and its folder and output, so the notes
+/// keep playing through the mix they came from.
+pub(super) fn new_note_track(s: &mut Session, source: TrackId, suffix: &str) -> TrackId {
+    let (name, ticks, color, folder, output) = s.track(source).map_or_else(
+        || (suffix.to_string(), true, Default::default(), None, Route::Main),
+        |t| (format!("{} {suffix}", t.name), t.ticks_timebase, t.color, t.folder, t.mixer.output.clone()),
+    );
+    let nt = s.add_track(TrackKind::Instrument, ChannelFormat::Stereo, Some(&name));
+    let key_names = super::key_names::key_names_of_copy(&s.edit, source, nt);
+    s.edit.flags.extend(key_names);
+    if let (Some(i), Some(ni)) = (s.track_index(source), s.track_index(nt)) {
+        let tr = s.tracks.remove(ni);
+        s.tracks.insert((i + 1).min(s.tracks.len()), tr);
+    }
+    if let Some(t) = s.track_mut(nt) {
+        t.ticks_timebase = ticks;
+        t.color = color;
+        t.folder = folder;
+        t.mixer.output = output;
+        t.instrument = Some(Insert::new(super::track::DEFAULT_INSTRUMENT));
+    }
+    nt
+}
+
+/// Puts `notes` on `track`, which [`new_note_track`] made for this command, in a copy of clip
+/// `from`: the same place, length, swing and Clip Effects, a new id, and only these notes.
+/// Controllers and SysEx stay on `from`. (Split, trim, Merge MIDI and consolidate re-anchor packets
+/// to the new clip start.) It clears nothing: the track holds only this command's other copies, and
+/// clips that overlapped on the source keep each other there, with all their notes. Returns the new
+/// clip's id.
+pub(super) fn place_notes(s: &mut Session, track: TrackId, from: &Clip, notes: Vec<Note>) -> ClipId {
+    let mut c = from.clone();
+    c.id = crate::clip_effects::id_for_copy(s, from.id);
+    c.content = ClipContent::Midi { sequence: Sequence { notes, ctrls: Vec::new(), sysex: Vec::new() } };
+    let id = c.id;
+    if let Some(pl) = s.track_mut(track).and_then(|t| t.playlist_mut()) {
+        pl.clips.push(c);
+        pl.sort();
+    }
+    id
+}
+
 /// Runs `edit` on a copy of MIDI clip `id`'s sequence and stores the copy only if it changed, so
 /// an edit that changes nothing leaves no undo step and keeps Redo. `None` if `id` is not a MIDI clip.
 pub(super) fn edit_seq<R>(e: &mut Engine, id: ClipId, edit: impl FnOnce(&mut Sequence) -> R) -> Option<R> {
@@ -595,6 +699,25 @@ pub(super) fn edit_seq<R>(e: &mut Engine, id: ClipId, edit: impl FnOnce(&mut Seq
         *seq = next;
     }
     Some(r)
+}
+
+/// [`edit_seq`] that also sorts the copy ([`sort_tracked`]) and gives where each note went in the
+/// sort. `edit` must leave the notes and controllers in the order it found them: they are compared
+/// with the old ones, by place in the list, to keep the clip's Step Swing history
+/// ([`crate::clip_effects::follow_swing`]). `None` if `id` is not a MIDI clip.
+pub(super) fn edit_seq_sorted<R>(e: &mut Engine, id: ClipId, edit: impl FnOnce(&mut Sequence) -> R) -> Option<(R, Vec<usize>)> {
+    let (r, new_of, before, after) = edit_seq(e, id, |sequence| {
+        let before = (sequence.notes.clone(), sequence.ctrls.clone());
+        let r = edit(sequence);
+        let after = (sequence.notes.clone(), sequence.ctrls.clone());
+        let new_of = sort_tracked(sequence);
+        (r, new_of, before, after)
+    })?;
+    // The notes Step Swing moved are known by what they are now: the edit may change that too.
+    if before.0 != after.0 {
+        crate::clip_effects::follow_swing(e.session_mut(), id, (&before.0, &after.0), (&before.1, &after.1));
+    }
+    Some((r, new_of))
 }
 
 fn notes(e: &mut Engine, p: &Value) -> Result<Value> {
@@ -626,8 +749,14 @@ fn new_clip(e: &mut Engine, p: &Value) -> Result<Value> {
 
 fn note_add(e: &mut Engine, p: &Value) -> Result<Value> {
     let id = clip_id(p, "midi.note_add")?;
+    let pitch = i64_or(p, "pitch", 60).clamp(0, 127);
+    let to_scale = match p.get("to_scale") {
+        None | Some(Value::Null) => false,
+        Some(v) => v.as_bool().ok_or_else(|| bad("midi.note_add", "`to_scale` must be true or false"))?,
+    };
+    let pitch = if to_scale { scale_for(e, id, "midi.note_add")?.clamp_midi(pitch) } else { pitch as u8 };
     let n = Note {
-        pitch: i64_or(p, "pitch", 60).clamp(0, 127) as u8,
+        pitch,
         velocity: i64_or(p, "velocity", 100).clamp(1, 127) as u8,
         release_velocity: 64,
         channel: i64_or(p, "channel", 0).clamp(0, 15) as u8,
@@ -718,6 +847,16 @@ fn notes_move(e: &mut Engine, p: &Value) -> Result<Value> {
     let idx = indices(p, "midi.notes_move")?;
     let dt = i64_or(p, "ticks", 0);
     let ds = i64_or(p, "semitones", 0);
+    let steps = match p.get("scale_steps") {
+        None | Some(Value::Null) => None,
+        Some(_) if p.get("semitones").is_some_and(|v| !v.is_null()) => {
+            return Err(bad("midi.notes_move", "give `semitones` or `scale_steps`, not both"));
+        }
+        Some(v) => {
+            let n = v.as_i64().ok_or_else(|| bad("midi.notes_move", "`scale_steps` must be a whole number"))?;
+            Some((scale_for(e, id, "midi.notes_move")?, n))
+        }
+    };
     let run = e.note_steps.take();
     // With `copy`, the notes stay where they are and moved copies of them are added.
     let copy = p.get("copy").and_then(Value::as_bool).unwrap_or(false);
@@ -739,7 +878,13 @@ fn notes_move(e: &mut Engine, p: &Value) -> Result<Value> {
         Some(m) => dt.max(0i64.saturating_sub(m).min(0)),
         None => dt,
     };
-    let shift = |n: &Note| Note { start: n.start.saturating_add(dt).max(0), pitch: i64::from(n.pitch).saturating_add(ds).clamp(0, 127) as u8, ..*n };
+    let shift = |n: &Note| {
+        let pitch = match steps {
+            Some((k, steps)) => k.step_midi(n.pitch, steps),
+            None => i64::from(n.pitch).saturating_add(ds).clamp(0, 127) as u8,
+        };
+        Note { start: n.start.saturating_add(dt).max(0), pitch, ..*n }
+    };
     // A copy that lands on its own note (a move held back at tick 0 or at the pitch range's edge)
     // would only stack a duplicate on it, and one that starts past the clip's end would neither be
     // drawn nor played: leave those copies out.
@@ -1520,6 +1665,36 @@ pub(super) fn sort_notes_by<K: Ord>(seq: &mut Sequence, key: impl Fn(&Note) -> K
     new_of
 }
 
+fn notes_to_new_track(e: &mut Engine, p: &Value) -> Result<Value> {
+    let cmd = "midi.notes_to_new_track";
+    let id = clip_id(p, cmd)?;
+    let picked: BTreeSet<usize> = indices(p, cmd)?.into_iter().collect();
+    // Read wrongly, a copy would remove the notes from the source.
+    let copy = match p.get("copy") {
+        None | Some(Value::Null) => false,
+        Some(v) => v.as_bool().ok_or_else(|| bad(cmd, "`copy` must be true or false"))?,
+    };
+    let (track, clip) = e.session().find_clip(id).map(|(t, c)| (t, c.clone())).ok_or_else(|| bad(cmd, "no such clip"))?;
+    let ClipContent::Midi { sequence } = &clip.content else { return Err(bad(cmd, "not a MIDI clip")) };
+    let (moved, kept): (Vec<(usize, &Note)>, Vec<(usize, &Note)>) = sequence.notes.iter().enumerate().partition(|(i, _)| picked.contains(i));
+    if moved.is_empty() {
+        return Err(bad(cmd, "no notes at those indices"));
+    }
+    let moved: Vec<Note> = moved.into_iter().map(|(_, n)| *n).collect();
+    let kept: Vec<Note> = kept.into_iter().map(|(_, n)| *n).collect();
+    let n = moved.len();
+    let s = e.session_mut();
+    if !copy
+        && let Some(c) = s.find_clip_mut(id)
+        && let ClipContent::Midi { sequence } = &mut c.content
+    {
+        sequence.notes = kept;
+    }
+    let nt = new_note_track(s, track, if copy { "Copy" } else { "Split" });
+    let nc = place_notes(s, nt, &clip, moved);
+    Ok(json!({"track": nt, "clip": nc, "notes": n, "copy": copy}))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1573,6 +1748,113 @@ mod tests {
         e.execute("midi.scale", &json!({"scale": "follow"})).unwrap();
         assert!(e.redo());
         assert_eq!(midi_editor_scale(e.session()), ScaleChoice::Follow, "redoing an edit keeps following");
+    }
+
+    /// An engine with one MIDI clip holding C–E–G (60, 64, 67), in C major.
+    fn c_major_chord() -> (Engine, u64) {
+        let mut e = Engine::default();
+        let t = e.session_mut().add_track(TrackKind::Instrument, ChannelFormat::Stereo, Some("Keys"));
+        let clip = e.execute("midi.new_clip", &json!({"track": t.0})).unwrap()["clip"].as_u64().unwrap();
+        for pitch in [60, 64, 67] {
+            e.execute("midi.note_add", &json!({"clip": clip, "pitch": pitch, "start_ticks": 0})).unwrap();
+        }
+        e.execute("midi.scale", &json!({"scale": "major", "root": "C"})).unwrap();
+        (e, clip)
+    }
+
+    fn pitches(e: &mut Engine, clip: u64) -> Vec<u64> {
+        let r = e.execute("midi.notes", &json!({"clip": clip})).unwrap();
+        r["notes"].as_array().unwrap().iter().map(|n| n["pitch"].as_u64().unwrap()).collect()
+    }
+
+    #[test]
+    fn notes_move_by_scale_steps_and_keep_the_chord_in_key() {
+        let (mut e, clip) = c_major_chord();
+        e.execute("midi.notes_move", &json!({"clip": clip, "indices": [0, 1, 2], "scale_steps": 1})).unwrap();
+        assert_eq!(pitches(&mut e, clip), [62, 65, 69], "C–E–G up one step is D–F–A");
+        // Far past the top, each note stops at the highest C-major pitch in MIDI range (127, G).
+        e.execute("midi.notes_move", &json!({"clip": clip, "indices": [0, 1, 2], "scale_steps": i64::MAX})).unwrap();
+        assert_eq!(pitches(&mut e, clip), [127, 127, 127]);
+    }
+
+    #[test]
+    fn copies_moved_by_scale_steps_leave_the_chord_in_place() {
+        let (mut e, clip) = c_major_chord();
+        e.execute("midi.notes_move", &json!({"clip": clip, "indices": [0, 1, 2], "ticks": 960, "scale_steps": 1, "copy": true})).unwrap();
+        assert_eq!(pitches(&mut e, clip), [60, 64, 67, 62, 65, 69], "C–E–G stays and its copy is D–F–A");
+    }
+
+    #[test]
+    fn a_move_of_zero_scale_steps_keeps_an_off_scale_pitch() {
+        let (mut e, clip) = c_major_chord();
+        e.execute("midi.note_add", &json!({"clip": clip, "pitch": 61, "start_ticks": 960})).unwrap();
+        // A drag that only moves notes in time sends zero steps.
+        e.execute("midi.notes_move", &json!({"clip": clip, "indices": [3], "ticks": 480, "scale_steps": 0})).unwrap();
+        assert_eq!(pitches(&mut e, clip), [60, 64, 67, 61], "C♯ stays C♯");
+    }
+
+    #[test]
+    fn scale_steps_without_a_scale_or_with_semitones_change_nothing() {
+        let (mut e, clip) = c_major_chord();
+        let both = json!({"clip": clip, "indices": [0], "semitones": 1, "scale_steps": 1});
+        assert!(e.execute("midi.notes_move", &both).is_err());
+        assert!(e.execute("midi.note_add", &json!({"clip": clip, "pitch": 61, "to_scale": "yes"})).is_err());
+        e.execute("midi.scale", &json!({"scale": "none"})).unwrap();
+        assert!(e.execute("midi.notes_move", &json!({"clip": clip, "indices": [0], "scale_steps": 1})).is_err());
+        assert!(e.execute("midi.note_add", &json!({"clip": clip, "pitch": 61, "to_scale": true})).is_err());
+        assert_eq!(pitches(&mut e, clip), [60, 64, 67]);
+    }
+
+    #[test]
+    fn a_note_added_to_the_scale_takes_the_nearest_scale_pitch() {
+        let (mut e, clip) = c_major_chord();
+        e.execute("midi.note_add", &json!({"clip": clip, "pitch": 70, "start_ticks": 960, "to_scale": true})).unwrap();
+        assert_eq!(pitches(&mut e, clip), [60, 64, 67, 69], "B♭ is between A and B: the lower one");
+        // Following the session key works the same way.
+        e.execute("event.add_key_change", &json!({"key": "D major", "at": 0})).unwrap();
+        e.execute("midi.scale", &json!({"scale": "follow"})).unwrap();
+        e.execute("midi.note_add", &json!({"clip": clip, "pitch": 65, "start_ticks": 1920, "to_scale": true})).unwrap();
+        assert_eq!(pitches(&mut e, clip), [60, 64, 67, 69, 64], "F is between E and F♯ in D major: the lower one");
+    }
+
+    #[test]
+    fn snap_to_scale_is_saved_and_kept_by_undo() {
+        let (mut e, _) = c_major_chord();
+        assert!(!midi_editor_scale_snap(e.session()));
+        e.execute("midi.scale_snap", &json!({})).unwrap();
+        assert!(midi_editor_scale_snap(e.session()));
+        let back = Session::from_json(&e.session().to_json().unwrap()).unwrap();
+        assert!(midi_editor_scale_snap(&back), "saved with the session");
+        // The notes were added before the toggle, so the session Undo goes back to has it off.
+        assert!(e.undo());
+        assert!(midi_editor_scale_snap(e.session()), "undoing an edit keeps Snap to Scale on");
+        e.execute("midi.scale_snap", &json!({"on": false})).unwrap();
+        assert!(e.redo());
+        assert!(!midi_editor_scale_snap(e.session()), "redoing an edit keeps it off");
+        let scale = e.execute("midi.scale", &json!({})).unwrap();
+        let r = e.execute("midi.scale_snap", &json!({"on": true})).unwrap();
+        assert_eq!((&r["scale"], &r["root"]), (&scale["scale"], &scale["root"]), "the reply names the scale as midi.scale does");
+        e.execute("midi.scale", &json!({"scale": "none"})).unwrap();
+        let r = e.execute("midi.scale_snap", &json!({"on": true})).unwrap();
+        assert!(r["note"].is_string(), "turning it on with no scale says it has no effect");
+        assert!(e.execute("midi.scale_snap", &json!({"on": "yes"})).is_err());
+    }
+
+    #[test]
+    fn snap_to_scale_warns_when_following_a_session_with_no_key() {
+        let (mut e, _) = c_major_chord();
+        e.execute("midi.scale", &json!({"scale": "follow"})).unwrap();
+        let r = e.execute("midi.scale_snap", &json!({"on": true})).unwrap();
+        assert!(r["note"].is_string(), "following with no session key snaps nothing");
+        let r = e.execute("midi.scale_snap", &json!({"on": false})).unwrap();
+        assert!(r.get("note").is_none(), "turning it off needs no warning");
+        e.execute("event.add_key_change", &json!({"key": "D major", "at": 0})).unwrap();
+        let r = e.execute("midi.scale_snap", &json!({"on": true})).unwrap();
+        assert!(r.get("note").is_none(), "a session key gives a scale to follow");
+        e.execute("midi.scale", &json!({"scale": "major", "root": "C"})).unwrap();
+        e.session_mut().key_signatures.clear();
+        let r = e.execute("midi.scale_snap", &json!({"on": true})).unwrap();
+        assert!(r.get("note").is_none(), "a chosen scale needs no key");
     }
 
     #[test]
@@ -1650,6 +1932,15 @@ mod tests {
         assert_eq!(session_key_at(s, 48000), None, "unreadable key text is no key");
         assert_eq!(ScaleChoice::Follow.resolve(s, 96000), Some(KeyScale::new(10, Scale::Major)));
         assert_eq!(ScaleChoice::Off.resolve(s, 96000), None);
+    }
+
+    #[test]
+    fn following_reads_key_changes_stored_out_of_order_in_time_order() {
+        let mut e = Engine::default();
+        e.session_mut().key_signatures = [(48000, "C major"), (48000, "E minor"), (0, "A minor")].map(|(at, k)| (at, k.to_owned())).to_vec();
+        let s = e.session();
+        assert_eq!(session_key_at(s, 47999), Some(KeyScale::new(9, Scale::NaturalMinor)));
+        assert_eq!(session_key_at(s, 48000), Some(KeyScale::new(4, Scale::NaturalMinor)), "the last of two at one position");
     }
 
     #[test]
@@ -2762,6 +3053,62 @@ mod tests {
         assert_eq!(e.execute("midi.notes", &json!({"clip": clip})).unwrap(), before);
         // Out-of-range indices are still ignored, as documented.
         assert!(e.execute("midi.note_delete", &json!({"clip": clip, "indices": [99]})).is_ok());
+    }
+
+    #[test]
+    fn notes_to_new_track_moves_exactly_the_given_notes() {
+        let mut e = Engine::default();
+        let t = e.session_mut().add_track(TrackKind::Instrument, ChannelFormat::Stereo, Some("Keys"));
+        let clip = e.execute("midi.new_clip", &json!({"track": t.0})).unwrap()["clip"].as_u64().unwrap();
+        for pitch in [60, 62, 64] {
+            e.execute("midi.note_add", &json!({"clip": clip, "pitch": pitch, "start_ticks": 0})).unwrap();
+        }
+        let pitches = |e: &Engine, c: u64| -> Vec<u8> {
+            match e.session().find_clip(ClipId(c)).map(|(_, x)| &x.content) {
+                Some(ClipContent::Midi { sequence }) => sequence.notes.iter().map(|n| n.pitch).collect(),
+                _ => Vec::new(),
+            }
+        };
+        let r = e.execute("midi.notes_to_new_track", &json!({"clip": clip, "indices": [0, 2]})).unwrap();
+        assert_eq!(pitches(&e, r["clip"].as_u64().unwrap()), [60, 64]);
+        assert_eq!(pitches(&e, clip), [62]);
+        let r = e.execute("midi.notes_to_new_track", &json!({"clip": clip, "indices": [0], "copy": true})).unwrap();
+        assert_eq!(pitches(&e, r["clip"].as_u64().unwrap()), [62]);
+        assert_eq!(pitches(&e, clip), [62], "a copy leaves the source as it was");
+        assert!(e.execute("midi.notes_to_new_track", &json!({"clip": clip, "indices": [5]})).is_err());
+    }
+
+    #[test]
+    fn notes_moved_from_a_track_in_a_folder_keep_its_folder_output_and_colour() {
+        let mut e = Engine::default();
+        let t = e.session_mut().add_track(TrackKind::Instrument, ChannelFormat::Stereo, Some("Violins"));
+        let folder = e.execute("track.new", &json!({"kind": "folder", "name": "Strings"})).unwrap()["tracks"][0].clone();
+        e.execute("track.move_to_folder", &json!({"tracks": [t.0], "folder": folder})).unwrap();
+        e.execute("track.color", &json!({"tracks": [t.0], "color": [1, 2, 3]})).unwrap();
+        let clip = e.execute("midi.new_clip", &json!({"track": t.0})).unwrap()["clip"].clone();
+        e.execute("midi.note_add", &json!({"clip": clip, "pitch": 60, "start_ticks": 0})).unwrap();
+        let r = e.execute("midi.notes_to_new_track", &json!({"clip": clip, "indices": [0]})).unwrap();
+        let s = e.session();
+        let (src, new) = (s.track(t).unwrap(), s.track(TrackId(r["track"].as_u64().unwrap())).unwrap());
+        assert!(src.folder.is_some());
+        assert_eq!(new.folder, src.folder);
+        assert_eq!(new.mixer.output, src.mixer.output);
+        assert!(matches!(new.mixer.output, Route::Bus(_)), "the folder's bus");
+        assert_eq!(new.color, [1, 2, 3]);
+    }
+
+    #[test]
+    fn a_copy_flag_that_is_not_a_bool_is_refused_and_moves_nothing() {
+        let mut e = Engine::default();
+        let t = e.session_mut().add_track(TrackKind::Instrument, ChannelFormat::Stereo, Some("Keys"));
+        let clip = e.execute("midi.new_clip", &json!({"track": t.0})).unwrap()["clip"].clone();
+        e.execute("midi.note_add", &json!({"clip": clip, "pitch": 60, "start_ticks": 0})).unwrap();
+        let tracks = e.session().tracks.len();
+        for copy in [json!("true"), json!(1)] {
+            assert!(e.execute("midi.notes_to_new_track", &json!({"clip": clip, "indices": [0], "copy": copy})).is_err());
+        }
+        assert_eq!(e.execute("midi.notes", &json!({"clip": clip})).unwrap()["notes"].as_array().map(Vec::len), Some(1));
+        assert_eq!(e.session().tracks.len(), tracks);
     }
 
     #[test]

@@ -191,12 +191,12 @@ pub struct SeparateState {
     /// The window was seen on a connected monitor, or brought back to one, since it opened or left full screen.
     on_screen: bool,
     /// The connected monitors ([`monitor`]), when the desktop app has just been asked for them.
-    monitors: Option<Vec<Rect>>,
+    pub(super) monitors: Option<Vec<Rect>>,
 }
 
 /// What to take the backend for before the first frame has asked it. The browser build is the one that draws every
 /// window inside the main one, and a command can arrive before its first frame.
-const EMBEDDED_UNTIL_ASKED: bool = cfg!(target_arch = "wasm32");
+pub(crate) const EMBEDDED_UNTIL_ASKED: bool = cfg!(target_arch = "wasm32");
 
 /// Why the picture cannot have its own window or go full screen here, or `None` where it can.
 pub fn separate_unsupported(app: &SoundApp) -> Option<&'static str> {
@@ -267,7 +267,7 @@ fn status(app: &SoundApp, ui: &mut egui::Ui, p: &Picture, slot: Rect, row_reason
     // A window of its own is painted like a panel, the one inside SoundCraft like a raised panel.
     let t = crate::theme::Tokens::current();
     let behind = if app.ui.video_separate { t.panel_bg } else { t.panel_bg2 };
-    let color = crate::theme::caption(t.text_dim, t.text, &[behind]);
+    let color = crate::theme::quiet_caption(&t, behind);
     let mut slot = ui.new_child(egui::UiBuilder::new().max_rect(slot).layout(egui::Layout::left_to_right(egui::Align::Center)));
     slot.add(egui::Label::new(egui::RichText::new(text).font(font).color(color)).truncate());
 }
@@ -508,10 +508,11 @@ fn video_separate(app: &mut SoundApp, ctx: &egui::Context) {
 }
 
 /// Whether the desktop app should hand over the connected monitors ([`set_monitors`]): the separate window has just
-/// opened or left full screen, and is still to be found on one of them. The Video window can't ask for them itself,
-/// egui knows no more than the size of the monitor a window is on.
+/// opened or left full screen, or a native plugin window has just opened, and is still to be found on one of them. They
+/// can't ask for them themselves, egui knows no more than the size of the monitor a window is on.
 pub fn wants_monitors(app: &SoundApp) -> bool {
-    app.ui.show_video && app.ui.video_separate && !app.ui.video_fullscreen && !app.video_window.on_screen
+    let video = app.ui.show_video && app.ui.video_separate && !app.ui.video_fullscreen && !app.video_window.on_screen;
+    video || app.native_plugins.wants_monitors()
 }
 
 /// The connected monitors, each as [`monitor`] gives it.
@@ -546,6 +547,12 @@ fn bring_on_screen(app: &mut SoundApp, ctx: &egui::Context, as_window: bool, out
     }
     let Some(monitors) = state.monitors.take() else { return false };
     state.on_screen = true;
+    bring_to(ctx, outer, &monitors)
+}
+
+/// Moves the window `ctx` draws, which is at `outer`, beside the main one when it is on none of the `monitors`, and says
+/// whether it did.
+pub(super) fn bring_to(ctx: &egui::Context, outer: Option<Rect>, monitors: &[Rect]) -> bool {
     // No place: the OS doesn't tell where windows are (Wayland), and doesn't let them be put anywhere either.
     let Some(outer) = outer else { return false };
     let zoom = ctx.zoom_factor();
@@ -554,7 +561,7 @@ fn bring_on_screen(app: &mut SoundApp, ctx: &egui::Context, as_window: bool, out
         (placing_scale(i.viewport(), zoom), main)
     });
     let beside = main.map(|(at, scale)| (at + egui::Vec2::splat(BESIDE)) * scale);
-    let Some(to) = reachable_place(outer * scale, scale, &monitors, beside) else { return false };
+    let Some(to) = reachable_place(outer * scale, scale, monitors, beside) else { return false };
     ctx.send_viewport_cmd(egui::ViewportCommand::OuterPosition(to / scale));
     true
 }

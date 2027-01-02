@@ -1,4 +1,4 @@
-//! The IR Reverb in its plugin window: which impulse response it plays, drawn as a waveform with
+//! The Convolution Reverb in its plugin window: which impulse response it plays, drawn as a waveform with
 //! the part that Length leaves out dimmed, and the buttons that load one from an audio file and
 //! take it away. An audio file dropped on the window loads too, and Previous and Next go through a
 //! folder of responses. All of it goes through `mix.impulse_load`, `mix.impulse_step` and
@@ -11,13 +11,15 @@ use serde_json::json;
 use soundcraft_model::{Insert, TrackId};
 use std::path::Path;
 
-/// The built-in IR Reverb's plugin id.
+/// The built-in Convolution Reverb's plugin id.
 pub const REVERB: &str = "ir_reverb";
 
-/// What the window says about the response in `ins`: its name, length, width and rate, that its
-/// audio is missing, or that there is none.
-pub fn response_line(app: &SoundApp, ins: &Insert) -> String {
+/// What the window says about the response in `ins` on track `tid`: its name, length, width and
+/// rate, that its audio is missing, or that there is none.
+pub fn response_line(app: &SoundApp, tid: TrackId, ins: &Insert) -> String {
     let s = app.engine.session();
+    let main = soundcraft_mix::main_channels(s);
+    let stereo_track = s.track(tid).is_some_and(|t| soundcraft_mix::strip_processing_format(t, main).channels() == 2);
     let source = ins.sample.and_then(|id| s.source(id));
     let audio = ins.sample.and_then(|id| s.pool.get(id));
     match (source, audio) {
@@ -27,6 +29,8 @@ pub fn response_line(app: &SoundApp, ins: &Insert) -> String {
             let width = match a.buffer.num_channels() {
                 1 => "mono".to_string(),
                 2 => "stereo".to_string(),
+                4 if stereo_track => crate::localization::text("true stereo (LL, LR, RL, RR)").to_string(),
+                4 => crate::localization::text("true stereo, which only a stereo track plays in full").to_string(),
                 n => format!("{n} ch"),
             };
             format!("{} · {secs:.2} s · {width} · {:.1} kHz", src.name, f64::from(rate) / 1000.0)
@@ -47,7 +51,8 @@ pub fn impulse_strip(app: &mut SoundApp, ui: &mut Ui, tid: TrackId, slot: usize,
         } else {
             load.on_disabled_hover_text(crate::localization::text("No file chooser here: load a response with the mix.impulse_load command"))
         };
-        if load.clicked()
+        let key = egui::Id::unique(("mix.impulse_load", tid.0, slot));
+        if crate::panels::plugin_native::file_dialog_due(app, ui.ctx(), key, load.clicked())
             && let Some(pick) = &app.services.pick_open
             && let Some(path) = pick("mix.impulse_load", craft_audio::DECODE_EXTENSIONS)
         {
@@ -66,7 +71,7 @@ pub fn impulse_strip(app: &mut SoundApp, ui: &mut Ui, tid: TrackId, slot: usize,
     // The buttons may have changed what the slot plays: from here on it is about what it plays now.
     let now = app.engine.session().track(tid).and_then(|t| t.mixer.inserts.get(slot)?.clone());
     let ins = now.as_ref().unwrap_or(ins);
-    let mut line = response_line(app, ins);
+    let mut line = response_line(app, tid, ins);
     if let Some((place, of)) = ins.sample.and_then(|id| app.engine.impulse_place(id, Path::new(&app.ui.impulse_folder))) {
         line.push_str(&crate::localized_format!(" · {place} of {of}", place = place, of = of));
     }
@@ -83,13 +88,17 @@ fn folder_rows(app: &mut SoundApp, ui: &mut Ui, tid: TrackId, slot: usize) {
         return;
     }
     ui.horizontal(|ui| {
-        if let Some(pick) = &app.services.pick_folder
-            && ui.button(crate::localization::text("Response Folder…")).clicked()
-            && let Some(folder) = pick(Path::new(&app.ui.impulse_folder))
-        {
-            match crate::dialogs::unicode(&folder) {
-                Ok(folder) => app.ui.impulse_folder = folder.to_string(),
-                Err(e) => app.ui.status = crate::localization::error_text(&e.to_string()),
+        if app.services.pick_folder.is_some() {
+            let choose = ui.button(crate::localization::text("Response Folder…"));
+            let key = egui::Id::unique(("impulse_folder", tid.0, slot));
+            if crate::panels::plugin_native::file_dialog_due(app, ui.ctx(), key, choose.clicked())
+                && let Some(pick) = &app.services.pick_folder
+                && let Some(folder) = pick(Path::new(&app.ui.impulse_folder))
+            {
+                match crate::dialogs::unicode(&folder) {
+                    Ok(folder) => app.ui.impulse_folder = folder.to_string(),
+                    Err(e) => app.ui.status = crate::localization::error_text(&e.to_string()),
+                }
             }
         }
         if let Some(name) = Path::new(&app.ui.impulse_folder).file_name() {
@@ -137,10 +146,13 @@ fn response_picture(app: &SoundApp, ui: &mut Ui, ins: &Insert) {
     let t = Tokens::current();
     let (r, _) = ui.allocate_exact_size(vec2(ui.available_width().max(300.0), 72.0), Sense::hover());
     let p = ui.painter_at(r);
-    p.rect_filled(r, 4.0, t.playlist_bg);
+    p.rect_filled(r, 4.0, t.waveform_ground);
     p.rect_stroke(r, 4.0, Stroke::new(1.0, t.border), StrokeKind::Inside);
     let Some(audio) = ins.sample.and_then(|id| app.engine.session().pool.get(id)) else {
-        p.text(r.center(), Align2::CENTER_CENTER, crate::localization::text("Drop an impulse response here"), regular(12.0), t.text_dim);
+        // A native window takes no drop (its Load button opens a file), so it does not offer one.
+        if !app.native_plugins.has(ui.ctx().viewport_id()) {
+            p.text(r.center(), Align2::CENTER_CENTER, crate::localization::text("Drop an impulse response here"), regular(12.0), t.text_dim);
+        }
         return;
     };
     let played = (f64::from(audio.buffer.sample_rate) * f64::from(soundcraft_dsp::plugins::convolution::MAX_IMPULSE_SECONDS)) as usize;
@@ -148,12 +160,12 @@ fn response_picture(app: &SoundApp, ui: &mut Ui, ins: &Insert) {
     crate::sampler_window::waveform(&p, r, audio, frames, t.text.gamma_multiply(0.8));
     let cut = r.min.x + r.width() * heard_share(ins);
     if cut < r.max.x - 0.5 {
-        p.rect_filled(Rect::from_min_max(pos2(cut, r.min.y), r.max), 0.0, t.playlist_bg.gamma_multiply(0.75));
+        p.rect_filled(Rect::from_min_max(pos2(cut, r.min.y), r.max), 0.0, t.waveform_ground.gamma_multiply(0.75));
         p.line_segment([pos2(cut, r.min.y), pos2(cut, r.max.y)], Stroke::new(1.5, t.accent));
     }
 }
 
-/// Remembers `r` as a place where a dropped audio file becomes the response of the IR Reverb in
+/// Remembers `r` as a place where a dropped audio file becomes the response of the Convolution Reverb in
 /// `slot` of track `t`, and outlines it while files are dragged over it.
 pub fn drop_target(app: &mut SoundApp, ctx: &egui::Context, layer: egui::LayerId, r: Rect, t: TrackId, slot: usize) {
     app.impulse_drop_targets.push((r, t, slot));
@@ -170,8 +182,8 @@ pub fn drop_target(app: &mut SoundApp, ctx: &egui::Context, layer: egui::LayerId
 }
 
 impl SoundApp {
-    /// The IR Reverb a drop at `pos` loads into: the window under the pointer. Without a position
-    /// (some platforms report none during a drag), a single open IR Reverb window takes it.
+    /// The Convolution Reverb a drop at `pos` loads into: the window under the pointer. Without a position
+    /// (some platforms report none during a drag), a single open Convolution Reverb window takes it.
     /// With it, how far to the front its window is drawn (0 without a position): of windows
     /// that overlap under the pointer, the one in front is taken.
     pub(crate) fn drop_reverb_in_front(&self, pos: Option<egui::Pos2>) -> Option<(TrackId, usize, usize)> {

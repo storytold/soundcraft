@@ -84,10 +84,12 @@ mod tests {
                 output_latency: latency::ReportedLatency::default(),
                 probe: Default::default(),
                 one_device: AtomicBool::new(true),
+                moved: Default::default(),
                 audition: Default::default(),
                 heard: Default::default(),
                 preview: Default::default(),
                 unplayable: Default::default(),
+                held: Default::default(),
             });
             let (tx, sent) = channel();
             let (to_callback, rx) = channel();
@@ -120,12 +122,14 @@ mod tests {
                 device_id: String::new(),
                 device_rate: 48_000,
                 device_channels: 2,
+                channel_names: Vec::new(),
                 extras: Default::default(),
                 main_device_channels: 2,
                 device_buffer: None,
                 device_buffer_range: None,
                 device_buffer_running: None,
                 silent: false,
+                opened_input: Mutex::new(None),
             };
             Late { player, sent, to_callback, callback }
         }
@@ -155,6 +159,46 @@ mod tests {
         fn read(&self) -> (bool, Samples) {
             (self.player.is_playing(), self.player.position())
         }
+    }
+
+    /// Each callback requests 10 ms of sound, with its first frame due 10 ms later.
+    /// A UI poll after the second fill must leave the next 5 ms of playing in the take.
+    #[test]
+    fn midi_punch_keeps_an_event_between_the_last_fill_and_the_heard_end() {
+        let mut l = Late::new();
+        let feed = Arc::new(midi::MidiFeed::default());
+        feed.set_connected(1);
+        feed.set_clock(1_000);
+        l.player.shared.output_latency.observe(Some(std::time::Duration::from_millis(10)), 480, 48_000);
+        l.player.set_midi(Arc::clone(&feed));
+        let punch = Range::new(47_520, 48_000);
+        feed.begin_pass_from(punch.start);
+        l.player.set_recording(true);
+        l.player.set_recording_punch(Some(punch), true);
+        assert!(l.player.play(punch.start, Some(96_000), None));
+        l.deliver();
+        l.callback.fill(&mut [0.0; 960], 2);
+        feed.set_clock(11_000);
+        l.callback.fill(&mut [0.0; 960], 2);
+        assert_eq!(l.read(), (true, 48_480));
+        assert_eq!(l.player.heard_lag(48_000), 480);
+        if l.player.position().saturating_sub(l.player.heard_lag(48_000)) >= punch.end && l.player.midi_punch_read() {
+            l.player.end_recording(feed.end_pass());
+            l.deliver();
+        }
+        feed.set_clock(16_000);
+        feed.receive(0, &[0x90, 60, 100]);
+        feed.set_clock(21_000);
+        l.callback.fill(&mut [0.0; 960], 2);
+        let mut events = Vec::new();
+        feed.take_recorded(&mut events);
+        assert_eq!(events.iter().map(|e| e.at).collect::<Vec<_>>(), [47_760]);
+        assert!(l.player.midi_punch_read());
+        l.player.locate(47_520);
+        assert!(!l.player.midi_punch_read());
+        l.deliver();
+        l.render();
+        assert!(!l.player.midi_punch_read());
     }
 
     #[test]

@@ -6,8 +6,11 @@ use crate::controls::EditorUi as _;
 use crate::theme::Tokens;
 use egui::vec2;
 use serde_json::{Value, json};
-use soundcraft_engine::cmd::{BEAT_ANALYSIS_MAX_MINUTES, MIDI_OFFSET_SECONDS};
-use soundcraft_time::{MAX_POSITION, SampleRate, Samples};
+use soundcraft_engine::cmd::{BEAT_ANALYSIS_MAX_MINUTES, MIDI_OFFSET_SECONDS, MidiEditorView};
+use soundcraft_time::{MAX_POSITION, SampleRate, Samples, TICKS_PER_QUARTER};
+
+mod beat_preview;
+use beat_preview::BeatPreview;
 
 #[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
 #[serde(default)]
@@ -18,6 +21,8 @@ pub struct OpsState {
     pub beat_separate: bool,
     pub beat_set_tempo: bool,
     pub beat_result: String,
+    #[serde(skip)]
+    beat_preview: Option<BeatPreview>,
     #[serde(skip)]
     beat_start: String,
     #[serde(skip)]
@@ -67,6 +72,22 @@ pub struct OpsState {
     pub rtp_targets: Vec<soundcraft_model::TrackId>,
     pub rtp_loaded: Option<RtpValues>,
     pub identify_bars: u32,
+    /// Select/Split Notes: which criteria are on, each one's inclusive range (pitch, velocity,
+    /// duration in ticks), and whether to pick the notes outside them instead.
+    pub split_by_pitch: bool,
+    pub split_pitch: (i64, i64),
+    pub split_by_velocity: bool,
+    pub split_velocity: (i64, i64),
+    pub split_by_length: bool,
+    pub split_length: (i64, i64),
+    pub split_invert: bool,
+    /// What the last Select/Split Notes action did, in words.
+    pub split_result: String,
+    /// A Select/Split Notes bound being typed whose text doesn't read as one: the field, its name
+    /// and the text. Its number stays as it was, so the actions wait until the text reads, or
+    /// until the field gives it up and shows its number again or stops being drawn.
+    #[serde(skip)]
+    pub split_unreadable: Option<(egui::Id, String, String)>,
     pub identify_beats: u32,
     pub identify_meter_num: u32,
     pub identify_meter_den: u32,
@@ -90,6 +111,7 @@ impl Default for OpsState {
             beat_separate: true,
             beat_set_tempo: false,
             beat_result: String::new(),
+            beat_preview: None,
             beat_start: String::new(),
             beat_end: String::new(),
             beat_capture: None,
@@ -124,6 +146,15 @@ impl Default for OpsState {
             rtp_targets: Vec::new(),
             rtp_loaded: None,
             identify_bars: 1,
+            split_by_pitch: false,
+            split_pitch: (0, 127),
+            split_by_velocity: true,
+            split_velocity: (100, 127),
+            split_by_length: false,
+            split_length: (0, TICKS_PER_QUARTER),
+            split_invert: false,
+            split_result: String::new(),
+            split_unreadable: None,
             identify_beats: 0,
             identify_meter_num: 4,
             identify_meter_den: 4,
@@ -132,6 +163,15 @@ impl Default for OpsState {
             offset_drag_void: false,
         }
     }
+}
+
+/// The MIDI Operations window's Select/Split Notes operation.
+pub const SELECT_SPLIT: &str = "select/split notes";
+
+/// Open the MIDI Operations window on Select/Split Notes.
+pub fn open_select_split(app: &mut SoundApp) {
+    app.ops.midi_op = SELECT_SPLIT.into();
+    let _ = app.run("window.midi_ops", json!({"value": true}));
 }
 
 /// `s` cut to `max` chars, with an ellipsis when it was longer; cutting by chars never splits a multibyte one.
@@ -192,6 +232,7 @@ impl OpsState {
         self.beat_end.clear();
         self.beat_capture = None;
         self.beat_result.clear();
+        self.beat_preview = None;
         self.beat_range_initialized = false;
     }
 
@@ -199,6 +240,12 @@ impl OpsState {
         self.beat_start = start.to_string();
         self.beat_end = end.to_string();
         self.beat_result.clear();
+    }
+
+    fn cancel_beat_preview_refresh(&mut self) {
+        if let Some(preview) = &mut self.beat_preview {
+            preview.cancel_keyboard_refresh();
+        }
     }
 }
 
@@ -306,6 +353,7 @@ fn checked_beat_analysis_range(bounds: Option<(Samples, Samples)>, sample_rate: 
 fn beat_detective(app: &mut SoundApp, ctx: &egui::Context) {
     let mut open = app.ui.show_beat_detective;
     if !open {
+        app.ops.cancel_beat_preview_refresh();
         app.ops.beat_capture = None;
         app.ops.beat_window_shown = false;
         return;
@@ -325,35 +373,11 @@ fn beat_detective(app: &mut SoundApp, ctx: &egui::Context) {
             }
         }
     }
-    let window = egui::Window::new(crate::localization::text("Beat Analysis")).id(egui::Id::unique("Beat Analysis")).default_size(vec2(360.0, 220.0));
-    crate::os_dialog::tool(ctx, window, &mut open, "Beat Analysis", crate::os_dialog::Size::Free(vec2(360.0, 220.0), egui::Vec2::ZERO), |ui| {
+    let mut keyboard_refresh_due = None;
+    let mut body = |ui: &mut egui::Ui| {
         ui.caption(crate::localization::text("Analyses the captured range on the selected tracks."));
         let range = beat_analysis_range(ui, app);
-        if crate::controls::slider(ui, &mut app.ops.beat_sensitivity, 0.0..=1.0, crate::localization::text("Sensitivity")).changed() {
-            app.ops.beat_result.clear();
-        }
-        if subdivision_menu(ui, &mut app.ops.beat_subdivision) {
-            app.ops.beat_result.clear();
-        }
-        crate::widgets::checkbox(ui, &mut app.ops.beat_separate, crate::localization::text("Separate clips at detected beats"));
-        crate::widgets::checkbox(ui, &mut app.ops.beat_set_tempo, crate::localization::text("Set the session tempo from the beats"));
-        ui.horizontal(|ui| {
-            let analyze = ui.add_enabled_control(range.is_some(), crate::controls::Action::new(crate::localization::text("Analyze"))).clicked();
-            let apply = ui
-                .add_enabled_control(range.is_some(), crate::controls::Action::new(egui::RichText::new(crate::localization::text("Apply")).strong()))
-                .clicked();
-            if let Some((start, end)) = range.filter(|_| analyze || apply) {
-                let mut p = json!({
-                    "start": start, "end": end, "sensitivity": app.ops.beat_sensitivity,
-                    "separate": apply && app.ops.beat_separate, "set_tempo": apply && app.ops.beat_set_tempo,
-                });
-                if !app.ops.beat_subdivision.is_empty() {
-                    p["subdivision"] = json!(app.ops.beat_subdivision);
-                }
-                let r = app.run("event.beat_detective", p);
-                app.ops.beat_result = r.map_or_else(|e| e, |v| v.to_string());
-            }
-        });
+        keyboard_refresh_due = beat_preview::controls(ui, app, range).then(|| ui.ctx().viewport_id());
         ui.rule();
         // The meter fields mirror the meter where the measured span starts (on open and whenever
         // that start or that meter changes), so untouched controls send the meter already
@@ -391,8 +415,24 @@ fn beat_detective(app: &mut SoundApp, ctx: &egui::Context) {
             let s = app.ops.beat_result.clone();
             ui.add(crate::controls::report_text(egui::RichText::new(clip(s, 300)).small()));
         }
+    };
+    let window = egui::Window::new(crate::localization::text("Beat Analysis")).id(egui::Id::unique("Beat Analysis")).default_size(vec2(360.0, 220.0));
+    let native = crate::os_dialog::native(ctx);
+    crate::os_dialog::tool(ctx, window, &mut open, "Beat Analysis", crate::os_dialog::Size::Free(vec2(360.0, 220.0), egui::Vec2::ZERO), |ui| {
+        if native {
+            egui::ScrollArea::vertical().show(ui, &mut body);
+        } else {
+            body(ui);
+        }
     });
     app.ui.show_beat_detective = open;
+    if !open {
+        app.ops.cancel_beat_preview_refresh();
+    } else if let Some(viewport) = keyboard_refresh_due {
+        // Closing the title bar can still run the contents in the closing frame.
+        beat_preview::refresh_keyboard(app);
+        ctx.request_repaint_of(viewport);
+    }
 }
 
 /// Which hits Beat Analysis keeps: every one, or those on a note value, straight, dotted or triplet.
@@ -589,10 +629,23 @@ fn midi_ops(app: &mut SoundApp, ctx: &egui::Context) {
         crate::controls::Picker::from_label(crate::localization::text("Operation"))
             .selected_text(crate::localization::text(&app.ops.midi_op))
             .show_ui(ui, |ui| {
-                for c in ["quantize", "transpose", "change velocity", "change duration", "humanize", "flatten performance", "restore performance"] {
+                for c in [
+                    "quantize",
+                    "transpose",
+                    "change velocity",
+                    "change duration",
+                    "humanize",
+                    SELECT_SPLIT,
+                    "flatten performance",
+                    "restore performance",
+                ] {
                     ui.choose(&mut app.ops.midi_op, c.to_string(), crate::localization::text(c));
                 }
             });
+        if app.ops.midi_op == SELECT_SPLIT {
+            select_split(app, ui);
+            return;
+        }
         match app.ops.midi_op.as_str() {
             "quantize" => {
                 crate::controls::Picker::from_label(crate::localization::text("Grid")).selected_text(app.ops.quant_grid.clone()).show_ui(ui, |ui| {
@@ -659,6 +712,287 @@ fn midi_ops(app: &mut SoundApp, ctx: &egui::Context) {
         }
     });
     app.ui.show_midi_ops = open;
+}
+
+/// How one Select/Split Notes criterion's fields show and read their numbers.
+struct BoundFormat<F, P> {
+    /// Sets the field's range and how it shows its number.
+    field: F,
+    /// Reads typed text as a number, or `None`.
+    parse: P,
+}
+
+/// One Select/Split Notes criterion: a checkbox that turns it on, then the range it picks, each
+/// field shown and read as `format` says. Returns the checkbox.
+fn criterion<F, P>(
+    ui: &mut egui::Ui,
+    on: &mut bool,
+    names: [&str; 3],
+    range: &mut (i64, i64),
+    format: &BoundFormat<F, P>,
+    unreadable: &mut Option<(egui::Id, String, String)>,
+) -> egui::Response
+where
+    F: Fn(egui::DragValue<'_>) -> egui::DragValue<'_>,
+    P: Fn(&str) -> Option<f64>,
+{
+    let [label, from, to] = names.map(crate::localization::text);
+    ui.horizontal(|ui| {
+        let checkbox = crate::widgets::checkbox(ui, on, label);
+        ui.add_enabled_ui(*on, |ui| {
+            bound_field(ui, &mut range.0, from, format, unreadable);
+            ui.caption(crate::localization::text("to"));
+            bound_field(ui, &mut range.1, to, format, unreadable);
+        });
+        checkbox
+    })
+    .inner
+}
+
+/// One bound's field. Typed text that doesn't read as a number leaves the number as it was, as
+/// egui's field does. While the field holds that text it is kept in `unreadable`, so the actions
+/// don't run on a number the field doesn't show; once the field gives the text up and shows its
+/// number again, it is dropped.
+fn bound_field<F, P>(ui: &mut egui::Ui, value: &mut i64, name: &str, format: &BoundFormat<F, P>, unreadable: &mut Option<(egui::Id, String, String)>)
+where
+    F: Fn(egui::DragValue<'_>) -> egui::DragValue<'_>,
+    P: Fn(&str) -> Option<f64>,
+{
+    // The text the field read in this pass, if it read any, and whether it made a number.
+    let read: std::cell::Cell<Option<(String, bool)>> = Default::default();
+    let parse = |t: &str| {
+        let v = (format.parse)(t);
+        read.replace(Some((t.to_owned(), v.is_some())));
+        v
+    };
+    let r = ui.add(crate::widgets::value_box((format.field)(egui::DragValue::new(value)).custom_parser(parse))).accessible_name(name);
+    let mine = unreadable.as_ref().is_some_and(|(id, ..)| *id == r.id);
+    match read.into_inner() {
+        Some((text, false)) if r.has_focus() => *unreadable = Some((r.id, name.to_owned(), text)),
+        Some(_) if mine => *unreadable = None,
+        _ if mine && !r.has_focus() => *unreadable = None,
+        _ => {}
+    }
+}
+
+/// Typed text as a number, as egui's own field reads it: spaces ignored.
+fn number_text(t: &str) -> Option<f64> {
+    t.split_whitespace().collect::<String>().parse().ok()
+}
+
+/// A velocity field.
+fn velocity_field(d: egui::DragValue<'_>) -> egui::DragValue<'_> {
+    d.range(0..=127)
+}
+
+/// A pitch field: the number and its note name ("60 C3"). Typing a number alone works too.
+fn pitch_field(d: egui::DragValue<'_>) -> egui::DragValue<'_> {
+    d.range(0..=127).custom_formatter(|v, _| format!("{v:.0} {}", soundcraft_midi::note_name(v.clamp(0.0, 127.0) as u8)))
+}
+
+/// What a pitch field reads: its number, before the note name it shows.
+fn pitch_text(t: &str) -> Option<f64> {
+    t.split_whitespace().next()?.parse().ok()
+}
+
+/// A duration field: the ticks, and the note value they make exactly ("960 ticks (1/4)").
+fn duration_field(d: egui::DragValue<'_>) -> egui::DragValue<'_> {
+    let ticks = crate::localization::text("ticks");
+    d.range(0..=TICKS_PER_QUARTER * 64).custom_formatter(move |v, _| {
+        let t = v.round() as i64;
+        match soundcraft_engine::cmd::note_value_name(t) {
+            Some(value) => format!("{t} {ticks} ({value})"),
+            None => format!("{t} {ticks}"),
+        }
+    })
+}
+
+/// What a duration field reads: ticks or a note value ("1/16", "1/8t"), as
+/// `event.select_split_notes` does. The ` ticks (1/4)` the field shows after the number is
+/// dropped, and spaces are ignored as in `number_text`, so "1 / 16" and "1/8 t" read as typed.
+fn duration_text(t: &str) -> Option<f64> {
+    let typed = t.split('(').next().unwrap_or(t);
+    let ticks = crate::localization::text("ticks").to_lowercase();
+    let joined: String = typed.split_whitespace().collect::<String>().to_lowercase();
+    let word = ticks.split_whitespace().collect::<String>();
+    let joined = [word.as_str(), "ticks", "tick"].into_iter().filter(|w| !w.is_empty()).find_map(|w| joined.strip_suffix(w)).unwrap_or(&joined);
+    joined.parse().ok().or_else(|| soundcraft_engine::cmd::note_value_ticks(joined).map(|t| t as f64))
+}
+
+/// The Select/Split Notes criteria, shared by the MIDI Operations window and the MIDI Editor's
+/// Select… popup: pitch, velocity and duration ranges, each turned on by its checkbox, and Invert
+/// selection, which picks the notes outside them. Both show it, as they share its state. Returns
+/// the first checkbox, so a caller can move the focus into the form.
+pub(crate) fn select_split_controls(ui: &mut egui::Ui, o: &mut OpsState) -> egui::Response {
+    // A field holds unreadable text only while it has the focus. One that stopped drawing, as the
+    // popup closed or the editor hid, lost the focus with it and no longer shows the text, so it
+    // can't keep the actions here off.
+    if o.split_unreadable.as_ref().is_some_and(|(id, ..)| !ui.memory(|m| m.has_focus(*id))) {
+        o.split_unreadable = None;
+    }
+    let u = &mut o.split_unreadable;
+    let pitch = BoundFormat { field: pitch_field, parse: pitch_text };
+    let first = criterion(ui, &mut o.split_by_pitch, ["Pitch", "Pitch from", "Pitch to"], &mut o.split_pitch, &pitch, u);
+    let velocity = BoundFormat { field: velocity_field, parse: number_text };
+    criterion(ui, &mut o.split_by_velocity, ["Velocity", "Velocity from", "Velocity to"], &mut o.split_velocity, &velocity, u);
+    let duration = BoundFormat { field: duration_field, parse: duration_text };
+    criterion(ui, &mut o.split_by_length, ["Duration", "Duration from", "Duration to"], &mut o.split_length, &duration, u);
+    let hint = crate::localization::text("Type a duration in ticks or as a note value, such as 1/16 or 1/8t.");
+    ui.caption(egui::RichText::new(hint).small());
+    crate::widgets::checkbox(ui, &mut o.split_invert, crate::localization::text("Invert selection"))
+        .on_hover_text(crate::localization::text("Pick the notes outside the ranges instead"));
+    first
+}
+
+/// Why the Select/Split Notes actions can't run as the form stands: a bound's typed text doesn't
+/// read, so they would run on the number it had before; or no criterion is on, so every note would
+/// match, and Delete or Move would take the whole clip.
+pub(crate) fn select_split_refusal(o: &OpsState) -> Option<String> {
+    if let Some((_, field, text)) = &o.split_unreadable {
+        return Some(if text.trim().is_empty() {
+            crate::localized_format!("{field}: type a value.", field = field)
+        } else {
+            crate::localized_format!("{field}: can't read “{text}”.", field = field, text = text)
+        });
+    }
+    let any = o.split_by_pitch || o.split_by_velocity || o.split_by_length;
+    (!any).then(|| crate::localization::text("Turn on Pitch, Velocity or Duration to pick notes.").to_owned())
+}
+
+/// The Select/Split Notes action buttons: Select, Delete, Move to New Track and Copy to New Track.
+/// Returns the clicked one's `action`. Given a reason in `disabled`, they are greyed out and say it.
+pub(crate) fn select_split_actions(ui: &mut egui::Ui, disabled: Option<&str>) -> Option<&'static str> {
+    let mut action = None;
+    ui.horizontal_wrapped(|ui| {
+        for (name, act) in [("Select", "select"), ("Delete", "delete"), ("Move to New Track", "split"), ("Copy to New Track", "copy")] {
+            let button = ui.add_enabled_control(disabled.is_none(), crate::controls::Action::new(crate::localization::text(name)));
+            if button.on_disabled_hover_text(disabled.unwrap_or_default()).clicked() {
+                action = Some(act);
+            }
+        }
+    });
+    action
+}
+
+/// Runs Select/Split Notes `action` with the form's criteria, on `target`'s `clips` when given,
+/// else on the selected MIDI clips. Returns what it did, in words, or why it failed.
+pub(crate) fn run_select_split(app: &mut SoundApp, action: &str, target: Option<Value>) -> Result<String, String> {
+    let mut p = select_split_params(&app.ops, action);
+    if let (Some(Value::Object(t)), Some(p)) = (target, p.as_object_mut()) {
+        p.extend(t);
+    }
+    match app.run("event.select_split_notes", p) {
+        Ok(v) => Ok(select_split_done(app, action, &v)),
+        Err(e) => Err(crate::localization::error_text(&e)),
+    }
+}
+
+/// Select/Split Notes: pick the notes inside every range that is on, then select them in the MIDI
+/// Editor, delete them, or move or copy them to a new instrument track.
+fn select_split(app: &mut SoundApp, ui: &mut egui::Ui) {
+    select_split_controls(ui, &mut app.ops);
+    ui.caption(egui::RichText::new(crate::localization::text("Applies to the selected MIDI clips (or those under the selection).")).small());
+    let refused = select_split_refusal(&app.ops);
+    if let Some(why) = &refused {
+        // The actions grey out away from the checkbox that did it: say why.
+        let said = ui.caption(egui::RichText::new(why).small());
+        ui.ctx().accesskit_node_builder(said.id, |node| node.set_live(egui::accesskit::Live::Polite));
+    }
+    if let Some(act) = select_split_actions(ui, refused.as_deref()) {
+        let (Ok(said) | Err(said)) = run_select_split(app, act, None);
+        app.ops.split_result = said;
+    }
+    if !app.ops.split_result.is_empty() {
+        let said = ui.caption(egui::RichText::new(&app.ops.split_result).small().color(Tokens::current().text_dim));
+        ui.ctx().accesskit_node_builder(said.id, |node| node.set_live(egui::accesskit::Live::Polite));
+    }
+}
+
+/// The `event.select_split_notes` params for `action`, with only the criteria that are on.
+pub(crate) fn select_split_params(o: &OpsState, action: &str) -> Value {
+    let mut p = json!({"action": action});
+    let ranges = [
+        (o.split_by_pitch, "pitch", o.split_pitch),
+        (o.split_by_velocity, "velocity", o.split_velocity),
+        (o.split_by_length, "length", o.split_length),
+    ];
+    for (_, key, (from, to)) in ranges.into_iter().filter(|r| r.0) {
+        p[format!("{key}_from")] = json!(from);
+        p[format!("{key}_to")] = json!(to);
+    }
+    if o.split_invert {
+        p["invert"] = json!(true);
+    }
+    p
+}
+
+/// The indices an `event.select_split_notes` result `v` gives for the notes that matched in
+/// `clip`, as they were before the action ran.
+fn matched_in(v: &Value, clip: soundcraft_model::ClipId) -> Vec<usize> {
+    v["clips"]
+        .as_array()
+        .and_then(|cs| cs.iter().find(|c| c["clip"].as_u64() == Some(clip.0)))
+        .and_then(|c| serde_json::from_value(c["indices"].clone()).ok())
+        .unwrap_or_default()
+}
+
+/// That `count` notes moved to the new `tracks`.
+pub(crate) fn moved_words(count: u64, tracks: &str) -> String {
+    match count {
+        1 => crate::localized_format!("Moved 1 note to {tracks}.", tracks = tracks),
+        _ => crate::localized_format!("Moved {count} notes to {tracks}.", count = count, tracks = tracks),
+    }
+}
+
+/// After a Select/Split Notes action: show a selection in the MIDI Editor, and say what happened.
+/// An action that removed notes from the editor's clip has already dropped the selection there
+/// (`follow_notes`).
+fn select_split_done(app: &mut SoundApp, action: &str, v: &Value) -> String {
+    let matched = v["matched"].as_u64().unwrap_or(0);
+    if matched == 0 {
+        return crate::localization::text("No notes match.").into();
+    }
+    match action {
+        "select" => {
+            let target = crate::panels::midi_editor::target_clip(app);
+            let shown = target.map(|t| matched_in(v, t)).unwrap_or_default();
+            if let Some(t) = target {
+                // Only the piano roll shows a note selection. In the other views it would be out of
+                // sight, and Delete there is Edit › Clear, which takes the whole clip.
+                if MidiEditorView::current(app.engine.session()) != MidiEditorView::PianoRoll {
+                    let _ = app.run("midi.editor_view", json!({"view": MidiEditorView::PianoRoll.id()}));
+                }
+                app.midi.select_notes(t, shown.clone());
+            }
+            let _ = app.run("window.midi_front", json!({}));
+            if shown.len() as u64 != matched {
+                crate::localized_format!(
+                    "Matching notes: {count} in the selected clips, {shown} selected in the MIDI Editor.",
+                    count = matched,
+                    shown = shown.len()
+                )
+            } else if matched == 1 {
+                crate::localized_format!("1 note selected.")
+            } else {
+                crate::localized_format!("{count} notes selected.", count = matched)
+            }
+        }
+        "delete" if matched == 1 => crate::localized_format!("Deleted 1 note."),
+        "delete" => crate::localized_format!("Deleted {count} notes.", count = matched),
+        _ => {
+            let s = app.engine.session();
+            let names: Vec<String> = v["tracks"]
+                .as_array()
+                .map(|ts| ts.iter().filter_map(|t| s.track(soundcraft_model::TrackId(t.as_u64()?))).map(|t| t.name.clone()).collect())
+                .unwrap_or_default();
+            let tracks = names.join(", ");
+            match (action, matched) {
+                ("copy", 1) => crate::localized_format!("Copied 1 note to {tracks}.", tracks = tracks),
+                ("copy", _) => crate::localized_format!("Copied {count} notes to {tracks}.", count = matched, tracks = tracks),
+                _ => moved_words(matched, &tracks),
+            }
+        }
+    }
 }
 
 /// The Humanize form shared by the MIDI Operations window and the MIDI Editor's toolbar: per
@@ -1065,6 +1399,20 @@ mod tests {
         let (id, p) = tempo_ops_apply("linear", 100.0, 140.0);
         assert_eq!(id, "event.tempo_linear");
         assert_eq!(p["end_bpm"], 140.0);
+    }
+
+    /// Spaces in a typed duration don't change what it means, and the text the field shows reads
+    /// back as the number it shows.
+    #[test]
+    fn a_duration_typed_with_spaces_reads_as_without() {
+        let eighth_triplet = soundcraft_engine::cmd::note_value_ticks("1/8t").map(|t| t as f64);
+        assert_eq!(duration_text("1/8 t"), eighth_triplet);
+        assert_eq!(duration_text("1 / 16"), soundcraft_engine::cmd::note_value_ticks("1/16").map(|t| t as f64));
+        assert_eq!(duration_text("960 ticks (1/4)"), Some(960.0));
+        assert_eq!(duration_text("320 ticks (1/8t)"), Some(320.0));
+        assert_eq!(duration_text("1 000"), Some(1000.0));
+        assert_eq!(duration_text("soon"), None);
+        assert_eq!(duration_text(""), None);
     }
 
     /// The menu item opens the window on Change Velocity, and only Apply changes the notes.

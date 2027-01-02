@@ -2,6 +2,7 @@ use super::{
     Arc, AtomicI32, AtomicU32, AtomicU64, Class, ComWrapper, IBStreamTrait, IEventListTrait, IParamValueQueueTrait, IParameterChangesTrait,
     MAX_BUS_CHANNELS, MAX_BUSES, MAX_STATE_BYTES, Mutex, Ordering, PoisonError, c_void, sb, sv,
 };
+use soundcraft_dsp::{SysExQueue, SysExSpan};
 use std::cmp::Reverse;
 
 /// Points one input queue holds per block. Host values and controller points for one parameter
@@ -385,27 +386,29 @@ impl IBStreamTrait for MemoryStream {
 
 // ---- events and buffers --------------------------------------------------------------------
 
-/// A host → plugin note event, safe to build anywhere; converted inside `process`.
+/// A host → plugin note or SysEx event, safe to build anywhere; converted inside `process`.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub(crate) enum NoteEvent {
     On { time: u32, channel: u8, key: u8, velocity: f32 },
     Off { time: u32, channel: u8, key: u8 },
     Pressure { time: u32, channel: u8, key: u8, pressure: f32 },
+    SysEx { time: u32, message: SysExSpan },
 }
 
 impl NoteEvent {
     pub fn time(&self) -> u32 {
         match *self {
-            NoteEvent::On { time, .. } | NoteEvent::Off { time, .. } | NoteEvent::Pressure { time, .. } => time,
+            NoteEvent::On { time, .. } | NoteEvent::Off { time, .. } | NoteEvent::Pressure { time, .. } | NoteEvent::SysEx { time, .. } => time,
         }
     }
     pub fn set_time(&mut self, t: u32) {
         match self {
-            NoteEvent::On { time, .. } | NoteEvent::Off { time, .. } | NoteEvent::Pressure { time, .. } => *time = t,
+            NoteEvent::On { time, .. } | NoteEvent::Off { time, .. } | NoteEvent::Pressure { time, .. } | NoteEvent::SysEx { time, .. } => *time = t,
         }
     }
 
-    pub(super) fn to_raw(self, offset: u32) -> sv::Event {
+    /// The bytes of a SysEx message stay those of `sysex`.
+    pub(super) fn to_raw(self, sysex: &SysExQueue, offset: u32) -> sv::Event {
         // SAFETY: `Event` is plain data (numbers and a union of plain structs); all-zero is valid.
         let mut e: sv::Event = unsafe { std::mem::zeroed() };
         e.busIndex = 0;
@@ -424,6 +427,15 @@ impl NoteEvent {
             NoteEvent::Pressure { channel, key, pressure, .. } => {
                 e.r#type = sv::Event_::EventTypes_::kPolyPressureEvent as u16;
                 e.__field0.polyPressure = sv::PolyPressureEvent { channel: i16::from(channel), pitch: i16::from(key), pressure, noteId: -1 };
+            }
+            NoteEvent::SysEx { message, .. } => {
+                let bytes = sysex.get(message);
+                e.r#type = sv::Event_::EventTypes_::kDataEvent as u16;
+                e.__field0.data = sv::DataEvent {
+                    size: u32::try_from(bytes.len()).unwrap_or(0),
+                    r#type: sv::DataEvent_::DataTypes_::kMidiSysEx as u32,
+                    bytes: bytes.as_ptr(),
+                };
             }
         }
         e

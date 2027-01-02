@@ -1,14 +1,16 @@
 //! SoundCraft's CLAP plugin host.
 //!
-//! Scans the standard CLAP folders (plus `CLAP_PATH`), loads `.clap` binaries in-process and
-//! exposes each plugin as a [`soundcraft_dsp::Plugin`], so the mix engine treats third-party
-//! plugins exactly like the built-in ones. Plugin ids are `clap:<CLAP plugin id>`; parameter ids
+//! Scans the standard CLAP folders (plus `CLAP_PATH`), in helper processes when the app turns that
+//! on (`isolated`), loads the `.clap` binaries of inserted plugins in-process and exposes each
+//! plugin as a [`soundcraft_dsp::Plugin`], so the mix engine treats third-party plugins exactly
+//! like the built-in ones. Plugin ids are `clap:<CLAP plugin id>`; parameter ids
 //! are the CLAP param ids as decimal strings, with their human names in [`PluginInfo::params`].
 //!
 //! This is SoundCraft's single isolated `unsafe` crate: `unsafe` is
 //! denied crate-wide and allowed only in the private `ffi` module. The public API is safe, returns
-//! `Result`/`Option` and never panics. Limits of in-process hosting: a plugin that itself crashes
-//! (segfault) takes the process down with it; we cannot sandbox native code.
+//! `Result`/`Option` and never panics. Limits of in-process hosting: an inserted plugin that itself
+//! crashes (segfault) takes the process down with it, and without helper processes so does a plugin
+//! that crashes while it is scanned; we cannot sandbox native code.
 //!
 //! `PluginInfo` must be `&'static`: the registry leaks exactly one `PluginInfo` (with its param
 //! table) per plugin *type* the first time that type is instantiated, and caches it. The leak is
@@ -21,12 +23,12 @@
 //! [`Plugin::load_state`] as an opaque blob. Plugin editors (`clap.gui`) open as the plugin's own
 //! floating window ([`Plugin::open_editor`], or [`Plugin::editor`] for a handle usable on the main
 //! thread while the instance processes on the audio thread). Plugins that offer only an embedded
-//! editor get a host window of SoundCraft's on Windows and on X11 (Linux, BSDs; resized on
-//! `request_resize`, closed by its title bar; on Windows, when the plugin `can_resize` the window
-//! gets a sizing border, and user resizes are shaped by `adjust_size` and applied with
-//! `set_size`, the window going back to the last size when the plugin refuses one); on macOS
-//! they are not hosted yet, and SoundCraft's
-//! generic parameter editor still works for them. On X11 the host also offers
+//! editor get a host window of SoundCraft's on macOS (an `NSWindow` whose content view is the
+//! Cocoa parent; no `set_scale`, Cocoa uses logical pixels), Windows and X11 (Linux, BSDs). It is
+//! resized on `request_resize` and closed by its title bar; on macOS and Windows, when the plugin
+//! `can_resize` the window can be resized, and user resizes are shaped by `adjust_size` and
+//! applied with `set_size`, the window going back to the last size when the plugin refuses one.
+//! Where no host window can be opened, SoundCraft's generic parameter editor still works. On X11 the host also offers
 //! `clap.timer-support` and `clap.posix-fd-support`, serviced by the editor's `idle`, since X11
 //! editors have no event loop of their own.
 //! Parameter changes made in the plugin's GUI arrive as output events while the plugin processes
@@ -59,8 +61,7 @@ use std::sync::mpsc::Receiver;
 pub const ID_PREFIX: &str = "clap:";
 
 /// The format's name in plugin activity notes.
-#[cfg(not(target_arch = "wasm32"))]
-pub(crate) const FORMAT: &str = "CLAP";
+pub const FORMAT: &str = "CLAP";
 
 /// The CLAP plugin id inside a `clap:<id>` SoundCraft id (`None` for other ids or an empty id).
 pub fn parse_id(id: &str) -> Option<&str> {

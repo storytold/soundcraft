@@ -3,9 +3,9 @@ use super::clips::{
     ClipCut, ClipLane, GridLines, clip_cuts, clip_rect, draw_clip, draw_live_midi_take, draw_live_take, draw_strip_silence, trim_lane_preview,
 };
 use super::drag::move_lane_preview;
-use super::header::{header_column, insert_list_columns, track_header};
+use super::header::{header_column, insert_list_columns, playlist_items, timebase_items, track_header};
 use super::input::{lane_interaction, snap};
-use super::layout::{Column, LANE_H, STRIP_W, is_insert_column, lane_rect, sample_at, x_of};
+use super::layout::{Column, GUTTER, LANE_H, STRIP_W, is_insert_column, lane_rect, sample_at, x_of};
 use super::track_markers::{marker_lane, marker_lane_height};
 use super::{
     Align2, AutoParam, Clip, Gesture, Pos2, Range, Rect, Sense, Session, SoundApp, Stroke, Tokens, Tool, Track, TrackHeight, TrackId, TrackKind, Ui,
@@ -27,29 +27,17 @@ pub(crate) fn height_targets(s: &Session, m: egui::Modifiers, own: &[TrackId]) -
     s.tracks.iter().filter(|t| own.contains(&t.id) || (m.alt && extra(t))).map(|t| t.id.0).collect()
 }
 
-/// How many folders this track sits in, for the name's indent (at most 6 shown).
-pub(super) fn folder_depth(s: &Session, track: &Track) -> usize {
-    let mut current = track.folder;
-    let mut depth = 0;
-    while let Some(folder) = current.and_then(|folder| s.track(folder))
-        && depth < 6
-    {
-        depth += 1;
-        current = folder.folder;
-    }
-    depth
-}
+/// How far each enclosing folder moves a nested track's header in: the width of the folder's own strip.
+const NEST_STEP: f32 = STRIP_W;
 
-/// Width of the band each enclosing folder adds left of a nested track's colour strip.
-const NEST_BAND_W: f32 = 3.0;
+/// Width of the line in each enclosing folder's colour, running down from its strip beside everything inside it.
+const NEST_LINE_W: f32 = 2.0;
 
-/// Folder levels that shift the colour strip; deeper tracks keep that shift, so the strip's
-/// buttons stay clear of the record key, and their names keep indenting.
-const NEST_BANDS: usize = 3;
+/// Folder levels that move a header in; deeper tracks stay at that step.
+const NEST_BANDS: usize = 6;
 
 /// The colours of the outermost folders a track sits in, outermost first, at most [`NEST_BANDS`]:
-/// one band each, left of the track's colour strip. Each band lines up with that folder's own
-/// strip, so a folder's colour runs down beside everything inside it.
+/// one line each, left of the track's colour strip, where that folder's own strip starts.
 pub(super) fn nest_bands(s: &Session, track: &Track) -> Vec<[u8; 3]> {
     let mut colors = Vec::new();
     let mut current = track.folder;
@@ -65,22 +53,30 @@ pub(super) fn nest_bands(s: &Session, track: &Track) -> Vec<[u8; 3]> {
     colors
 }
 
-/// Where a track header's colour strip sits: shifted right past its folder bands.
-pub(super) fn strip_rect(s: &Session, track: &Track, head: Rect) -> Rect {
-    let bands = nest_bands(s, track).len() as f32;
-    Rect::from_min_size(pos2(head.min.x + bands * NEST_BAND_W, head.min.y), vec2(STRIP_W, head.height()))
+/// How far a track's header moves in for the folders it sits in.
+pub(super) fn nest_inset(s: &Session, track: &Track) -> f32 {
+    nest_bands(s, track).len() as f32 * NEST_STEP
 }
 
-/// Paint a track header's folder bands and colour strip.
-fn paint_strip(ui: &Ui, s: &Session, track: &Track, head: Rect) {
-    let t = Tokens::current();
+/// The part of the header `head` that is the track's own: right of its folder lines.
+pub(super) fn own_head(s: &Session, track: &Track, head: Rect) -> Rect {
+    head.with_min_x(head.min.x + nest_inset(s, track))
+}
+
+/// Where a track header's colour strip sits: at the left of its own part.
+pub(super) fn strip_rect(s: &Session, track: &Track, head: Rect) -> Rect {
+    own_head(s, track, head).with_max_x(own_head(s, track, head).min.x + STRIP_W)
+}
+
+/// Paint the space left of a nested track's header with a line for each of its folders, over the gutter below too so the
+/// lines run on unbroken.
+fn paint_nesting(ui: &Ui, s: &Session, track: &Track, head: Rect) {
+    let space = head.with_max_x(own_head(s, track, head).min.x).with_max_y(head.max.y + GUTTER);
+    ui.painter().rect_filled(space, 0.0, Tokens::current().window_bg);
     for (i, color) in nest_bands(s, track).into_iter().enumerate() {
-        let band = Rect::from_min_size(pos2(head.min.x + i as f32 * NEST_BAND_W, head.min.y), vec2(NEST_BAND_W, head.height()));
-        ui.painter().rect_filled(band, 0.0, rgb(color));
-        // An edge keeps neighbouring bands apart, and a band beside a strip of the same colour.
-        ui.painter().vline(band.max.x - 0.5, head.y_range(), Stroke::new(1.0, t.border));
+        let line = Rect::from_min_size(pos2(head.min.x + i as f32 * NEST_STEP, space.min.y), vec2(NEST_LINE_W, space.height()));
+        ui.painter().rect_filled(line, 0.0, rgb(color));
     }
-    ui.painter().rect_filled(strip_rect(s, track, head), 0.0, rgb(track.color));
 }
 
 /// How far a folder header's body sits below its tab: the height of the name row, so the tab holds
@@ -333,6 +329,22 @@ fn describe_folder_preview(
     });
 }
 
+/// How much darker than its lane the line between two channels is.
+const CHANNEL_DIVIDER_SHADE: f32 = -0.4;
+/// The least height of a channel's part of the lane that still gets lines around it.
+const MIN_DIVIDED_CHANNEL_H: f32 = 6.0;
+
+/// Where an audio track's lane has a line between two channels: where its clips' waveforms divide, in the views that
+/// show them. None in a lane too low to tell the channels apart.
+fn channel_dividers(track: &Track, lane: Rect) -> impl Iterator<Item = f32> {
+    let waveforms = track.kind == TrackKind::Audio && matches!(track.view.as_str(), "waveform" | "clip_gain" | "playlists");
+    let n = if waveforms { track.channels().max(1) } else { 1 };
+    // A clip's body is a point inside the lane at the top and bottom.
+    let body = lane.shrink2(vec2(0.0, 1.0));
+    let h = body.height() / n as f32;
+    (1..n).filter(move |_| h >= MIN_DIVIDED_CHANNEL_H).map(move |k| body.min.y + h * k as f32)
+}
+
 /// Draw one track: its header, optional columns and lane, with grid positions shared by all lanes
 /// in the current frame. The header is the same width for every track (the widest meter shown):
 /// what the row leaves of the header column `tl` starts after, once the columns take theirs.
@@ -345,7 +357,9 @@ pub(super) fn track_row(app: &mut SoundApp, ui: &mut Ui, id: TrackId, row: Rect,
     let selected = s.edit.selected_tracks.contains(&id);
     let head_w = tl.min.x - row.min.x - cols.iter().map(|c| c.3).sum::<f32>();
     let head = Rect::from_min_max(row.min, pos2(row.min.x + head_w, row.max.y));
-    let (head_bg, lane_bg) = crate::theme::track_backgrounds(track.color, selected, app.ui.track_tint);
+    // Neutral for every track, selected or not: the colour strip and the clips show its colour, the name plate its
+    // selection.
+    let (head_bg, lane_bg) = (t.track_head, t.playlist_bg);
     let mut x = head.max.x;
     let list = app.ui.insert_slots == crate::mix_window::InsertLayout::List;
     let mut inserts = cols.iter().filter(|c| list && is_insert_column(c.0)).count();
@@ -359,7 +373,17 @@ pub(super) fn track_row(app: &mut SoundApp, ui: &mut Ui, id: TrackId, row: Rect,
             x += w;
             continue;
         }
-        header_column(app, ui, track, col, Rect::from_min_size(pos2(x, row.min.y), vec2(w, row.height())), head_bg);
+        header_column(app, ui, track, col, Rect::from_min_size(pos2(x, row.min.y), vec2(w, row.height())));
+        x += w;
+    }
+    // A line at the left of each column, under its title's.
+    let mut x = head.max.x;
+    for (i, &(col, _, _, w)) in cols.iter().enumerate() {
+        // One insert list spans its columns, with no lines inside it.
+        let in_list = list && is_insert_column(col) && i > 0 && is_insert_column(cols[i - 1].0);
+        if !in_list {
+            ui.painter().vline(x + 0.5, row.y_range(), Stroke::new(1.0, t.column_line));
+        }
         x += w;
     }
     let main_h = app.engine.shown_height(track).points();
@@ -373,11 +397,13 @@ pub(super) fn track_row(app: &mut SoundApp, ui: &mut Ui, id: TrackId, row: Rect,
     });
 
     ui.painter().rect_filled(head, 0.0, head_bg);
-    paint_strip(ui, &s, track, head);
-    ui.painter().line_segment([pos2(head.min.x, row.max.y + 0.5), pos2(tl.max.x, row.max.y + 0.5)], Stroke::new(1.0, t.border));
+    ui.painter().rect_filled(strip_rect(&s, track, head), 0.0, rgb(track.color));
+    ui.painter().hline(head.min.x..=tl.min.x, row.max.y + 0.5, Stroke::new(1.0, t.column_line));
+    paint_nesting(ui, &s, track, head);
+    ui.painter().hline(tl.min.x..=tl.max.x, row.max.y + 0.5, Stroke::new(1.0, t.border));
     ui.painter().hline(strip_rect(&s, track, head).max.x..=head.max.x, head.min.y + 0.5, Stroke::new(1.0, t.edge_light));
     if track.is_folder() {
-        paint_folder_shape(ui, head, strip_rect(&s, track, head).max.x, head_bg);
+        paint_folder_shape(ui, own_head(&s, track, head), strip_rect(&s, track, head).max.x, head_bg);
     }
     let omitted_rows = folder.as_ref().map_or(0, |(preview, _)| preview.omitted.len());
     track_header(app, ui, track, head, selected, head_bg, omitted_rows);
@@ -386,19 +412,6 @@ pub(super) fn track_row(app: &mut SoundApp, ui: &mut Ui, id: TrackId, row: Rect,
     let painter = ui.painter().with_clip_rect(bounds);
     painter.rect_filled(lane, 0.0, lane_bg);
     let s = app.engine.session_arc();
-    // Shown grid lines go over the clips; otherwise the bar lines stay behind them.
-    if !s.edit.grid_lines {
-        grid.draw(&painter, lane);
-    }
-    let view = Range::new(sample_at(&s, tl, tl.min.x), sample_at(&s, tl, tl.max.x));
-    if let Some((preview, preview_view)) = &folder {
-        draw_folder_preview(&painter, &s, preview, tl);
-        super::folder_block::draw_drag(app, &painter, &s, track, preview, tl, lane);
-        describe_folder_preview(ui, &s, track, members, preview, *preview_view, bounds);
-    }
-    // Marker lines go over the lane, a folder's preview included, and under the clips.
-    app.edit_layout.marker_lines.draw(&painter, lane);
-    let auto_view = super::automation::lane_automation(track);
     // A trim drag draws the lane as the release would leave it: the trimmed clip's preview in
     // place, and in Shuffle an extended clip over the neighbours the release will push along.
     let preview = trim_lane_preview(app, &s, track);
@@ -413,20 +426,37 @@ pub(super) fn track_row(app: &mut SoundApp, ui: &mut Ui, id: TrackId, row: Rect,
         on_top = top.then_some(p.id);
     }
     let sorted = clips.is_sorted_by_key(|c| c.start);
+    let clip_spans = || {
+        clips.iter().map(|c| {
+            let r = clip_rect(&s, tl, lane, c);
+            (r.min.x, r.max.x)
+        })
+    };
+    // Beside the clips only: a see-through clip may have fewer channels than its track.
+    let divider = Stroke::new(1.0, crate::widgets::shade(lane_bg, CHANNEL_DIVIDER_SHADE));
+    for y in channel_dividers(track, lane) {
+        for (x0, x1) in spans_beside((lane.min.x, lane.max.x), clip_spans()) {
+            painter.hline(x0..=x1, y, divider);
+        }
+    }
+    // Shown grid lines go over the clips; otherwise the bar lines stay behind them.
+    if !s.edit.grid_lines {
+        grid.draw(&painter, lane);
+    }
+    let view = Range::new(sample_at(&s, tl, tl.min.x), sample_at(&s, tl, tl.max.x));
+    if let Some((preview, preview_view)) = &folder {
+        draw_folder_preview(&painter, &s, preview, tl);
+        super::folder_block::draw_drag(app, &painter, &s, track, preview, tl, lane);
+        describe_folder_preview(ui, &s, track, members, preview, *preview_view, bounds);
+    }
+    // Marker lines go over the lane, a folder's preview included, and under the clips.
+    app.edit_layout.marker_lines.draw(&painter, lane);
+    let auto_view = super::automation::lane_automation(track);
     let cut_of = clip_cuts(&clips);
     // Empty lane inside the time selection gets a neutral veil; clips draw over it in their own
     // selected colours.
     if let Some(span) = selection_span(app, &s, track, tl, lane) {
-        draw_selection_veil(
-            &painter,
-            &t,
-            lane,
-            span,
-            clips.iter().map(|c| {
-                let r = clip_rect(&s, tl, lane, c);
-                (r.min.x, r.max.x)
-            }),
-        );
+        draw_selection_veil(&painter, &t, lane, span, clip_spans());
     }
     // Stacking order: the lane's order, with a promoted clip moved to the end.
     let mut drawn: Vec<&Clip> = clips.iter().copied().filter(|c| c.range().overlaps(&view)).collect();
@@ -468,11 +498,16 @@ pub(super) fn track_row(app: &mut SoundApp, ui: &mut Ui, id: TrackId, row: Rect,
         grid.draw(&painter, lane);
     }
     if let Some(p) = super::automation::shown_automation(track) {
-        let stroke = match &app.gesture {
-            Some(crate::Gesture::Pencil { track: id, points }) if *id == track.id => Some(points.as_slice()),
+        let preview = match &app.gesture {
+            Some(crate::Gesture::Pencil { track: id, points }) if *id == track.id && !points.is_empty() => {
+                Some(super::automation::preview_stroke(track, &p, points))
+            }
+            Some(crate::Gesture::TrimAutomation { track: id, param, range, delta, .. }) if *id == track.id && *param == p => {
+                soundcraft_engine::cmd::trimmed_automation(track, param, *range, *delta)
+            }
             _ => None,
         };
-        draw_automation(&painter, &s, track, &p, tl, lane, stroke);
+        draw_automation(&painter, &s, track, &p, tl, lane, preview.as_ref());
     }
     // The time selection's edge on this track, over the clips (see `draw_clip` for their colours).
     if let Some(span) = selection_span(app, &s, track, tl, lane) {
@@ -559,19 +594,27 @@ fn draw_selection_edge(painter: &egui::Painter, t: &Tokens, lane: Rect, (x0, x1)
     }
 }
 
-/// The neutral veil over the empty lane inside the selection. It leaves out the clips' spans
-/// (`clips`, as x ranges), so it never tints a clip drawn with transparency.
-fn draw_selection_veil(painter: &egui::Painter, t: &Tokens, lane: Rect, (x0, x1): (f32, f32), clips: impl Iterator<Item = (f32, f32)>) {
-    let (a, b) = (x0.max(lane.min.x), x1.min(lane.max.x));
+/// The parts of the x range `a..b` that `clips` (x ranges, in any order) leave empty.
+fn spans_beside((a, b): (f32, f32), clips: impl Iterator<Item = (f32, f32)>) -> Vec<(f32, f32)> {
     let mut spans: Vec<(f32, f32)> = clips.filter(|&(c0, c1)| c1 > a && c0 < b).collect();
     spans.sort_by(|p, q| p.0.total_cmp(&q.0));
+    let mut empty = Vec::new();
     let mut x = a;
     for (c0, c1) in spans.into_iter().chain(std::iter::once((b, b))) {
         let end = c0.min(b);
         if end > x {
-            painter.rect_filled(Rect::from_x_y_ranges(x..=end, lane.y_range()), 0.0, t.selection_veil);
+            empty.push((x, end));
         }
         x = x.max(c1);
+    }
+    empty
+}
+
+/// The neutral veil over the empty lane inside the selection. It leaves out the clips' spans
+/// (`clips`, as x ranges), so it never tints a clip drawn with transparency.
+fn draw_selection_veil(painter: &egui::Painter, t: &Tokens, lane: Rect, (x0, x1): (f32, f32), clips: impl Iterator<Item = (f32, f32)>) {
+    for (a, b) in spans_beside((x0.max(lane.min.x), x1.min(lane.max.x)), clips) {
+        painter.rect_filled(Rect::from_x_y_ranges(a..=b, lane.y_range()), 0.0, t.selection_veil);
     }
 }
 
@@ -590,11 +633,11 @@ fn playlist_lanes(app: &mut SoundApp, ui: &mut Ui, track: &Track, row: Rect, mai
             continue;
         }
         let lane = Rect::from_min_max(pos2(tl.min.x, y), pos2(tl.max.x, y + LANE_H));
-        let head = Rect::from_min_max(pos2(row.min.x + 12.0, y), pos2(tl.min.x, y + LANE_H));
         ui.painter().rect_filled(lane, 0.0, t.playlist_lane);
         // A file dragged in from outside and released on an alternate lane lands on its track's active playlist.
         app.file_drops.alternate_lane(track, lane);
-        ui.painter().text(pos2(head.min.x + 4.0, head.center().y), Align2::LEFT_CENTER, &pl.name, regular(10.5), t.text_dim);
+        let name_at = pos2(strip_rect(&s, track, row).max.x + 2.0, lane.center().y);
+        ui.painter().text(name_at, Align2::LEFT_CENTER, &pl.name, regular(10.5), t.text);
         let painter = ui.painter().with_clip_rect(lane.intersect(ui.clip_rect()));
         app.edit_layout.marker_lines.draw(&painter, lane);
         let sorted = pl.clips.is_sorted_by_key(|c| c.start);
@@ -919,6 +962,12 @@ pub(crate) fn track_context_menu_among(app: &mut SoundApp, ui: &mut Ui, id: Trac
         };
         let on = track_menu_item_enabled(app, cmd, &selection);
         if ui.add_enabled(on, crate::controls::Action::new(label)).clicked() {
+            if cmd == "track.duplicate" {
+                if app.dialogs.open_duplicate_tracks(&app.engine, selection.iter().copied().map(TrackId).collect()) {
+                    app.dialogs.return_focus_to(opener);
+                }
+                continue;
+            }
             if cmd == "ui.rename_track" {
                 let name = app.engine.session().track(id).map(|t| t.name.clone()).unwrap_or_default();
                 app.dialogs.open_rename_track(id, &name);
@@ -975,6 +1024,19 @@ pub(crate) fn track_context_menu_among(app: &mut SoundApp, ui: &mut Ui, id: Trac
     }
     ui.rule();
     ui.menu_button(crate::localization::text("Track Height"), |ui| height_menu(app, ui, id, selected));
+    // What a short header has no room for, for the track clicked, as in its header.
+    let s = app.engine.session_arc();
+    if let Some(track) = s.track(id) {
+        if !track.is_folder() {
+            ui.menu_button(crate::localization::text("Playlists"), |ui| playlist_items(app, ui, track));
+        }
+        if track.kind != TrackKind::BasicFolder {
+            ui.menu_button(crate::localization::text("Track View"), |ui| view_menu(app, ui, track));
+        }
+        if track.kind.has_playlist() {
+            ui.menu_button(crate::localization::text("Timebase"), |ui| timebase_items(app, ui, track));
+        }
+    }
     ui.menu_button(crate::localization::text("Track Color"), |ui| {
         for (i, c) in soundcraft_model::TRACK_COLORS.iter().enumerate() {
             let (r, resp) = ui.allocate_exact_size(vec2(120.0, 14.0), Sense::click());
@@ -984,4 +1046,50 @@ pub(crate) fn track_context_menu_among(app: &mut SoundApp, ui: &mut Ui, id: Trac
             }
         }
     });
+}
+
+#[cfg(test)]
+mod duplicate_tracks_tests {
+    use super::*;
+    use egui::accesskit::Role;
+    use egui_kittest::{Harness, kittest::Queryable};
+
+    #[test]
+    fn track_context_duplicate_preserves_the_clicked_track_or_multiselection() {
+        for (clicked, expected) in [("Kick", vec!["Kick", "Snare"]), ("Bass", vec!["Bass"])] {
+            let mut app = SoundApp::new(soundcraft_engine::demo::demo_engine(), None, crate::Services::default());
+            app.run("edit.select", json!({"tracks": ["Kick", "Snare"]})).unwrap();
+            let id = app.engine.session().track_by_name(clicked).unwrap().id;
+            let before = app.engine.session_arc();
+            let expected: Vec<_> = expected.into_iter().map(|name| before.track_by_name(name).unwrap().id).collect();
+            let opener = egui::Id::unique("context-menu-duplicate");
+            let mut h = Harness::builder()
+                .with_context_setup(|ctx| {
+                    crate::framework::install_headless(ctx);
+                    crate::fonts::install(ctx, false);
+                })
+                .build_ui_state(
+                    move |ui, app| {
+                        let (_, rect) = ui.allocate_space(vec2(80.0, 20.0));
+                        ui.interact(rect, opener, Sense::click());
+                        track_context_menu(app, ui, id, opener);
+                        crate::dialogs::show(app, ui);
+                    },
+                    app,
+                );
+            h.run_steps(3);
+            h.get_by_role_and_label(Role::Button, "Duplicate...").click();
+            h.run_steps(2);
+            let Some(crate::dialogs::Dialog::DuplicateTracks { tracks, .. }) = h.state().dialogs.open.as_ref() else {
+                panic!("expected the Duplicate Tracks dialog");
+            };
+            assert_eq!(tracks, &expected);
+            assert!(!h.ctx.memory(|m| m.has_focus(opener)));
+            h.key_press(egui::Key::Escape);
+            h.run_steps(3);
+            assert_eq!(h.state().dialogs.open_name(), None);
+            assert!(h.ctx.memory(|m| m.has_focus(opener)));
+            assert_eq!(h.state().engine.session(), before.as_ref());
+        }
+    }
 }

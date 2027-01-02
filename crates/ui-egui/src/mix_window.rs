@@ -5,7 +5,8 @@ use crate::controls::EditorUi as _;
 use crate::theme::{Tokens, bold, regular, rgb};
 use crate::widgets::{
     PannerEdit, PannerSpeaker, SelectorLabels, db_text, fader, fader_slot, groove, inset, meter, meter_scale, multi_meter, pan_knob, pan_text,
-    raised_key, rec_toggle, record_safe_button, selector_box_hovering, selector_box_named, shade, surround_panner, text_toggle, vgradient,
+    raised_key, rec_toggle, record_safe_button, selector_box_hovering, selector_box_named, shade, surround_panner, text_toggle, track_fader,
+    vgradient,
 };
 use egui::{Align2, Color32, CornerRadius, Rect, Sense, Stroke, StrokeKind, Ui, pos2, vec2};
 use serde_json::json;
@@ -26,6 +27,7 @@ mod route_context;
 mod routing;
 mod send_drag;
 mod sends;
+mod slot_copy;
 mod slots;
 
 pub(crate) use find::{MixFind, command as find_command, heading as find_heading};
@@ -37,7 +39,8 @@ pub(crate) use plugin_menu::{held_name, held_text};
 pub use plugin_menu::{instrument_menu, plugin_failure, plugin_info, plugin_menu};
 pub(crate) use route_context::path_context_menu;
 pub(crate) use routing::{
-    free_bus_name, input_name, midi_output_popup, midi_output_selector, output_available, output_name, route_popup, strip_output,
+    channel_span, free_bus_name, input_name, main_span, midi_output_popup, midi_output_selector, output_available, output_name, route_popup,
+    selector_tooltip, strip_output,
 };
 #[cfg(test)]
 use sends::dragged_send_db;
@@ -45,7 +48,9 @@ use sends::dragged_send_db;
 pub(crate) use sends::move_send_fader;
 pub(crate) use sends::{Readout, editable_readout, parse_db, parse_pan};
 pub(crate) use sends::{announce_send_pre_fader_changes, send_slot, send_window, sync_rename_draft};
-pub(crate) use slots::{finish_bypass_gesture, full_name, gesture_holds_merge, gesture_under_way, insert_slot, instrument_slot, shown_name};
+pub(crate) use slots::{
+    dimmed, edit_column_info, finish_bypass_gesture, full_name, gesture_holds_merge, gesture_under_way, insert_slot, instrument_slot, shown_name,
+};
 
 pub fn strip_width(narrow: bool) -> f32 {
     if narrow { 64.0 } else { 98.0 }
@@ -89,6 +94,8 @@ pub fn show_separate(app: &mut SoundApp, ctx: &egui::Context) {
         let keyboard = ui.ctx().viewport_id() == id && ui.input(|i| i.viewport().focused) == Some(true);
         let last_pass = keyboard.then(|| ui.data(|d| d.get_temp::<bool>(seen))).flatten();
         let dialog = last_pass.unwrap_or_else(|| dialog_in_main(app));
+        // Before the shortcuts take them.
+        let keys = keys_pressed(ui.ctx());
         // Embedded viewports share the root pass, which already dispatched clipboard chords and shortcuts.
         // Only a native viewport has its own event stream and needs its own conversion.
         if class != egui::ViewportClass::EmbeddedWindow {
@@ -117,7 +124,7 @@ pub fn show_separate(app: &mut SoundApp, ctx: &egui::Context) {
         // A dialog asked for here opens in the main window, and has the keyboard until it is answered.
         let dialog_now = dialog_in_main(app);
         if !dialog && dialog_now {
-            bring_forward(app, crate::MainWindow::Edit);
+            bring_forward_after(app, crate::MainWindow::Edit, keys, true);
         }
         ui.data_mut(|d| d.insert_temp(seen, dialog_now));
         come_forward(app, ui.ctx());
@@ -140,7 +147,7 @@ pub fn show_separate(app: &mut SoundApp, ctx: &egui::Context) {
 }
 
 /// Whether one of the dialogs that open in the main window is up, also one that floats there.
-fn dialog_in_main(app: &SoundApp) -> bool {
+pub(crate) fn dialog_in_main(app: &SoundApp) -> bool {
     app.dialogs.open.is_some() || app.ui.show_preferences || app.ui.show_search || app.ui.show_shortcuts
 }
 
@@ -180,31 +187,59 @@ pub(crate) struct Forward {
     /// The keys pressed in the pass that asked, and the window they were pressed in.
     keys: Vec<egui::Key>,
     pressed_in: egui::ViewportId,
+    /// Asked for because a dialog opened in the main window: it comes only while a dialog is up.
+    for_dialog: bool,
 }
 
-/// Brings the Edit or the Mix window to the front, when Mix has a window of its own. Asked for with a key, it comes
-/// once the key is up: the OS sends the auto-repeats of a held key to the window in front, which takes the first for
-/// a new press, so a held Mix/Edit key would switch back and forth.
+/// Brings the Edit or the Mix window to the front, when Mix has a window of its own, or the main window from a native
+/// plugin window. Asked for with a key, it comes once the key is up: the OS sends the auto-repeats of a held key to the
+/// window in front, which takes the first for a new press, so a held Mix/Edit key would switch back and forth.
 pub(crate) fn bring_forward(app: &mut SoundApp, window: crate::MainWindow) {
+    let keys = app.docking_context.as_ref().map_or_else(Vec::new, keys_pressed);
+    bring_forward_after(app, window, keys, false);
+}
+
+/// The keys pressed in this pass that nothing has taken yet.
+pub(crate) fn keys_pressed(ctx: &egui::Context) -> Vec<egui::Key> {
     let pressed = |event: &egui::Event| match event {
         egui::Event::Key { key, pressed: true, .. } => Some(*key),
         _ => None,
     };
-    let ctx = app.docking_context.as_ref();
-    let keys = ctx.map_or_else(Vec::new, |ctx| ctx.input(|i| i.events.iter().filter_map(pressed).collect()));
-    let pressed_in = ctx.map_or(egui::ViewportId::ROOT, egui::Context::viewport_id);
-    app.forward = app.ui.mix_separate.then_some(Forward { window, keys, pressed_in });
+    ctx.input(|i| i.events.iter().filter_map(pressed).collect())
+}
+
+/// [`bring_forward`] once `keys`, pressed in this pass's window, are up. With `for_dialog`, the window is brought
+/// forward for a dialog that just opened in the main window, and only while one is up: one closed in between (by a
+/// command, with the key still down) leaves the keyboard where it is.
+pub(crate) fn bring_forward_after(app: &mut SoundApp, window: crate::MainWindow, keys: Vec<egui::Key>, for_dialog: bool) {
+    let pressed_in = app.docking_context.as_ref().map_or(egui::ViewportId::ROOT, egui::Context::viewport_id);
+    let others = app.ui.mix_separate || app.native_plugins.has(pressed_in);
+    app.forward = others.then_some(Forward { window, keys, pressed_in, for_dialog });
 }
 
 /// Gives the keyboard to the window [`bring_forward`] asked for, unless its key is still down. Called in the Mix
-/// window's pass. Who leaves the window with the key down, for another program say, stays where they went.
-fn come_forward(app: &mut SoundApp, ctx: &egui::Context) {
+/// window's pass, or without one in a native plugin window's. Who leaves the window with the key down, for another
+/// program say, stays where they went.
+pub(crate) fn come_forward(app: &mut SoundApp, ctx: &egui::Context) {
+    if app.forward.as_ref().is_some_and(|next| next.for_dialog) && !dialog_in_main(app) {
+        app.forward = None;
+        return;
+    }
     let key_up = |next: &mut Forward| !ctx.input_for(next.pressed_in, |i| next.keys.iter().any(|key| i.key_down(*key)));
     let Some(next) = app.forward.take_if(key_up) else { return };
     if !next.keys.is_empty() && ctx.input_for(next.pressed_in, |i| i.viewport().focused) == Some(false) {
         return;
     }
-    let to = if next.window == crate::MainWindow::Mix { ctx.viewport_id() } else { egui::ViewportId::ROOT };
+    // A dialog asked for in a plugin window has the keyboard in its own window, where it has one. Mix inside the main
+    // window comes forward with that.
+    let dialog = crate::os_dialog::take_modal(ctx).filter(|_| next.for_dialog && app.native_plugins.has(next.pressed_in));
+    let to = if let Some(dialog) = dialog {
+        dialog
+    } else if next.window == crate::MainWindow::Mix && app.ui.mix_separate {
+        ctx.viewport_id()
+    } else {
+        egui::ViewportId::ROOT
+    };
     ctx.send_viewport_cmd_to(to, egui::ViewportCommand::Focus);
 }
 
@@ -222,8 +257,8 @@ pub(super) fn scrolled_menu(ui: &mut Ui, add: impl FnOnce(&mut Ui)) {
     egui::ScrollArea::vertical().id_salt("destinations").max_height(max_h).show(ui, add);
 }
 
-/// Scrolls an entry of a [`scrolled_menu`] into view when the keyboard moves to it.
-pub(super) fn keep_in_view(entry: &egui::Response) {
+/// Scrolls an entry of a [`scrolled_menu`], or of any other scrolled list, into view when the keyboard moves to it.
+pub(crate) fn keep_in_view(entry: &egui::Response) {
     if entry.gained_focus() {
         entry.scroll_to_me(None);
     }
@@ -240,6 +275,18 @@ pub(crate) fn in_mix(s: &Session, t: &Track) -> bool {
 pub(crate) const BODY_SHADE: f32 = 0.06;
 /// The least height of a strip's body before its controls are measured.
 const MIN_STRIP_H: f32 = 560.0;
+
+/// How tall a strip's body is: what the last frame measured, never under [`MIN_STRIP_H`].
+fn body_height(measured: Option<f32>, around: f32) -> f32 {
+    measured.map_or(MIN_STRIP_H, |m| m + around).max(MIN_STRIP_H)
+}
+
+/// Whether the strips are taller than the window, so the Mix scrolls down rather than cutting the
+/// bottom of a strip (or the lowest folder band) off.
+fn scrolls_down(view_h: f32, body: f32) -> bool {
+    view_h < body
+}
+
 /// How far in from the strips' edges the outermost frame's line runs, and how much further in each nested frame's
 /// line runs: the lines stay in the margin round a strip's controls, never across them. A frame's side line steps
 /// in only for the lines of other frames down the same strip edge, see [`placed_runs`]. With Track Color shown, the
@@ -316,13 +363,13 @@ pub(crate) fn content(app: &mut SoundApp, ui: &mut Ui) {
     let body_id = ui.scope_id().with("mix_strip_body");
     let measured = ui.ctx().data(|d| d.get_temp::<f32>(body_id));
     let around = 2.0 * deep_top + if color { 2.0 * COLOR_BAND_H - OLD_FOOT_BAND_H } else { 0.0 };
-    let body = measured.map_or(MIN_STRIP_H, |m| m + around).max(MIN_STRIP_H);
+    let body = body_height(measured, around);
     // The scrolling insert list takes half of the height the strips have to spare, in whole rows; the fader gets the
     // rest. Not counted in what a strip needs, or the strips would never shrink back.
     let list_rows = least_list_rows(app);
     let spare = if measured.is_some() { ((ui.available_height() - body) / 2.0 / SLOT_PITCH).max(0.0) as usize } else { 0 };
     let list = ListRows { rows: (list_rows + if list_rows > 0 { spare } else { 0 }).min(INSERT_SLOTS), least: list_rows };
-    let tall = ui.available_height() < body;
+    let tall = scrolls_down(ui.available_height(), body);
     let scroll = egui::ScrollArea::new([true, tall]).auto_shrink([false, false]).vertical_scroll_bar_label(crate::localization::text("Mix"));
     scroll.show(ui, |ui| {
         // Every strip is the window's height when that leaves room for its measured body.
@@ -666,8 +713,9 @@ fn caption(ui: &Ui, r: Rect, text: &str, short: &str, narrow: bool) {
 /// meters, with its interactions.
 /// The height of the strip's footer: volume readout and name plate.
 const STRIP_FOOT_H: f32 = 64.0;
-/// The least height of a strip's fader.
-const MIN_FADER_H: f32 = 120.0;
+/// The least height of a strip's fader. Raising it makes the faders taller in a short window:
+/// the strip then needs more room than the window has, and the Mix scrolls down to it.
+const MIN_FADER_H: f32 = 200.0;
 /// How many lines of a track's comments the box at the foot of its strip shows.
 const COMMENTS_ROWS: usize = 6;
 /// The comments box's padding around its text.
@@ -1240,23 +1288,20 @@ fn io_section(app: &mut SoundApp, ui: &mut Ui, cx: &StripCtx<'_>, mut y: f32) ->
         if has_input {
             let mut c = ui.new_child(egui::UiBuilder::new().id_salt(("mix-input", id.0)).max_rect(in_r));
             let input = input_name(app, track);
+            let tooltip = selector_tooltip(app, &c, in_r, track, true, crate::localization::text("Input"));
             let resp = selector_box_named(
                 &mut c,
                 in_r.width(),
                 in_r.height(),
                 &input,
                 t.text,
-                SelectorLabels {
-                    name: &crate::localized_format!("Input for {}", track.name),
-                    value: &input,
-                    tooltip: crate::localization::text("Input"),
-                },
+                SelectorLabels { name: &crate::localized_format!("Input for {}", track.name), value: &input, tooltip: &tooltip },
             );
             route_popup(app, &resp, id, true);
             path_context_menu(app, &resp, id, true);
         }
         let mut c = ui.new_child(egui::UiBuilder::new().id_salt(("mix-output", id.0)).max_rect(out_r));
-        let output = strip_output(app, track);
+        let output = strip_output(app, track, c.rect_contains_pointer(out_r));
         let color = if output.missing { c.visuals().warn_fg_color } else { t.text };
         let resp = selector_box_named(
             &mut c,
@@ -1480,7 +1525,9 @@ fn fader_and_meter(app: &mut SoundApp, ui: &mut Ui, cx: &StripCtx<'_>, y: f32) {
     let wide_meter = (if track.kind == TrackKind::Master { app.engine.session().main_format() } else { track.format }).channels() > 2;
     let fr = Rect::from_min_size(pos2(x0, y), vec2(inner_w * if wide_meter { 0.45 } else { 0.6 }, fh));
     let display_db = mixer_display_volume_db(app, track, id);
-    if let Some(db) = fader(ui, fr, display_db, ui.scope_id().with(("fader", id.0)), &format!("{} level", track.name)) {
+    // A record-enabled audio track's fader is on its record level, drawn red with an "R".
+    let record = app.engine.on_record_level(track);
+    if let Some(db) = track_fader(ui, fr, display_db, ui.scope_id().with(("fader", id.0)), &format!("{} level", track.name), record) {
         move_track_fader(app, id, display_db, db);
     }
     let md = app.meters.get(&id).copied().unwrap_or_default();
@@ -1644,8 +1691,12 @@ fn fader_overrides_automation(grabbed: bool, mode: soundcraft_model::AutomationM
     grabbed || matches!(mode, soundcraft_model::AutomationMode::Latch | soundcraft_model::AutomationMode::TouchLatch) && latched
 }
 
-/// Both Mix displays follow playback while running, and show the level where Play starts while stopped.
+/// Both Mix displays follow playback while running, and show the level where Play starts while stopped. A track on its
+/// record level shows that level: it has no automation.
 pub(crate) fn mixer_display_volume_db(app: &SoundApp, track: &Track, id: TrackId) -> f32 {
+    if app.engine.on_record_level(track) {
+        return app.engine.fader_db(track);
+    }
     displayed_volume_db(
         track,
         app.position(),
@@ -1668,12 +1719,16 @@ pub(crate) fn move_track_fader(app: &mut SoundApp, id: TrackId, start_db: f32, d
         app.carried = members.iter().map(|t| (*t, control_instance(app, *t, None))).collect();
         if !app.is_playing() {
             let step = step_since(app, &before);
-            for t in members {
+            // A move of a record level leaves what the play level shows alone.
+            let on_record = |t: TrackId| app.engine.session().track(t).is_some_and(|tr| app.engine.on_record_level(tr));
+            let held: Vec<TrackId> = members.into_iter().filter(|t| !on_record(*t)).collect();
+            for t in held {
                 app.stopped_volume_overrides.hold(t, step);
             }
         }
     }
-    app.gesture = Some(crate::Gesture::Fader { track: id, start_db });
+    let record = app.engine.session().track(id).is_some_and(|t| app.engine.on_record_level(t));
+    app.gesture = Some(crate::Gesture::Fader { track: id, start_db, record });
     app.fader_gesture_in_mix = pass_is_separate(app);
 }
 
@@ -1690,10 +1745,12 @@ pub(crate) fn commit_volume(app: &mut SoundApp, id: TrackId, db: f32) {
 fn commit_volume_with(app: &mut SoundApp, id: TrackId, db: f32, group_levels: Vec<serde_json::Value>) -> bool {
     let before = app.engine.session_arc();
     let Some(track) = before.track(id) else { return false };
-    let from = if track.mixer.volume_db == db { track.mixer.volume_db } else { mixer_display_volume_db(app, track, id) };
+    let stored = app.engine.fader_db(track);
+    let from = if stored == db { stored } else { mixer_display_volume_db(app, track, id) };
     let params = json!({"track": id.0, "db": db, "group_from_db": from, "group_levels": group_levels});
     let moved = app.engine.execute_merged("mix.volume", &params, &format!("fader:{}", id.0)).is_ok();
-    if moved && !app.is_playing() {
+    // A move of the record level leaves what the play level shows alone.
+    if moved && !app.is_playing() && !app.engine.on_record_level(track) {
         let step = step_since(app, &before);
         app.stopped_volume_overrides.hold(id, step);
     }
@@ -1719,10 +1776,13 @@ fn name_and_readout(app: &mut SoundApp, ui: &mut Ui, cx: &StripCtx<'_>) {
     let display_db = mixer_display_volume_db(app, track, id);
     let display = db_text(display_db);
     let edit_initial = format!("{display_db:.1}");
+    let record = app.engine.on_record_level(track);
     let (_, entered) = editable_readout(
         ui,
         vr,
-        ui.scope_id().with(("volume-value", id.0)),
+        // The level is part of the id: arming or disarming the track while a value is typed ends
+        // the draft, so it never lands on a level it was not typed against.
+        ui.scope_id().with(("volume-value", id.0, record)),
         Readout {
             name: &crate::localized_format!("{} volume", track.name),
             display: &display,
@@ -2458,5 +2518,24 @@ mod tests {
                 assert_eq!(*h.state(), typed.iter().map(|text| text.parse().unwrap()).collect::<Vec<f32>>(), "typed {typed:?}, Enter {enter}");
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod strip_height_tests {
+    use super::*;
+
+    /// A strip's body never goes under the least height, and the area scrolls down exactly when
+    /// the window is shorter than the body and its folder bands together.
+    #[test]
+    fn strips_keep_their_least_height_and_the_area_scrolls_when_the_window_is_shorter() {
+        assert_eq!(body_height(None, 0.0), MIN_STRIP_H, "nothing measured yet");
+        assert_eq!(body_height(Some(MIN_STRIP_H - 200.0), 0.0), MIN_STRIP_H, "a short measurement does not shrink a strip");
+        assert_eq!(body_height(Some(MIN_STRIP_H + 140.0), 0.0), MIN_STRIP_H + 140.0, "taller sections make a taller strip");
+        assert!(!scrolls_down(900.0, body_height(Some(600.0), 0.0)), "a window with room for the strips does not scroll down");
+        assert!(scrolls_down(700.0, body_height(Some(760.0), 0.0)), "strips taller than the window scroll");
+        assert!(!scrolls_down(700.0, body_height(Some(690.0), 0.0)), "strips that just fit do not scroll");
+        let bands = 2.0 * COLOR_BAND_H - OLD_FOOT_BAND_H;
+        assert!(scrolls_down(700.0, body_height(Some(690.0), bands)), "color bands take height from the strips");
     }
 }

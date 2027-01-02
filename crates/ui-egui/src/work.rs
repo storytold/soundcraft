@@ -12,9 +12,9 @@ use crate::controls::EditorUi as _;
 use crate::theme::{Tokens, bold};
 use serde_json::Value;
 use soundcraft_dsp::follow::Follow;
+use soundcraft_engine::file_access;
 use soundcraft_engine::hosted::HostedRender;
 use soundcraft_engine::work::Done;
-use soundcraft_engine::{TransportRequest, file_access};
 use std::sync::{Arc, mpsc};
 use std::time::{Duration, Instant};
 
@@ -115,13 +115,13 @@ pub(crate) fn run(app: &mut SoundApp, id: &str, params: Value) -> Result<Value, 
     // The browser has no threads. A take being recorded is placed in the session when it stops, an import
     // when it is read, a freeze when it is rendered, and a session being opened takes this one's place: none
     // of them can wait for the command, so it runs the old way then.
-    let records = |r: &TransportRequest| matches!(r, TransportRequest::Record | TransportRequest::RecordInto(_));
     let now = cfg!(target_arch = "wasm32")
         || app.work.at_once
         || app.work.busy()
         || crate::bounce::publishing(app)
         || app.engine.transport.recording
-        || app.engine.transport_requests.iter().any(records)
+        // (a Record still waiting, or a Play in Record Ready)
+        || app.engine.records_on()
         || app.freeze.is_some()
         || app.opening.pending()
         || !soundcraft_engine::work::runs_apart(id);
@@ -229,8 +229,14 @@ pub(crate) fn refuses(app: &mut SoundApp, id: &str) -> bool {
         matches!(id, "edit.undo" | "edit.redo" | "transport.record")
             || soundcraft_engine::find_command(id).is_some_and(|c| c.undoable || (c.journal && writes))
     };
+    // The Record buttons, unless they only disarm, and Play in Record Ready start a take too.
+    let records = match id {
+        "transport.record_ready" => !app.engine.record_ready_on(),
+        "transport.play" | "transport.toggle" => app.engine.record_ready_on(),
+        _ => false,
+    };
     let Some(r) = &app.work.running else { return false };
-    if !changes(id) {
+    if !changes(id) && !records {
         return false;
     }
     let name = &r.name;
@@ -274,6 +280,7 @@ mod tests {
     use craft_audio::AudioBuffer;
     use egui_kittest::kittest::Queryable;
     use serde_json::json;
+    use soundcraft_engine::TransportRequest;
     use soundcraft_model::{ChannelFormat, Clip, FileFormat, TrackKind};
 
     /// The app with one selected clip, that shows the progress window at once.
@@ -381,9 +388,29 @@ mod tests {
     #[test]
     fn no_command_goes_to_the_background_once_record_was_asked_for() {
         let mut app = app_with_a_clip();
-        app.engine.transport_requests.push(TransportRequest::Record);
+        app.engine.transport_requests.push(TransportRequest::Record(Default::default()));
         assert_ne!(run(&mut app, "audiosuite.process", shift()), Ok(Value::Null));
         assert!(!app.work.busy());
+    }
+
+    /// So does Play in Record Ready. While a command works, Play there and the Record buttons are refused as Record is;
+    /// a Record button that only disarms is not.
+    #[test]
+    fn a_pass_from_record_ready_counts_as_record_for_a_command_that_works() {
+        let mut app = app_with_a_clip();
+        app.engine.transport.record_ready = true;
+        app.engine.transport_requests.push(TransportRequest::Play);
+        assert_ne!(run(&mut app, "audiosuite.process", shift()), Ok(Value::Null));
+        assert!(!app.work.busy());
+        let mut app = app_with_a_clip();
+        start(&mut app);
+        assert!(app.run("transport.record_ready", json!({})).is_err_and(|e| e.contains("first")), "{}", app.ui.status);
+        app.engine.transport.record_ready = true;
+        for id in ["transport.play", "transport.toggle"] {
+            assert!(app.run(id, json!({})).is_err_and(|e| e.contains("first")), "{id}: {}", app.ui.status);
+        }
+        assert!(app.run("transport.record_ready", json!({})).is_ok(), "a disarm: {}", app.ui.status);
+        app.work.stop();
     }
 
     /// A bounce writing its file holds back every command. The result waits for that instead of being lost,

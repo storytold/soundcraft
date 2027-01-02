@@ -1,6 +1,7 @@
 //! The command registry. One module per menu area; each exposes `specs()`.
 
 use crate::{Engine, EngineError, Result};
+pub(crate) use event::forget_stale_scale_spans;
 pub(crate) use midi::NoteSteps;
 use serde_json::Value;
 use soundcraft_model::{ClipId, Session, TrackId};
@@ -24,7 +25,7 @@ mod edit;
 mod edit_more;
 pub(crate) mod event;
 pub(crate) mod event_more;
-mod file;
+pub(crate) mod file;
 pub mod folder_block;
 mod health;
 pub(crate) mod impulse;
@@ -82,7 +83,7 @@ pub(crate) fn plugin_slots_taken(e: &Engine, id: &str, p: &Value) -> Vec<(TrackI
     mix::plugin_slots_taken(e, id, p)
 }
 
-pub use mix::{send_level_target, send_slot_target};
+pub use mix::{current_value, send_level_target, send_slot_target, trimmable, trimmed_automation};
 
 #[cfg(test)]
 mod panic_probe {
@@ -112,8 +113,13 @@ pub use clap::{hosted_plugin_name, plugin_info};
 pub use clip::{elastic_ratio, selected_gain_is_bypassed};
 pub use clip_more::is_looped;
 pub use event::humanize_preview;
-pub use event_more::{BEAT_ANALYSIS_MAX_MINUTES, MIDI_OFFSET_SECONDS, identify_start_tick};
+pub use event::{notes_past_end, notes_past_end_in};
+pub use event_more::{
+    BEAT_ANALYSIS_MAX_MINUTES, BEAT_ANALYSIS_PREVIEW_LIMIT, MIDI_OFFSET_SECONDS, identify_start_tick, note_value_name, note_value_ticks,
+    select_split_preview,
+};
 pub use file::{bounce_job, stems_job};
+pub use impulse::impulse_files;
 pub(crate) use impulse_library::Run as ImpulseRun;
 pub use insert_sections::{INSERT_SECTIONS, InsertSection, SECTION_SLOTS};
 pub use key_names::midi_key_names;
@@ -122,17 +128,20 @@ pub(crate) use midi::reference_kept_by_undo as midi_reference_kept_by_undo;
 pub(crate) use midi::sort_edited_notes;
 pub use midi::{
     MAX_FRET, MidiEditorTool, MidiEditorView, STANDARD_TUNING, ScaleChoice, fret_pitch, midi_editor_note_names, midi_editor_scale,
-    midi_reference_tracks, scientific_note_name, session_key_at,
+    midi_editor_scale_snap, midi_reference_tracks, scientific_note_name, session_key_at,
 };
-pub(crate) use midi::{scale_setting, set_scale_setting};
+pub(crate) use midi::{SCALE_SNAP, scale_setting, set_scale_setting};
 pub(crate) use midi_options::{HELD_KEY as MIDI_HELD_CLIP, KEPT_BY_UNDO as MIDI_OPTIONS_KEPT_BY_UNDO, hold_clip};
 pub use midi_options::{MidiNoteColor, MidiNoteLength, MidiQuantize, midi_follows_track};
 pub use mix::{DEFAULT_GROUP_ATTRIBUTES, GROUP_ATTRIBUTES, GroupAttribute, group_members};
+pub use options::punches_audio_on_the_fly;
 pub use patterns::{Pattern, edited_midi_clip, open_midi_clip, patterns, selected_midi_clip};
 pub use query::name_holds;
 
 pub(crate) use edit::remember_selection;
-pub(crate) use mix::{LinkedMoves, current_value, linked_inserts};
+pub(crate) use edit::set_locator_values;
+pub use edit::{locator_values, locators};
+pub(crate) use mix::{LinkedMoves, linked_inserts};
 pub use mix::{output_routes_to_track, route_to_track_destinations, route_to_track_refusal};
 pub(crate) use plugin_state::insert_mut;
 pub use strip_silence::strip_silence_scan;
@@ -142,6 +151,12 @@ pub use track_bounce::{TrackBounceJob, track_bounce_job};
 pub use view::shows_sub_counter;
 
 pub type Run = fn(&mut Engine, &Value) -> Result<Value>;
+/// How a registered command executes: immediately, or split into prepare + background write for native clip exports.
+#[derive(Clone, Copy)]
+pub enum CommandRun {
+    Immediate(Run),
+    ClipExport(fn(&Engine, &Value) -> Result<crate::io::ClipExport>),
+}
 /// `Err(reason)` = disabled.
 pub type Enabled = fn(&Engine) -> std::result::Result<(), String>;
 
@@ -155,7 +170,7 @@ pub struct CommandSpec {
     /// Human/agent parameter documentation.
     pub params: &'static str,
     pub enabled: Enabled,
-    pub run: Run,
+    pub run: CommandRun,
     pub journal: bool,
     pub undoable: bool,
     /// Only touches `edit.zoom`, through `Engine::zoom_mut`.
@@ -195,14 +210,15 @@ impl CommandSpec {
 /// neither journaled nor undone.
 #[macro_export]
 macro_rules! cmd {
-    (query $($t:tt)*) => { $crate::cmd!(@spec false, false, false; $($t)*) };
-    (noundo $($t:tt)*) => { $crate::cmd!(@spec true, false, false; $($t)*) };
-    (view $($t:tt)*) => { $crate::cmd!(@spec false, false, true; $($t)*) };
-    (live $($t:tt)*) => { $crate::cmd!(@spec false, false, false; $($t)*) };
-    (@spec $journal:literal, $undoable:literal, $view:literal; $id:literal, $label:literal, [$($m:literal),*], $sc:expr, $params:literal, $en:expr, $run:expr) => {
-        $crate::cmd::CommandSpec { id: $id, label: $label, menu: &[$($m),*], shortcut: $sc, params: $params, enabled: $en, run: $run, journal: $journal, undoable: $undoable, view: $view }
+    (query $($t:tt)*) => { $crate::cmd!(@spec Immediate, false, false, false; $($t)*) };
+    (noundo $($t:tt)*) => { $crate::cmd!(@spec Immediate, true, false, false; $($t)*) };
+    (view $($t:tt)*) => { $crate::cmd!(@spec Immediate, false, false, true; $($t)*) };
+    (live $($t:tt)*) => { $crate::cmd!(@spec Immediate, false, false, false; $($t)*) };
+    (clip_export $($t:tt)*) => { $crate::cmd!(@spec ClipExport, true, false, false; $($t)*) };
+    (@spec $kind:ident, $journal:literal, $undoable:literal, $view:literal; $id:literal, $label:literal, [$($m:literal),*], $sc:expr, $params:literal, $en:expr, $run:expr) => {
+        $crate::cmd::CommandSpec { id: $id, label: $label, menu: &[$($m),*], shortcut: $sc, params: $params, enabled: $en, run: $crate::cmd::CommandRun::$kind($run), journal: $journal, undoable: $undoable, view: $view }
     };
-    ($id:literal, $($t:tt)*) => { $crate::cmd!(@spec true, true, false; $id, $($t)*) };
+    ($id:literal, $($t:tt)*) => { $crate::cmd!(@spec Immediate, true, true, false; $id, $($t)*) };
 }
 
 pub fn command_specs() -> &'static [CommandSpec] {
@@ -277,12 +293,30 @@ pub fn find_command(id: &str) -> Option<&'static CommandSpec> {
 
 /// Commands only the open desktop window runs, as it is their subject: this registry doesn't
 /// have them. The UI crate checks that it registers each one.
-pub const WINDOW_ONLY: &[&str] = &["window.plugin", "window.plugin_close", "window.plugin_keep", "window.plugin_ask_again"];
+pub const WINDOW_ONLY: &[&str] = &[
+    "window.plugin",
+    "window.plugin_close",
+    "window.plugin_keep",
+    "window.plugin_ask_again",
+    "window.plugin_compare",
+    "window.plugin_copy_settings",
+    "window.plugin_paste_settings",
+    "window.plugin_presets",
+    "window.plugin_preset",
+];
 
 /// Commands that start playback or recording. This registry has them, but all they do is ask the open
 /// window's audio engine to start.
-const STARTS_TRANSPORT: &[&str] =
-    &["transport.play", "transport.toggle", "transport.record", "transport.half_speed", "transport.play_selection", "edit.play_timeline"];
+const STARTS_TRANSPORT: &[&str] = &[
+    "transport.play",
+    "transport.toggle",
+    "transport.record",
+    "transport.record_ready",
+    "transport.half_speed",
+    "transport.play_selection",
+    "transport.audition",
+    "edit.play_timeline",
+];
 
 /// Whether `id` does nothing without the open window: one of [`WINDOW_ONLY`], or a command that starts
 /// playback or recording. A caller without the window (the CLI, headless MCP) says so instead of calling
@@ -886,7 +920,14 @@ mod tests {
                     if null {
                         params[key] = Value::Null;
                     }
-                    let answer = e.execute(c.id, &params).map_err(|e| e.to_string());
+                    let mut answer = e.execute(c.id, &params).map_err(|e| e.to_string());
+                    if c.id == "event.beat_detective_apply"
+                        && let Ok(preview) = &mut answer
+                    {
+                        // The comparison runs in two engines. Each preview must identify its own session.
+                        assert_eq!(preview["preview_context"]["session_serial"], json!(e.session_serial()));
+                        preview["preview_context"]["session_serial"] = Value::Null;
+                    }
                     let _ = std::fs::remove_dir_all(&dir);
                     let clips = |t: &soundcraft_model::Track| t.clips().iter().map(soundcraft_model::Clip::range).collect::<Vec<_>>();
                     (answer, e.session().tracks.iter().map(clips).collect::<Vec<_>>())

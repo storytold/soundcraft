@@ -171,6 +171,7 @@ Beat Analysis	The end cannot be beyond {max} samples.	终点不能超过 {max} �
 	Display on All Channels	在所有通道上显示
 	Dither (TPDF)	抖动（TPDF）
 	Double Edit	双倍编辑
+	Double Length	长度加倍
 	Dropped Video Frame Indicator	视频丢帧指示
 	Duplicate	复制
 	Duplicate Dolby Atmos Plugin Automation to Pan Automation	将 Dolby Atmos 插件自动化复制到声像自动化
@@ -231,6 +232,7 @@ Beat Analysis	The end cannot be beyond {max} samples.	终点不能超过 {max} �
 	Group...	编组...
 	HEAT	HEAT
 	Halve Edit	减半编辑
+	Halve Length	长度减半
 	Hardware...	硬件...
 	Harmonic	谐波
 	Heal Separation	修复分离
@@ -261,6 +263,7 @@ Beat Analysis	The end cannot be beyond {max} samples.	终点不能超过 {max} �
 	Layered Editing	分层编辑
 	Learn	学习
 	Linear...	线性...
+	Link Record and Play Faders	链接录音与播放推子
 	Link Timeline and Edit Selection	链接时间线与编辑选区
 	Link Track and Edit Selection	链接轨道与编辑选区
 	Lo-Fi	Lo-Fi
@@ -292,6 +295,8 @@ Beat Analysis	The end cannot be beyond {max} samples.	终点不能超过 {max} �
 	Main Counter	主计数器
 	Make Active	设为活动
 	Make Inactive	设为非活动
+	Make the selected notes (or the whole clip) take half as long. Controller data, such as the sustain pedal, moves only with the whole clip.	使所选音符（或整个片段）的时长减半。控制器数据（如延音踏板）仅随整个片段移动。
+	Make the selected notes (or the whole clip) take twice as long. Controller data, such as the sustain pedal, moves only with the whole clip.	使所选音符（或整个片段）的时长加倍。控制器数据（如延音踏板）仅随整个片段移动。
 	Marker Controls	标记控制
 	Marker Displays	标记显示
 	Marker Target Follows First Selected Track	标记目标跟随首个所选轨道
@@ -391,7 +396,7 @@ Beat Analysis	The end cannot be beyond {max} samples.	终点不能超过 {max} �
 	QuickPunch	快速穿插
 	Rating	评分
 	Real-Time Properties	实时属性
-	Record (F12 or Cmd+Space)	录音（F12 或 Cmd+Space）
+	Record level	录音电平
 	Recti-Fi	Recti-Fi
 	Rectified	整流
 	Regroup	重新编组
@@ -1376,6 +1381,12 @@ automation	trim	微调
 	Panel layout could not be restored: {error}	无法恢复面板布局：{error}
 	Panel move was not applied: {error}	面板移动未生效：{error}
 	1 track	1 条轨道
+	1 note now starts past the clip's end and won't play	1 个音符现在从片段结尾之后开始，不会播放
+	{count} notes now start past the clip's end and won't play	{count} 个音符现在从片段结尾之后开始，不会播放
+	1 locked clip was left unchanged	1 个锁定的片段未作更改
+	{count} locked clips were left unchanged	{count} 个锁定的片段未作更改
+	1 note starts past the clip's end and won't play	1 个音符从片段结尾之后开始，不会播放
+	{count} notes start past the clip's end and won't play	{count} 个音符从片段结尾之后开始，不会播放
 	Undo {l}	撤销 {l}
 	{undo}   {ms:.1} ms/frame	{undo}   {ms:.1} ms/帧
 	{} · {} Hz · {} · {} · {}	{} · {} Hz · {} · {} · {}
@@ -1532,3 +1543,8 @@ automation	trim	微调
 	Groups resumed	已恢复编组
 	Groups suspended	已暂停编组
 	Suspend All Groups	暂停所有编组
+
+# Options › Punch Recording (QuickPunch) and Record during playback.
+	Punch Recording	穿插录音
+	Punch Recording is off: Record during playback does not punch in audio tracks. Turn on Options › Punch Recording, or record from a selection.	穿插录音已关闭：播放中按录音不会穿插录入音频轨道。请打开“选项 › 穿插录音”，或从选区开始录音。
+	Punch Recording is off: only the MIDI tracks punch in. Turn on Options › Punch Recording to punch in audio tracks too.	穿插录音已关闭：只有 MIDI 轨道穿插录入。打开“选项 › 穿插录音”即可同时穿插录入音频轨道。

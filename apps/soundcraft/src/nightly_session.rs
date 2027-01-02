@@ -55,7 +55,7 @@ pub(crate) fn atomic_write_no_follow(path: &Path, bytes: &[u8]) -> io::Result<()
     let mut file = OpenOptions::new().write(true).create_new(true).open(&temporary)?;
     let written = (|| -> io::Result<()> {
         file.write_all(bytes)?;
-        file.sync_all()?;
+        craft_atomic::sync_file(&file)?;
         drop(file);
         craft_atomic::retry_rename(craft_atomic::RenameRetry::platform(), || std::fs::rename(&temporary, path))
     })();

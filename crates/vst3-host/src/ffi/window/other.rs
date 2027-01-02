@@ -8,6 +8,12 @@ pub fn on_main_thread() -> bool {
     super::on_registered_ui_thread()
 }
 
+/// Whether a mouse button is down. Not known here, so a control held without moving it counts as
+/// nobody's (see `soundcraft_dsp::GestureTracker::begin`).
+pub fn mouse_down() -> bool {
+    false
+}
+
 pub struct HostWindow;
 
 impl HostWindow {
@@ -29,8 +35,20 @@ impl HostWindow {
     pub fn is_open(&self) -> bool {
         false
     }
+    /// Only Windows and X11 put one window inside another here.
+    pub fn dock(&self, _dock: &soundcraft_dsp::Dock) -> bool {
+        false
+    }
+    pub fn docked(&self) -> Option<(u32, u32)> {
+        None
+    }
+    pub fn undock(&self) {}
+
     pub fn close(self) {}
 }
+
+/// User resizes aren't negotiated on this system yet (see `set_resizable`).
+pub fn offer_size(_window: *mut c_void, _w: f64, _h: f64) {}
 
 /// Per-frame service (#1447): only Windows starves editor timers/paints while repaints run.
 pub fn service(_window: *mut c_void) {}
