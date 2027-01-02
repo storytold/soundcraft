@@ -411,9 +411,10 @@ impl SoundApp {
     /// goes on recording to the end of the pass, also once it is released, unless it is given
     /// another input, or armed again and then taken out of record
     /// ([`soundcraft_engine::Engine::safe_takes`]).
-    /// (No audio track's record enable, nor the input of one being recorded, changes during a
-    /// pass: the commands refuse it and Undo and Redo keep them.) Runs after every command during a pass, so a change counts
-    /// from when it was made, and every frame, before the transport requests.
+    /// (An audio track's take and its input do not change during a pass: the commands refuse a
+    /// new input for a track being recorded, Undo and Redo keep it, and Record Safe takes the
+    /// track out of record but leaves its take going.) Runs after every command during a pass,
+    /// so a change counts from when it was made, and every frame, before the transport requests.
     ///
     /// The moment of a change is where the player hears the playhead now, as the entries of the
     /// take are placed, and the time on the MIDI feed's clock. The audio engine writes an entry
