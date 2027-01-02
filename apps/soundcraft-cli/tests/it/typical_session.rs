@@ -17,8 +17,8 @@ enum Wave {
     Clicks,
 }
 
-/// The generated sources, used in turn by the audio tracks: 4 mono, 2 stereo, two of them at 44.1 kHz
-/// so that import resamples.
+/// The generated sources, one per audio track of the 10-track project: 4 mono, 2 stereo, two of them
+/// at 44.1 kHz so that import resamples. The big project repeats them with other tones and noise.
 const SOURCES: [(Wave, u32, u16); 6] = [
     (Wave::Tone, 48_000, 1),
     (Wave::Noise, 48_000, 1),
@@ -28,23 +28,29 @@ const SOURCES: [(Wave, u32, u16); 6] = [
     (Wave::Tone, 48_000, 2),
 ];
 
+/// The tracks of the project that are not audio tracks: two instruments, the aux and the folder.
+const OTHER_TRACKS: usize = 4;
+/// The tracks of the project of #2880. One with more is a big one.
+const TYPICAL_TRACKS: usize = SOURCES.len() + OTHER_TRACKS;
+
 /// A deterministic noise sample in [-1, 1), so every machine builds the same audio.
 fn noise(seed: &mut u32) -> f32 {
     *seed = seed.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
     (*seed >> 8) as f32 / 8_388_608.0 - 1.0
 }
 
-fn make_audio(wave: Wave, rate: u32, channels: u16) -> AudioBuffer {
+/// `variant` 0 is the audio of the 10-track project; every other one sounds different.
+fn make_audio(wave: Wave, rate: u32, channels: u16, variant: u32) -> AudioBuffer {
     let mut buf = AudioBuffer::new(rate, channels, (rate * SECONDS) as usize);
-    let mut seed = 1;
+    let mut seed = 1 + variant;
     for (c, channel) in buf.channels.iter_mut().enumerate() {
-        let hz = 220.0 * (c + 1) as f64;
+        let hz = 220.0 * (c + 1) as f64 + 10.0 * f64::from(variant);
         for (i, x) in channel.iter_mut().enumerate() {
             *x = match wave {
                 Wave::Tone => 0.2 * (std::f64::consts::TAU * hz * i as f64 / f64::from(rate)).sin() as f32,
                 Wave::Noise => 0.2 * noise(&mut seed),
                 // A short decaying burst every half second.
-                Wave::Clicks => match i % (rate as usize / 2) {
+                Wave::Clicks => match (i + 100 * variant as usize) % (rate as usize / 2) {
                     k @ 0..64 => 0.5 * (1.0 - k as f32 / 64.0),
                     _ => 0.0,
                 },
@@ -69,24 +75,39 @@ pub fn seconds(s: u32) -> Value {
 
 /// Slow on purpose (a few seconds in a debug build): the project is the 2-minute, 10-track one of #2880.
 ///
-/// Builds the typical project in `dir` (which also receives the generated source files): one audio
-/// track per entry of `audio_tracks` (at least 2; 6 gives the 10-track project of #2880), two MIDI
-/// tracks, an aux with a plate reverb, and a folder holding the last two audio tracks.
-pub fn build(dir: &Path, audio_tracks: usize) -> Engine {
+/// Builds the typical project in `dir` (which also receives the generated source files) with `tracks`
+/// tracks (at least 6; 10 gives the project of #2880): audio tracks, two MIDI tracks, an aux with a
+/// plate reverb, and a folder holding the last two audio tracks. With more than 10 it has the load of
+/// a real mix: each audio track plays its own file through an EQ, a compressor and a saturator, and
+/// sends to the reverb and to a second aux with a delay.
+pub fn build(dir: &Path, tracks: usize) -> Engine {
+    let big = tracks > TYPICAL_TRACKS;
+    let audio_tracks = tracks - OTHER_TRACKS - usize::from(big);
     let mut e = Engine::default();
     run(&mut e, "session.new", json!({"name": "Typical", "sample_rate": RATE}));
+    let eq = json!({
+        "b01_on": "Active", "b01_type": "Low Cut", "b01_freq": 60,
+        "b02_on": "Active", "b02_freq": 300, "b02_gain": -3,
+        "b03_on": "Active", "b03_freq": 3000, "b03_gain": 2,
+        "b04_on": "Active", "b04_type": "High Shelf", "b04_freq": 10000, "b04_gain": 2,
+    });
     let mut audio = Vec::new();
     for i in 0..audio_tracks {
         let k = i % SOURCES.len();
         let (wave, rate, channels) = SOURCES[k];
-        let path = dir.join(format!("source-{k}.wav"));
-        if !path.exists() {
-            let opts = EncodeOptions::new(EncodeFormat::Wav).with_bit_depth(BitDepth::Int16);
-            std::fs::write(&path, craft_audio::encode(&make_audio(wave, rate, channels), &opts).unwrap()).unwrap();
-        }
+        let path = dir.join(format!("source-{i}.wav"));
+        let opts = EncodeOptions::new(EncodeFormat::Wav).with_bit_depth(BitDepth::Int16);
+        let variant = (i / SOURCES.len()) as u32;
+        std::fs::write(&path, craft_audio::encode(&make_audio(wave, rate, channels, variant), &opts).unwrap()).unwrap();
         let r = run(&mut e, "file.import_audio", json!({"path": path}));
         let (track, clip) = (id_at(&r, "/imported/0/track"), id_at(&r, "/imported/0/clip"));
         run(&mut e, "mix.volume", json!({"tracks": [track], "db": -9}));
+        if big {
+            // Slot 0 stays free for the inserts below. A CleanQ without active bands does no work.
+            run(&mut e, "mix.insert", json!({"track": track, "slot": 1, "plugin": "cleanq", "params": eq}));
+            run(&mut e, "mix.insert", json!({"track": track, "slot": 2, "plugin": "compressor"}));
+            run(&mut e, "mix.insert", json!({"track": track, "slot": 3, "plugin": "saturator"}));
+        }
         audio.push((track, clip));
     }
     let (first, second) = (audio[0], audio[1]);
@@ -112,11 +133,14 @@ pub fn build(dir: &Path, audio_tracks: usize) -> Engine {
         }
     }
 
-    let aux = id_at(&run(&mut e, "track.new", json!({"kind": "aux", "name": "Plate"})), "/tracks/0");
-    run(&mut e, "track.input", json!({"tracks": [aux], "input": "Plate", "create_bus": true}));
-    run(&mut e, "mix.insert", json!({"track": aux, "slot": 0, "plugin": "plate_reverb"}));
-    for (track, _) in [first, second] {
-        run(&mut e, "mix.send", json!({"track": track, "bus": "Plate", "level_db": -12}));
+    let sending = if big { &audio[..] } else { &audio[..2] };
+    for (name, plugin) in [("Plate", "plate_reverb"), ("Echo", "mod_delay")].into_iter().take(1 + usize::from(big)) {
+        let aux = id_at(&run(&mut e, "track.new", json!({"kind": "aux", "name": name})), "/tracks/0");
+        run(&mut e, "track.input", json!({"tracks": [aux], "input": name, "create_bus": true}));
+        run(&mut e, "mix.insert", json!({"track": aux, "slot": 0, "plugin": plugin}));
+        for (track, _) in sending {
+            run(&mut e, "mix.send", json!({"track": track, "bus": name, "level_db": -12}));
+        }
     }
 
     let last_two: Vec<u64> = audio[audio.len() - 2..].iter().map(|(t, _)| *t).collect();

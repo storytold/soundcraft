@@ -450,6 +450,13 @@ pub(crate) struct Render<'a> {
     pub run: &'a dyn Fn(&mut RenderOut) -> Result<()>,
 }
 
+impl Render<'_> {
+    /// Whether `frames` are all of it, with a `tail` or without.
+    fn is_whole(&self, frames: usize, tail: bool) -> bool {
+        frames == self.frames || (tail && frames > self.frames)
+    }
+}
+
 /// Where a render's blocks go: the first frames, as many as the number says, of each channel.
 pub(crate) type RenderOut<'a> = dyn FnMut(&[Vec<f32>], usize) -> Result<()> + 'a;
 
@@ -467,11 +474,21 @@ pub(crate) enum RenderedAudio {
 /// session never saved, and audio that can't be written there are kept in memory, for the next save
 /// to write. A render that fails leaves no file.
 pub(crate) fn render_audio(s: &Session, folder: Option<&RenderFolder>, r: &Render) -> Result<RenderedAudio> {
-    if let Some(audio) = render_to_file(s, folder, r)? {
+    render(s, folder, r, false)
+}
+
+/// [`render_audio`] of audio that may go on behind its [`Render::frames`]: the tail of a reverb.
+pub(crate) fn render_audio_and_tail(s: &Session, folder: Option<&RenderFolder>, r: &Render) -> Result<RenderedAudio> {
+    render(s, folder, r, true)
+}
+
+fn render(s: &Session, folder: Option<&RenderFolder>, r: &Render, tail: bool) -> Result<RenderedAudio> {
+    if let Some(audio) = render_to_file(s, folder, r, tail)? {
         return Ok(audio);
     }
     let channels = collect_blocks(r.channels, r.frames, r.run)?;
-    if channels.iter().any(|c| c.len() != r.frames) {
+    let frames = channels.first().map_or(0, Vec::len);
+    if !r.is_whole(frames, tail) || channels.iter().any(|c| c.len() != frames) {
         return Err(wrong_length(r));
     }
     Ok(RenderedAudio::Memory(AudioBuffer { sample_rate: s.sample_rate.hz(), channels }))
@@ -498,7 +515,7 @@ pub(crate) fn go_on(done: usize, all: usize) -> Result<()> {
 
 /// [`render_audio`] when the result belongs in a file. `None` when it doesn't, or when the file
 /// can't be written.
-fn render_to_file(s: &Session, folder: Option<&RenderFolder>, r: &Render) -> Result<Option<RenderedAudio>> {
+fn render_to_file(s: &Session, folder: Option<&RenderFolder>, r: &Render, tail: bool) -> Result<Option<RenderedAudio>> {
     #[cfg(not(target_arch = "wasm32"))]
     if let Some(folder) = folder
         && (r.frames as u64).saturating_mul(r.channels as u64) >= super::session::stream_min_samples()
@@ -513,7 +530,7 @@ fn render_to_file(s: &Session, folder: Option<&RenderFolder>, r: &Render) -> Res
             let file = file.to_lowercase();
             used.contains(&file) || kept.contains(&file)
         };
-        match store_rendered(&folder.files, s.sample_rate.hz(), r, &taken) {
+        match store_rendered(&folder.files, s.sample_rate.hz(), r, tail, &taken) {
             Ok((path, audio)) => {
                 RENDERED.with_borrow_mut(|r| {
                     if r.running > 0 {
@@ -528,7 +545,7 @@ fn render_to_file(s: &Session, folder: Option<&RenderFolder>, r: &Render) -> Res
     }
     #[cfg(target_arch = "wasm32")]
     // (there are no files there)
-    let _ = (s, r, folder.map(|f| (&f.files, &f.kept)));
+    let _ = (s, r, tail, folder.map(|f| (&f.files, &f.kept)));
     Ok(None)
 }
 
@@ -574,7 +591,7 @@ pub(crate) fn add_rendered(s: &mut Session, name: &str, audio: RenderedAudio) ->
 /// [`render_audio`] and [`add_rendered`] for audio that had to be made in memory as a whole.
 pub(crate) fn add_whole(s: &mut Session, folder: Option<&RenderFolder>, name: &str, buf: AudioBuffer) -> SourceId {
     let run = |out: &mut RenderOut| copy_blocks(&buf.channels, out);
-    let stored = render_to_file(s, folder, &Render { name, channels: buf.channels.len(), frames: buf.frames(), run: &run });
+    let stored = render_to_file(s, folder, &Render { name, channels: buf.channels.len(), frames: buf.frames(), run: &run }, false);
     let audio = stored.ok().flatten().unwrap_or(RenderedAudio::Memory(buf));
     add_rendered(s, name, audio)
 }
@@ -595,6 +612,7 @@ fn store_rendered(
     folder: &LargeImport,
     rate: u32,
     r: &Render,
+    tail: bool,
     taken: &dyn Fn(&str) -> bool,
 ) -> std::result::Result<(String, Arc<SourceAudio>), NotStored> {
     let io = |why: String| NotStored::File(EngineError::Io(format!("{}: {why}", r.name)));
@@ -622,13 +640,13 @@ fn store_rendered(
         return Err(io(why));
     }
     rendered.map_err(NotStored::Render)?;
-    if frames != r.frames {
+    if !r.is_whole(frames, tail) {
         return Err(NotStored::Render(wrong_length(r)));
     }
     sink.finish().map_err(io)?;
     let stored = path.to_str().map(str::to_owned).ok_or_else(|| io("its folder's name isn't valid Unicode".into()))?;
     let audio = match soundcraft_mix::open_streamed(&path, rate, 0).map_err(io)? {
-        Some(audio) if soundcraft_mix::source_frames(&audio) == r.frames => audio,
+        Some(audio) if soundcraft_mix::source_frames(&audio) == frames => audio,
         _ => return Err(io("the file written can't be played from disk".into())),
     };
     unfinished.0 = None;
@@ -1956,9 +1974,9 @@ fn same_picture(movie: &soundcraft_model::VideoSource, found: &soundcraft_video:
     (found.width, found.height) == (movie.width, movie.height)
         // A file that counts in 1/600 s gives 24 for 23.976, 0.1 % more. The length tells a real 24 from it.
         && (found.frame_rate - movie.frame_rate).abs() < movie.frame_rate * 0.002
-        // macOS holds the last picture of an H.264 copy for some frames, as many as it reorders. Counting the pictures
-        // leaves that out.
-        && (long(found.duration) || long(found.frame_count as f64 / found.frame_rate))
+        // macOS can hold the last picture of a copy until its sound ends. Counting the pictures leaves that out.
+        // A session from an older version keeps the untrimmed length.
+        && (long(found.duration) || long(found.untrimmed_duration) || long(found.frame_count as f64 / found.frame_rate))
 }
 
 /// The browser has no files beside a session.
@@ -2000,6 +2018,28 @@ mod movie_tests {
         assert!(with(film, 1_440, found.duration + 2.0 / film), "the last picture is held for two more frames");
         assert!(!with(film, 1_441, 1_441.0 / film), "one frame longer");
         assert!(!with(24.0, 1_440, 60.0), "the same film at 24");
+    }
+
+    /// Older versions kept the length with what the movie's edit list leaves out.
+    #[test]
+    fn a_session_that_keeps_the_untrimmed_length_finds_its_movie() {
+        let mut found = soundcraft_video::probe(&soundcraft_video::synth::h264_mp4(30, 10).unwrap()).unwrap();
+        // Cut to one second of picture, with a last picture stored two frames too long.
+        (found.duration, found.untrimmed_duration) = (1.0, 32.0 / 24.0);
+        let kept = |duration: f64| soundcraft_model::VideoSource {
+            id: SourceId(1),
+            name: "picture".into(),
+            path: "picture.mov".into(),
+            width: found.width,
+            height: found.height,
+            frame_rate: found.frame_rate,
+            duration,
+            codec: found.codec.clone(),
+            offline: None,
+        };
+        assert!(same_picture(&kept(32.0 / 24.0), &found), "saved by an older version");
+        assert!(same_picture(&kept(1.0), &found));
+        assert!(!same_picture(&kept(27.0 / 24.0), &found), "another cut");
     }
 }
 

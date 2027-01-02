@@ -812,12 +812,16 @@ fn preset_label(name: &str) -> &str {
 
 /// Load a preset into an insert: the factory default, or one of the user's preset files.
 fn apply_preset(app: &mut SoundApp, plugin: &str, track: soundcraft_model::TrackId, slot: u64, name: &str) -> Result<(), String> {
+    if soundcraft_mix::is_third_party(plugin) {
+        let slot = usize::try_from(slot).map_err(|e| e.to_string())?;
+        return crate::panels::plugin_header::load(app, (track, slot), name).map_err(|e| crate::localization::error_text(&e));
+    }
     let params: serde_json::Map<String, Value> = if name == FACTORY_DEFAULT {
         let info = soundcraft_dsp::plugins()
             .iter()
             .find(|p| p.id == plugin)
             .ok_or_else(|| crate::localization::text("no factory default for this plugin").to_string())?;
-        info.params.iter().map(|p| (p.id.to_string(), json!(p.default))).collect()
+        info.params.iter().map(|p| (p.id.to_string(), json!(info.start(p)))).collect()
     } else {
         let dir = crate::panels::preset_dir(app, plugin).ok_or_else(|| crate::localization::text("user presets need the desktop app").to_string())?;
         let file = crate::panels::preset_file(&dir, name, false).map_err(|e| e.to_string())?;
@@ -1474,15 +1478,8 @@ fn details(app: &mut SoundApp, ui: &mut Ui, t: &Tokens, asks: &mut Vec<Ask>) {
 
 /// The selected plugin's presets: the user's own (with save, rename and delete), then the factory ones.
 fn presets(app: &mut SoundApp, ui: &mut Ui, t: &Tokens, at: usize, p: &Plugin, asks: &mut Vec<Ask>) {
-    // A hosted plugin keeps settings of its own beside its parameters, which a preset doesn't hold yet: saving one
-    // would bring back only part of what it had.
-    let hosted = p.format != "builtin";
-    let can_save = !hosted && on_destination(app, &p.id).is_some() && !p.instrument() && crate::panels::preset_dir(app, &p.id).is_some();
-    let why_not = if hosted {
-        "Saving a hosted plugin's settings as a preset isn't supported yet: its own state wouldn't be kept."
-    } else {
-        "Insert the plugin on the track first: Save current keeps its settings there."
-    };
+    let can_save = on_destination(app, &p.id).is_some() && !p.instrument() && crate::panels::preset_dir(app, &p.id).is_some();
+    let why_not = "Insert the plugin on the track first: Save current keeps its settings there.";
     ui.horizontal(|ui| {
         ui.caption(egui::RichText::new(crate::localization::text("Presets")).font(bold(13.0)).color(t.text));
         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
@@ -1724,13 +1721,9 @@ fn rename_without_replacing(source: &std::path::Path, target: &std::path::Path) 
 
 /// Save the settings of the plugin's insert on the destination track as a user preset.
 fn save_current(app: &mut SoundApp, p: &Plugin, name: &str) -> Result<String, String> {
-    if p.format != "builtin" {
-        return Err(crate::localization::text("saving a hosted plugin's settings as a preset isn't supported yet").to_string());
-    }
     let (track, slot) = on_destination(app, &p.id).ok_or_else(|| crate::localization::text("the plugin isn't on the track").to_string())?;
-    let params = app.engine.session().track(track).and_then(|t| t.mixer.inserts.get(slot)?.as_ref().map(|i| json!(i.params))).unwrap_or_default();
     let dir = crate::panels::preset_dir(app, &p.id).ok_or_else(|| crate::localization::text("user presets need the desktop app").to_string())?;
-    let body = json!({"format": "soundcraft-plugin-preset", "plugin": p.id, "params": params});
+    let body = crate::panels::plugin_header::preset_body(app, (track, slot)).map_err(|e| crate::localization::error_text(&e))?;
     let clean = crate::panels::save_preset_as(&dir, name, &body)?;
     let _ = app.run("mix.insert_params", json!({"track": track.0, "slot": slot, "params": {}, "preset": clean}));
     Ok(crate::localized_format!("Saved preset {clean}", clean = clean))
@@ -1859,15 +1852,6 @@ mod tests {
         let got = app.engine.session().track(track).unwrap().mixer.inserts[0].as_ref().unwrap().params[good.id];
         assert!((f64::from(got) - value).abs() < 1e-3, "{got} vs {value}");
         let _ = std::fs::remove_dir_all(&dir);
-    }
-
-    /// Save current refuses a hosted plugin and says why: a preset of its parameters alone would lose its own state.
-    #[test]
-    fn save_current_says_a_hosted_plugins_preset_isnt_supported() {
-        let mut app = crate::SoundApp::new(soundcraft_engine::Engine::default(), None, crate::Services::default());
-        let p = super::Plugin::from_value(&json!({"id": "clap:x", "name": "X", "format": "clap", "kind": "effect", "category": "eq"})).unwrap();
-        let err = super::save_current(&mut app, &p, "Mine").unwrap_err();
-        assert!(err.contains("isn't supported"), "{err}");
     }
 
     #[test]

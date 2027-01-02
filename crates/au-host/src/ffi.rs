@@ -50,9 +50,11 @@ const PROP_PARAMETER_VALUE_STRINGS: u32 = 16;
 const PROP_AUDIO_CHANNEL_LAYOUT: u32 = 19;
 const PROP_TAIL_TIME: u32 = 20;
 const PROP_SET_RENDER_CALLBACK: u32 = 23;
+const PROP_FACTORY_PRESETS: u32 = 24;
 const PROP_HOST_CALLBACKS: u32 = 27;
 const PROP_OFFLINE_RENDER: u32 = 37;
 const PROP_PARAMETER_STRING_FROM_VALUE: u32 = 33;
+const PROP_PRESENT_PRESET: u32 = 36;
 const PROP_PARAMETER_VALUE_FROM_STRING: u32 = 38;
 const PROP_COCOA_UI: u32 = 31;
 
@@ -161,6 +163,7 @@ type MusicalTimeProc = unsafe extern "C" fn(*mut c_void, *mut u32, *mut f32, *mu
 type TransportStateProc = unsafe extern "C" fn(*mut c_void, *mut u8, *mut u8, *mut f64, *mut u8, *mut f64, *mut f64) -> OSStatus;
 type TransportState2Proc = unsafe extern "C" fn(*mut c_void, *mut u8, *mut u8, *mut u8, *mut f64, *mut u8, *mut f64, *mut f64) -> OSStatus;
 
+#[derive(Clone, Copy)]
 #[repr(C)]
 struct HostCallbackInfo {
     host_user_data: *mut c_void,
@@ -212,6 +215,23 @@ impl HostTime {
         self.bar_start.store(t.bar_start.to_bits(), Ordering::Relaxed);
         self.numerator.store(t.numerator, Ordering::Relaxed);
         self.denominator.store(t.denominator, Ordering::Relaxed);
+    }
+
+    /// Moves on by `frames` of a block that is rendered in parts.
+    fn advance(&self, frames: usize) {
+        let rate = load_f64(&self.sample_rate);
+        if !self.playing.load(Ordering::Relaxed) || rate <= 0.0 {
+            return;
+        }
+        let quarters = load_f64(&self.quarters) + frames as f64 / rate * load_f64(&self.tempo) / 60.0;
+        let bar = f64::from(self.numerator.load(Ordering::Relaxed)) * 4.0 / f64::from(self.denominator.load(Ordering::Relaxed).max(1));
+        let bar_start = load_f64(&self.bar_start);
+        if bar > 0.0 && quarters >= bar_start + bar {
+            let bars = ((quarters - bar_start) / bar).floor();
+            self.bar_start.store((bar_start + bars * bar).to_bits(), Ordering::Relaxed);
+        }
+        self.samples.fetch_add(i64::try_from(frames).unwrap_or(0), Ordering::Relaxed);
+        self.quarters.store(quarters.to_bits(), Ordering::Relaxed);
     }
 }
 
@@ -329,6 +349,13 @@ struct AudioUnitParameterInfo {
     max_value: f32,
     default_value: f32,
     flags: u32,
+}
+
+/// `AUPreset`.
+#[repr(C)]
+struct AuPreset {
+    number: i32,
+    name: CFTypeRef,
 }
 
 #[repr(C)]
@@ -482,6 +509,7 @@ unsafe extern "C" {
     ) -> OSStatus;
     fn AudioUnitReset(unit: AudioUnit, scope: u32, element: u32) -> OSStatus;
     fn MusicDeviceMIDIEvent(unit: AudioUnit, status: u32, data1: u32, data2: u32, offset: u32) -> OSStatus;
+    fn MusicDeviceSysEx(unit: AudioUnit, data: *const u8, length: u32) -> OSStatus;
     fn AUListenerCreate(
         proc_: ParamListenerProc,
         user: *mut c_void,
@@ -765,6 +793,11 @@ impl Instance {
         self.time().set(t);
     }
 
+    /// Moves that transport on by `frames`, for the next part of the same block.
+    pub fn advance_transport(&self, frames: usize) {
+        self.time().advance(frames);
+    }
+
     fn set_property<T>(&self, id: u32, scope: u32, element: u32, value: &T) -> OSStatus {
         // SAFETY: `value` points at a live `T` of `size_of::<T>()` bytes, matching what the
         // property expects (callers pass the documented type).
@@ -1025,6 +1058,13 @@ impl Instance {
         unsafe { MusicDeviceMIDIEvent(self.unit, u32::from(status), u32::from(data1), u32::from(data2), offset) == 0 }
     }
 
+    /// A SysEx message, from F0 to F7, at the start of the next render: the call takes no offset.
+    pub fn sysex(&self, message: &[u8]) -> bool {
+        let Ok(length) = u32::try_from(message.len()) else { return false };
+        // SAFETY: the unit is live, and `message` is `length` readable bytes for the duration of the call.
+        unsafe { MusicDeviceSysEx(self.unit, message.as_ptr(), length) == 0 }
+    }
+
     pub fn get_param(&self, id: u32) -> Option<f32> {
         unit_param(self.unit, id)
     }
@@ -1120,6 +1160,45 @@ impl Instance {
         };
         release(arr);
         out
+    }
+
+    /// Calls `each` with the presets the unit carries itself, in its order, until it returns `Some`, and gives that.
+    fn find_factory_preset<T>(&self, mut each: impl FnMut(&AuPreset) -> Option<T>) -> Option<T> {
+        let mut arr: CFTypeRef = ptr::null();
+        let mut size = std::mem::size_of::<CFTypeRef>() as u32;
+        // SAFETY: the property is a `CFArrayRef` (returned +1); `arr` is a local pointer.
+        let st = unsafe { AudioUnitGetProperty(self.unit, PROP_FACTORY_PRESETS, SCOPE_GLOBAL, 0, (&mut arr as *mut CFTypeRef).cast(), &mut size) };
+        if st != 0 || arr.is_null() {
+            return None;
+        }
+        // SAFETY: `arr` is a live CFArray we own.
+        let n = unsafe { CFArrayGetCount(arr) };
+        let found = (0..n).find_map(|i| {
+            // SAFETY: `i` is below the count. The elements are pointers to `AUPreset`s, which the live unit and array keep.
+            let preset = unsafe { CFArrayGetValueAtIndex(arr, i).cast::<AuPreset>().as_ref() }?;
+            // A negative number marks a user's preset.
+            if preset.number < 0 { None } else { each(preset) }
+        });
+        release(arr);
+        found
+    }
+
+    /// The numbers and names of the presets the unit carries itself.
+    pub fn factory_presets(&self) -> Vec<(i32, String)> {
+        let mut all = Vec::new();
+        self.find_factory_preset(|p| {
+            all.push((p.number, cf_string(p.name)));
+            None::<()>
+        });
+        all
+    }
+
+    /// Sets the unit to its own preset `number` and gives the preset's name; `None` when it has none or refuses it.
+    pub fn use_factory_preset(&self, number: i32) -> Option<String> {
+        self.find_factory_preset(|p| {
+            (p.number == number).then(|| (self.set_property(PROP_PRESENT_PRESET, SCOPE_GLOBAL, 0, p) == 0).then(|| cf_string(p.name)))
+        })
+        .flatten()
     }
 
     /// The link for state handles.
@@ -1745,6 +1824,95 @@ impl Drop for Instance {
     }
 }
 
+/// `AudioObjectPropertyAddress`.
+#[repr(C)]
+struct PropertyAddress {
+    selector: u32,
+    scope: u32,
+    element: u32,
+}
+
+/// `kAudioObjectSystemObject`.
+const SYSTEM_OBJECT: u32 = 1;
+/// `kAudioHardwarePropertyDevices`.
+const PROP_DEVICES: u32 = u32::from_be_bytes(*b"dev#");
+/// `kAudioDevicePropertyDeviceUID`.
+const PROP_DEVICE_UID: u32 = u32::from_be_bytes(*b"uid ");
+/// `kAudioObjectPropertyElementName`.
+const PROP_ELEMENT_NAME: u32 = u32::from_be_bytes(*b"lchn");
+/// `kAudioObjectPropertyScopeGlobal`, `…ScopeInput` and `…ScopeOutput`.
+const HAL_SCOPE_GLOBAL: u32 = u32::from_be_bytes(*b"glob");
+const HAL_SCOPE_INPUT: u32 = u32::from_be_bytes(*b"inpt");
+const HAL_SCOPE_OUTPUT: u32 = u32::from_be_bytes(*b"outp");
+/// Most devices and channels read.
+const MAX_DEVICES: usize = 1024;
+const MAX_DEVICE_CHANNELS: usize = 1024;
+
+#[link(name = "CoreAudio", kind = "framework")]
+unsafe extern "C" {
+    fn AudioObjectGetPropertyDataSize(
+        object: u32,
+        address: *const PropertyAddress,
+        qualifier_size: u32,
+        qualifier: *const c_void,
+        size: *mut u32,
+    ) -> OSStatus;
+    fn AudioObjectGetPropertyData(
+        object: u32,
+        address: *const PropertyAddress,
+        qualifier_size: u32,
+        qualifier: *const c_void,
+        size: *mut u32,
+        data: *mut c_void,
+    ) -> OSStatus;
+}
+
+/// A CFString property of a Core Audio object (`None` when it cannot be read).
+fn hal_string(object: u32, selector: u32, scope: u32, element: u32) -> Option<String> {
+    let address = PropertyAddress { selector, scope, element };
+    let mut value: CFTypeRef = ptr::null();
+    let mut size = std::mem::size_of::<CFTypeRef>() as u32;
+    // SAFETY: the address and size are live locals, and `value` has room for the one CF
+    // reference these string properties write; it is ours to release (the create rule).
+    let status = unsafe { AudioObjectGetPropertyData(object, &address, 0, ptr::null(), &mut size, ptr::from_mut(&mut value).cast()) };
+    if status != 0 || value.is_null() {
+        return None;
+    }
+    let text = cf_string(value);
+    release(value);
+    Some(text)
+}
+
+/// The Core Audio device whose UID is `uid`.
+fn hal_device(uid: &str) -> Option<u32> {
+    let address = PropertyAddress { selector: PROP_DEVICES, scope: HAL_SCOPE_GLOBAL, element: 0 };
+    let mut size = 0u32;
+    // SAFETY: the address and size are live locals.
+    if unsafe { AudioObjectGetPropertyDataSize(SYSTEM_OBJECT, &address, 0, ptr::null(), &mut size) } != 0 {
+        return None;
+    }
+    let mut ids = vec![0u32; (size as usize / std::mem::size_of::<u32>()).min(MAX_DEVICES)];
+    let mut size = (ids.len() * std::mem::size_of::<u32>()) as u32;
+    // SAFETY: `ids` holds `size` bytes; Core Audio writes at most that many and reports how
+    // many it wrote.
+    if unsafe { AudioObjectGetPropertyData(SYSTEM_OBJECT, &address, 0, ptr::null(), &mut size, ids.as_mut_ptr().cast()) } != 0 {
+        return None;
+    }
+    ids.truncate(size as usize / std::mem::size_of::<u32>());
+    ids.into_iter().find(|id| hal_string(*id, PROP_DEVICE_UID, HAL_SCOPE_GLOBAL, 0).is_some_and(|u| u == uid))
+}
+
+/// The names a Core Audio device gives its first `channels` input or output channels
+/// (`kAudioObjectPropertyElementName` on elements 1…), an empty string for each channel without
+/// one. Empty when no device has the UID `uid`.
+pub fn device_channel_names(uid: &str, input: bool, channels: usize) -> Vec<String> {
+    let Some(device) = hal_device(uid) else {
+        return Vec::new();
+    };
+    let scope = if input { HAL_SCOPE_INPUT } else { HAL_SCOPE_OUTPUT };
+    (1..=channels.min(MAX_DEVICE_CHANNELS) as u32).map(|element| hal_string(device, PROP_ELEMENT_NAME, scope, element).unwrap_or_default()).collect()
+}
+
 /// The host window of a unit's Cocoa view.
 mod window {
     use super::AudioUnit;
@@ -1973,6 +2141,9 @@ mod window {
         pub fn leak(self) {}
     }
 }
+
+#[cfg(test)]
+pub(crate) mod test_unit;
 
 #[cfg(test)]
 mod tests {

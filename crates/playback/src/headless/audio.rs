@@ -157,8 +157,10 @@ pub(super) fn record(devices: &Devices, e: &mut Engine, id: &str, seconds: f64) 
 /// Recheck the destinations after the devices have started, just before opening the take files.
 fn arm(e: &mut Engine, input: &mut Recorder, plan: Vec<(TrackId, TakePlan, PathBuf)>, managed: bool) -> Result<Vec<Take>, EngineError> {
     let create_parent = !managed && io::prepare_take_folders(e, &plan)?;
-    let takes: Vec<Take> =
-        plan.iter().map(|(track, from, path)| Take { track: *track, path: path.clone(), channels: from.channels(), bus: false }).collect();
+    let takes: Vec<Take> = plan
+        .iter()
+        .map(|(track, from, path)| Take { track: *track, path: path.clone(), channels: from.channels(), bus: false, input_offset: 0 })
+        .collect();
     let inputs = plan.into_iter().filter_map(|(track, from, path)| match from {
         TakePlan::Input(channels) => Some((track, channels, path)),
         TakePlan::Bus(..) => None,

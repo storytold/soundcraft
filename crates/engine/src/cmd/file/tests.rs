@@ -2872,12 +2872,13 @@ fn previewing_a_file_leaves_the_session_and_undo_alone() {
     assert!(e.execute("file.preview_audio", &json!({"path": flac})).is_err());
     use crate::TransportRequest as R;
     let range = R::PlayRange(soundcraft_time::Range::new(0, 48_000));
+    let record = R::Record(Default::default());
     for (asked, plays) in [
         (vec![range], false),
-        (vec![R::Record], false),
-        (vec![R::Record, R::Stop], true),
-        (vec![R::Record, R::Record], false),
-        (vec![R::Stop, R::Record], false),
+        (vec![record.clone()], false),
+        (vec![record.clone(), R::Stop], true),
+        (vec![record.clone(), record.clone()], false),
+        (vec![R::Stop, record], false),
     ] {
         let said = format!("{asked:?}");
         e.transport_requests = asked;

@@ -1101,6 +1101,9 @@ impl Plugin for Order {
     fn midi(&mut self, offset: usize, msg: [u8; 3]) {
         self.seen.lock().unwrap().push((offset, format!("midi {:02X} {}", msg[0], msg[1])));
     }
+    fn sysex(&mut self, offset: usize, message: &mut dyn Iterator<Item = &[u8]>) {
+        self.seen.lock().unwrap().push((offset, format!("sysex {:02X?}", message.collect::<Vec<_>>().concat())));
+    }
 }
 
 /// What the instrument gets, in call order with its offset, for the block starting at `start` of
@@ -1121,6 +1124,34 @@ fn heard_in_block(seqs: Vec<soundcraft_midi::Sequence>, start: i64) -> Vec<(usiz
     render_block(&mut eng, &s, start);
     let heard = seen.lock().unwrap();
     heard.clone()
+}
+
+fn packet(tick: i64, status: u8, data: &[u8]) -> soundcraft_midi::SysExEvent {
+    soundcraft_midi::SysExEvent { tick, status, data: data.to_vec() }
+}
+
+/// SysEx comes after the note-offs of its sample, and before the controllers, which it can reset, and the note-ons.
+#[test]
+fn sysex_plays_between_the_note_offs_and_the_controllers_of_its_sample() {
+    let note = |pitch, start| soundcraft_midi::Note { pitch, velocity: 90, release_velocity: 64, channel: 0, start, length: 480 };
+    let seq = soundcraft_midi::Sequence {
+        notes: vec![note(60, 480), note(62, 960)],
+        ctrls: vec![soundcraft_midi::CtrlEvent { tick: 960, channel: 0, kind: CtrlKind::Cc(7), value: 80 }],
+        sysex: vec![packet(960, 0xF0, &[0x7E, 0x7F, 0x09, 0x01, 0xF7])],
+    };
+    assert_eq!(heard_at_tick_960(seq), ["off 60", "sysex [F0, 7E, 7F, 09, 01, F7]", "midi B0 7", "on 62"]);
+}
+
+/// A message in several packets is one message, where its last packet is. One without an end, one whose start was trimmed
+/// off and an F7 packet that belongs to no message are not sent.
+#[test]
+fn sysex_in_packets_plays_as_one_message() {
+    let split = vec![packet(100, 0xF0, &[0x43]), packet(960, 0xF7, &[0x10]), packet(962, 0xF7, &[0x4C, 0xF7]), packet(963, 0xF7, &[0xF8])];
+    let unfinished = vec![packet(960, 0xF0, &[1]), packet(961, 0xF0, &[2, 0xF7]), packet(-1, 0xF0, &[3]), packet(964, 0xF7, &[4, 0xF7])];
+    let sysex = |sysex| soundcraft_midi::Sequence { sysex, ..Default::default() };
+    let heard = heard_in_block(vec![sysex(split), sysex(unfinished)], 23_808);
+    let heard: Vec<_> = heard.into_iter().filter(|(_, what)| what.starts_with("sysex")).collect();
+    assert_eq!(heard, [(192 + 50, "sysex [F0, 43, 10, 4C, F7]".to_string()), (192 + 25, "sysex [F0, 02, F7]".to_string())]);
 }
 
 /// What the instrument gets, in order, for the sample at tick 960 (sample 24 000) of a clip.
@@ -2064,7 +2095,7 @@ fn a_moved_offset_ends_the_notes_before_the_controllers_live_input_let_go_of_com
         // The mod wheel moves in the second block, and the track stops listening in the third.
         s.tracks[0].mixer.input_monitor = pos < 2 * 512;
         if pos == 512 {
-            eng.midi.push(LiveMidi { offset: 0, port: 0, status: 0xB0, data1: 1, data2: 90 });
+            eng.midi.push(LiveMidi { offset: 0, port: 0, status: 0xB0, data1: 1, data2: 90, echo: false });
         }
         if pos == 3 * 512 {
             set_offset(s, -2048.0);
@@ -2095,6 +2126,43 @@ fn a_moved_offset_leaves_a_note_to_the_audition_that_holds_it_too() {
         });
         assert_eq!(heard, [(released, [0x80, 60, 0])]);
     }
+}
+
+/// A program change in the part that is skipped is sent, with its bank. One from before is not sent again.
+#[test]
+fn a_moved_offset_sends_the_program_change_it_skips() {
+    let ctrls =
+        [(5, CtrlKind::Cc(0), 1), (5, CtrlKind::Program, 2), (100, CtrlKind::Cc(0), 3), (100, CtrlKind::Program, 5), (300, CtrlKind::Program, 9)];
+    let last = |at| (at, [0xC0, 9, 0]);
+    // The change is at 1536, and tick 100 is at sample 2500.
+    let skipped = heard_after_a_change(one_midi_clip(&[], &ctrls), "clap:test.wire", 3 * 512, |s| set_offset(s, -2048.0));
+    assert_eq!(skipped, [(1536, [0xB0, 0, 3]), (1536, [0xC0, 5, 0]), last(7500 - 2048)]);
+    let ahead = heard_after_a_change(one_midi_clip(&[], &ctrls), "clap:test.wire", 3 * 512, |s| set_offset(s, -20.0));
+    assert_eq!(ahead, [(2480, [0xB0, 0, 3]), (2480, [0xC0, 5, 0]), last(7480)]);
+}
+
+/// The track's Real-Time Properties delay moves the clips as its offset does.
+#[test]
+fn a_smaller_delay_lifts_the_pedal_whose_end_it_skips() {
+    let mut s = one_midi_clip(&[(60, 0, 40)], &[(10, CtrlKind::Cc(64), 127), (70, CtrlKind::Cc(64), 0)]);
+    let key = format!("rtp.{}.delay", s.tracks[0].id.0);
+    s.edit.values.insert(key.clone(), 40.0);
+    let heard = heard_after_a_change(s, "clap:test.wire", 4 * 512, |s| {
+        s.edit.values.insert(key, 0.0);
+    });
+    assert_eq!(heard, [(4 * 512, [0xB0, 64, 0])]);
+}
+
+/// A larger one takes back a bend that is ahead again, also one from just before the change.
+#[test]
+fn a_larger_delay_takes_back_the_bend_that_is_ahead_again() {
+    // The change is at 2048. Tick 81 is at sample 2025, and then at 4525.
+    let s = one_midi_clip(&[], &[(81, CtrlKind::PitchBend, 4096)]);
+    let key = format!("rtp.{}.delay", s.tracks[0].id.0);
+    let heard = heard_after_a_change(s, "clap:test.wire", 4 * 512, |s| {
+        s.edit.values.insert(key, 100.0);
+    });
+    assert_eq!(heard, [(4 * 512, [0xE0, 0, 64]), (4525, [0xE0, 0, 96])]);
 }
 
 /// Raising it over the first pedal-down and bend takes them back until they come again, on their own channel.
@@ -2165,7 +2233,7 @@ fn a_moved_offset_skips_note_killing_messages_when_live_controllers_are_restored
         let heard = heard_from(s, "clap:test.wire", 3 * 512, |pos, s, eng| {
             s.tracks[0].mixer.input_monitor = lose_port || pos < 2 * 512;
             if pos == 512 {
-                eng.midi.push(LiveMidi { offset: 0, port: 0, status: 0xB0, data1: 1, data2: 90 });
+                eng.midi.push(LiveMidi { offset: 0, port: 0, status: 0xB0, data1: 1, data2: 90, echo: false });
             }
             eng.midi_lost = if lose_port && pos == 3 * 512 { midi_port_bit(0) } else { 0 };
             if pos == 3 * 512 {
@@ -2177,8 +2245,228 @@ fn a_moved_offset_skips_note_killing_messages_when_live_controllers_are_restored
     }
 }
 
+/// When live input lets go just before, or as the offset moves, the first channel's controllers are restored in the same
+/// block. The skipped program change keeps its bank then: the move does not send it again after the bank that waits for
+/// the next one. Another channel gets its skipped program change from the move.
+#[test]
+fn a_moved_offset_keeps_the_bank_of_a_program_change_that_a_restore_sent() {
+    for lose_port in [false, true] {
+        let mut s = one_midi_clip(&[], &[(5, CtrlKind::Cc(0), 1), (5, CtrlKind::Program, 2), (100, CtrlKind::Program, 5), (110, CtrlKind::Cc(0), 3)]);
+        let ClipContent::Midi { sequence } = &mut s.tracks[0].playlist_mut().unwrap().clips[0].content else { panic!("a MIDI clip") };
+        let second: Vec<_> = sequence.ctrls.iter().map(|c| soundcraft_midi::CtrlEvent { channel: 1, ..*c }).collect();
+        sequence.ctrls.extend(second);
+        let heard = heard_from(s, "clap:test.wire", 0, |pos, s, eng| {
+            s.tracks[0].mixer.input_monitor = lose_port || pos < 2 * 512;
+            if pos == 512 {
+                eng.midi.push(LiveMidi { offset: 0, port: 0, status: 0xB0, data1: 1, data2: 90, echo: false });
+            }
+            eng.midi_lost = if lose_port && pos == 3 * 512 { midi_port_bit(0) } else { 0 };
+            if pos == 3 * 512 {
+                set_offset(s, -2048.0);
+            }
+        });
+        for channel in 0..2 {
+            let (mut bank, mut patch) = (0, (0, 0));
+            for (_, [status, data1, data2]) in heard.iter().filter(|(_, message)| message[0] & 0x0F == channel) {
+                match (status & 0xF0, data1) {
+                    (0xB0, 0) => bank = *data2,
+                    (0xC0, program) => patch = (bank, *program),
+                    _ => {}
+                }
+            }
+            assert_eq!((patch, bank), ((1, 5), 3), "port lost: {lose_port}, channel {channel}: {heard:?}");
+        }
+    }
+}
+
+/// A delay can change the order of overlapping clips, because nothing plays before the start of its clip. The program
+/// that is the latest at the new place stays, and a skipped one from before it is not sent.
+#[test]
+fn a_smaller_delay_leaves_a_later_program_of_an_overlapping_clip() {
+    let bank_and_program = |tick, bank, program| [(tick, CtrlKind::Cc(0), bank), (tick, CtrlKind::Program, program)];
+    // The second clip starts at sample 2000. The change is at 3072, and moves tick 200 from sample 5000 to 1000.
+    for (second, want) in [
+        (bank_and_program(0, 2, 9), vec![]),
+        // The program of the second clip is ahead: its bank waits for it, and the skipped one gets its own.
+        ([(0, CtrlKind::Cc(0), 2), (400, CtrlKind::Program, 9)], vec![[0xB0, 0, 1], [0xC0, 5, 0], [0xB0, 0, 2], [0xC0, 9, 0]]),
+    ] {
+        let mut s = one_midi_clip(&[], &bank_and_program(200, 1, 5));
+        let other = one_midi_clip(&[], &second).tracks[0].clips()[0].clone();
+        let id = s.new_clip_id();
+        s.tracks[0].playlist_mut().unwrap().clips.push(Clip { id, start: 2000, ..other });
+        let key = format!("rtp.{}.delay", s.tracks[0].id.0);
+        let heard = heard_after_a_change(s, "clap:test.wire", 6 * 512, |s| {
+            s.edit.values.insert(key, -160.0);
+        });
+        assert_eq!(heard.into_iter().map(|(_, message)| message).collect::<Vec<_>>(), want);
+    }
+}
+
+/// The instrument is on the program, in the bank, that is the latest at the new place, whatever earlier moves did: one
+/// that was left out, or that was played before another one, is sent. One that the instrument has is not sent again.
+#[test]
+fn a_moved_midi_track_gets_the_program_of_its_new_place_when_it_does_not_have_it() {
+    let (bank, program) = (CtrlKind::Cc(0), CtrlKind::Program);
+    // The second clip starts at sample 2000. A delay of -160 moves tick 200 of the first one from sample 5000 to 1000.
+    let (down, up, late) = ((-160.0, 0.0), (0.0, 0.0), (0.0, 2048.0));
+    let first = [(200, bank, 1), (200, program, 5)];
+    let second = [(0, bank, 2), (0, program, 9)];
+    let (five, nine) = ([[0xB0, 0, 1], [0xC0, 5, 0]], [[0xB0, 0, 2], [0xC0, 9, 0]]);
+    let one = [(0, bank, 1), (0, program, 5), (200, bank, 2), (200, program, 9)];
+    let same = [(0, bank, 1), (0, program, 5), (200, bank, 1), (200, program, 5)];
+    let waits = [(0, bank, 1), (0, program, 5), (200, bank, 2), (400, program, 9)];
+    // (what, the clips, (sample, delay and offset) of each move, what is sent by the moves and after the first one)
+    let cases: [(_, &[_], &[_], &[(i64, (f64, f64))], &[[u8; 3]]); 7] = [
+        ("left out by the first move", &first, &second, &[(6 * 512, down), (12 * 512, up)], &five),
+        ("played before the other one", &first, &second, &[(12 * 512, down)], &nine),
+        ("the first place again", &first, &second, &[(12 * 512, down), (13 * 512, up)], &[nine, five].concat()),
+        ("a skipped bank comes before it", &first[..1], &second[1..], &[(6 * 512, down)], &[five[0], nine[1]]),
+        ("ahead again", &one, &[], &[(12 * 512, late)], &[five, nine].concat()),
+        ("ahead again, but the same", &same, &[], &[(12 * 512, late)], &five),
+        ("only the waiting bank is ahead again", &waits, &[], &[(12 * 512, late)], &[five[0], nine[0], nine[1]]),
+    ];
+    for (what, first, second, moves, want) in cases {
+        let mut s = one_midi_clip(&[], first);
+        let other = one_midi_clip(&[], second).tracks[0].clips()[0].clone();
+        let id = s.new_clip_id();
+        s.tracks[0].playlist_mut().unwrap().clips.push(Clip { id, start: 2000, ..other });
+        let key = format!("rtp.{}.delay", s.tracks[0].id.0);
+        let heard = heard_from(s, "clap:test.wire", moves[0].0, |pos, s, _| {
+            for (_, (delay, offset)) in moves.iter().filter(|(at, _)| *at == pos) {
+                s.edit.values.insert(key.clone(), *delay);
+                set_offset(s, *offset);
+            }
+        });
+        assert_eq!(heard.into_iter().map(|(_, message)| message).collect::<Vec<_>>(), want, "{what}");
+    }
+}
+
+/// An instrument with one part for all channels is on the latest program of them all. When a move sends an older one of
+/// another channel, the latest is sent again after it, with its bank. Otherwise it is not: with a part for each channel
+/// that would be a needless repeat.
+#[test]
+fn a_move_leaves_an_instrument_with_one_part_on_the_latest_program_of_all_channels() {
+    let (bank, program) = (CtrlKind::Cc(0), CtrlKind::Program);
+    // The second clip starts at sample 2000. A delay of -160 moves tick 200 of the first one from sample 5000 to 1000.
+    let (down, up, late) = ((-160.0, 0.0), (0.0, 0.0), (0.0, -2048.0));
+    let (back, skipped) = ([(0, program, 1), (200, program, 5)], [(200, program, 5)]);
+    let second = [(0, bank, 2), (0, program, 9), (20, bank, 3)];
+    let nine = [[0xB1, 0, 2], [0xC1, 9, 0], [0xB1, 0, 3]];
+    // (what, the channels of the clips, the first clip, the places before and after the move at sample 3072, what it sends)
+    let cases: [(_, [u8; 2], &[_], [(f64, f64); 2], &[[u8; 3]]); 5] = [
+        ("the first channel goes back", [0, 1], &back, [down, up], &[&[[0xC0, 1, 0]][..], &nine].concat()),
+        ("the first channel's is skipped", [0, 1], &skipped, [up, down], &[&[[0xC0, 5, 0]][..], &nine].concat()),
+        ("the skipped one is the latest", [0, 1], &skipped, [up, late], &[[0xC0, 5, 0]]),
+        ("nothing is sent", [0, 1], &back, [up, (0.0, -20.0)], &[]),
+        ("live input's program is on top of the latest", [1, 0], &back, [down, up], &[[0xC1, 1, 0]]),
+    ];
+    for (what, channels, first, places, want) in cases {
+        let mut s = one_midi_clip(&[], first);
+        let other = one_midi_clip(&[], &second).tracks[0].clips()[0].clone();
+        let id = s.new_clip_id();
+        s.tracks[0].playlist_mut().unwrap().clips.push(Clip { id, start: 2000, ..other });
+        for (clip, channel) in s.tracks[0].playlist_mut().unwrap().clips.iter_mut().zip(channels) {
+            let ClipContent::Midi { sequence } = &mut clip.content else { panic!("a MIDI clip") };
+            sequence.ctrls.iter_mut().for_each(|c| c.channel = channel);
+        }
+        let key = format!("rtp.{}.delay", s.tracks[0].id.0);
+        let heard = heard_from(s, "clap:test.wire", 6 * 512, |pos, s, eng| {
+            let (delay, offset) = places[usize::from(pos >= 6 * 512)];
+            s.edit.values.insert(key.clone(), delay);
+            set_offset(s, offset);
+            s.tracks[0].mixer.input_monitor = true;
+            // Live input plays the first channel. Only the last case has the latest program there.
+            if channels[1] == 0 && pos == 5 * 512 {
+                eng.midi.push(LiveMidi { status: 0xC0, data1: 7, ..Default::default() });
+            }
+        });
+        let at_move = heard.into_iter().filter(|(at, _)| *at == 6 * 512);
+        assert_eq!(at_move.map(|(_, message)| message).collect::<Vec<_>>(), want, "{what}");
+    }
+}
+
+/// A program that live input chose after the clips' stays when the offset moves the clips back to before theirs.
+#[test]
+fn a_raised_offset_leaves_the_program_that_live_input_chose() {
+    let s = one_midi_clip(&[], &[(0, CtrlKind::Program, 5), (30, CtrlKind::Program, 9)]);
+    let heard = heard_from(s, "clap:test.wire", 3 * 512, |pos, s, eng| {
+        s.tracks[0].mixer.input_monitor = true;
+        if pos == 2 * 512 {
+            eng.midi.push(LiveMidi { status: 0xC0, data1: 7, ..Default::default() });
+        }
+        if pos == 3 * 512 {
+            set_offset(s, 1024.0);
+        }
+    });
+    assert_eq!(heard, [(750 + 1024, [0xC0, 9, 0])]);
+}
+
+/// A program that a move skips takes the place of a live one only if it is sent. One that an older move left out, because a
+/// later one of another clip counts, is still no reason at the next move to go over the live program.
+#[test]
+fn a_move_replaces_a_live_program_only_with_one_that_it_sends() {
+    let (bank, program) = (CtrlKind::Cc(0), CtrlKind::Program);
+    let skipped = [(200, bank, 1), (200, program, 5)];
+    // Live input chooses program 7 at sample 2560. A delay of -160 then moves tick 200 from sample 5000 to 1000.
+    let cases: [(_, &[_], i64, f64, &[[u8; 3]]); 2] = [
+        ("the second clip's program counts, and none is sent", &[(0, bank, 2), (0, program, 9)], 2000, 0.0, &[]),
+        ("the skipped one is sent, and then the one before it", &[(0, program, 9)], 0, 2048.0, &[[0xB0, 0, 1], [0xC0, 5, 0], [0xC0, 9, 0]]),
+    ];
+    for (what, other, start, offset, want) in cases {
+        let mut s = one_midi_clip(&[], &skipped);
+        let other = one_midi_clip(&[], other).tracks[0].clips()[0].clone();
+        let id = s.new_clip_id();
+        s.tracks[0].playlist_mut().unwrap().clips.push(Clip { id, start, ..other });
+        let key = format!("rtp.{}.delay", s.tracks[0].id.0);
+        let heard = heard_from(s, "clap:test.wire", 6 * 512, |pos, s, eng| {
+            s.tracks[0].mixer.input_monitor = true;
+            match pos / 512 {
+                5 => eng.midi.push(LiveMidi { status: 0xC0, data1: 7, ..Default::default() }),
+                6 => drop(s.edit.values.insert(key.clone(), -160.0)),
+                12 => {
+                    s.edit.values.insert(key.clone(), 0.0);
+                    set_offset(s, offset);
+                }
+                _ => {}
+            }
+        });
+        let at_moves = heard.into_iter().filter(|(at, _)| *at < 13 * 512 && at % 512 == 0);
+        assert_eq!(at_moves.map(|(_, message)| message).collect::<Vec<_>>(), want, "{what}");
+    }
+}
+
+/// A live program stays when the clips move, also once so many other controllers came in that its value is forgotten. One
+/// that a clip has replaced since does not.
+#[test]
+fn a_moved_offset_leaves_a_live_program_whose_value_is_forgotten() {
+    let clip = [(0, CtrlKind::Program, 5), (30, CtrlKind::Program, 9), (130, CtrlKind::Program, 11)];
+    // Live input chooses program 7 in the block at 1024, after the clip's second program at sample 750. The offset then moves
+    // the clip back to where its first program counts. The third one sounds at sample 3250.
+    for (moved, offset, want) in [(4, 1536.0, vec![]), (8, 4096.0, vec![[0xC0, 5, 0]])] {
+        let s = one_midi_clip(&[], &clip);
+        let heard = heard_from(s, "clap:test.wire", moved * 512, |pos, s, eng| {
+            s.tracks[0].mixer.input_monitor = true;
+            match pos / 512 {
+                2 => eng.midi.push(LiveMidi { status: 0xC0, data1: 7, ..Default::default() }),
+                3 => {
+                    // The pedal (CC 64) is not one of the values that are kept.
+                    let others = (33..).filter(|cc| *cc != 64).take(crate::live_midi::MAX_LIVE_CTRLS);
+                    eng.midi.extend(others.map(|data1| LiveMidi { status: 0xB0, data1, ..Default::default() }));
+                }
+                _ => {}
+            }
+            if pos == moved * 512 {
+                set_offset(s, offset);
+            }
+        });
+        let at_move = heard.into_iter().filter(|(at, [status, ..])| *at == moved * 512 && *status == 0xC0);
+        assert_eq!(at_move.map(|(_, message)| message).collect::<Vec<_>>(), want, "moved at block {moved}");
+    }
+}
+
 /// What a clip set after live input is what the instrument keeps when the offset moves: the old live value does not go
-/// on top of it again. One that live input set after the clip does. A program or a bank is not sent again at all.
+/// on top of it again. One that live input set after the clip does. The clip's only program or bank is sent when it was
+/// skipped, not again.
 #[test]
 fn a_moved_offset_sends_only_the_live_controllers_the_clips_have_not_replaced() {
     let kinds = [
@@ -2197,7 +2485,7 @@ fn a_moved_offset_sends_only_the_live_controllers_the_clips_have_not_replaced() 
                 s.tracks[0].mixer.input_monitor = true;
                 if pos == at / 512 * 512 {
                     let [status, data1, data2] = live;
-                    eng.midi.push(LiveMidi { offset: (at % 512) as u32, port: 0, status, data1, data2 });
+                    eng.midi.push(LiveMidi { offset: (at % 512) as u32, port: 0, status, data1, data2, echo: false });
                 }
                 if pos == 3 * 512 {
                     set_offset(s, offset);
@@ -2205,7 +2493,8 @@ fn a_moved_offset_sends_only_the_live_controllers_the_clips_have_not_replaced() 
             });
             let sent: Vec<_> = heard.into_iter().filter(|(_, message)| !matches!(message[0], 0x80 | 0x90)).map(|(_, message)| message).collect();
             if matches!(kind, CtrlKind::Program | CtrlKind::Cc(0)) {
-                assert_eq!(sent, Vec::<[u8; 3]>::new(), "{kind:?}, live at {at}");
+                let skipped: &[[u8; 3]] = if offset == -512.0 { &[clip] } else { &[] };
+                assert_eq!(sent, skipped, "{kind:?}, live at {at}");
             } else {
                 assert_eq!(sent.last(), Some(if clip_wins { &clip } else { &live }), "{kind:?}, live at {at}: {sent:?}");
             }
@@ -2222,8 +2511,8 @@ fn a_moved_offset_keeps_the_live_controller_put_back_on_top_when_another_source_
     let heard = heard_from(s, "clap:test.wire", 2 * 512, |pos, s, eng| {
         s.tracks[0].mixer.input_monitor = true;
         if pos == 0 {
-            eng.midi.push(LiveMidi { offset: 0, port: 0, status: 0xE0, data1: 0, data2: 90 });
-            eng.midi.push(LiveMidi { offset: 0, port: 1, status: 0xB0, data1: 1, data2: 50 });
+            eng.midi.push(LiveMidi { offset: 0, port: 0, status: 0xE0, data1: 0, data2: 90, echo: false });
+            eng.midi.push(LiveMidi { offset: 0, port: 1, status: 0xB0, data1: 1, data2: 50, echo: false });
         }
         eng.midi_lost = if pos == 2 * 512 { midi_port_bit(1) } else { 0 };
         if pos == 3 * 512 {
@@ -2295,13 +2584,13 @@ fn a_live_release_before_the_clips_strike_the_pitch_ends_the_live_note() {
         let mut heard = heard_from(s, "clap:test.wire", block, |pos, s, eng| {
             s.tracks[0].mixer.input_monitor = change != "input" || pos < block;
             if pos == 0 {
-                eng.midi.push(LiveMidi { offset: 0, port: 0, status: 0x90, data1: 60, data2: 90 });
+                eng.midi.push(LiveMidi { offset: 0, port: 0, status: 0x90, data1: 60, data2: 90, echo: false });
             }
             if pos == block && change == "offset" {
                 set_offset(s, 800.0);
             }
             if pos == block && change != "input" {
-                eng.midi.push(LiveMidi { offset: 50, port: 0, status: 0x80, data1: 60, data2: 0 });
+                eng.midi.push(LiveMidi { offset: 50, port: 0, status: 0x80, data1: 60, data2: 0, echo: false });
             }
         });
         heard.sort_by_key(|(at, _)| *at);
@@ -2347,6 +2636,8 @@ fn render_block(eng: &mut MixEngine, s: &Session, pos: i64) -> f32 {
     out[0][500]
 }
 
+/// External instances are adopted into their slot, wrong-channel ones are retired, and removing an
+/// insert or leaving an instance unclaimed retires it instead of dropping it on the audio thread.
 #[test]
 fn external_instances_are_adopted_and_retired() {
     let (mut s, t) = session_with_dc(0.5, 48_000);
@@ -2394,6 +2685,169 @@ fn external_instances_are_adopted_and_retired() {
     render_block(&mut eng, &s, 21 * 512);
     assert_eq!(eng.take_retired().len(), 1);
     assert!(eng.drain_plugins().is_empty());
+}
+
+/// Call counts of a [`Flusher`] and whether it has an editor edit to flush.
+#[derive(Default)]
+struct FlushCounts {
+    flush: std::sync::atomic::AtomicUsize,
+    process: std::sync::atomic::AtomicUsize,
+    wants_flush: std::sync::atomic::AtomicBool,
+}
+
+impl FlushCounts {
+    /// Number of `flush` calls the plugin answered.
+    fn flushes(&self) -> usize {
+        self.flush.load(std::sync::atomic::Ordering::Relaxed)
+    }
+    /// Number of `process` calls.
+    fn processes(&self) -> usize {
+        self.process.load(std::sync::atomic::Ordering::Relaxed)
+    }
+    /// Gives the plugin an editor edit to flush (its next `flush` consumes it).
+    fn want(&self) {
+        self.wants_flush.store(true, std::sync::atomic::Ordering::Relaxed);
+    }
+}
+
+/// A hosted plugin that behaves like a CLAP one: it only counts a flush when it asked for one.
+struct Flusher {
+    inner: Box<dyn Plugin>,
+    counts: Arc<FlushCounts>,
+    /// Puts out NaN, which takes the slot out as failed.
+    nan: bool,
+}
+
+impl Plugin for Flusher {
+    /// Delegates to the wrapped plugin.
+    fn info(&self) -> &'static soundcraft_dsp::PluginInfo {
+        self.inner.info()
+    }
+    /// Delegates to the wrapped plugin.
+    fn prepare(&mut self, sr: f32, mb: usize, ch: usize) {
+        self.inner.prepare(sr, mb, ch);
+    }
+    /// Delegates to the wrapped plugin.
+    fn reset(&mut self) {
+        self.inner.reset();
+    }
+    /// Delegates to the wrapped plugin.
+    fn set_param(&mut self, id: &str, v: f32) -> bool {
+        self.inner.set_param(id, v)
+    }
+    /// Delegates to the wrapped plugin.
+    fn param(&self, id: &str) -> Option<f32> {
+        self.inner.param(id)
+    }
+    /// Counts the call and processes through the wrapped plugin; with `nan` the output is then
+    /// overwritten with NaN.
+    fn process(&mut self, io: &mut [Vec<f32>], frames: usize) {
+        self.counts.process.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        self.inner.process(io, frames);
+        if self.nan {
+            io.iter_mut().for_each(|c| c.iter_mut().take(frames).for_each(|x| *x = f32::NAN));
+        }
+    }
+    /// Counts a flush only if an edit was wanted, and consumes the want.
+    fn flush(&mut self) {
+        if self.counts.wants_flush.swap(false, std::sync::atomic::Ordering::Relaxed) {
+            self.counts.flush.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        }
+    }
+}
+
+/// A [`Flusher`] around a `gain` plugin for `slot` of `track`, with its counters.
+fn flusher(track: TrackId, slot: usize, ch: usize) -> (PreparedInstance, Arc<FlushCounts>) {
+    flusher_with(track, slot, ch, false)
+}
+
+/// Like [`flusher`], with `nan` choosing whether the plugin puts out NaN (and so fails its slot).
+fn flusher_with(track: TrackId, slot: usize, ch: usize, nan: bool) -> (PreparedInstance, Arc<FlushCounts>) {
+    let counts = Arc::new(FlushCounts::default());
+    let mut inner = soundcraft_dsp::create("gain").unwrap();
+    inner.prepare(48_000.0, 512, ch);
+    let plugin = Box::new(Flusher { inner, counts: Arc::clone(&counts), nan });
+    (PreparedInstance { track, slot, id: "clap:test.flush".into(), ch, plugin, values: None }, counts)
+}
+
+/// `flush_requested` reaches exactly the plugins that asked (instrument, track, master and aux
+/// inserts), answers each request once, and never processes.
+#[test]
+fn flush_requested_reaches_the_plugins_that_asked_without_processing() {
+    // An instrument, a track insert, a master insert and an aux insert, with the transport
+    // stopped and the input monitored (`monitor_only`: the render skips an instrument strip that
+    // plays no live MIDI).
+    let mut s = synth_session(-6.0);
+    let synth = s.tracks[0].id;
+    s.track_mut(synth).unwrap().instrument = Some(Insert::new("clap:test.flush"));
+    let audio = add_dc_track(&mut s, 0.5, 48_000);
+    s.track_mut(audio).unwrap().mixer.inserts[0] = Some(Insert::new("clap:test.flush"));
+    let master = s.add_track(TrackKind::Master, ChannelFormat::Stereo, None);
+    s.track_mut(master).unwrap().mixer.inserts[0] = Some(Insert::new("clap:test.flush"));
+    let aux = s.add_track(TrackKind::Aux, ChannelFormat::Stereo, None);
+    s.track_mut(aux).unwrap().mixer.inserts[0] = Some(Insert::new("clap:test.flush"));
+    let mut eng = MixEngine::new(48_000.0, 512);
+    eng.set_external_instances(true);
+    eng.monitor_only = true;
+    let mut counts = Vec::new();
+    for (track, slot, ch) in [(synth, INSTRUMENT_SLOT, 2), (audio, 0, 1), (master, 0, 2), (aux, 0, 2)] {
+        let (inst, c) = flusher(track, slot, ch);
+        eng.adopt(vec![inst]);
+        counts.push(c);
+    }
+    // One block places the instances (and processes the inserts, which is not what we count).
+    render_block(&mut eng, &s, 0);
+    let processed: Vec<usize> = counts.iter().map(|c| c.processes()).collect();
+    eng.flush_requested();
+    assert!(counts.iter().all(|c| c.flushes() == 0), "nobody asked");
+    for (i, who) in counts.iter().enumerate() {
+        who.want();
+        eng.flush_requested();
+        for (j, c) in counts.iter().enumerate() {
+            assert_eq!(c.flushes(), usize::from(j <= i), "flush {j} after the request of {i}");
+        }
+        eng.flush_requested();
+        assert_eq!(who.flushes(), 1, "a request is answered once");
+    }
+    let after: Vec<usize> = counts.iter().map(|c| c.processes()).collect();
+    assert_eq!(after, processed, "flushing never processes");
+}
+
+/// A plugin that was just processed is not flushed: `process` answers its request, and a request
+/// raised after it waits for the next call.
+#[test]
+fn a_processed_slot_is_left_alone_until_the_next_flush_call() {
+    let (mut s, a) = session_with_dc(0.5, 48_000);
+    s.track_mut(a).unwrap().mixer.inserts[0] = Some(Insert::new("clap:test.flush"));
+    let mut eng = MixEngine::new(48_000.0, 512);
+    eng.set_external_instances(true);
+    let (inst, counts) = flusher(a, 0, 1);
+    eng.adopt(vec![inst]);
+    render_block(&mut eng, &s, 0);
+    counts.want();
+    eng.flush_requested();
+    assert_eq!(counts.flushes(), 0, "processed since the last call");
+    eng.flush_requested();
+    assert_eq!(counts.flushes(), 1, "not processed since");
+}
+
+/// A slot that failed is skipped by `flush_requested` until `reset` brings it back.
+#[test]
+fn a_failed_slot_is_not_flushed() {
+    let (mut s, a) = session_with_dc(0.5, 48_000);
+    s.track_mut(a).unwrap().mixer.inserts[0] = Some(Insert::new("clap:test.flush"));
+    let mut eng = MixEngine::new(48_000.0, 512);
+    eng.set_external_instances(true);
+    let (inst, counts) = flusher_with(a, 0, 1, true);
+    eng.adopt(vec![inst]);
+    render_block(&mut eng, &s, 0);
+    assert_eq!(eng.meters[&a].plugin_failures.count, 1, "the slot failed");
+    counts.want();
+    eng.flush_requested();
+    assert_eq!(counts.flushes(), 0, "a failed slot is left alone");
+    eng.reset();
+    eng.flush_requested();
+    assert_eq!(counts.flushes(), 1, "after the reset it answers again");
 }
 
 /// Counts the impulse responses its plugin is handed.
@@ -2935,6 +3389,23 @@ fn clip_effects_gain_and_trim_automation_apply() {
 }
 
 /// Changing a track's width leaves no channel without the clip effects.
+#[test]
+fn clip_effects_keep_the_first_filters_of_the_eq() {
+    let x: Vec<f32> = (0..4096).map(|i| if i % 512 == 0 { 0.5 } else { 0.0 }).collect();
+    let mut fx = crate::clips::ClipFx::new(48_000.0, 1);
+    fx.configure([("eq.mid_gain", 12.0), ("eq.mid_freq", 9000.0)].into_iter());
+    fx.reset();
+    let mut clip = [x.clone()];
+    fx.process(&mut clip, x.len());
+    let mut plain = soundcraft_dsp::PlainEq7::new();
+    plain.set_param("mid_gain", 12.0);
+    plain.set_param("mid_freq", 9000.0);
+    plain.prepare(48_000.0, 4096, 1);
+    let mut want = [x.clone()];
+    plain.process(&mut want, x.len());
+    assert!(clip == want);
+}
+
 #[test]
 fn clip_effects_cover_every_channel_after_a_track_gets_wider() {
     for (param, value) in [("eq.output_gain", 12.0), ("comp.makeup", 12.0)] {
@@ -6706,6 +7177,23 @@ fn render_clips_full_span(s: &Session, track: TrackId, range: Range) -> Vec<Vec<
     out
 }
 
+/// A clip stores only the settings that were changed. The others are still what they were when songs were first made with
+/// them, whatever a new Compressor insert starts with.
+#[test]
+fn a_clips_compressor_keeps_the_settings_the_song_does_not_store() {
+    let render = |stored: &[(&str, f64)]| {
+        let (mut s, t) = session_with_dc(0.5, 24_000);
+        let clip = s.track(t).unwrap().clips()[0].id;
+        for (k, v) in stored {
+            s.edit.values.insert(format!("clip_fx.{}.{k}", clip.0), *v);
+        }
+        render_range(&s, Range::new(0, 24_000), 512)
+    };
+    let all = [("comp.attack", 40.0), ("comp.threshold", -20.0), ("comp.ratio", 4.0), ("comp.release", 100.0), ("comp.knee", 6.0)];
+    assert!(render(&all[..1]) == render(&all), "a setting the clip lacks is not what it was");
+    assert!(render(&all[..1]) != render(&[]), "the compressor is heard");
+}
+
 #[test]
 fn consolidate_clip_effects_cover_the_clip_and_its_tail() {
     let fx_sets: [&[(&str, f64)]; 3] =
@@ -7429,7 +7917,7 @@ fn live_peak(eng: &mut MixEngine, s: &Session, events: &[(u8, u8, u8)], blocks: 
     let mut out = vec![vec![0.0f32; 512]; 2];
     eng.monitor_only = true;
     eng.midi.clear();
-    eng.midi.extend(events.iter().map(|&(status, data1, data2)| LiveMidi { offset: 0, port: 0, status, data1, data2 }));
+    eng.midi.extend(events.iter().map(|&(status, data1, data2)| LiveMidi { offset: 0, port: 0, status, data1, data2, echo: false }));
     for _ in 0..blocks {
         eng.render(s, 0, 512, &mut out);
         eng.midi.clear();
@@ -7476,7 +7964,7 @@ fn audition_peak(eng: &mut MixEngine, s: &Session, auditions: &[Audition], block
 fn an_audition_sounds_on_a_track_that_is_neither_armed_nor_monitored() {
     let s = synth_session(-6.0);
     let t = s.tracks[0].id;
-    assert!(!midi_thru(&s.tracks[0]), "the track does not take live input");
+    assert!(!midi_thru(&s, &s.tracks[0]), "the track does not take live input");
     let on = |note| Audition { track: t, event: AuditionEvent::On { note, velocity: 100 } };
     let off = |note| Audition { track: t, event: AuditionEvent::Off { note } };
     let mut eng = MixEngine::new(48_000.0, 512);
@@ -7500,7 +7988,7 @@ fn a_long_release_rings_out_past_the_audition_tail_then_the_instrument_is_reset(
         s.track_mut(t).unwrap().mixer.record_arm = armed;
         // A ten-second release: still well heard when the three-second tail is over.
         s.track_mut(t).unwrap().instrument.as_mut().unwrap().params.insert("amp_release".into(), 10_000.0);
-        assert_eq!(midi_thru(&s.tracks[0]), armed);
+        assert_eq!(midi_thru(&s, &s.tracks[0]), armed);
         let on = Audition { track: t, event: AuditionEvent::On { note: 60, velocity: 100 } };
         let off = Audition { track: t, event: AuditionEvent::Off { note: 60 } };
         let mut eng = MixEngine::new(48_000.0, 512);
@@ -7822,7 +8310,7 @@ fn an_audition_started_in_the_block_of_a_device_release_outlasts_it() {
     eng.audition.clear();
     eng.audition.push(Audition { track: t, event: AuditionEvent::On { note: 60, velocity: 100 } });
     eng.midi.clear();
-    eng.midi.push(LiveMidi { offset: 100, port: 0, status: 0x80, data1: 60, data2: 0 });
+    eng.midi.push(LiveMidi { offset: 100, port: 0, status: 0x80, data1: 60, data2: 0, echo: false });
     let mut out = vec![vec![0.0f32; 512]; 2];
     eng.render(&s, 0, 512, &mut out);
     eng.audition.clear();
@@ -7873,6 +8361,20 @@ fn a_reverb_on_an_output_path_rings_out_after_an_audition() {
 }
 
 #[test]
+fn options_midi_thru_off_silences_live_input_and_releases_held_keys() {
+    let mut s = synth_session(-6.0);
+    let t = s.tracks[0].id;
+    s.track_mut(t).unwrap().mixer.record_arm = true;
+    let mut eng = MixEngine::new(48_000.0, 512);
+    assert!(live_peak(&mut eng, &s, &[(0x90, 60, 100)], 8) > 0.01, "a held key sounds with MIDI Thru on (the default)");
+    s.edit.set_flag(crate::NO_MIDI_THRU, true);
+    assert!(live_peak(&mut eng, &s, &[], 400) < 1e-4, "switching MIDI Thru off releases it");
+    assert_eq!(live_peak(&mut eng, &s, &[(0x90, 62, 100)], 8), 0.0, "and the keyboard is not heard");
+    s.edit.set_flag(crate::NO_MIDI_THRU, false);
+    assert!(live_peak(&mut eng, &s, &[(0x90, 64, 100)], 8) > 0.01);
+}
+
+#[test]
 fn live_midi_honours_the_track_input_device_and_channel() {
     let mut s = synth_session(-6.0);
     let t = s.tracks[0].id;
@@ -7907,7 +8409,7 @@ fn live_midi_sounds_on_top_of_the_clips_during_playback() {
         }
         all
     };
-    let (dry, played) = (render(&[]), render(&[LiveMidi { offset: 100, port: 0, status: 0x90, data1: 72, data2: 110 }]));
+    let (dry, played) = (render(&[]), render(&[LiveMidi { offset: 100, port: 0, status: 0x90, data1: 72, data2: 110, echo: false }]));
     // The clip's note ends at 24 000 samples; block 60 starts at 30 720.
     assert_eq!(dry[..30_720 + 100], played[..30_720 + 100], "nothing changes before the key goes down");
     assert!(peak(&played[31_000..]) > peak(&dry[31_000..]) + 0.01);
@@ -7947,7 +8449,7 @@ fn ears_session() -> (Session, TrackId, MixEngine, Arc<std::sync::Mutex<Vec<(usi
 #[test]
 fn live_controllers_bend_aftertouch_and_program_reach_the_instrument_at_their_offsets() {
     let (mut s, t, mut eng, heard) = ears_session();
-    let ev = |offset, status, data1, data2| LiveMidi { offset, port: 0, status, data1, data2 };
+    let ev = |offset, status, data1, data2| LiveMidi { offset, port: 0, status, data1, data2, echo: false };
     eng.midi.extend([
         ev(10, 0xB3, 1, 90),       // mod wheel on channel 4: the channel is dropped
         ev(200, 0xE0, 0x7F, 0x7F), // pitch bend, full up
@@ -7988,7 +8490,7 @@ fn live_block(eng: &mut MixEngine, s: &Session, pos: i64, events: &[(u32, u8, u8
     let mut out = vec![vec![0.0f32; 512]; 2];
     eng.monitor_only = false;
     eng.midi.clear();
-    eng.midi.extend(events.iter().map(|&(offset, status, data1, data2)| LiveMidi { offset, port: 0, status, data1, data2 }));
+    eng.midi.extend(events.iter().map(|&(offset, status, data1, data2)| LiveMidi { offset, port: 0, status, data1, data2, echo: false }));
     eng.render(s, pos, 512, &mut out);
     eng.midi.clear();
     out.swap_remove(0)
@@ -8135,7 +8637,7 @@ fn clip_notes_end_when_playback_runs_out_while_the_track_is_still_monitored() {
     live_levels(&mut eng, &s, 0, 10, 5, &[(0, 0x90, 60, 100)]);
     let held = (0..200).map(|_| stopped(&mut eng, &mut out, &[])).last().unwrap();
     assert!(held > 0.01, "{held}");
-    stopped(&mut eng, &mut out, &[LiveMidi { offset: 0, port: 0, status: 0x80, data1: 60, data2: 0 }]);
+    stopped(&mut eng, &mut out, &[LiveMidi { offset: 0, port: 0, status: 0x80, data1: 60, data2: 0, echo: false }]);
     let released = (0..200).map(|_| stopped(&mut eng, &mut out, &[])).last().unwrap();
     assert!(released < 1e-4, "{released}");
 }
@@ -8168,7 +8670,7 @@ fn the_clips_sustain_pedal_goes_up_when_playback_runs_out_under_monitoring() {
     live_levels(&mut eng, &s, 0, 10, 5, &[(0, 0x90, 60, 100)]);
     let held = (0..200).map(|_| stopped(&mut eng, &mut out, &[])).last().unwrap();
     assert!(held > 0.01, "{held}");
-    stopped(&mut eng, &mut out, &[LiveMidi { offset: 0, port: 0, status: 0x80, data1: 60, data2: 0 }]);
+    stopped(&mut eng, &mut out, &[LiveMidi { offset: 0, port: 0, status: 0x80, data1: 60, data2: 0, echo: false }]);
     let released = (0..200).map(|_| stopped(&mut eng, &mut out, &[])).last().unwrap();
     assert!(released < 1e-4, "{released}");
 }
@@ -8176,7 +8678,7 @@ fn the_clips_sustain_pedal_goes_up_when_playback_runs_out_under_monitoring() {
 #[test]
 fn a_lost_ports_controllers_are_reset_and_the_other_ports_kept() {
     let (s, _, mut eng, heard) = ears_session();
-    let ev = |port, status, data1, data2| LiveMidi { offset: 0, port, status, data1, data2 };
+    let ev = |port, status, data1, data2| LiveMidi { offset: 0, port, status, data1, data2, echo: false };
     // Port 0 bends the pitch; port 1 sets the volume.
     eng.midi.extend([ev(0, 0xE0, 0, 0x7F), ev(1, 0xB0, 7, 100)]);
     render_block(&mut eng, &s, 0);
@@ -8206,7 +8708,7 @@ fn a_clip_controller_at_the_start_of_the_block_a_port_is_lost_in_keeps_its_new_v
     let cid = s.new_clip_id();
     s.track_mut(t).unwrap().playlist_mut().unwrap().clips.push(Clip::midi(cid, "c", 0, 24_000, seq));
     // A device bends the pitch in the block before the one that starts at sample 600.
-    eng.midi.push(LiveMidi { offset: 0, port: 0, status: 0xE0, data1: 0, data2: 0x7F });
+    eng.midi.push(LiveMidi { offset: 0, port: 0, status: 0xE0, data1: 0, data2: 0x7F, echo: false });
     render_block(&mut eng, &s, 88);
     eng.midi.clear();
     heard.lock().unwrap().clear();
@@ -8239,7 +8741,7 @@ fn the_clips_sustain_pedal_is_not_put_down_again_when_a_device_goes_away_while_s
         eng.midi_lost = 0;
         peak(&out[0])
     };
-    let ev = |port, status, data1, data2| LiveMidi { offset: 0, port, status, data1, data2 };
+    let ev = |port, status, data1, data2| LiveMidi { offset: 0, port, status, data1, data2, echo: false };
     // Stopped, two devices play: one bends the pitch and is then unplugged. The controllers are
     // set again from the clips, whose pedal is down at this position and will never come up.
     stopped(&mut eng, 0, &[ev(0, 0xE0, 0, 0x7F)]);
@@ -8256,7 +8758,7 @@ fn the_clips_sustain_pedal_is_not_put_down_again_when_a_device_goes_away_while_s
 #[test]
 fn a_volume_or_pan_left_by_a_device_that_went_away_goes_back_to_the_midi_default() {
     use soundcraft_midi::{CtrlEvent, CtrlKind, Sequence};
-    let ev = |port, status, data1, data2| LiveMidi { offset: 0, port, status, data1, data2 };
+    let ev = |port, status, data1, data2| LiveMidi { offset: 0, port, status, data1, data2, echo: false };
     let lost = |eng: &mut MixEngine, s: &Session, pos: i64, bits: u64| {
         eng.midi.clear();
         eng.midi_lost = bits;
@@ -8310,7 +8812,7 @@ fn a_volume_or_pan_left_by_a_device_that_went_away_goes_back_to_the_midi_default
 
 #[test]
 fn a_volume_the_full_controller_table_forgot_is_reset_only_when_its_own_device_goes() {
-    let ev = |port, status, data1, data2| LiveMidi { offset: 0, port, status, data1, data2 };
+    let ev = |port, status, data1, data2| LiveMidi { offset: 0, port, status, data1, data2, echo: false };
     let (s, _, mut eng, heard) = ears_session();
     // Keys (port 0) sets the volume. A third device then sets so many controllers that the
     // table forgets that value, and Pad (port 1) bends the pitch.
@@ -8345,7 +8847,7 @@ fn a_volume_the_full_controller_table_forgot_is_reset_only_when_its_own_device_g
 #[test]
 fn a_clip_volume_moved_earlier_by_the_track_delay_counts_as_set_when_a_device_goes_away() {
     use soundcraft_midi::{CtrlEvent, CtrlKind, Sequence};
-    let ev = |port, status, data1, data2| LiveMidi { offset: 0, port, status, data1, data2 };
+    let ev = |port, status, data1, data2| LiveMidi { offset: 0, port, status, data1, data2, echo: false };
     // The clip sets the volume at tick 960; the track's MIDI delay of -960 ticks plays it at 0.
     let (mut s, t, mut eng, heard) = ears_session();
     let mut seq = Sequence::default();
@@ -8871,6 +9373,32 @@ fn zz_adv_subgroup_on_main_and_overlapping_cue_heard_once() {
         let want: Vec<usize> = impulses.iter().map(|at| at + 240).collect();
         assert_eq!(impulse_at(&main), want, "punch {punch:?}: the master look-ahead delays the subgroup on the main mix");
         assert_eq!(impulse_at(&physical[0]), want, "punch {punch:?}: the cue on channel 0 lines up with the main mix");
+    }
+}
+
+/// Only a track that may hear its input, and the auxes on its way, get a time on the main mix. The search runs in
+/// every block, so the other tracks of a large session must not take part in it.
+#[test]
+fn only_monitored_tracks_and_auxes_get_a_time_on_the_main_mix() {
+    let mut s = Session::default();
+    let bus = s.add_bus("Vox Bus", ChannelFormat::Mono);
+    let aux = s.add_track(TrackKind::Aux, ChannelFormat::Mono, None);
+    s.track_mut(aux).unwrap().mixer.input = Route::Bus(bus);
+    let pairs = [Route::Main, Route::Bus(bus)].map(|output| {
+        [true, false].map(|monitored| {
+            let t = s.add_track(TrackKind::Audio, ChannelFormat::Mono, None);
+            let mixer = &mut s.track_mut(t).unwrap().mixer;
+            (mixer.output, mixer.input_monitor) = (output.clone(), monitored);
+            t
+        })
+    });
+    let mut mix = MixEngine::new(48_000.0, 64);
+    mix.sync(&s);
+    mix.find_on_main(&s);
+    let time = |id| mix.on_main[s.tracks.iter().position(|t| t.id == id).unwrap()];
+    assert_eq!(time(aux), Some(0));
+    for [monitored, plain] in pairs {
+        assert_eq!((time(monitored), time(plain)), (Some(0), None));
     }
 }
 
@@ -10747,6 +11275,35 @@ fn each_insert_shows_its_own_gain_reduction() {
     }
 }
 
+/// A gate that opens and shuts again within one block says both, also where automation has it play the block in steps.
+#[test]
+fn a_gate_that_opens_within_one_block_says_so() {
+    for automated in [false, true] {
+        let (mut s, t) = session_with_dc(0.5, 480);
+        let track = s.track_mut(t).unwrap();
+        track.playlist_mut().unwrap().clips[0].start = 33_500;
+        let mut gate = Insert::new("expander_gate");
+        gate.params.extend([("hold".to_owned(), 0.0), ("release".to_owned(), 20.0)]);
+        track.mixer.inserts[0] = Some(gate);
+        if automated {
+            let mut lane = soundcraft_model::AutomationLane::new(AutoParam::Plugin { slot: 0, param: "threshold".into() });
+            lane.points = [(0, -40.0), (96_000, -30.0)].map(|(at, value)| soundcraft_model::AutomationPoint { at, value }).to_vec();
+            track.automation.push(lane);
+        }
+        let mut eng = MixEngine::new(48_000.0, 4096);
+        let mut out = vec![vec![0.0f32; 4096]; 2];
+        // The sound lies in the middle of the ninth block.
+        let said: Vec<_> = (0..9)
+            .map(|block| {
+                eng.render(&s, block * 4096, 4096, &mut out);
+                (eng.meters[&t].insert_gain_reduction_db[0], eng.meters[&t].insert_least_reduction_db.unwrap()[0])
+            })
+            .collect();
+        assert!(said[7].0 > 60.0 && said[7].1 > 60.0, "automated {automated}, shut: {:?}", said[7]);
+        assert!(said[8].0 > 60.0 && said[8].1 < 1.0, "automated {automated}, opened: {:?}", said[8]);
+    }
+}
+
 /// Only a watched insert is measured, and watching it changes no sample.
 #[test]
 fn a_watched_insert_shows_the_level_before_and_after_it() {
@@ -10968,7 +11525,7 @@ fn a_track_rendered_alone_makes_no_plugins_of_the_others() {
     let mut s = synth_session(-6.0);
     let played = s.tracks[0].id;
     let range = Range::new(0, 24_000);
-    let alone = render_track_pre_fader(&s, played, range).audio;
+    let alone = render_track_pre_fader(&s, played, range, range.len()).audio;
     assert!(alone[0].iter().any(|v| v.abs() > 0.01));
     for kind in [TrackKind::Instrument, TrackKind::Aux, TrackKind::Master] {
         let t = s.add_track(kind, ChannelFormat::Stereo, None);
@@ -10976,10 +11533,10 @@ fn a_track_rendered_alone_makes_no_plugins_of_the_others() {
         track.mixer.inserts[0] = Some(Insert::new("compressor"));
         track.instrument = (kind == TrackKind::Instrument).then(|| Insert::new("subtractive_synth"));
     }
-    let mut render = PreFaderRender::new(&s, played, range);
+    let mut render = PreFaderRender::new(&s, played, range, range.len());
     assert!(render.next_block().is_some());
     assert_eq!(render.plugin_count(), 1, "the played track's own instrument");
-    assert_eq!(render_track_pre_fader(&s, played, range).audio, alone);
+    assert_eq!(render_track_pre_fader(&s, played, range, range.len()).audio, alone);
 }
 
 /// Three stems on outputs of their own play together, whichever of them has a plugin that takes time.

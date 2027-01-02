@@ -25,15 +25,15 @@ pub(super) fn audiosuite_window(app: &mut SoundApp, ctx: &egui::Context) {
         let mut params: std::collections::BTreeMap<String, f32> = ui.ctx().memory(|m| m.data.get_temp(key)).unwrap_or_default();
         if let Some(info) = soundcraft_dsp::plugin_info(&process) {
             for p in info.params {
-                params.entry(p.id.to_string()).or_insert(p.default);
+                params.entry(p.id.to_string()).or_insert(info.start(p));
             }
             let before = params.clone();
             for p in info.params {
-                let v = params.entry(p.id.to_string()).or_insert(p.default);
+                let v = params.entry(p.id.to_string()).or_insert(info.start(p));
                 let mut wide = f64::from(*v);
                 crate::widgets::FineSlider::new(&mut wide, f64::from(p.min)..=f64::from(p.max))
                     .text(crate::localization::text(p.name))
-                    .default_value(f64::from(p.default))
+                    .default_value(f64::from(info.start(p)))
                     .show(ui);
                 *v = wide as f32;
             }

@@ -163,7 +163,7 @@ impl Loopback {
             placement_offset,
             record_offset: 0,
             rate,
-            takes: vec![io::Take { track: target, path, channels: 1, bus: false }],
+            takes: vec![io::Take { track: target, path, channels: 1, bus: false, input_offset: 0 }],
             new_playlists: looped.is_some(),
             placed: Vec::new(),
         };

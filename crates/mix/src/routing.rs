@@ -56,10 +56,16 @@ fn is_audio_input_name(name: &str) -> bool {
     digits(first) && last.is_none_or(digits)
 }
 
+/// The channel, counted from zero, at which the live input of an aux or folder track on `name` starts: `None` for a name
+/// that is no audio input, which plays nothing ([`plays_live_input`]).
+pub fn live_input_start(name: &str) -> Option<usize> {
+    is_audio_input_name(name).then(|| input_channel(name)).flatten()
+}
+
 /// Whether a track plays a hardware input of the audio device at all times, without a monitor or record button: an
 /// aux or folder track that has one as its input. A name that isn't one of the device's inputs plays nothing.
 pub fn plays_live_input(t: &Track) -> bool {
-    reads_bus(t) && !t.inactive && matches!(&t.mixer.input, Route::Hardware(name) if is_audio_input_name(name) && input_channel(name).is_some())
+    reads_bus(t) && !t.inactive && matches!(&t.mixer.input, Route::Hardware(name) if live_input_start(name).is_some())
 }
 
 /// Whether a track is heard with its audio input while the transport is stopped. Record-enable alone does not do that
@@ -600,6 +606,17 @@ fn muted_with_feeders(s: &Session, i: usize, t: &Track, any_solo: bool, folders:
 /// when Solo Safe; never in AFL or PFL, where a solo mutes nothing), its mute automation, and the
 /// Mute and mute automation of its VCA Master, as for its audio. An inactive track sends nothing.
 pub fn midi_output_muted(s: &Session, t: &Track, at: soundcraft_time::Samples) -> bool {
+    midi_output_muted_at(s, t, Some(at))
+}
+
+/// [`midi_output_muted`] without the mute automation. It does not change with the play position,
+/// so a track that stops being muted this way came from a change of the session, while one that
+/// is unmuted by its automation was routed and playing all along.
+pub fn midi_output_muted_fixed(s: &Session, t: &Track) -> bool {
+    midi_output_muted_at(s, t, None)
+}
+
+fn midi_output_muted_at(s: &Session, t: &Track, at: Option<soundcraft_time::Samples>) -> bool {
     if t.inactive {
         return true;
     }
@@ -607,7 +624,7 @@ pub fn midi_output_muted(s: &Session, t: &Track, at: soundcraft_time::Samples) -
     t.mixer.mute
         || vca.is_some_and(|v| v.mixer.mute)
         || super::listen::solo_shades(s, t)
-        || crate::strip::mute_automation_at(t, vca).is_some_and(|muted| muted(at))
+        || at.is_some_and(|at| crate::strip::mute_automation_at(t, vca).is_some_and(|muted| muted(at)))
 }
 
 #[cfg(test)]

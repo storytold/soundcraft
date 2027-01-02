@@ -268,7 +268,7 @@ fn bounce_does_not_publish_when_recording_is_queued_in_the_same_frame() {
     assert!(app.run("transport.record", json!({})).unwrap_err().contains("before recording"));
     assert!(app.bounce.is_some());
     // Model a request already enqueued before the bounce's command gate could refuse it.
-    app.engine.transport_requests.push(soundcraft_engine::TransportRequest::Record);
+    app.engine.transport_requests.push(soundcraft_engine::TransportRequest::Record(Default::default()));
     soundcraft_ui_egui::bounce::step(app, &egui::Context::default());
     assert!(app.bounce.is_none());
     assert!(!path.exists());
@@ -278,7 +278,7 @@ fn bounce_does_not_publish_when_recording_is_queued_in_the_same_frame() {
     assert!(app.bounce.is_some());
     app.ui.status.clear();
     app.engine.transport_requests.clear();
-    app.engine.transport_requests.push(soundcraft_engine::TransportRequest::RecordInto(soundcraft_time::Range::new(0, 48_000)));
+    app.engine.transport_requests.push(soundcraft_engine::TransportRequest::RecordInto(soundcraft_time::Range::new(0, 48_000), Default::default()));
     app.engine.transport_requests.push(soundcraft_engine::TransportRequest::ReturnToZero);
     soundcraft_ui_egui::bounce::step(app, &egui::Context::default());
     assert!(app.bounce.is_none());

@@ -11,8 +11,8 @@ use super::more_util::{store_value, track_key, values_with_prefix};
 use crate::{Engine, Result, cmd};
 use serde_json::{Value, json};
 use soundcraft_midi::Note;
-use soundcraft_midi::ops::QuantizeOptions;
-use soundcraft_model::{ChannelFormat, Clip, ClipContent, ClipId, MarkerKind, Session, TrackId, TrackKind};
+use soundcraft_midi::ops::{NoteFilter, QuantizeOptions};
+use soundcraft_model::{Clip, ClipContent, ClipId, MarkerKind, Session, TrackId};
 use soundcraft_time::{FrameRate, GridValue, MAX_POSITION, MeterEvent, Range, SampleRate, Samples, TICKS_PER_QUARTER, TempoMap};
 
 /// Most tempo events one curve may write.
@@ -83,7 +83,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Select/Split Notes...",
             ["Event", "MIDI Operations"],
             None,
-            "{clips?, pitch_from?: 0, pitch_to?: 127, action?: select|split} — split moves the matching notes to a new MIDI track",
+            "{clips?, pitch_from?: 0, pitch_to?: 127, velocity_from?: 0, velocity_to?: 127, length_from?: 0, length_to?: ticks | '1/16', '1/8t'…, invert?: false, action?: select|delete|split|copy} — the notes inside every range, or with invert, every other note. Every action returns, per clip, the indices those notes had before it ran; split moves them, and copy copies them, to a new instrument track under each source track. A bound that isn't a number (or, for length, a note value), or an invert that isn't true or false, is refused",
             has_selection,
             select_split
         ),
@@ -136,6 +136,15 @@ pub fn specs() -> Vec<CommandSpec> {
             beat_detective
         ),
         cmd!(
+            "event.beat_detective_apply",
+            "Apply Beat Analysis",
+            [],
+            None,
+            "{tracks?, start?, end?, sensitivity?: 0.5, subdivision?: note value, separate?: false, set_tempo?: false, separation_points?: [sample], preview_context?: object, preview_set_tempo?: false} — Analyze without either apply flag and echo the returned preview_context unchanged with edited cuts. With `preview_set_tempo: true` (analysis only, refused with separate or set_tempo) a subdivision's lines follow the detected tempo that Set Tempo would apply, and the session is left unchanged. It binds the running host, session revision, resolved tracks, sample range, sensitivity, subdivision and whether its lines follow the detected tempo (`preview_set_tempo` at analysis, `set_tempo` when applying). Refuses more than 2000 cuts; tempo still comes from detection.",
+            has_range,
+            beat_detective_apply
+        ),
+        cmd!(
             "event.identify_beat",
             "Identify Beat...",
             ["Event"],
@@ -166,23 +175,39 @@ fn time_state(s: &Session) -> Value {
     })
 }
 
+/// The note values a length can be given as, longest first, with their ticks.
+const NOTE_VALUES: [(&str, i64); 10] = [
+    ("1/1", TICKS_PER_QUARTER * 4),
+    ("1/2", TICKS_PER_QUARTER * 2),
+    ("1/4", TICKS_PER_QUARTER),
+    ("1/4t", TICKS_PER_QUARTER * 2 / 3),
+    ("1/8", TICKS_PER_QUARTER / 2),
+    ("1/8t", TICKS_PER_QUARTER / 3),
+    ("1/16", TICKS_PER_QUARTER / 4),
+    ("1/16t", TICKS_PER_QUARTER / 6),
+    ("1/32", TICKS_PER_QUARTER / 8),
+    ("1/64", TICKS_PER_QUARTER / 16),
+];
+
+/// Ticks in a note value: '1/16', '1/8t', 'bar' and so on.
+pub fn note_value_ticks(s: &str) -> Option<i64> {
+    let s = match s.trim() {
+        "1" | "bar" => "1/1",
+        s => s,
+    };
+    NOTE_VALUES.iter().find(|(name, _)| *name == s).map(|(_, ticks)| *ticks)
+}
+
+/// The note value that is exactly `ticks` long, as `note_value_ticks` reads it: "1/4" for 960.
+pub fn note_value_name(ticks: i64) -> Option<&'static str> {
+    NOTE_VALUES.iter().find(|(_, t)| *t == ticks).map(|(name, _)| *name)
+}
+
 /// Duration in ticks from a note-value string or a number of ticks.
 fn note_ticks(v: Option<&Value>, default: i64) -> i64 {
     match v {
         Some(Value::Number(n)) => n.as_i64().unwrap_or(default).clamp(1, TICKS_PER_QUARTER * 64),
-        Some(Value::String(s)) => match s.trim() {
-            "1/1" | "1" | "bar" => TICKS_PER_QUARTER * 4,
-            "1/2" => TICKS_PER_QUARTER * 2,
-            "1/4" => TICKS_PER_QUARTER,
-            "1/4t" => TICKS_PER_QUARTER * 2 / 3,
-            "1/8" => TICKS_PER_QUARTER / 2,
-            "1/8t" => TICKS_PER_QUARTER / 3,
-            "1/16" => TICKS_PER_QUARTER / 4,
-            "1/16t" => TICKS_PER_QUARTER / 6,
-            "1/32" => TICKS_PER_QUARTER / 8,
-            "1/64" => TICKS_PER_QUARTER / 16,
-            _ => default,
-        },
+        Some(Value::String(s)) => note_value_ticks(s).unwrap_or(default),
         _ => default,
     }
 }
@@ -371,55 +396,133 @@ fn midi_clip_ids(e: &Engine, cmd: &str, p: &Value) -> Result<Vec<(TrackId, ClipI
         .collect())
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum SplitAction {
+    Select,
+    Delete,
+    Split,
+    Copy,
+}
+
+/// A number, rounded to a whole one.
+fn whole(v: &Value) -> Option<i64> {
+    v.as_i64().or_else(|| v.as_f64().filter(|f| f.is_finite()).map(|f| f.round() as i64))
+}
+
+/// The Select/Split Notes bound under `key`, read by `read`; `None` when it is absent or null. A
+/// value it can't read is an error, not a default: a wrong bound would pick the wrong notes, and
+/// delete or move them.
+fn bound(p: &Value, key: &str, id: &str, read: impl Fn(&Value) -> Option<i64>, what: &str) -> Result<Option<i64>> {
+    match p.get(key) {
+        None | Some(Value::Null) => Ok(None),
+        Some(v) => read(v).map(Some).ok_or_else(|| bad(id, format!("`{key}` must be {what}"))),
+    }
+}
+
+fn note_filter(p: &Value, id: &str) -> Result<NoteFilter> {
+    let byte = |key: &str, d: u8| -> Result<u8> { Ok(bound(p, key, id, whole, "a number")?.map_or(d, |v| v.clamp(0, 127) as u8)) };
+    let length = |key: &str, d: i64| -> Result<i64> {
+        let ticks = |v: &Value| whole(v).or_else(|| note_value_ticks(v.as_str()?));
+        Ok(bound(p, key, id, ticks, "ticks or a note value such as '1/16'")?.map_or(d, |t| t.max(0)))
+    };
+    Ok(NoteFilter {
+        pitch: (byte("pitch_from", 0)?, byte("pitch_to", 127)?),
+        velocity: (byte("velocity_from", 0)?, byte("velocity_to", 127)?),
+        length: (length("length_from", 0)?, length("length_to", i64::MAX)?),
+        // Read wrongly, it would pick the very notes the caller meant to keep.
+        invert: match p.get("invert") {
+            None | Some(Value::Null) => false,
+            Some(v) => v.as_bool().ok_or_else(|| bad(id, "`invert` must be true or false"))?,
+        },
+    })
+}
+
+const SELECT_SPLIT: &str = "event.select_split_notes";
+
+/// The indices of the notes `filter` picks, in order.
+fn picked(notes: &[Note], filter: &NoteFilter) -> Vec<usize> {
+    notes.iter().enumerate().filter(|(_, n)| filter.matches(n)).map(|(i, _)| i).collect()
+}
+
+/// The notes of `clip` that `event.select_split_notes` with `p` picks, by index, without running
+/// it: what its select action returns for that clip. `p`'s `clips` and `action` are ignored. The
+/// MIDI Editor's preview uses this, so it shows what the command does.
+pub fn select_split_preview(s: &Session, clip: ClipId, p: &Value) -> Result<Vec<usize>> {
+    let filter = note_filter(p, SELECT_SPLIT)?;
+    match s.find_clip(clip).map(|(_, c)| &c.content) {
+        Some(ClipContent::Midi { sequence }) => Ok(picked(&sequence.notes, &filter)),
+        _ => Err(bad(SELECT_SPLIT, "not a MIDI clip")),
+    }
+}
+
 fn select_split(e: &mut Engine, p: &Value) -> Result<Value> {
-    let id = "event.select_split_notes";
-    let from = i64_or(p, "pitch_from", 0).clamp(0, 127) as u8;
-    let to = i64_or(p, "pitch_to", 127).clamp(0, 127) as u8;
-    let split = match str_param(p, "action") {
-        None | Some("select") => false,
-        Some("split") => true,
+    let id = SELECT_SPLIT;
+    let filter = note_filter(p, id)?;
+    let action = match str_param(p, "action") {
+        None | Some("select") => SplitAction::Select,
+        Some("delete") => SplitAction::Delete,
+        Some("split") => SplitAction::Split,
+        Some("copy") => SplitAction::Copy,
         Some(a) => return Err(bad(id, format!("unknown action `{a}`"))),
     };
     let clips = midi_clip_ids(e, id, p)?;
     if clips.is_empty() {
         return Err(bad(id, "select MIDI clips"));
     }
-    let s = e.session_mut();
+    // Find the notes before changing anything: Select, and any action that matches nothing,
+    // leave the session as it was, so they add no undo step.
+    let s = e.session();
+    let mut found: Vec<Value> = Vec::new();
     let mut matched = 0;
+    for (_, cid) in &clips {
+        let Some((_, c)) = s.find_clip(*cid) else { continue };
+        let ClipContent::Midi { sequence } = &c.content else { continue };
+        let indices = picked(&sequence.notes, &filter);
+        matched += indices.len();
+        found.push(json!({"clip": cid, "indices": indices}));
+    }
+    // Every reply keeps `split` and `tracks`, which scripts read.
+    let split = action == SplitAction::Split;
+    if action == SplitAction::Select {
+        return Ok(json!({"matched": matched, "action": "select", "split": split, "clips": found, "tracks": []}));
+    }
+    let name = match action {
+        SplitAction::Delete => "delete",
+        SplitAction::Copy => "copy",
+        _ => "split",
+    };
+    if matched == 0 {
+        return Ok(json!({"matched": 0, "action": name, "split": split, "clips": found, "tracks": []}));
+    }
+    let s = e.session_mut();
     let mut new_tracks: std::collections::BTreeMap<u64, TrackId> = Default::default();
     for (t, cid) in clips {
         let Some(c) = s.find_clip(cid).map(|(_, c)| c.clone()) else { continue };
         let ClipContent::Midi { sequence } = &c.content else { continue };
-        let (hit, rest) = soundcraft_midi::ops::split_notes(&sequence.notes, from, to);
-        matched += hit.len();
-        if !split || hit.is_empty() {
+        let (hit, rest) = soundcraft_midi::ops::split_notes_by(&sequence.notes, &filter);
+        if hit.is_empty() {
             continue;
         }
-        if let Some(cl) = s.find_clip_mut(cid)
+        if action != SplitAction::Copy
+            && let Some(cl) = s.find_clip_mut(cid)
             && let ClipContent::Midi { sequence } = &mut cl.content
         {
             sequence.notes = rest;
         }
+        if action == SplitAction::Delete {
+            continue;
+        }
         let nt = match new_tracks.get(&t.0) {
             Some(x) => *x,
             None => {
-                let name = s.track(t).map_or_else(|| "MIDI".to_string(), |x| format!("{} Split", x.name));
-                let nt = s.add_track(TrackKind::Midi, ChannelFormat::Mono, Some(&name));
-                let key_names = super::key_names::key_names_of_copy(&s.edit, t, nt);
-                s.edit.flags.extend(key_names);
+                let nt = super::midi::new_note_track(s, t, if action == SplitAction::Copy { "Copy" } else { "Split" });
                 new_tracks.insert(t.0, nt);
                 nt
             }
         };
-        let mut nc = c.clone();
-        nc.id = crate::clip_effects::id_for_copy(s, c.id);
-        // Note-split copies only the matching notes, not controllers or SysEx: packets stay on the
-        // source clip. (Split, trim, Merge MIDI and consolidate re-anchor packets to the new clip
-        // start.)
-        nc.content = ClipContent::Midi { sequence: soundcraft_midi::Sequence { notes: hit, ctrls: Vec::new(), sysex: Vec::new() } };
-        crate::edit::place_clip(s, nt, nc);
+        super::midi::place_notes(s, nt, &c, hit);
     }
-    Ok(json!({"matched": matched, "split": split, "tracks": new_tracks.values().collect::<Vec<_>>()}))
+    Ok(json!({"matched": matched, "action": name, "split": split, "clips": found, "tracks": new_tracks.values().collect::<Vec<_>>()}))
 }
 
 fn input_quantize_state(s: &Session) -> Value {
@@ -750,10 +853,95 @@ fn extract_chords(e: &mut Engine, p: &Value) -> Result<Value> {
     Ok(json!({"chords": chords, "markers": marks.len()}))
 }
 
+fn beat_separation_points(id: &str, range: Range, separate: bool, points: Option<&Value>) -> Result<Option<Vec<Samples>>> {
+    let Some(points) = points else { return Ok(None) };
+    if !separate {
+        return Err(bad(id, "`separation_points` requires `separate: true`"));
+    }
+    let points = points.as_array().ok_or_else(|| bad(id, "`separation_points` must be an array of sample positions"))?;
+    if points.len() > BEAT_ANALYSIS_PREVIEW_LIMIT {
+        return Err(bad(id, "too many separation points"));
+    }
+    let mut cuts = points
+        .iter()
+        .map(|point| {
+            point
+                .as_i64()
+                .filter(|at| range.start <= *at && *at < range.end)
+                .ok_or_else(|| bad(id, "separation points must be whole sample positions inside the analysis range"))
+        })
+        .collect::<Result<Vec<_>>>()?;
+    cuts.sort_unstable();
+    cuts.dedup();
+    Ok(Some(cuts))
+}
+
 pub const BEAT_ANALYSIS_MAX_MINUTES: u32 = 20;
+pub const BEAT_ANALYSIS_PREVIEW_LIMIT: usize = 2000;
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum BeatAnalysisCommand {
+    Legacy,
+    PreviewApply,
+}
+
+impl BeatAnalysisCommand {
+    fn id(self) -> &'static str {
+        match self {
+            Self::Legacy => "event.beat_detective",
+            Self::PreviewApply => "event.beat_detective_apply",
+        }
+    }
+}
 
 fn beat_detective(e: &mut Engine, p: &Value) -> Result<Value> {
-    let id = "event.beat_detective";
+    if p.get("separation_points").is_some() || p.get("limit_separation_to_preview").is_some() {
+        return Err(bad(BeatAnalysisCommand::Legacy.id(), "use `event.beat_detective_apply` for preview-limited separation"));
+    }
+    run_beat_analysis(e, p, BeatAnalysisCommand::Legacy)
+}
+
+fn beat_detective_apply(e: &mut Engine, p: &Value) -> Result<Value> {
+    run_beat_analysis(e, p, BeatAnalysisCommand::PreviewApply)
+}
+
+/// What a preview is bound to. `tempo_grid` is whether the subdivision's lines lie on the detected tempo rather than the session's.
+struct PreviewBinding<'a> {
+    tracks: &'a [TrackId],
+    range: Range,
+    sensitivity: f32,
+    subdivision: Option<GridValue>,
+    tempo_grid: bool,
+}
+
+fn beat_preview_context(e: &Engine, id: &str, binding: PreviewBinding<'_>) -> Result<Value> {
+    let PreviewBinding { tracks, range, sensitivity, subdivision, tempo_grid } = binding;
+    // A fresh process can reuse the same session serial and revision.
+    static RUNTIME: std::sync::OnceLock<String> = std::sync::OnceLock::new();
+    let runtime = if let Some(runtime) = RUNTIME.get() {
+        runtime
+    } else {
+        let mut bytes = [0; 16];
+        getrandom::fill(&mut bytes).map_err(|_| bad(id, "could not identify this running host for an editable Beat Analysis preview"))?;
+        RUNTIME.get_or_init(|| format!("{:032x}", u128::from_ne_bytes(bytes)))
+    };
+    let mut track_ids: Vec<_> = tracks.iter().map(|track| track.0).collect();
+    track_ids.sort_unstable();
+    Ok(json!({
+        "runtime": runtime,
+        "session_serial": e.session_serial(),
+        "revision": e.revision,
+        "tracks": track_ids,
+        "start": range.start,
+        "end": range.end,
+        "sensitivity": sensitivity.abs().to_bits(),
+        "subdivision": subdivision,
+        "tempo_grid": tempo_grid,
+    }))
+}
+
+fn run_beat_analysis(e: &mut Engine, p: &Value, command: BeatAnalysisCommand) -> Result<Value> {
+    let id = command.id();
     let tracks = tracks_required(e, id, p)?;
     let r = range_param(e, id, p)?;
     if r.is_empty() {
@@ -762,6 +950,8 @@ fn beat_detective(e: &mut Engine, p: &Value) -> Result<Value> {
     if r.len() > e.session().sample_rate.samples(f64::from(BEAT_ANALYSIS_MAX_MINUTES) * 60.0) {
         return Err(bad(id, "analyse at most 20 minutes at a time"));
     }
+    let separate = bool_or(p, "separate", false);
+    let edited = beat_separation_points(id, r, separate, p.get("separation_points"))?;
     let sens = f32_or(p, "sensitivity", 0.5).clamp(0.0, 1.0);
     let subdivision = match p.get("subdivision").filter(|v| !v.is_null()) {
         Some(_) => match super::view::grid_param(p, "subdivision") {
@@ -770,18 +960,82 @@ fn beat_detective(e: &mut Engine, p: &Value) -> Result<Value> {
         },
         None => None,
     };
-    let s = e.session();
-    let sr = s.sample_rate;
-    let mut hits: Vec<Samples> = Vec::new();
-    for t in &tracks {
-        if s.track(*t).is_some_and(|x| x.kind.has_playlist() && !x.kind.is_midi()) {
-            hits.extend(crate::io::transients_in(s, *t, r, sens)?);
+    let set_tempo = bool_or(p, "set_tempo", false);
+    let previewing = command == BeatAnalysisCommand::PreviewApply && !separate && !set_tempo;
+    let tempo_preview = command == BeatAnalysisCommand::PreviewApply && bool_or(p, "preview_set_tempo", false);
+    if tempo_preview && !previewing {
+        return Err(bad(id, "`preview_set_tempo` is for analysis only; leave out `separate` and `set_tempo`"));
+    }
+    // The lines lie on the detected tempo when Set Tempo applies it, or when the analysis previews that.
+    let binding = PreviewBinding {
+        tracks: &tracks,
+        range: r,
+        sensitivity: sens,
+        subdivision,
+        tempo_grid: (set_tempo || tempo_preview) && subdivision.is_some(),
+    };
+    let context = if edited.is_some() {
+        let supplied = p.get("preview_context").ok_or_else(|| bad(id, "edited cuts require `preview_context` from analysis"))?;
+        if *supplied != beat_preview_context(e, id, binding)? {
+            return Err(bad(
+                id,
+                "the Beat Analysis preview is stale; analyze again with the current session, range, tracks, sensitivity, subdivision and Set Tempo choice",
+            ));
         }
+        None
+    } else if previewing {
+        Some(beat_preview_context(e, id, binding)?)
+    } else {
+        None
+    };
+    let s = e.session();
+    let audio_tracks = tracks.iter().filter_map(|id| s.track(*id)).filter(|t| t.kind.has_playlist() && !t.kind.is_midi());
+    for track in audio_tracks.clone() {
+        check_beat_analysis_render(s, id, track, r)?;
+    }
+    let mut hits: Vec<Samples> = Vec::new();
+    for track in audio_tracks {
+        hits.extend(crate::io::transients_in(s, track.id, r, sens)?);
     }
     hits.sort_unstable();
+    let options = BeatAnalysisOptions { separate, set_tempo, tempo_preview, subdivision, edited: edited.as_deref() };
+    let mut result = apply_beat_analysis(e, command, &tracks, r, &hits, options)?;
+    if let Some(context) = context {
+        result["preview_context"] = context;
+    }
+    Ok(result)
+}
+
+fn check_beat_analysis_render(s: &Session, id: &str, track: &soundcraft_model::Track, range: Range) -> Result<()> {
+    // Check the same material-bounded span that transient detection passes to render_clips.
+    // A full selection may exceed the frame budget even though the track's material fits.
+    let rendered = crate::io::bounded_to_track(s, track.id, range);
+    crate::io::refuse_longer(s, id, &track.name, "analyze", rendered.len(), crate::io::render_limit(track.channels()))
+}
+
+struct BeatAnalysisOptions<'a> {
+    separate: bool,
+    set_tempo: bool,
+    /// Analysis only: lay the subdivision on the detected tempo without setting it.
+    tempo_preview: bool,
+    subdivision: Option<GridValue>,
+    edited: Option<&'a [Samples]>,
+}
+
+fn apply_beat_analysis(
+    e: &mut Engine,
+    command: BeatAnalysisCommand,
+    tracks: &[TrackId],
+    range: Range,
+    hits: &[Samples],
+    options: BeatAnalysisOptions<'_>,
+) -> Result<Value> {
+    let id = command.id();
+    let s = e.session();
+    let sr = s.sample_rate;
     let min_gap = sr.samples(0.03);
     let mut beats: Vec<Samples> = Vec::new();
-    for &h in &hits {
+    for &h in hits {
         if beats.last().is_none_or(|l| h - l >= min_gap) {
             beats.push(h);
         }
@@ -801,30 +1055,40 @@ fn beat_detective(e: &mut Engine, p: &Value) -> Result<Value> {
         }
         (b * 100.0).round() / 100.0
     });
-    let separate = bool_or(p, "separate", false);
-    let mut tempo = s.tempo.clone();
-    if bool_or(p, "set_tempo", false)
+    let detected_tempo = if (options.set_tempo || options.tempo_preview)
         && let Some(b) = bpm
     {
-        tempo.set_tempo(tempo.samples_to_ticks(r.start, sr), b).map_err(|err| bad(id, err.to_string()))?;
+        let mut tempo = s.tempo.clone();
+        tempo.set_tempo(tempo.samples_to_ticks(range.start, sr), b).map_err(|err| bad(id, err.to_string()))?;
+        Some(tempo)
+    } else {
+        None
+    };
+    // Estimate tempo from every hit, then find the hit nearest each requested grid line. With
+    // Set Tempo, those lines use the new tempo. A manually edited list takes precedence for cuts.
+    if let Some(grid) = options.subdivision {
+        beats = nearest_to_lines(detected_tempo.as_ref().unwrap_or(&s.tempo), s.frame_rate, sr, grid, hits);
     }
-    // The tempo above is that of every hit: the lines are the session's, which the recording may not follow yet. When
-    // that tempo is set too, they are the ones the session gets. All hits are looked at, not only the first of those
-    // close together, which may not be the one nearest the line.
-    if let Some(grid) = subdivision {
-        beats = nearest_to_lines(&tempo, s.frame_rate, sr, grid, &hits);
+    let tempo = detected_tempo.filter(|_| options.set_tempo);
+    let split_points = options.edited.unwrap_or(&beats);
+    if options.separate && command == BeatAnalysisCommand::PreviewApply && split_points.len() > BEAT_ANALYSIS_PREVIEW_LIMIT {
+        return Err(bad(id, "Too many edit points to separate. Analyze a shorter range."));
     }
-    let s = e.session_mut();
     let mut separated = 0;
-    if separate {
-        for t in &tracks {
-            for b in &beats {
-                separated += crate::edit::separate_at(s, *t, *b);
+    if options.separate && !split_points.is_empty() || tempo.is_some() {
+        let session = e.session_mut();
+        if options.separate {
+            for t in tracks {
+                for b in split_points {
+                    separated += crate::edit::separate_at(session, *t, *b);
+                }
             }
         }
+        if let Some(tempo) = tempo {
+            session.tempo = tempo;
+        }
     }
-    s.tempo = tempo;
-    let shown: Vec<Samples> = beats.iter().take(2000).copied().collect();
+    let shown = &beats[..beats.len().min(BEAT_ANALYSIS_PREVIEW_LIMIT)];
     Ok(json!({"beats": shown, "count": beats.len(), "bpm": bpm, "separated": separated}))
 }
 
@@ -1020,6 +1284,7 @@ fn retro_record(e: &mut Engine, p: &Value) -> Result<Value> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use soundcraft_model::{ChannelFormat, TrackKind};
     fn midi_engine() -> (Engine, TrackId) {
         let mut e = Engine::default();
         e.execute("track.new", &json!({"kind": "midi"})).unwrap();
@@ -1412,6 +1677,169 @@ mod tests {
         }
     }
 
+    /// A one-bar clip: a soft legato line (pitch 48) under a loud staccato one (pitch 72).
+    fn legato_and_staccato() -> (Engine, TrackId, ClipId) {
+        let (mut e, t) = midi_engine();
+        let clip = e.execute("midi.new_clip", &json!({"track": t.0, "start": 0, "end": 96_000})).unwrap()["clip"].as_u64().unwrap();
+        for (pitch, start, length, velocity) in [(48, 0, 1900, 40), (72, 0, 120, 115), (72, 480, 120, 110), (72, 960, 120, 120), (48, 1920, 1900, 45)]
+        {
+            e.execute("midi.note_add", &json!({"clip": clip, "pitch": pitch, "start_ticks": start, "length_ticks": length, "velocity": velocity}))
+                .unwrap();
+        }
+        e.execute("edit.select", &json!({"clips": [clip]})).unwrap();
+        (e, t, ClipId(clip))
+    }
+
+    fn notes_of(e: &Engine, clip: ClipId) -> Vec<Note> {
+        match e.session().find_clip(clip).map(|(_, c)| &c.content) {
+            Some(ClipContent::Midi { sequence }) => sequence.notes.clone(),
+            _ => Vec::new(),
+        }
+    }
+
+    fn only_clip_on(e: &Engine, t: TrackId) -> ClipId {
+        let clips = e.session().track(t).unwrap().clips();
+        assert_eq!(clips.len(), 1);
+        clips[0].id
+    }
+
+    #[test]
+    fn select_finds_the_loud_staccato_notes_and_changes_nothing() {
+        let (mut e, _, clip) = legato_and_staccato();
+        let undo = e.undo_history().len();
+        let r = e.execute("event.select_split_notes", &json!({"velocity_from": 100, "length_to": "1/16"})).unwrap();
+        let notes = notes_of(&e, clip);
+        let picked: Vec<usize> = serde_json::from_value(r["clips"][0]["indices"].clone()).unwrap();
+        assert_eq!(picked.len(), 3, "{r}");
+        assert!(picked.iter().all(|i| notes[*i].pitch == 72), "{r}");
+        assert_eq!(notes.len(), 5);
+        assert_eq!((&r["split"], &r["tracks"]), (&json!(false), &json!([])), "{r}");
+        assert_eq!(e.undo_history().len(), undo, "selecting is not an edit");
+    }
+
+    #[test]
+    fn delete_removes_only_the_loud_staccato_notes() {
+        let (mut e, _, clip) = legato_and_staccato();
+        let r = e.execute("event.select_split_notes", &json!({"velocity_from": 100, "length_to": 240, "action": "delete"})).unwrap();
+        assert_eq!(r["matched"], 3);
+        let notes = notes_of(&e, clip);
+        assert_eq!(notes.len(), 2);
+        assert!(notes.iter().all(|n| n.pitch == 48), "{notes:?}");
+    }
+
+    /// The quiet notes go to a new track that plays them (it has an instrument), sits under the
+    /// source and keeps its timebase.
+    #[test]
+    fn split_moves_the_quiet_notes_to_an_instrument_track_under_the_source() {
+        let (mut e, t, clip) = legato_and_staccato();
+        e.session_mut().track_mut(t).unwrap().ticks_timebase = false;
+        let r = e.execute("event.select_split_notes", &json!({"velocity_to": 50, "action": "split"})).unwrap();
+        assert_eq!(r["split"], true, "{r}");
+        let nt = TrackId(r["tracks"][0].as_u64().unwrap());
+        let s = e.session();
+        let new = s.track(nt).unwrap();
+        assert!(new.instrument.is_some(), "the moved notes can be heard");
+        assert_eq!(s.track_index(nt), s.track_index(t).map(|i| i + 1), "under the source");
+        assert!(!new.ticks_timebase, "the source's timebase");
+        let moved = notes_of(&e, only_clip_on(&e, nt));
+        assert_eq!(moved.len(), 2);
+        assert!(moved.iter().all(|n| n.velocity <= 50), "{moved:?}");
+        assert!(notes_of(&e, clip).iter().all(|n| n.velocity > 50), "the source keeps the rest");
+    }
+
+    /// Inverted, the ranges pick every other note: Delete keeps the loud staccato line.
+    #[test]
+    fn inverted_delete_keeps_only_the_notes_inside_the_ranges() {
+        let (mut e, _, clip) = legato_and_staccato();
+        let p = json!({"velocity_from": 100, "length_to": 240, "invert": true, "action": "delete"});
+        let r = e.execute("event.select_split_notes", &p).unwrap();
+        assert_eq!(r["matched"], 2, "{r}");
+        let notes = notes_of(&e, clip);
+        assert_eq!(notes.len(), 3);
+        assert!(notes.iter().all(|n| n.velocity >= 100 && n.length <= 240), "{notes:?}");
+    }
+
+    #[test]
+    fn copy_leaves_the_source_notes_in_place() {
+        let (mut e, _, clip) = legato_and_staccato();
+        let r = e.execute("event.select_split_notes", &json!({"velocity_to": 50, "action": "copy"})).unwrap();
+        let nt = TrackId(r["tracks"][0].as_u64().unwrap());
+        assert_eq!(notes_of(&e, only_clip_on(&e, nt)).len(), 2);
+        assert_eq!(notes_of(&e, clip).len(), 5);
+    }
+
+    /// Clips that overlap on the source, such as a crossfaded pair, keep each other on the new
+    /// track: every matched note gets there, whichever clip goes first.
+    #[test]
+    fn overlapping_clips_bring_every_matched_note_to_the_new_track() {
+        let (mut e, t, clip) = legato_and_staccato();
+        // The same clip again, half a beat later: the first clip's loud notes after its start lie
+        // under it.
+        let s = e.session_mut();
+        let mut other = s.find_clip(clip).unwrap().1.clone();
+        other.id = s.new_clip_id();
+        other.start += 12_000;
+        let pl = s.track_mut(t).unwrap().playlist_mut().unwrap();
+        pl.clips.push(other.clone());
+        pl.sort();
+        for action in ["copy", "split"] {
+            let r = e.execute("event.select_split_notes", &json!({"clips": [clip.0, other.id.0], "velocity_from": 100, "action": action})).unwrap();
+            let nt = TrackId(r["tracks"][0].as_u64().unwrap());
+            let arrived: usize = e.session().track(nt).unwrap().clips().iter().map(|c| notes_of(&e, c.id).len()).sum();
+            assert_eq!(Some(arrived as u64), r["matched"].as_u64(), "{action}: {r}");
+        }
+    }
+
+    /// A bound or an invert it can't read is refused, not read as its default: a pitch range given
+    /// as note names would otherwise delete every note, and a misread invert the wrong ones.
+    #[test]
+    fn an_unreadable_bound_is_refused() {
+        let (mut e, _, clip) = legato_and_staccato();
+        for (key, value) in [("length_to", "short"), ("pitch_from", "C3"), ("velocity_to", "loud"), ("invert", "yes")] {
+            assert!(e.execute("event.select_split_notes", &json!({key: value, "action": "delete"})).is_err(), "{key}: {value}");
+        }
+        assert_eq!(notes_of(&e, clip).len(), 5);
+    }
+
+    /// A target that is given but can't be read is refused, not taken for none: the notes of the
+    /// selected clip, which the caller never named, would be deleted or moved.
+    #[test]
+    fn an_unreadable_target_is_refused_not_replaced_by_the_selection() {
+        let (mut e, _, clip) = legato_and_staccato();
+        let bad_targets = [json!({"clips": 7}), json!({"clips": "all"}), json!({"clips": [clip.0, "x"]}), json!({"clip": "x"}), json!({"clip": 1.5})];
+        for target in bad_targets {
+            for action in ["select", "delete", "split", "copy"] {
+                let mut p = json!({"velocity_from": 100, "action": action});
+                p.as_object_mut().unwrap().extend(target.as_object().unwrap().clone());
+                assert!(e.execute("event.select_split_notes", &p).is_err(), "{p}");
+            }
+        }
+        assert_eq!(notes_of(&e, clip).len(), 5);
+        assert_eq!(e.session().tracks.len(), 1);
+        // Null, like absent, means the selection.
+        let r = e.execute("event.select_split_notes", &json!({"velocity_from": 100, "clips": null, "clip": null, "action": "delete"})).unwrap();
+        assert_eq!(r["matched"], 3, "{r}");
+    }
+
+    /// The preview picks what Select does, and refuses what it refuses.
+    #[test]
+    fn the_preview_picks_what_select_does() {
+        let (mut e, _, clip) = legato_and_staccato();
+        let cases = [
+            json!({"velocity_from": 100, "length_to": "1/16"}),
+            json!({"pitch_from": 40, "pitch_to": 50}),
+            json!({"velocity_to": 10}),
+            json!({"velocity_from": 100, "invert": true}),
+        ];
+        for p in cases {
+            let preview = super::select_split_preview(e.session(), clip, &p).unwrap();
+            let r = e.execute("event.select_split_notes", &p).unwrap();
+            let selected: Vec<usize> = serde_json::from_value(r["clips"][0]["indices"].clone()).unwrap();
+            assert_eq!(preview, selected, "{p}");
+        }
+        assert!(super::select_split_preview(e.session(), clip, &json!({"length_to": "short"})).is_err());
+    }
+
     #[test]
     fn chords_from_demo_become_markers() {
         let mut e = crate::demo::demo_engine();
@@ -1572,6 +2000,60 @@ mod tests {
         assert_eq!(e.session().track(t).unwrap().clips().len(), at.len() + 1, "{r}");
     }
 
+    /// The analysis-only option lays the lines on the detected tempo, as Set Tempo does, and leaves the session alone.
+    #[test]
+    fn a_tempo_preview_uses_the_new_lines_without_changing_the_session() {
+        let beat = 48_000.0 * 60.0 / 140.0;
+        let at: Vec<usize> = (1..30).map(|i| (f64::from(i) * beat) as usize).collect();
+        let (mut e, t) = clicks_at(&at, 48_000 * 14);
+        let id = "event.beat_detective_apply";
+        let p = json!({"tracks": [t.0], "start": 0, "end": 48_000 * 14, "subdivision": "1/4"});
+        let before = e.session().tempo.clone();
+        let old = e.execute(id, &p).unwrap();
+        let mut preview = p.clone();
+        preview["preview_set_tempo"] = json!(true);
+        let new = e.execute(id, &preview).unwrap();
+        assert!(old["count"].as_u64() < new["count"].as_u64(), "{old} {new}");
+        assert_eq!(new["count"].as_u64(), Some(at.len() as u64), "{new}");
+        assert_eq!(e.session().tempo, before);
+        let mut applied = p;
+        applied["set_tempo"] = json!(true);
+        assert_eq!(e.execute(id, &applied).unwrap()["beats"], new["beats"], "Apply cuts where the preview listed");
+        preview["separate"] = json!(true);
+        assert!(e.execute(id, &preview).unwrap_err().to_string().contains("analysis only"));
+    }
+
+    /// Points listed on the session's lines are refused when the Apply sets the tempo, and the other way round.
+    #[test]
+    fn edited_cuts_must_come_from_the_tempo_grid_apply_uses() {
+        let beat = 48_000.0 * 60.0 / 140.0;
+        let at: Vec<usize> = (1..30).map(|i| (f64::from(i) * beat) as usize).collect();
+        let (mut e, t) = clicks_at(&at, 48_000 * 14);
+        let id = "event.beat_detective_apply";
+        let analysis = json!({"tracks": [t.0], "start": 0, "end": 48_000 * 14, "subdivision": "1/4"});
+        let mut on_new_lines = analysis.clone();
+        on_new_lines["preview_set_tempo"] = json!(true);
+        let session_grid = e.execute(id, &analysis).unwrap();
+        let new_grid = e.execute(id, &on_new_lines).unwrap();
+        assert_ne!(session_grid["preview_context"], new_grid["preview_context"]);
+        let before = e.session_arc();
+        for (listed, set_tempo) in [(&session_grid, true), (&new_grid, false)] {
+            let mut apply = analysis.clone();
+            apply["separate"] = json!(true);
+            apply["set_tempo"] = json!(set_tempo);
+            apply["separation_points"] = listed["beats"].clone();
+            apply["preview_context"] = listed["preview_context"].clone();
+            assert!(e.execute(id, &apply).unwrap_err().to_string().contains("preview is stale"));
+            assert!(std::sync::Arc::ptr_eq(&e.session_arc(), &before));
+        }
+        let mut apply = analysis;
+        apply["separate"] = json!(true);
+        apply["set_tempo"] = json!(true);
+        apply["separation_points"] = new_grid["beats"].clone();
+        apply["preview_context"] = new_grid["preview_context"].clone();
+        assert_eq!(e.execute(id, &apply).unwrap()["separated"].as_u64(), Some(at.len() as u64));
+    }
+
     /// Hits on two tracks closer than 30 ms count as one, but the one on the line is the one to keep.
     #[test]
     fn a_hit_just_before_the_line_does_not_hide_the_one_on_it() {
@@ -1600,6 +2082,215 @@ mod tests {
         assert_eq!(alone.as_array().unwrap().len(), 7, "{alone}");
         assert_eq!(beats(json!([early.0])), json!([]));
         assert_eq!(beats(json!([on.0, early.0])), alone);
+    }
+
+    #[test]
+    fn beat_analysis_refuses_only_ranges_truncated_by_the_clip_renderer() {
+        let mut session = Session { sample_rate: soundcraft_time::SampleRate::new(96_000).unwrap(), ..Session::default() };
+        let wide = session.add_track(TrackKind::Audio, ChannelFormat::Surround71, Some("Wide"));
+        let short = session.add_track(TrackKind::Audio, ChannelFormat::Surround71, Some("Short"));
+        let source = crate::io::add_source(
+            &mut session,
+            "Synthetic sample",
+            craft_audio::AudioBuffer { sample_rate: 96_000, channels: vec![vec![0.0]] },
+            None,
+            soundcraft_model::FileFormat::Wav,
+        );
+        let cap = (soundcraft_mix::MAX_RENDER_SAMPLES / 8) as Samples;
+        for (track, length) in [(wide, cap + 1), (short, 1)] {
+            let id = session.new_clip_id();
+            crate::edit::place_clip(&mut session, track, Clip::audio(id, "Synthetic clip", source, 0, 0, length));
+        }
+        assert!(cap + 1 < session.sample_rate.samples(f64::from(BEAT_ANALYSIS_MAX_MINUTES) * 60.0));
+        let at_limit = Range::new(0, cap);
+        let over_limit = Range::new(0, cap + 1);
+        // Validate the exact boundary without allocating either full render.
+        assert!(check_beat_analysis_render(&session, "event.beat_detective", session.track(wide).unwrap(), at_limit).is_ok());
+        assert!(check_beat_analysis_render(&session, "event.beat_detective", session.track(short).unwrap(), over_limit).is_ok());
+
+        let mut engine = Engine::new(session);
+        let before = engine.session_arc();
+        let revision = engine.revision;
+        for (id, apply) in [("event.beat_detective", false), ("event.beat_detective_apply", true)] {
+            let params = json!({"tracks": [short.0, wide.0], "start": 0, "end": cap + 1, "separate": apply, "set_tempo": apply});
+            let error = engine.execute(id, &params).unwrap_err();
+            assert!(error.to_string().contains("`Wide` is too long to analyze"), "{error}");
+            assert!(std::sync::Arc::ptr_eq(&engine.session_arc(), &before));
+            assert_eq!(engine.revision, revision);
+            assert!(!engine.can_undo());
+        }
+    }
+
+    #[test]
+    fn beat_analysis_applies_edited_cuts_without_changing_the_tempo_estimate() {
+        let mut engine = crate::demo::demo_engine();
+        let kick = engine.session().track_by_name("Kick").unwrap();
+        let track = kick.id;
+        let clip = kick.clips()[0].range();
+        let cut = clip.start + 12_345;
+        assert!(cut < clip.end);
+        let bounds = json!({"tracks": [track.0], "start": clip.start, "end": clip.start + 48_000 * 8});
+        let before = engine.session_arc();
+        let revision = engine.revision;
+        let history = engine.undo_history();
+        let analysis = engine.execute("event.beat_detective", &bounds).unwrap();
+        assert!(analysis["bpm"].as_f64().is_some());
+        assert!(std::sync::Arc::ptr_eq(&engine.session_arc(), &before));
+        assert_eq!(engine.revision, revision);
+        assert_eq!(engine.undo_history(), history);
+
+        let preview = engine.execute("event.beat_detective_apply", &bounds).unwrap();
+        assert_eq!(preview["beats"], analysis["beats"]);
+        assert!(analysis.get("preview_context").is_none());
+        let mut params = bounds.clone();
+        params["separate"] = json!(true);
+        params["set_tempo"] = json!(true);
+        params["preview_context"] = preview["preview_context"].clone();
+        params["separation_points"] = json!([cut, bounds["end"]]);
+        assert!(engine.execute("event.beat_detective_apply", &params).is_err());
+        assert!(std::sync::Arc::ptr_eq(&engine.session_arc(), &before));
+        assert_eq!(engine.undo_history(), history);
+
+        params["separation_points"] = json!([cut]);
+        assert!(engine.execute("event.beat_detective", &params).unwrap_err().to_string().contains("event.beat_detective_apply"));
+        let mut obsolete_limit = bounds;
+        obsolete_limit["separate"] = json!(true);
+        obsolete_limit["limit_separation_to_preview"] = json!(true);
+        assert!(engine.execute("event.beat_detective", &obsolete_limit).unwrap_err().to_string().contains("event.beat_detective_apply"));
+        assert!(std::sync::Arc::ptr_eq(&engine.session_arc(), &before));
+        let applied = engine.execute("event.beat_detective_apply", &params).unwrap();
+        assert_eq!(applied["separated"], 1);
+        assert_eq!(applied["bpm"], analysis["bpm"]);
+        assert_eq!(applied["beats"], analysis["beats"]);
+        assert!(engine.session().track(track).unwrap().clips().iter().any(|c| c.start == cut));
+        assert_eq!(engine.undo_history().len(), history.len() + 1);
+        assert!(engine.undo());
+        assert!(!engine.session().track(track).unwrap().clips().iter().any(|c| c.start == cut));
+    }
+
+    #[test]
+    fn edited_beat_cuts_require_the_preview_session_and_revision() {
+        let id = "event.beat_detective_apply";
+        let mut engine = crate::demo::demo_engine();
+        let kick = engine.session().track_by_name("Kick").unwrap();
+        let track = kick.id;
+        let clip = kick.clips()[0].range();
+        let cut = clip.start + 12_345;
+        assert!(cut < clip.end);
+        let bounds = json!({"tracks": [track.0], "start": clip.start, "end": clip.start + 48_000 * 8});
+        let mut params = bounds.clone();
+        params["separate"] = json!(true);
+        params["separation_points"] = json!([cut]);
+        assert!(engine.execute(id, &params).unwrap_err().to_string().contains("require `preview_context`"));
+
+        let preview = engine.execute(id, &bounds).unwrap();
+        params["preview_context"] = preview["preview_context"].clone();
+        engine.session_mut().name.push_str(" edited");
+        let after_edit = engine.session_arc();
+        assert!(engine.execute(id, &params).unwrap_err().to_string().contains("preview is stale"));
+        assert!(std::sync::Arc::ptr_eq(&engine.session_arc(), &after_edit));
+        assert!(!engine.can_undo());
+
+        let preview = engine.execute(id, &bounds).unwrap();
+        let mut replacement = engine.session().clone();
+        replacement.name.push_str(" reopened");
+        engine.replace_session(replacement);
+        let after_open = engine.session_arc();
+        assert_eq!(after_open.track(track).unwrap().clips()[0].range(), clip);
+        params["preview_context"] = preview["preview_context"].clone();
+        // Use today's revision with the old serial to verify document identity independently.
+        params["preview_context"]["revision"] = json!(engine.revision);
+        assert!(engine.execute(id, &params).unwrap_err().to_string().contains("preview is stale"));
+        assert!(std::sync::Arc::ptr_eq(&engine.session_arc(), &after_open));
+        assert!(!engine.can_undo());
+
+        let preview = engine.execute(id, &bounds).unwrap();
+        params["preview_context"] = preview["preview_context"].clone();
+        assert_eq!(engine.execute(id, &params).unwrap()["separated"], 1);
+        assert!(engine.undo());
+    }
+
+    #[test]
+    fn edited_beat_cuts_require_the_preview_host_and_resolved_target() {
+        let id = "event.beat_detective_apply";
+        let mut engine = crate::demo::demo_engine();
+        let kick = engine.session().track_by_name("Kick").unwrap();
+        let kick_id = kick.id;
+        let snare_id = engine.session().track_by_name("Snare").unwrap().id;
+        let clip = kick.clips()[0].range();
+        let cut = clip.start + 12_345;
+        assert!(cut < clip.end);
+        let bounds = json!({"tracks": [kick_id.0, snare_id.0], "start": clip.start, "end": clip.end});
+        let preview = engine.execute(id, &bounds).unwrap();
+
+        let mut apply = bounds;
+        apply["separate"] = json!(true);
+        apply["separation_points"] = json!([cut]);
+        apply["preview_context"] = preview["preview_context"].clone();
+        let mut prior_host = apply.clone();
+        let runtime = preview["preview_context"]["runtime"].as_str().unwrap();
+        let other_prefix = if runtime.starts_with('0') { '1' } else { '0' };
+        prior_host["preview_context"]["runtime"] = json!(format!("{other_prefix}{}", &runtime[1..]));
+        let mut different_tracks = apply.clone();
+        different_tracks["tracks"] = json!([kick_id.0]);
+        let mut different_bounds = apply.clone();
+        different_bounds["start"] = json!(clip.start + 1);
+        let mut different_sensitivity = apply.clone();
+        different_sensitivity["sensitivity"] = json!(0.7);
+        let mut different_subdivision = apply.clone();
+        different_subdivision["subdivision"] = json!("1/4");
+        let before = engine.session_arc();
+        let revision = engine.revision;
+        for changed in [prior_host, different_tracks, different_bounds, different_sensitivity, different_subdivision] {
+            assert!(engine.execute(id, &changed).unwrap_err().to_string().contains("preview is stale"));
+            assert!(std::sync::Arc::ptr_eq(&engine.session_arc(), &before));
+            assert_eq!(engine.revision, revision);
+            assert!(!engine.can_undo());
+        }
+
+        apply["tracks"] = json!(["Snare", "Kick", "Snare"]);
+        assert!(engine.execute(id, &apply).unwrap()["separated"].as_u64().unwrap() > 0);
+        assert!(engine.session().track(kick_id).unwrap().clips().iter().any(|c| c.start == cut));
+        assert!(engine.undo());
+    }
+
+    #[test]
+    fn beat_analysis_preview_limit_refuses_before_cutting_or_setting_tempo() {
+        let mut engine = crate::demo::demo_engine();
+        let kick = engine.session().track_by_name("Kick").unwrap();
+        let track = kick.id;
+        let clip = kick.clips()[0].range();
+        let sr = engine.session().sample_rate;
+        let step = sr.samples(0.04);
+        assert!(clip.start + step < clip.end);
+        // Supply a deterministic detector result directly to the production apply path.
+        let beats: Vec<_> = (1..=BEAT_ANALYSIS_PREVIEW_LIMIT + 1).map(|i| clip.start + i as Samples * step).collect();
+        let range = Range::new(clip.start, beats[beats.len() - 1] + 1);
+        let before = engine.session_arc();
+        let revision = engine.revision;
+        let options = BeatAnalysisOptions { separate: true, set_tempo: true, tempo_preview: false, subdivision: None, edited: None };
+        let error = apply_beat_analysis(&mut engine, BeatAnalysisCommand::PreviewApply, &[track], range, &beats, options).unwrap_err();
+        assert!(error.to_string().contains("Analyze a shorter range"));
+        assert!(std::sync::Arc::ptr_eq(&engine.session_arc(), &before));
+        assert_eq!(engine.revision, revision);
+
+        let small = json!({"tracks": [track.0], "start": clip.start, "end": clip.start + sr.samples(8.0), "separate": true});
+        let applied = engine.execute("event.beat_detective_apply", &small).unwrap();
+        assert!(applied["separated"].as_u64().unwrap() > 0, "a small direct Apply still separates its detections");
+        assert!(engine.undo());
+        assert_eq!(engine.execute("event.beat_detective", &small).unwrap(), applied, "legacy Apply keeps the same small-range results");
+    }
+
+    #[test]
+    fn beat_analysis_apply_has_its_own_discoverable_contract() {
+        let mut engine = Engine::default();
+        let commands = engine.execute("engine.commands", &json!({"filter": "event.beat_detective"})).unwrap();
+        let commands = commands.as_array().unwrap();
+        let analysis = commands.iter().find(|command| command["id"] == "event.beat_detective").unwrap();
+        let apply = commands.iter().find(|command| command["id"] == "event.beat_detective_apply").unwrap();
+        assert!(!analysis["params"].as_str().unwrap().contains("separation_points"));
+        assert!(apply["params"].as_str().unwrap().contains("separation_points"));
+        assert_eq!(apply["menu"], json!([]));
     }
 
     #[test]

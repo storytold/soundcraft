@@ -1125,9 +1125,11 @@ fn io_column(app: &mut SoundApp, ui: &mut Ui, track: &Track, r: Rect) {
         let resp = if split_routes {
             let resp = header_selector_frame(&ui, input, input_id, &input_name, true, &name);
             compact_route_label(ui.painter(), input.with_max_x(input.max.x - 7.0), &input_name, t.text);
-            resp.on_hover_text(input_name)
+            let tooltip = crate::mix_window::selector_tooltip(app, &ui, input, track, true, &input_name);
+            resp.on_hover_text(tooltip)
         } else {
-            header_selector(&ui, input, input_id, &input_name, t.text, true, &name).on_hover_text(crate::localization::text("Input"))
+            let tooltip = crate::mix_window::selector_tooltip(app, &ui, input, track, true, crate::localization::text("Input"));
+            header_selector(&ui, input, input_id, &input_name, t.text, true, &name).on_hover_text(tooltip)
         };
         crate::mix_window::route_popup(app, &resp, id, true);
         crate::mix_window::path_context_menu(app, &resp, id, true);
@@ -1162,7 +1164,9 @@ fn io_column(app: &mut SoundApp, ui: &mut Ui, track: &Track, r: Rect) {
         }
         // Over the outline of an open Output window.
         show_focus(ui.painter(), fader, &fresp);
-        let resp = if split_routes { resp.on_hover_text(output_name) } else { resp.on_hover_text(crate::localization::text("Output")) };
+        let fallback = if split_routes { output_name.as_str() } else { crate::localization::text("Output") };
+        let tooltip = crate::mix_window::selector_tooltip(app, &ui, sel, track, false, fallback);
+        let resp = resp.on_hover_text(tooltip);
         crate::mix_window::route_popup(app, &resp, id, false);
         crate::mix_window::path_context_menu(app, &resp, id, false);
         // As in Pro Tools, the fader button opens the track's Output window, not the Mix window (#1392).
@@ -1196,7 +1200,7 @@ fn io_column(app: &mut SoundApp, ui: &mut Ui, track: &Track, r: Rect) {
         let pans: Vec<String> = m.pan.iter().filter(|_| has_pan).take(2).map(|p| crate::widgets::pan_text(*p)).collect();
         let pan = if pans.is_empty() { "-".into() } else { pans.join(" ") };
         let ink = t.readouts.text;
-        // The two rows are buttons: a click opens a fader or pan sliders, an Alt-click resets.
+        // Hold volume for a fader, drag to adjust, or double-click for the editable popup. Click pan for sliders. Alt-click resets either.
         // The Mix window's strip has no stereo pan for a master, a VCA or a track on a multichannel output (it shows a surround panner), so the pan stays text.
         // ponytail: surround-panned tracks are placed in the Mix window. Upgrade: `widgets::surround_panner` in the pan popup.
         let pannable = has_pan && !crate::mix_window::surround_panned(app, track);
@@ -1210,7 +1214,7 @@ fn io_column(app: &mut SoundApp, ui: &mut Ui, track: &Track, r: Rect) {
             ui.scope_id().with(("vol", id.0)),
             &format!("{} volume", track.name),
             &vol_text,
-            "Volume: click for a fader, Alt-click for 0 dB",
+            crate::localization::text("Volume: hold for a fader, drag to adjust, double-click for the value popup, Alt-click for 0 dB"),
         );
         let pan_resp = pannable.then(|| {
             readout_button(
@@ -1244,7 +1248,7 @@ fn io_column(app: &mut SoundApp, ui: &mut Ui, track: &Track, r: Rect) {
             ui.painter().text(pos2(vr.max.x - 6.5, vr.min.y + y), Align2::RIGHT_CENTER, right, bold(10.0), ink);
         }
         ui.painter().hline(vr.min.x + 7.0..=vr.max.x - 6.0, vr.min.y + 14.5, Stroke::new(1.0, t.readouts.rule));
-        readout_popup(&vol, !alt).show(|ui| volume_fader(app, ui, track));
+        volume_readout_fader(app, &ui, &vol, track, alt);
         if let Some(resp) = &pan_resp {
             readout_popup(resp, !alt).show(|ui| pan_sliders(app, ui, track));
         }
@@ -1362,34 +1366,217 @@ fn reset_pan(app: &mut SoundApp, track: &Track) {
     }
 }
 
+/// A press owns the readout until release. It becomes a drag once it leaves click tolerance.
+/// Document and frame checks prevent an old pointer from editing a replacement document or a control that disappeared.
+#[derive(Clone, Copy)]
+struct VolumePress {
+    click_origin: Option<Pos2>,
+    y: f32,
+    document: u64,
+    frame: u64,
+    /// The frame of the press. A pass repeated within it sees the same input again, so it neither ends this press with a
+    /// release that came before it nor takes it as a new one.
+    started: u64,
+    start_db: f32,
+}
+
+/// Moves the track's volume by the press's vertical travel to `pos`. `events` are the input events of this pass that belong to the press:
+/// a move outside click tolerance among them turns it into a drag, even if the pointer came back. Returns whether the level changed.
+fn drag_volume_press(app: &mut SoundApp, ui: &Ui, track: &Track, p: &mut VolumePress, pos: Pos2, events: std::ops::Range<usize>, fine: bool) -> bool {
+    let mut moved = false;
+    if let Some(origin) = p.click_origin {
+        let click_dist = ui.ctx().options(|o| o.input_options.max_click_dist);
+        let outside = |pos| origin.distance(pos) > click_dist;
+        if outside(pos) || ui.input(|i| i.events[events].iter().any(|e| matches!(e, egui::Event::PointerMoved(pos) if outside(*pos)))) {
+            p.click_origin = None;
+        }
+    }
+    let dy = pos.y - p.y;
+    if p.click_origin.is_none() && dy != 0.0 {
+        let height = crate::widgets::fader_slot(Rect::from_min_size(pos2(0.0, 0.0), vec2(56.0, 170.0))).height();
+        let current = crate::mix_window::mixer_display_volume_db(app, track, track.id);
+        let value = soundcraft_model::fader_pos_to_db(
+            (soundcraft_model::fader_db_to_pos(current) - dy / height * if fine { 0.1 } else { 1.0 }).clamp(0.0, 1.0),
+        )
+        .clamp(-144.0, 12.0);
+        if (value - current).abs() > f32::EPSILON {
+            crate::mix_window::move_track_fader(app, track.id, p.start_db, value);
+            moved = true;
+        }
+        p.y = pos.y;
+    }
+    p.frame = ui.ctx().cumulative_frame_nr();
+    moved
+}
+
+fn volume_readout_fader(app: &mut SoundApp, ui: &Ui, resp: &egui::Response, track: &Track, alt: bool) {
+    let key = resp.id.with("volume-press");
+    let frame = ui.ctx().cumulative_frame_nr();
+    let (focused, down, pressed, pos, fine, lost_before_release, lost_after_press, released, press_after_release) = ui.input(|i| {
+        let is_lost = |event: &egui::Event| matches!(event, egui::Event::PointerGone | egui::Event::WindowFocused(false));
+        let primary = |event: &egui::Event, down: bool| matches!(event, egui::Event::PointerButton { button: egui::PointerButton::Primary, pressed, .. } if *pressed == down);
+        // The release position belongs to the press it ends. Later moves in the same
+        // input batch do not, even if egui's final pointer position includes them.
+        let released = i.events.iter().enumerate().find_map(|(index, event)| match event {
+            egui::Event::PointerButton { pos, button: egui::PointerButton::Primary, pressed: false, .. } => Some((index, *pos)),
+            _ => None,
+        });
+        // A press that comes after a release in the same batch is a new gesture. One before it is a tap, which shows no fader.
+        let pressed = i.events.iter().enumerate().rev().find_map(|(index, event)| match event {
+            egui::Event::PointerButton { pos, button: egui::PointerButton::Primary, pressed: true, .. }
+                if released.is_none_or(|(release, _)| index > release) =>
+            {
+                Some((index, *pos))
+            }
+            _ => None,
+        });
+        // Loss before the release cancels the press it would end; one after the release (a finger lifted ends with it) does not.
+        let lost_before_release = i.events[..released.map_or(i.events.len(), |(index, _)| index)].iter().any(is_lost);
+        let lost_after_press = pressed.is_some_and(|(index, _)| i.events[index + 1..].iter().any(is_lost));
+        let press_after_release = released.is_some_and(|(index, _)| i.events[index + 1..].iter().any(|event| primary(event, true)));
+        (
+            i.focused,
+            i.pointer.primary_down(),
+            pressed,
+            i.pointer.latest_pos(),
+            i.modifiers.command || i.modifiers.ctrl,
+            lost_before_release,
+            lost_after_press,
+            released,
+            press_after_release,
+        )
+    });
+    let mut press: Option<VolumePress> = ui.data(|d| d.get_temp(key)).flatten();
+    let held = press.is_some();
+    let fresh = press.is_some_and(|p| p.started == frame);
+    if (lost_before_release && !fresh)
+        || !focused
+        || (!down && released.is_none())
+        || (pos.is_none() && released.is_none())
+        || press.is_some_and(|p| p.document != app.doc_epoch || frame.saturating_sub(p.frame) > 1)
+    {
+        if press.is_some() && matches!(app.gesture, Some(crate::Gesture::Fader { track: id, .. }) if id == track.id) {
+            app.gesture = None;
+        }
+        press = None;
+    }
+    // The press that ends in this pass finishes first, with the release position, so a press after it starts a gesture of its own.
+    let mut dragged = false;
+    if let (Some((index, release)), Some(mut p)) = (released, press.filter(|_| !fresh)) {
+        let moved = drag_volume_press(app, ui, track, &mut p, release, 0..index, fine);
+        dragged = p.click_origin.is_none();
+        if matches!(app.gesture, Some(crate::Gesture::Fader { track: id, .. }) if id == track.id) {
+            if moved && app.is_playing() {
+                // The automation writer runs before the widgets and has not seen this drag held if it began with the release: keep it
+                // for the next pass, which writes the level, and lets it go the pass after.
+                app.pointer_down = true;
+                ui.ctx().request_repaint();
+            } else {
+                app.gesture = None;
+            }
+        }
+        press = None;
+    }
+    // The next gesture's undo step starts after this one's last move, not before it: the pass ended the step late for this.
+    if held && !fresh && released.is_some() && press_after_release {
+        app.end_idle_merge();
+    }
+    let mut first_move = 0;
+    if !fresh
+        && !lost_after_press
+        && focused
+        && down
+        && !alt
+        && let Some((index, origin)) = pressed
+        // egui clears the button-down state of a widget that saw a release in the pass, also when a press follows it.
+        && (resp.is_pointer_button_down_on()
+            || press_after_release && resp.rect.contains(origin) && ui.clip_rect().contains(origin) && ui.ctx().layer_id_at(origin) == Some(resp.layer_id))
+    {
+        egui::Popup::close_id(ui.ctx(), egui::Popup::default_response_id(resp));
+        press = Some(VolumePress {
+            click_origin: Some(origin),
+            y: origin.y,
+            document: app.doc_epoch,
+            frame,
+            started: frame,
+            start_db: crate::mix_window::mixer_display_volume_db(app, track, track.id),
+        });
+        first_move = index + 1;
+    }
+    if let (Some(mut p), Some(pos)) = (press.filter(|_| !fresh), pos) {
+        let events = ui.input(|i| i.events.len());
+        drag_volume_press(app, ui, track, &mut p, pos, first_move..events, fine);
+        press = Some(p);
+    }
+    let dragged = dragged || press.is_some_and(|p| p.click_origin.is_none());
+    if press.is_some() {
+        app.edit_volume_press = true;
+    }
+    ui.data_mut(|d| d.insert_temp(key, press));
+    // Keyboard, accessibility and double-click activation retain the editable popup.
+    let double = resp.double_clicked() && !alt && !dragged;
+    let activate = resp.clicked() && !resp.clicked_by(egui::PointerButton::Primary) && !alt;
+    if press.is_some() {
+        egui::Popup::from_response(resp)
+            .open(true)
+            .close_behavior(egui::PopupCloseBehavior::IgnoreClicks)
+            .align(egui::RectAlign::RIGHT_START)
+            .gap(2.0)
+            .show(|ui| {
+                // Finish measuring in this frame so the fader is visible on the press.
+                if ui.is_sizing_pass() {
+                    ui.ctx().request_discard("measure the held volume fader");
+                }
+                volume_fader(app, ui, track, false);
+            });
+    } else {
+        let popup = if double {
+            readout_popup(resp, false).open_memory(Some(egui::SetOpenCommand::Bool(true))).close_behavior(egui::PopupCloseBehavior::IgnoreClicks)
+        } else {
+            readout_popup(resp, activate)
+        };
+        popup.show(|ui| volume_fader(app, ui, track, true));
+    }
+}
+
 /// The volume popup: a fader like the Mix window's, over a readout that takes a typed value.
 /// A drag is one undo step and goes through [`crate::Gesture::Fader`], so Touch and Latch automation write it.
-fn volume_fader(app: &mut SoundApp, ui: &mut Ui, track: &Track) {
+fn volume_fader(app: &mut SoundApp, ui: &mut Ui, track: &Track, interactive: bool) {
     let t = Tokens::current();
     let id = track.id;
     let db = crate::mix_window::mixer_display_volume_db(app, track, id);
+    let record = app.engine.on_record_level(track);
     let (well, _) = ui.allocate_exact_size(vec2(56.0, 16.0), Sense::hover());
     crate::widgets::inset(ui.painter(), well, t.counter_bg);
-    let readout_id = ui.scope_id().with(("io-vol", id.0));
-    let (_, typed) = crate::mix_window::editable_readout(
-        ui,
-        well,
-        readout_id,
-        crate::mix_window::Readout {
-            name: &crate::localized_format!("{} volume", track.name),
-            display: &crate::widgets::db_text(db),
-            edit_initial: &format!("{db:.1}"),
-            parse: crate::mix_window::parse_db,
-            reset: 0.0,
-        },
-    );
+    // The level is part of the id: arming or disarming the track while a value is typed ends the
+    // draft, so it never lands on a level it was not typed against.
+    let readout_id = ui.scope_id().with(("io-vol", id.0, record));
+    let typed = if interactive {
+        crate::mix_window::editable_readout(
+            ui,
+            well,
+            readout_id,
+            crate::mix_window::Readout {
+                name: &crate::localized_format!("{} volume", track.name),
+                display: &crate::widgets::db_text(db),
+                edit_initial: &format!("{db:.1}"),
+                parse: crate::mix_window::parse_db,
+                reset: 0.0,
+            },
+        )
+        .1
+    } else {
+        ui.painter().text(well.center(), Align2::CENTER_CENTER, crate::widgets::db_text(db), regular(9.0), t.counter_text);
+        None
+    };
     if let Some(db) = typed {
         crate::mix_window::commit_volume(app, id, db);
     }
     ui.add_space(4.0);
     // ponytail: the fader is drawn, not focusable, so the keyboard sets the volume in the readout above it. Upgrade: arrow keys in `widgets::fader`.
     let (slot, _) = ui.allocate_exact_size(vec2(56.0, 170.0), Sense::hover());
-    if let Some(moved) = crate::widgets::fader(ui, slot, db, ui.scope_id().with(("io-fader", id.0)), &format!("{} level", track.name)) {
+    let moved = crate::widgets::track_fader(ui, slot, db, ui.scope_id().with(("io-fader", id.0)), &format!("{} level", track.name), record);
+    if let Some(moved) = moved.filter(|_| interactive) {
         crate::mix_window::move_track_fader(app, id, db, moved);
     }
 }

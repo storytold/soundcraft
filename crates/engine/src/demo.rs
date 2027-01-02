@@ -26,7 +26,7 @@ fn insert(id: &str) -> Insert {
     let mut i = Insert::new(id);
     if let Some(info) = soundcraft_dsp::plugin_info(id) {
         for p in info.params {
-            i.params.insert(p.id.to_string(), p.default);
+            i.params.insert(p.id.to_string(), info.start(p));
         }
     }
     i

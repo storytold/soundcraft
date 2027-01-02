@@ -499,7 +499,7 @@ fn insert_silence_and_trim() {
     insert_silence(&mut s, t, Range::new(2000, 2500));
     assert_eq!(clips(&s, t), vec![(1000, 1000, 1000), (2500, 3000, 2000)]);
     let (mut s, t) = session_with_clip();
-    trim_to(&mut s, t, Range::new(1500, 2000));
+    trim_to(&mut s, t, Range::new(1500, 2000), false);
     assert_eq!(clips(&s, t), vec![(1500, 500, 1500)]);
 }
 

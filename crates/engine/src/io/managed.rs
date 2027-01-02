@@ -294,7 +294,7 @@ impl Finder {
     /// allocating a decoded buffer or building a streamed waveform overview.
     pub(crate) fn load_aaf(&self, src: &Source, path: &Path, selected: Option<[u8; 32]>, rate: u32, stop: &dyn Fn() -> bool) -> Result<Loaded> {
         let file = self.open_candidate(path)?;
-        let how = How { described: Some((src.sample_rate, src.channels, src.frames)), stop };
+        let how = How { described: Some((src.sample_rate, src.channels, src.frames, src.format)), stop };
         let loaded = load_open(file, path, src.media_identity.as_ref(), src.reference.digest.or(selected), Want::streamed(rate, self.quality), how)?;
         check_source(src, path, rate, loaded)
     }
@@ -541,9 +541,16 @@ pub(crate) fn plays_from_disk(frames: u64, channels: u16) -> bool {
 /// a waveform overview (min, max, power). Allow for vector growth. Keep the
 /// original per-file ceiling even when the file can stream.
 pub(crate) fn linked_cost(frames: u64, channels: u16) -> Option<u64> {
+    frames.checked_mul(u64::from(channels)).filter(|n| *n <= MAX_IMPORT_SAMPLES as u64)?;
+    wav_cost(frames, channels)
+}
+
+/// [`linked_cost`] of a WAV or AIFF, which has no ceiling of its own: a long one always plays from
+/// disk, as after an import of the file itself.
+pub(crate) fn wav_cost(frames: u64, channels: u16) -> Option<u64> {
     use soundcraft_mix::{OVERVIEW_FRAMES, STREAM_BLOCK, STREAM_CACHE_BLOCKS};
     let width = u64::from(channels);
-    let samples = frames.checked_mul(width).filter(|n| *n <= MAX_IMPORT_SAMPLES as u64)?;
+    let samples = frames.checked_mul(width)?;
     if !plays_from_disk(frames, channels) {
         return Some(samples);
     }
@@ -591,8 +598,8 @@ pub(crate) fn load_until(path: &Path, rate: u32, quality: SrcQuality, stop: &dyn
 
 /// How [`load_open`] reads a file, beside what is wanted of it.
 struct How<'a> {
-    /// The sample rate, channels and frames an AAF import expects of it.
-    described: Option<(u32, u16, u64)>,
+    /// The sample rate, channels, frames and container checked at AAF preview.
+    described: Option<(u32, u16, u64, FileFormat)>,
     /// Asked between blocks: whether to give up.
     stop: &'a dyn Fn() -> bool,
 }
@@ -639,7 +646,7 @@ fn load_open(
             let frames = usize::try_from(track.stored_sample_frames()).map_err(|e| fail(&e))?;
             // The import plan is untrusted. Check the header before a short
             // file can trigger an unexpected decode or resample.
-            if described.is_some_and(|(_, _, n)| n != frames as u64 || rate != sample_rate) {
+            if described.is_some_and(|(_, _, n, _)| n != frames as u64 || rate != sample_rate) {
                 return Err(fail(&"recording length or sample rate differs from the AAF"));
             }
             if rate == sample_rate && streams(frames as u64) && frames > 0 {
@@ -668,6 +675,15 @@ fn load_open(
             (craft_audio::AudioBuffer { sample_rate, channels }, (FileFormat::Mxf, 0, format), 0)
         }
         Some(MediaIdentity::BroadcastWave(_)) | None => {
+            // The decoder reports both AIFF and AIFF-C as Aiff. Check the same verified
+            // bytes that will feed playback before accepting a replacement for a plain AIFF.
+            if matches!(described, Some((.., FileFormat::Aiff))) {
+                let mut header = [0; 12];
+                craft_audio::ByteSource::read_at(bytes.as_ref(), 0, &mut header).map_err(|e| fail(&e))?;
+                if !crate::aaf::is_pcm_aiff(&header) {
+                    return Err(fail(&"media changed since analysis"));
+                }
+            }
             let ext = path.extension().and_then(std::ffi::OsStr::to_str).map(str::to_ascii_lowercase);
             let mut dec = craft_audio::Decoder::open(bytes.clone(), ext.as_deref(), &Default::default()).map_err(|e| fail(&e))?;
             let info = dec.info().clone();
@@ -678,9 +694,7 @@ fn load_open(
                 && matches!(info.container, craft_audio::Container::Wav | craft_audio::Container::Aiff)
                 && info.codec == craft_audio::CodecId::Pcm;
             // Checked before any audio is decoded, as above.
-            if described
-                .is_some_and(|d| d != (info.sample_rate, info.channels, info.frames) || !streamable || FileFormat::of(&info) != FileFormat::Wav)
-            {
+            if described.is_some_and(|d| !streamable || d != (info.sample_rate, info.channels, info.frames, FileFormat::of(&info))) {
                 return Err(fail(&"media changed since analysis"));
             }
             if let Some(MediaIdentity::BroadcastWave(id)) = identity
@@ -735,8 +749,8 @@ pub(crate) fn load_source(src: &Source, path: &Path, want: Want<'_>) -> Result<L
     check_source(src, path, want.rate, loaded)
 }
 
-/// [`load_source`] for a WAV of an AAF import, which must have this sample rate, channel count and
-/// length in frames. One at another rate than the session's is read whole and converted.
+/// Verify a linked WAV or AIFF against the original file description before decoding.
+/// A recording at another rate than the session's is read whole and converted.
 pub(crate) fn load_described(
     src: &Source,
     path: &Path,
@@ -745,7 +759,8 @@ pub(crate) fn load_described(
     stop: &dyn Fn() -> bool,
 ) -> Result<Loaded> {
     file_access::check_read(path).map_err(error)?;
-    let how = How { described: Some(described), stop };
+    let (sample_rate, channels, frames) = described;
+    let how = How { described: Some((sample_rate, channels, frames, src.format)), stop };
     let loaded = load_open(super::open_regular(path)?, path, None, None, Want::streamed(rate, quality), how)?;
     check_source(src, path, rate, loaded)
 }
@@ -801,7 +816,7 @@ impl Refresh {
         let s = e.session();
         let missing = s.sources.iter().filter(|src| src.media_identity.is_some() && !s.pool.contains(src.id)).cloned().collect();
         // apply() also restores audio in saved and historical sessions. Undo can bring a
-        // cleared Sampler back, and the instrument needs the full buffer (as an IR Reverb does of
+        // cleared Sampler back, and the instrument needs the full buffer (as a Convolution Reverb does of
         // its response); so can a cancelled drag, with the history it puts back.
         let samples = std::iter::once(s).chain(e.kept_docs()).flat_map(|doc| doc.tracks.iter()).flat_map(crate::plugin_sources).collect();
         Ok(Self {
@@ -1004,6 +1019,38 @@ mod tests {
             let loaded = finder.load_aaf(src, &path, None, 48_000, &|| false).unwrap();
             assert_eq!(soundcraft_mix::streamed(&loaded.audio).is_some(), frames >= threshold);
             assert_eq!(linked_cost(frames, 1).unwrap() < frames, frames >= threshold);
+        }
+    }
+
+    /// Three hours of stereo at 96 kHz: over 4 GiB as a file, and little to hold.
+    #[test]
+    fn a_wav_that_plays_from_disk_may_be_longer_than_one_read_whole() {
+        let frames = 3 * 3600 * 96_000;
+        assert!(frames * 2 > MAX_IMPORT_SAMPLES as u64);
+        assert!(wav_cost(frames, 2).unwrap() < frames * 2 / 20);
+        assert_eq!(linked_cost(frames, 2), None);
+        assert_eq!(wav_cost(1 << 24, 2), linked_cost(1 << 24, 2));
+        assert_eq!(wav_cost(u64::MAX, 2), None);
+    }
+
+    #[test]
+    fn a_streamed_aiff_cannot_be_swapped_for_a_wav_or_aiff_c_after_preview() {
+        use craft_audio::{AudioBuffer, BitDepth, EncodeFormat, EncodeOptions};
+        let _long = crate::io::StreamThreshold::set(1);
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("Take.aif");
+        let mut s = Session::default();
+        let audio = AudioBuffer::new(48_000, 1, 1000);
+        let id = crate::io::add_source(&mut s, "Take", audio.clone(), None, FileFormat::Aiff);
+        let src = s.source(id).unwrap();
+        for (format, depth) in [(EncodeFormat::Wav, BitDepth::Int16), (EncodeFormat::Aiff, BitDepth::Float32)] {
+            let bytes = craft_audio::encode(&audio, &EncodeOptions::new(format).with_bit_depth(depth)).unwrap();
+            std::fs::write(&path, bytes).unwrap();
+            // Both replacements are playable and have the expected rate, channel count and length.
+            let want = (48_000, SrcQuality::Better);
+            assert!(load(&path, None, None, Want::streamed(want.0, want.1)).is_ok());
+            let loaded = load_described(src, &path, want, (48_000, 1, 1000), &|| false);
+            assert!(loaded.is_err_and(|e| e.to_string().contains("media changed since analysis")), "{format:?} {depth:?}");
         }
     }
 

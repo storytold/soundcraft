@@ -60,14 +60,49 @@ struct App(
     #[cfg(windows)] Option<overdue::Overdue>,
 );
 
-/// eframe's hook for the Mix window's input, where macOS has its own, in its menu code.
+/// The windows eframe has open, and what it can't do itself for those of immediate viewports. Such as the Mix window's
+/// say about a finger that the system takes back (Wayland), and the plugin windows' handles.
 #[cfg(not(target_os = "macos"))]
-struct MixWindowInput;
+#[derive(Default)]
+struct OpenWindows(std::sync::Mutex<Vec<(eframe::ViewportWindowKey, std::sync::Weak<winit::window::Window>)>>);
 
 #[cfg(not(target_os = "macos"))]
-impl eframe::ViewportHooks for MixWindowInput {
+impl OpenWindows {
+    fn list(&self) -> std::sync::MutexGuard<'_, Vec<(eframe::ViewportWindowKey, std::sync::Weak<winit::window::Window>)>> {
+        self.0.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
+    fn native(&self, viewport: egui::ViewportId) -> Option<usize> {
+        let window = self.list().iter().find(|(key, _)| key.viewport_id() == viewport)?.1.upgrade()?;
+        native_window(&*window)
+    }
+}
+
+/// The system's name for `window`: an `HWND` or an X11 window id. `None` on Wayland, where no other window can go
+/// inside it.
+#[cfg(not(target_os = "macos"))]
+fn native_window(window: &impl winit::raw_window_handle::HasWindowHandle) -> Option<usize> {
+    use winit::raw_window_handle::RawWindowHandle;
+    match window.window_handle().ok()?.as_raw() {
+        RawWindowHandle::Win32(handle) => usize::try_from(handle.hwnd.get()).ok(),
+        RawWindowHandle::Xlib(handle) => usize::try_from(handle.window).ok(),
+        RawWindowHandle::Xcb(handle) => usize::try_from(handle.window.get()).ok(),
+        _ => None,
+    }
+}
+
+#[cfg(not(target_os = "macos"))]
+impl eframe::ViewportHooks for OpenWindows {
     fn raw_input(&self, ctx: &egui::Context, raw: &mut egui::RawInput) {
         soundcraft_ui_egui::mix_window::separate_raw_input(ctx, raw);
+    }
+
+    fn window_attached(&self, key: eframe::ViewportWindowKey, window: std::sync::Weak<winit::window::Window>) {
+        self.list().push((key, window));
+    }
+
+    fn window_detached(&self, key: eframe::ViewportWindowKey) {
+        self.list().retain(|(open, _)| *open != key);
     }
 }
 
@@ -371,6 +406,7 @@ fn open_filter<'a>(purpose: &str, exts: &'a [&'a str]) -> (&'static str, &'a [&'
         "file.import_midi" => ("MIDI", &["mid", "midi", "smf"]),
         "file.import_video" => ("Video", &["mp4", "mov", "m4v", "mkv", "webm"]),
         "file.import_clip_groups" => ("Clip Groups", &[soundcraft_engine::clip_group_file::EXTENSION]),
+        "window.shortcuts" => ("Keyboard Shortcuts", &["json"]),
         "ui.theme.import" => ("Theme", &["json"]),
         "mix.load_plugin_preset" => ("Plugin Preset", exts),
         _ => ("Audio", craft_audio::DECODE_EXTENSIONS),
@@ -427,6 +463,7 @@ fn save_filter(purpose: &str) -> Option<(&'static str, &'static [&'static str])>
         "file.print_score" => Some(("SVG", &["svg"])),
         "file.export_session_text" => Some(("Text", &["txt"])),
         "file.export_clip_groups" => Some(("Clip Groups", &[soundcraft_engine::clip_group_file::EXTENSION])),
+        "window.shortcuts" => Some(("Keyboard Shortcuts", &["json"])),
         "file.export_aaf" => Some(("AAF", &["aaf"])),
         "track.save_preset" => None,
         "ui.theme.export" => Some(("Theme", &["json"])),
@@ -697,8 +734,10 @@ fn main() -> eframe::Result {
     }
     // Elsewhere the Mix window's input has the app's say about a finger that the system takes back (Wayland).
     #[cfg(not(target_os = "macos"))]
+    let open_windows = std::sync::Arc::new(OpenWindows::default());
+    #[cfg(not(target_os = "macos"))]
     {
-        options.viewport_hooks = Some(std::sync::Arc::new(MixWindowInput));
+        options.viewport_hooks = Some(open_windows.clone());
     }
     // Before eframe creates the wgpu instance: on Windows DirectX 12 with FXC, or wgpu's OpenGL
     // backend when no DirectX 12 adapter but Windows' software renderer exists (see graphics.rs).
@@ -780,11 +819,18 @@ fn main() -> eframe::Result {
         let player = if no_audio {
             None
         } else {
-            Some(soundcraft_playback::Player::with_generations(engine.session_arc(), engine.state_generations(), &prefs.audio))
+            // Where the input is the output's own device on ASIO or Core Audio, it opens before the
+            // output (see `Player::with_input`); otherwise on the first record or monitor.
+            Some(soundcraft_playback::Player::with_input(engine.session_arc(), engine.state_generations(), &prefs.audio))
         };
         let mut app = SoundApp::new(engine, player, services());
         app.plugin_crash_notices = plugin_crash_notices;
         app.playback_crash = playback_crash;
+        // A hosted plugin's editor goes inside its window where the system can put one window in another.
+        #[cfg(not(target_os = "macos"))]
+        if native_window(cc).is_some() {
+            app.services.native_window = Some(Box::new(move |viewport| open_windows.native(viewport)));
+        }
         // Nightly is updated by ArtCraft Launcher only, never from inside the app.
         app.set_startup_update_check(!no_update_check && !launch_profile::current().is_nightly());
         app.set_system_fonts(env.system_fonts());

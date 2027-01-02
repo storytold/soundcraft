@@ -17,15 +17,19 @@
 //! reads the copy [`sync`] keeps for this thread.
 //!
 //! The shared Keyboard Shortcuts dialog edits a [`Keymap`]: [`Rebinds::shared`] makes one of the
-//! commands and the changes, and [`Rebinds::follow`] takes the edited one back.
+//! commands and the changes, and [`Rebinds::follow`] takes the edited one back. The named sets a
+//! person can keep and pick from are [`Sets`].
 
 use crate::localization::text;
 use crate::shortcuts::{parse, written};
-use craft_keymap::{Binding, Chord, CommandDef, Keymap, Mods, Overrides, Platform, Scope, Scopes};
+use craft_keymap::{Binding, Chord, CommandDef, Keymap, Mods, Overrides, Platform, Scope, Scopes, Trigger};
 use egui::{Key, Modifiers};
 use std::cell::{Cell, RefCell};
 use std::collections::BTreeMap;
 use std::rc::Rc;
+
+pub mod sets;
+pub use sets::{Before, Sets};
 
 /// Command id → the chords it has instead of its default, in the registry's form
 /// ("Cmd+Shift+X"). An empty list: the command has no shortcut.
@@ -108,6 +112,12 @@ pub fn default_of(id: &str) -> Option<&'static str> {
     default_for(id, MAC.get())
 }
 
+/// Whether `id` has keys by default on some system. Having none is then a change to keep, also where it has none by
+/// default: the changes can go on to a system where it has (Cmd+, is Preferences on a Mac only).
+fn has_default_somewhere(id: &str) -> bool {
+    [true, false].into_iter().any(|mac| default_for(id, mac).is_some())
+}
+
 /// The defaults that stand for several keys, which [`parse`] cannot read, and those keys. "Period + n + Period" is not
 /// here: it is typed, one key after the other.
 const FAMILIES: [(&str, &[&str]); 9] = [
@@ -151,11 +161,17 @@ fn needs_value(id: &str) -> bool {
                 id,
                 "ui.dock"
                     | "ui.shortcut"
+                    | "ui.shortcut_set"
                     | "ui.midi_view"
                     | "ui.midi_zoom"
                     | "window.plugin"
                     | "window.plugin_close"
                     | "window.plugin_keep"
+                    | "window.plugin_compare"
+                    | "window.plugin_copy_settings"
+                    | "window.plugin_paste_settings"
+                    | "window.plugin_presets"
+                    | "window.plugin_preset"
                     | "window.plugin_ask_again"
             )
         }
@@ -369,8 +385,7 @@ impl Rebinds {
             if !(shared && default(other)) {
                 chords.retain(|c| !same_chord(c, chord));
             }
-            // An empty override still matters for a Mac's Preferences shortcut, including on a round trip through another OS.
-            !chords.is_empty() || default_of(other).is_some() || other == "setup.preferences"
+            !chords.is_empty() || has_default_somewhere(other)
         });
     }
 
@@ -396,8 +411,13 @@ impl Rebinds {
     }
 
     /// The changes as the shared keymap's overrides. A command whose default keys another one was
-    /// given does not have them there, as it does not here.
+    /// given does not have them there, as it does not here. A change of a command this build does not
+    /// know goes along, so that a set made of them keeps it.
     fn overrides(&self, mac: bool) -> Overrides {
+        on_platform(mac, || self.overrides_current(mac))
+    }
+
+    fn overrides_current(&self, mac: bool) -> Overrides {
         let mut overrides = Overrides::new();
         for (id, _, _, default) in commands() {
             let chords: Vec<&str> = match self.0.get(id) {
@@ -408,6 +428,9 @@ impl Rebinds {
                 },
             };
             overrides.insert(id, chords.into_iter().filter_map(|c| shared_binding(c, mac)).map(|b| b.to_string()).collect());
+        }
+        for (id, chords) in self.0.iter().filter(|(id, _)| known(id).is_none()) {
+            overrides.insert(id.as_str(), chords.iter().map(|c| shared_binding(c, mac).map_or_else(|| c.clone(), |b| b.to_string())).collect());
         }
         overrides
     }
@@ -422,7 +445,8 @@ impl Rebinds {
 
     /// Take over what was changed in `keymap`, which [`Rebinds::shared`] made. A command with no shortcut there has none
     /// here either, until it is given some or reset: one that was cleared, and one whose default keys another was given.
-    /// A command that keeps its keys is only there for them to be found, and has no change here.
+    /// A command that keeps its keys is only there for them to be found, and has no change here. One this build does not know
+    /// has what `keymap` holds for it: only another set, or a reset of every command, changes that there.
     pub fn follow(&mut self, keymap: &Keymap) {
         let mac = keymap.platform().is_mac();
         on_platform(mac, || self.follow_current(keymap, mac));
@@ -443,12 +467,26 @@ impl Rebinds {
             }
             let chords: Vec<String> =
                 chords.iter().filter_map(|c| Binding::parse(c).ok()?.trigger.chord()).map(|chord| registry_chord(&chord, mac)).collect();
-            if chords.is_empty() && default_of(id).is_none() {
+            if chords.is_empty() && !has_default_somewhere(id) {
                 self.0.remove(id);
             } else {
                 self.0.insert(id.to_owned(), chords);
             }
         }
+        self.0.retain(|id, _| known(id).is_some() || was.get(id).is_none() || now.get(id).is_some());
+        for (id, chords) in now.iter().filter(|(id, chords)| known(id).is_none() && was.get(id) != Some(*chords)) {
+            self.0.insert(id.to_owned(), chords.iter().map(|c| registry_form(c, mac).unwrap_or_else(|| c.clone())).collect());
+        }
+    }
+
+    /// These changes with what `overrides` has in their place. Where the two are the same, the keys only another system has
+    /// stay.
+    fn with(&self, overrides: &Overrides, mac: bool) -> Rebinds {
+        let mut keymap = self.shared(mac);
+        keymap.set_overrides(overrides.clone());
+        let mut changed = self.clone();
+        changed.follow(&keymap);
+        changed
     }
 
     /// The command a changed chord runs for this key press.
@@ -578,6 +616,14 @@ pub(crate) fn registry_chord(chord: &Chord, mac: bool) -> String {
     chord_text(written(Modifiers { alt: m.alt, ctrl: m.ctrl, shift: m.shift, mac_cmd: false, command: m.cmd }, key, mac), key)
 }
 
+/// A shortcut as the shared keymap writes it, in the registry's form. `None` for one that SoundCraft has no like of: two
+/// presses, a key that is held, a mouse button, and keys for one panel only.
+fn registry_form(shortcut: &str, mac: bool) -> Option<String> {
+    let Binding { trigger, scope } = Binding::parse(shortcut).ok()?;
+    let chord = trigger.chord()?;
+    (scope.is_none() && trigger == Trigger::single(chord)).then(|| registry_chord(&chord, mac))
+}
+
 /// Whether the shared dialog lists a command of the [`catalog`] for its keys to be changed: one that is in a menu or
 /// has keys by default.
 pub(crate) fn listed(command: &CommandDef) -> bool {
@@ -646,7 +692,7 @@ fn command_current(app: &mut crate::SoundApp, p: &serde_json::Value) -> Result<s
         if let Some(id) = id {
             known(id).ok_or_else(|| format!("no command `{id}`"))?;
         }
-        let replaced = change(app, |r| r.reset(id));
+        let replaced = change(app, |r, _| Ok(r.reset(id)))?;
         let Some(id) = id else { return Ok(json!({"reset": "all"})) };
         return Ok(state(&app.ui.shortcuts, id, replaced, mac));
     }
@@ -663,7 +709,7 @@ fn command_current(app: &mut crate::SoundApp, p: &serde_json::Value) -> Result<s
     }
     let chord = chord.map(|c| chord_here(id, c, mac)).transpose()?;
     let chord = chord.as_deref();
-    let replaced = change(app, |r| {
+    let replaced = change(app, |r, _| {
         let holder = chord.and_then(|c| r.holder_of(c, id));
         r.set(id, chord).map(|()| holder)
     })?;

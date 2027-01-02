@@ -218,6 +218,7 @@ struct PreferencesDraft {
     undo_levels: usize,
     midi_note_compensation: bool,
     sends_default: SendsDefault,
+    link_record_play_faders: bool,
     src_quality: soundcraft_dsp::offline::SrcQuality,
     loop_record_new_playlists: bool,
     /// The open session's global MIDI playback offset, in samples.
@@ -228,6 +229,7 @@ struct PreferencesDraft {
     undo_levels_edited: bool,
     midi_note_compensation_edited: bool,
     sends_default_edited: bool,
+    link_record_play_faders_edited: bool,
     src_quality_edited: bool,
     loop_record_new_playlists_edited: bool,
     midi_offset_edited: bool,
@@ -243,6 +245,7 @@ impl PreferencesDraft {
             undo_levels: app.ui.undo_levels,
             midi_note_compensation: app.ui.midi_sync.compensation.notes,
             sends_default: app.ui.sends_default,
+            link_record_play_faders: app.ui.link_record_play_faders,
             src_quality: src_quality(&app.ui.src_quality),
             loop_record_new_playlists: app.ui.loop_record_new_playlists,
             midi_offset: global_midi_offset(app),
@@ -252,6 +255,7 @@ impl PreferencesDraft {
             undo_levels_edited: false,
             midi_note_compensation_edited: false,
             sends_default_edited: false,
+            link_record_play_faders_edited: false,
             src_quality_edited: false,
             loop_record_new_playlists_edited: false,
             midi_offset_edited: false,
@@ -278,6 +282,9 @@ impl PreferencesDraft {
         if !self.sends_default_edited {
             self.sends_default = app.ui.sends_default;
         }
+        if !self.link_record_play_faders_edited {
+            self.link_record_play_faders = app.ui.link_record_play_faders;
+        }
         if !self.src_quality_edited {
             self.src_quality = src_quality(&app.ui.src_quality);
         }
@@ -296,6 +303,7 @@ impl PreferencesDraft {
         self.undo_levels_edited |= self.undo_levels != before.undo_levels;
         self.midi_note_compensation_edited |= self.midi_note_compensation != before.midi_note_compensation;
         self.sends_default_edited |= self.sends_default != before.sends_default;
+        self.link_record_play_faders_edited |= self.link_record_play_faders != before.link_record_play_faders;
         self.src_quality_edited |= self.src_quality != before.src_quality;
         self.loop_record_new_playlists_edited |= self.loop_record_new_playlists != before.loop_record_new_playlists;
         self.midi_offset_edited |= self.midi_offset != before.midi_offset;
@@ -339,6 +347,7 @@ enum Control {
     ReduceVisualEffects,
     UndoLevels,
     SendsDefault,
+    LinkRecordPlayFaders,
     SrcQuality,
     LoopRecordNewPlaylists,
     GlobalMidiOffset,
@@ -360,6 +369,7 @@ impl Control {
             Self::ReduceVisualEffects => "Reduce Visual Effects",
             Self::UndoLevels => "Levels of Undo",
             Self::SendsDefault => "Sends Default to",
+            Self::LinkRecordPlayFaders => "Link Record and Play Faders",
             Self::SrcQuality => "Sample Rate Conversion Quality",
             Self::LoopRecordNewPlaylists => "Create New Playlists when Loop Recording",
             Self::GlobalMidiOffset => "Global MIDI Playback Offset",
@@ -375,6 +385,9 @@ impl Control {
             Self::ReduceVisualEffects => Some("Reduce optional animation and decoration during playback or all the time."),
             Self::UndoLevels => Some("Set how many recent edits can be undone."),
             Self::SendsDefault => Some("Choose the starting level for new sends in the Mix window."),
+            Self::LinkRecordPlayFaders => {
+                Some("One fader level for recording and playback. Off, a record-enabled audio track's fader sets a record level of its own.")
+            }
             Self::SrcQuality => Some(
                 "How audio imported or recorded at another sample rate is converted to the session's: higher keeps more of the top of the band and lets less alias through, and takes longer.",
             ),
@@ -517,7 +530,7 @@ const OPERATION: &[Section] = &[
         controls: &[
             Control::Choice("Record Enable Buttons", "Latch Audio Tracks"),
             Control::Check("Enable Automation in Record"),
-            Control::Check("Link Record and Play Faders"),
+            Control::LinkRecordPlayFaders,
             Control::Check("Audio Track Record Lock"),
             Control::Check("Transport Record Lock"),
             Control::Check("Disable Input Monitoring when Disarming a Stopped Track"),
@@ -1088,6 +1101,7 @@ pub fn show(app: &mut SoundApp, ctx: &egui::Context) {
             let _ = app.run("ui.undo_levels", json!({"levels": draft.undo_levels}));
             let _ = app.run("ui.midi_output_compensation", json!({"value": draft.midi_note_compensation}));
             let _ = app.run("ui.sends_default", json!({"level": draft.sends_default.id()}));
+            let _ = app.run("ui.link_record_play_faders", json!({"value": draft.link_record_play_faders}));
             let _ = app.run("ui.src_quality", json!({"quality": draft.src_quality.id()}));
             let _ = app.run("ui.loop_record_new_playlists", json!({"value": draft.loop_record_new_playlists}));
             // A session setting: only an actual change is written, so OK alone leaves the session
@@ -1444,7 +1458,10 @@ fn control_ui(ui: &mut egui::Ui, page: PreferencesPage, section: &str, index: us
                 &mut draft.midi_note_compensation,
                 crate::localization::text("MIDI Notes and Controllers"),
                 match_color,
-            );
+            )
+            .on_hover_text(crate::localization::text(
+                "Delay what the clips of MIDI and instrument tracks play to external MIDI outputs by the audio output latency and the mixer's plug-in delay, so it sounds with the audio. MIDI Thru is never delayed.",
+            ));
         }
         Control::SendsDefault => {
             crate::controls::Picker::labelled(id, label("Sends Default to"))
@@ -1454,6 +1471,9 @@ fn control_ui(ui: &mut egui::Ui, page: PreferencesPage, section: &str, index: us
                         ui.choose(&mut draft.sends_default, level, crate::localization::text(level.label()));
                     }
                 });
+        }
+        Control::LinkRecordPlayFaders => {
+            ui.checkbox(&mut draft.link_record_play_faders, label("Link Record and Play Faders"));
         }
         Control::SrcQuality => {
             crate::controls::Picker::labelled(id, label("Sample Rate Conversion Quality"))
@@ -2158,6 +2178,33 @@ mod tests {
         assert_eq!(app.ui.record_offset, -crate::RECORD_OFFSET_LIMIT);
     }
 
+    /// The input offsets describe this machine's interface: they are saved with the
+    /// preferences, a recalled layout keeps the current ones, and `ui.set` refuses ranges that
+    /// overlap or go out of range.
+    #[test]
+    fn the_input_offsets_are_kept_per_machine() {
+        use crate::input_offsets::InputOffset;
+        let adat = vec![InputOffset { first: 15, last: 22, samples: 42 }];
+        let saved = serde_json::to_value(crate::UiState { input_offsets: adat.clone(), ..crate::UiState::default() }).unwrap();
+        assert_eq!(serde_json::from_value::<crate::UiState>(saved.clone()).unwrap().input_offsets, adat, "saved and read back");
+        let mut older = saved.clone();
+        older.as_object_mut().unwrap().remove("input_offsets");
+        assert!(serde_json::from_value::<crate::UiState>(older.clone()).unwrap().input_offsets.is_empty(), "older preferences have none");
+        let mine = vec![InputOffset { first: 1, last: 2, samples: -3 }];
+        for saved in [older, saved] {
+            let mut app = SoundApp::new(Engine::default(), None, crate::Services::default());
+            app.ui.input_offsets = mine.clone();
+            crate::windows::recall_configuration(&mut app, &saved).unwrap();
+            assert_eq!(app.ui.input_offsets, mine);
+        }
+        let mut app = SoundApp::new(Engine::default(), None, crate::Services::default());
+        assert!(app.run("ui.set", json!({"input_offsets": [{"first": 1, "last": 8, "samples": 1}, {"first": 8, "last": 9, "samples": 1}]})).is_err());
+        assert!(app.run("ui.set", json!({"input_offsets": [{"first": 1, "last": 1, "samples": 96_001}]})).is_err());
+        assert!(app.ui.input_offsets.is_empty());
+        assert!(app.run("ui.set", json!({"input_offsets": [{"first": 15, "last": 22, "samples": 42}]})).is_ok());
+        assert_eq!(app.ui.input_offsets, adat);
+    }
+
     /// Enter belongs to the focused search field and must not apply its window.
     #[test]
     fn enter_in_search_does_not_apply_or_close_preferences() {
@@ -2207,6 +2254,28 @@ mod tests {
             harness.run_steps(2);
             assert_eq!(harness.state().ui.sends_default, expected, "after {button}");
             assert!(!harness.state().ui.show_preferences);
+        }
+    }
+
+    /// Link Record and Play Faders starts off, is a working checkbox, and reaches
+    /// the engine on OK but not on Cancel.
+    #[test]
+    fn link_record_and_play_faders_applies_on_ok_and_not_on_cancel() {
+        for (button, expected) in [("OK", true), ("Cancel", false)] {
+            let mut harness = preferences_harness(egui::vec2(1280.0, 1000.0));
+            harness.state_mut().ui.preferences_page = PreferencesPage::Operation;
+            harness.run_steps(4);
+            assert!(!harness.state().ui.link_record_play_faders, "off by default");
+            let check = harness.get_by_label("Link Record and Play Faders");
+            assert!(!check.accesskit_node().is_disabled(), "the checkbox is not a placeholder");
+            check.click();
+            harness.run_steps(2);
+            assert!(!harness.state().engine.link_record_play_faders(), "staged until {button}");
+            harness.get_by_label(button).click();
+            harness.run_steps(2);
+            assert_eq!(harness.state().ui.link_record_play_faders, expected, "after {button}");
+            assert_eq!(harness.state().engine.link_record_play_faders(), expected, "the engine follows after {button}");
+            assert!(!harness.state().engine.is_dirty(), "a preference never modifies the session");
         }
     }
 

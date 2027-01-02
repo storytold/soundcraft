@@ -46,7 +46,7 @@ fn controls(h: &Harness<'_, SoundApp>) -> Vec<(String, Rect)> {
     [of(Role::Slider), of(Role::RadioButton), of(Role::CheckBox)].concat()
 }
 
-/// The strip's title has no room for the track, so its name for screen readers says it.
+/// The strip's header has no room for the track: its name for screen readers and the plugin's hint say it.
 #[test]
 fn the_window_still_says_its_track() {
     let (mut h, track) = harness();
@@ -55,10 +55,9 @@ fn the_window_still_says_its_track() {
     let whole = window.accesskit_node().label().unwrap();
     assert!(whole.contains(&name));
 
-    let hint = |h: &Harness<'_, SoundApp>| h.query_all_by_role(Role::Tooltip).any(|tooltip| tooltip.query_by_label(&whole).is_some());
+    let hint = |h: &Harness<'_, SoundApp>| h.query_all_by_role(Role::Tooltip).any(|tooltip| tooltip.query_by_label_contains(&name).is_some());
     assert!(!hint(&h));
-    let title = self::window(&h, track);
-    h.event(egui::Event::PointerMoved(egui::pos2(title.center().x, title.top() + 12.0)));
+    h.get_by_label("EQ 1-Band, Plugin").hover();
     h.run_steps(40);
     assert!(hint(&h), "the title's hint");
 }
@@ -99,6 +98,33 @@ fn gain_says_when_the_type_has_no_use_for_it() {
     }
 }
 
+/// A cut has its slope where the other types have their Q. In an EQ from a session saved before the slopes it has its Q,
+/// which is heard there.
+#[test]
+fn a_cut_has_a_slope_in_place_of_its_q() {
+    let (mut h, track) = harness();
+    let set = |h: &mut Harness<'_, SoundApp>, param: &str, value: f32| {
+        h.state_mut().run("mix.insert_param", json!({"track": track.0, "slot": SLOT, "param": param, "value": value})).unwrap();
+        h.run_steps(3);
+    };
+    let has = |h: &Harness<'_, SoundApp>, what: &str| controls(h).iter().any(|(name, _)| name.contains(what));
+    for (kind, cut) in [(0.0, false), (3.0, true), (4.0, true), (5.0, false)] {
+        set(&mut h, "type", kind);
+        assert_eq!((has(&h, ", Slope"), controls(&h).iter().any(|(name, _)| name == "Q")), (cut, !cut), "type {kind}: {:?}", controls(&h));
+    }
+    set(&mut h, "type", 3.0);
+    h.get_by_role_and_label(Role::RadioButton, "24 dB/oct, Slope").focus();
+    h.run_steps(2);
+    h.key_press(Key::Enter);
+    h.run_steps(2);
+    let insert = |h: &Harness<'_, SoundApp>| h.state().engine.session().track(track).unwrap().mixer.inserts[SLOT].clone().unwrap();
+    assert_eq!(insert(&h).params["slope"], 3.0);
+
+    h.state_mut().engine.session_mut().track_mut(track).unwrap().mixer.inserts[SLOT].as_mut().unwrap().params.remove("shape");
+    h.run_steps(3);
+    assert!(!has(&h, ", Slope") && controls(&h).iter().any(|(name, _)| name == "Q"), "{:?}", controls(&h));
+}
+
 /// Neither longer words nor a long preset name makes the strip wider or pushes a button out of it.
 #[test]
 fn the_strip_keeps_its_size() {
@@ -114,8 +140,8 @@ fn the_strip_keeps_its_size() {
     h.state_mut().engine.session_mut().track_mut(track).unwrap().mixer.inserts[SLOT].as_mut().unwrap().preset =
         "A preset with a name that is far too long for a window this narrow".into();
     check(&mut h, "a long preset name");
-    for name in ["Bypass", "Presets", "Skin: Stock"] {
-        let button = h.get_by_role_and_label(Role::Button, name).rect();
+    for name in ["Bypass", ", Presets", "More", "Close window"] {
+        let button = h.get_by(|n| n.role() == Role::Button && n.label().is_some_and(|l| l.ends_with(name))).rect();
         assert!(first.contains_rect(button), "{name}: {button} in {first}");
     }
     h.state_mut().run("mix.insert_bypass", json!({"track": track.0, "slot": SLOT})).unwrap();
