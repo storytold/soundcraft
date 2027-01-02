@@ -75,13 +75,17 @@ fn dragging_a_track_edge_resizes_it_live_in_one_undo_step() {
 
     frame(&ctx, &mut app, vec![Event::PointerMoved(at(-1.0))]);
     frame(&ctx, &mut app, vec![button(at(-1.0), true)]);
-    for (dy, want) in [(20.0, TrackHeight::Medium), (44.0, TrackHeight::Large), (132.0, TrackHeight::Jumbo), (40.0, TrackHeight::Large)] {
+    // How far the edge moves from Medium to a preset.
+    let to = |h: TrackHeight| h.points() - TrackHeight::Medium.points();
+    let (large, jumbo) = (to(TrackHeight::Large), to(TrackHeight::Jumbo));
+    let near = [(large * 0.25, TrackHeight::Medium), (large, TrackHeight::Large), (jumbo, TrackHeight::Jumbo), (large - 4.0, TrackHeight::Large)];
+    for (dy, want) in near {
         frame(&ctx, &mut app, vec![Event::PointerMoved(at(dy))]);
         frame(&ctx, &mut app, vec![]);
         let [_, y0, _, y1] = row(&app, "Kick");
         assert_eq!((height(&app, "Kick"), y1 - y0), (want, want.points()), "{dy}");
     }
-    frame(&ctx, &mut app, vec![button(at(40.0), false)]);
+    frame(&ctx, &mut app, vec![button(at(large - 4.0), false)]);
     frame(&ctx, &mut app, vec![]);
 
     app.engine.execute("edit.undo", &json!({})).unwrap();
@@ -92,15 +96,22 @@ fn dragging_a_track_edge_resizes_it_live_in_one_undo_step() {
 fn cmd_drags_to_any_height_alt_resizes_every_track_and_alt_shift_the_selected_ones() {
     let (ctx, mut app) = rig();
     drag_edge(&ctx, &mut app, "Kick", 20.0, Modifiers::COMMAND);
-    assert_eq!((height(&app, "Kick"), height(&app, "Snare")), (TrackHeight::Custom(108), TrackHeight::Medium));
+    let dragged = TrackHeight::Custom(TrackHeight::Medium.points() as u16 + 20);
+    assert_eq!((height(&app, "Kick"), height(&app, "Snare")), (dragged, TrackHeight::Medium));
 
-    drag_edge(&ctx, &mut app, "Snare", 44.0, Modifiers::ALT);
+    drag_edge(&ctx, &mut app, "Snare", TrackHeight::Large.points() - TrackHeight::Medium.points(), Modifiers::ALT);
     assert!(
         app.edit_layout.rows.iter().all(|(t, _)| app.engine.session().track(soundcraft_model::TrackId(*t)).unwrap().height == TrackHeight::Large)
     );
 
     select(&mut app, &["Hats", "Bass"]);
-    drag_edge(&ctx, &mut app, "Kick", -86.0, Modifiers { alt: true, shift: true, ..Modifiers::NONE });
+    drag_edge(
+        &ctx,
+        &mut app,
+        "Kick",
+        TrackHeight::Small.points() - TrackHeight::Large.points(),
+        Modifiers { alt: true, shift: true, ..Modifiers::NONE },
+    );
     let small = [TrackHeight::Small, TrackHeight::Large, TrackHeight::Small, TrackHeight::Small];
     assert_eq!(["Kick", "Snare", "Hats", "Bass"].map(|n| height(&app, n)), small);
 

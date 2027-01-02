@@ -14,8 +14,9 @@ use super::freeze;
 use super::instances::{INSTRUMENT_SLOT, PreparedInstance, create_instance_for, is_third_party, made_outside};
 use super::lfe::LfeFeeds;
 use super::midi::sample_source;
-use super::routing::{processing_order, structure_fingerprint};
+use super::routing::{FolderSolo, processing_order, structure_fingerprint};
 use super::send_automation::SignalAge;
+use super::settled::LiveValues;
 use super::strip::{AheadLine, BusBuf, DelayLine, PluginSlot, SendLines, SlotRoom, Strip, strip_channels};
 use super::{MAX_CHANNELS, MixEngine, Overlaps, SampleSource, StripMeter, main_channels, send_room};
 use soundcraft_model::{Bus, BusId, Insert, Session, SourceAudio, Track, TrackId};
@@ -88,7 +89,18 @@ struct Larger {
     main_outputs: Vec<usize>,
     aux_fed_outputs: Vec<usize>,
     overlaps: Overlaps,
+    folder_solo: FolderSolo,
+    /// The listen bus's lookup tables.
+    listen_by_id: Vec<(TrackId, usize)>,
+    listen_folders: Vec<(BusId, usize)>,
+    listen_heard: Vec<TrackId>,
+    listen_seen: Vec<bool>,
+    listen_stack: Vec<usize>,
+    listen_expanded: Vec<bool>,
+    listen_back: [Vec<bool>; 2],
+    listen_back_stack: Vec<usize>,
     on_main: Vec<Option<usize>>,
+    listen_on_main: Vec<Option<usize>>,
 }
 
 /// Moves `map` into `larger` and swaps the two. Frees nothing, and allocates nothing when `larger` has the room.
@@ -99,7 +111,7 @@ pub fn swap_larger_map<K: Eq + std::hash::Hash, V>(map: &mut HashMap<K, V>, larg
     }
 }
 
-fn swap_larger_vec<T>(v: &mut Vec<T>, larger: &mut Vec<T>) {
+pub(crate) fn swap_larger_vec<T>(v: &mut Vec<T>, larger: &mut Vec<T>) {
     if larger.is_empty() && larger.capacity() > v.capacity() {
         larger.append(v);
         std::mem::swap(v, larger);
@@ -139,8 +151,10 @@ impl Offered {
         self.take(|p| &mut p.slots, |(track, i, slot)| (*track, *i, slot.ch) == (t, idx, ch) && slot.id == id).map(|(_, _, slot)| slot)
     }
 
-    pub(crate) fn room(&mut self, t: TrackId, idx: usize, id: &str) -> Option<SlotRoom> {
-        self.take(|p| &mut p.rooms, |(track, i, room)| (*track, *i) == (t, idx) && room.id == id).map(|(_, _, room)| room)
+    /// The room made for the instance with these `values`: it knows what that one has.
+    pub(crate) fn room(&mut self, t: TrackId, idx: usize, id: &str, values: Option<&Arc<LiveValues>>) -> Option<SlotRoom> {
+        let same = |room: &SlotRoom| room.id == id && room.values.as_ref().map(Arc::as_ptr) == values.map(Arc::as_ptr);
+        self.take(|p| &mut p.rooms, |(track, i, room)| (*track, *i) == (t, idx) && same(room)).map(|(_, _, room)| room)
     }
 
     pub(crate) fn strip(&mut self, t: TrackId) -> Option<(Strip, StripMeter)> {
@@ -342,7 +356,19 @@ impl MixEngine {
             swap_larger_vec(&mut self.aux_fed_outputs, &mut l.aux_fed_outputs);
             swap_larger_vec(&mut self.overlaps.spans, &mut l.overlaps.spans);
             swap_larger_vec(&mut self.overlaps.member, &mut l.overlaps.member);
+            self.folder_solo.swap_larger(&mut l.folder_solo);
+            swap_larger_vec(&mut self.listen.by_id, &mut l.listen_by_id);
+            swap_larger_vec(&mut self.listen.folders, &mut l.listen_folders);
+            swap_larger_vec(&mut self.listen.heard, &mut l.listen_heard);
+            swap_larger_vec(&mut self.listen.walk.seen, &mut l.listen_seen);
+            swap_larger_vec(&mut self.listen.walk.stack, &mut l.listen_stack);
+            swap_larger_vec(&mut self.listen.walk.expanded, &mut l.listen_expanded);
+            let [back_seen, back_expanded] = &mut l.listen_back;
+            swap_larger_vec(&mut self.listen.walk_back.seen, back_seen);
+            swap_larger_vec(&mut self.listen.walk_back.expanded, back_expanded);
+            swap_larger_vec(&mut self.listen.walk_back.stack, &mut l.listen_back_stack);
             swap_larger_vec(&mut self.on_main, &mut l.on_main);
+            swap_larger_vec(&mut self.listen_on_main, &mut l.listen_on_main);
         }
         self.offered.clip_fx_current = true;
         self.offered.offers.push(parts);
@@ -593,7 +619,10 @@ impl PartsMaker {
             strips,
             busses,
             slots,
-            rooms: hosted.iter().filter_map(|p| Some((p.track, p.slot, SlotRoom::new(insert_for(s, p)?, p.plugin.as_ref())))).collect(),
+            rooms: hosted
+                .iter()
+                .filter_map(|p| Some((p.track, p.slot, SlotRoom::new(insert_for(s, p)?, p.plugin.as_ref(), p.values.clone()))))
+                .collect(),
             widths,
             clip_fx: new_clip_fx,
             clip_fx_placed: false,
@@ -656,7 +685,17 @@ impl Larger {
             main_outputs: Vec::with_capacity(outputs),
             aux_fed_outputs: Vec::with_capacity(outputs),
             overlaps: Overlaps { spans: Vec::with_capacity(outputs), member: Vec::with_capacity(outputs) },
+            folder_solo: FolderSolo::with_room(tracks),
+            listen_by_id: Vec::with_capacity(tracks),
+            listen_folders: Vec::with_capacity(tracks),
+            listen_heard: Vec::with_capacity(tracks),
+            listen_seen: Vec::with_capacity(tracks),
+            listen_stack: Vec::with_capacity(tracks),
+            listen_expanded: Vec::with_capacity(tracks),
+            listen_back: [Vec::with_capacity(tracks), Vec::with_capacity(tracks)],
+            listen_back_stack: Vec::with_capacity(tracks),
             on_main: Vec::with_capacity(tracks),
+            listen_on_main: Vec::with_capacity(tracks),
         })
     }
 }

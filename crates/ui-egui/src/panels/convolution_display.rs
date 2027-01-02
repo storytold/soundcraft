@@ -82,8 +82,9 @@ pub(super) fn heard(app: &SoundApp, ui: &Ui, info: &PluginInfo, ins: &Insert) ->
             return known;
         }
         let most = (MAX_IMPULSE_SECONDS * audio.buffer.sample_rate as f32) as usize;
-        // (The reverb plays the first two channels)
-        let channels: Vec<&[f32]> = audio.buffer.channels.iter().take(2).map(|c| c.get(..most).unwrap_or(c)).collect();
+        // The reverb plays the first two channels, and all four of a true-stereo response.
+        let played = if audio.buffer.num_channels() == 4 { 4 } else { 2 };
+        let channels: Vec<&[f32]> = audio.buffer.channels.iter().take(played).map(|c| c.get(..most).unwrap_or(c)).collect();
         let ringing = Arc::new(analyse(&channels, audio.buffer.sample_rate as f32));
         ui.data_mut(|d| d.insert_temp(key, Arc::clone(&ringing)));
         ringing
@@ -120,7 +121,10 @@ pub(super) fn display(
             skin.glare(&ui.painter_at(glass), glass, false);
         }
         let Some(ringing) = heard.ringing.clone() else {
-            ui.painter().text(glass.center(), Align2::CENTER_CENTER, text("Drop an impulse response here"), regular(13.0), t.text);
+            // A native window takes no drop (its Load button opens a file), so it does not offer one.
+            if !app.native_plugins.has(ui.ctx().viewport_id()) {
+                ui.painter().text(glass.center(), Align2::CENTER_CENTER, text("Drop an impulse response here"), regular(13.0), t.text);
+            }
             return;
         };
         if app.ui.reverb_advanced {

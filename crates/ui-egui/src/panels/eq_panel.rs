@@ -23,7 +23,7 @@ const HEADER: f32 = 25.0;
 const KIND: f32 = 43.0;
 const GAP: f32 = 6.0;
 /// The least widths of the levels' panel, a cut's and a band's.
-const LEVELS: f32 = 82.0;
+pub(super) const LEVELS: f32 = 82.0;
 const CUT: f32 = 110.0;
 const BAND: f32 = 118.0;
 
@@ -74,7 +74,8 @@ pub(super) fn eq_panel(app: &mut SoundApp, ui: &mut Ui, at: &ParamAt<'_>, info: 
             left = rect.right() + GAP;
             rect
         };
-        let mut panel = Panel { app, at, info, params, rect: next(LEVELS), color: Tokens::current().text_dim, lit: true, skin, left: false };
+        let mut panel =
+            Panel { app, at, info, params, rect: next(LEVELS), color: Tokens::current().text_dim, lit: true, skin, left: false, instead: None };
         panel.levels(ui);
         let colors = Tokens::current().eq_bands;
         for (n, band) in view.bands.iter().enumerate() {
@@ -89,10 +90,10 @@ pub(super) fn eq_panel(app: &mut SoundApp, ui: &mut Ui, at: &ParamAt<'_>, info: 
 
 impl Panel<'_> {
     /// The levels in and out.
-    fn levels(&mut self, ui: &mut Ui) {
+    pub(super) fn levels(&mut self, ui: &mut Ui) {
         self.face(ui);
         let (w, t) = (self.rect.width(), Tokens::current());
-        for (id, top) in [("input_gain", 0.0), ("output_gain", HEIGHT / 2.0)] {
+        for (id, top) in [("input_gain", 0.0), ("output_gain", self.rect.height() / 2.0)] {
             let Some(p) = self.info.param(id) else { continue };
             // The switch stands beside the first name.
             let (at, align, room) = if top == 0.0 { (8.0 - w / 2.0, Align2::LEFT_CENTER, w - 38.0) } else { (0.0, Align2::CENTER_CENTER, w - 12.0) };

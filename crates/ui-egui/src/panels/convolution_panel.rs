@@ -10,6 +10,7 @@ use super::convolution_display::{self as display, Heard};
 use super::plugin_controls::Panel;
 use super::plugins::ParamAt;
 use super::{SoundApp, Tokens, Ui, regular};
+use crate::localization::text as localization;
 use crate::skin::{self, Skin};
 
 /// The window that shows all of it: the response's row and the display over the panels.
@@ -19,9 +20,9 @@ const DISPLAY: std::ops::RangeInclusive<f32> = 150.0..=520.0;
 const HEIGHT: f32 = 250.0;
 const GAP: f32 = 6.0;
 /// The least widths of the times' panel, a band's and the output's.
-const TIME: f32 = 104.0;
-const BAND: f32 = 126.0;
-const OUT: f32 = 164.0;
+const TIME: f32 = 130.0;
+const BAND: f32 = 118.0;
+const OUT: f32 = 178.0;
 
 /// A band's names, the parameters of its Decay, Level and switch, lowest band first.
 pub(super) struct Band {
@@ -83,13 +84,13 @@ pub(super) fn convolution_panel(app: &mut SoundApp, ui: &mut Ui, at: &ParamAt<'_
             skin.screws(p, all);
         }
         let text = Tokens::current().text;
-        let mut panel = Panel { app, at, info, params: &ins.params, rect: all, color: text, lit: true, skin, left: false };
+        let mut panel = Panel { app, at, info, params: &ins.params, rect: all, color: text, lit: true, skin, left: false, instead: None };
         let mut rects = rects.into_iter();
         if let Some(rect) = rects.next() {
             panel.rect = rect;
             panel.titled(ui, "Time");
-            panel.large(ui, "pre_delay", "Pre-delay", 66.0, false);
-            panel.large(ui, "length", "Length", 178.0, false);
+            panel.large(ui, "pre_delay", "Pre-delay", vec2(0.0, 66.0), false);
+            panel.large(ui, "length", "Length", vec2(0.0, 178.0), false);
         }
         for (b, ((band, color), rect)) in BAND_CONTROLS.iter().zip(colors).zip(rects.by_ref()).enumerate() {
             (panel.rect, panel.color, panel.lit) = (rect, color, heard.on.get(b) == Some(&true));
@@ -98,20 +99,27 @@ pub(super) fn convolution_panel(app: &mut SoundApp, ui: &mut Ui, at: &ParamAt<'_
         if let Some(rect) = rects.next() {
             (panel.rect, panel.color, panel.lit) = (rect, colors[2], true);
             panel.titled(ui, "Out");
-            panel.large(ui, "mix", "Mix", 66.0, true);
+            let side = rect.width() / 4.0;
+            panel.large(ui, "mix", "Mix", vec2(-side, 66.0), true);
             panel.color = text;
-            panel.large(ui, "gain", "Gain", 178.0, false);
+            panel.large(ui, "gain", "Gain", vec2(side, 66.0), false);
+            for (id, words, x) in [("low_cut", "Low Cut", -side), ("high_cut", "High Cut", side)] {
+                // Where its knob starts a cut does nothing.
+                let off = info.param(id).is_some_and(|p| (panel.value(id) - p.default).abs() < 0.5);
+                panel.instead = off.then(|| localization("Off").to_owned());
+                panel.large(ui, id, words, vec2(x, 178.0), false);
+            }
         }
     });
 }
 
 impl Panel<'_> {
-    /// The parameter `id` as a large knob at height `y`, its name `words` and its value under it.
-    fn large(&mut self, ui: &mut Ui, id: &str, words: &str, y: f32, capped: bool) {
-        let field = Rect::from_center_size(self.spot(0.0, y + 57.0), vec2(74.0, 20.0));
+    /// The parameter `id` as a large knob at `place` from the panel's middle and top, its name `words` and its value under it.
+    fn large(&mut self, ui: &mut Ui, id: &str, words: &str, place: Vec2, capped: bool) {
+        let field = Rect::from_center_size(self.spot(place.x, place.y + 57.0), vec2(74.0, 20.0));
         let radius = if capped { 22.0 } else { 20.0 };
-        self.knob(ui, id, self.spot(0.0, y), radius, |k| if capped { k.cap().ticks() } else { k.ticks() }, field);
-        self.caption(ui, self.spot(0.0, y + 38.0), words, self.rect.width() - 12.0);
+        self.knob(ui, id, self.spot(place.x, place.y), radius, |k| if capped { k.cap().ticks() } else { k.ticks() }, field);
+        self.caption(ui, self.spot(place.x, place.y + 38.0), words, 80.0);
     }
 
     /// A band's panel; it rings for `seconds` now, when there is a response.

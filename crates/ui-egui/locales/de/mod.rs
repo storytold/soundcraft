@@ -64,6 +64,12 @@ pub(super) fn translate(source: &str) -> Option<&'static str> {
         "Ableton Link" => "Ableton Link",
         "About" => "Über",
         "About SoundCraft" => "Über SoundCraft",
+        "Hide Others" => "Andere ausblenden",
+        "Hide SoundCraft" => "SoundCraft ausblenden",
+        "Quit SoundCraft" => "SoundCraft beenden",
+        "Services" => "Dienste",
+        "Settings..." => "Einstellungen...",
+        "Show All" => "Alle einblenden",
         "Activate HEAT" => "HEAT aktivieren",
         "Active audio end time is unknown (invalid session sample rate)" => "Ende des aktiven Audios unbekannt (ungültige Session-Samplerate)",
         "Active audio ends at {seconds:.2} seconds" => "Aktives Audio endet bei {seconds:.2} Sekunden",
@@ -882,7 +888,6 @@ pub(super) fn translate(source: &str) -> Option<&'static str> {
             "Verbinde es erneut und nutze dann „Audiogerät neu verbinden“ unter Setup › Wiedergabe-Engine."
         }
         "Record" => "Aufnahme",
-        "Record (F12 or Cmd+Space)" => "Aufnahme (F12 oder Cmd+Leertaste)",
         "Record Enable" => "Aufnahmebereitschaft",
         "Record enable" => "Aufnahmebereitschaft",
         "Recorded {} clip(s)" => "{} Clip(s) aufgenommen",

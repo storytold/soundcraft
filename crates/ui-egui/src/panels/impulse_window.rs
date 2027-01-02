@@ -13,10 +13,12 @@ use std::path::Path;
 /// The built-in Convolution Reverb's plugin id.
 pub const REVERB: &str = "ir_reverb";
 
-/// What the window says about the response in `ins`: its name, length, width and rate, that its
-/// audio is missing, or that there is none.
-pub fn response_line(app: &SoundApp, ins: &Insert) -> String {
+/// What the window says about the response in `ins` on track `tid`: its name, length, width and
+/// rate, that its audio is missing, or that there is none.
+pub fn response_line(app: &SoundApp, tid: TrackId, ins: &Insert) -> String {
     let s = app.engine.session();
+    let main = soundcraft_mix::main_channels(s);
+    let stereo_track = s.track(tid).is_some_and(|t| soundcraft_mix::strip_processing_format(t, main).channels() == 2);
     let source = ins.sample.and_then(|id| s.source(id));
     let audio = ins.sample.and_then(|id| s.pool.get(id));
     match (source, audio) {
@@ -26,6 +28,8 @@ pub fn response_line(app: &SoundApp, ins: &Insert) -> String {
             let width = match a.buffer.num_channels() {
                 1 => "mono".to_string(),
                 2 => "stereo".to_string(),
+                4 if stereo_track => crate::localization::text("true stereo (LL, LR, RL, RR)").to_string(),
+                4 => crate::localization::text("true stereo, which only a stereo track plays in full").to_string(),
                 n => format!("{n} ch"),
             };
             format!("{} · {secs:.2} s · {width} · {:.1} kHz", src.name, f64::from(rate) / 1000.0)
@@ -70,13 +74,15 @@ pub fn impulse_strip(app: &mut SoundApp, ui: &mut Ui, tid: TrackId, slot: usize,
         // What the buttons further on change shows in the next pass.
         let (field, _) = ui.allocate_exact_size(vec2(290.0, ROW), Sense::hover());
         let can_pick = app.services.pick_open.is_some();
+        // Like Bypass, leave Space for the transport before the focused button can act.
         let load = button(ui, can_pick, "Load", "Load Impulse Response…");
         let load = if can_pick {
             load.on_hover_text(crate::localization::text("Load Impulse Response…"))
         } else {
             load.on_disabled_hover_text(crate::localization::text("No file chooser here: load a response with the mix.impulse_load command"))
         };
-        if load.clicked()
+        let key = egui::Id::unique(("mix.impulse_load", tid.0, slot));
+        if crate::panels::plugin_native::file_dialog_due(app, ui.ctx(), key, load.clicked())
             && let Some(pick) = &app.services.pick_open
             && let Some(path) = pick("mix.impulse_load", craft_audio::DECODE_EXTENSIONS)
         {
@@ -90,7 +96,8 @@ pub fn impulse_strip(app: &mut SoundApp, ui: &mut Ui, tid: TrackId, slot: usize,
         if app.services.pick_folder.is_some() {
             let folder = button(ui, true, "Folder", "Response Folder…");
             let hint = if chosen { app.ui.impulse_folder.clone() } else { crate::localization::text("Response Folder…").to_owned() };
-            if folder.on_hover_text(hint).clicked()
+            let key = egui::Id::unique(("impulse_folder", tid.0, slot));
+            if crate::panels::plugin_native::file_dialog_due(app, ui.ctx(), key, folder.on_hover_text(hint).clicked())
                 && let Some(pick) = &app.services.pick_folder
                 && let Some(folder) = pick(Path::new(&app.ui.impulse_folder))
             {
@@ -106,7 +113,7 @@ pub fn impulse_strip(app: &mut SoundApp, ui: &mut Ui, tid: TrackId, slot: usize,
         // The buttons may have changed what the slot plays: from here on it is about what it plays now.
         let now = app.engine.session().track(tid).and_then(|t| t.mixer.inserts.get(slot)?.clone());
         let ins = now.as_ref().unwrap_or(ins);
-        response_field(app, ui, field, ins);
+        response_field(app, ui, field, tid, ins);
         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
             advanced(app, ui);
             if let Some(info) = soundcraft_dsp::plugin_info(REVERB)
@@ -120,9 +127,9 @@ pub fn impulse_strip(app: &mut SoundApp, ui: &mut Ui, tid: TrackId, slot: usize,
 }
 
 /// What the reverb plays, in the box `field`: its name, and which of the folder it is.
-fn response_field(app: &SoundApp, ui: &mut Ui, field: Rect, ins: &Insert) {
+fn response_field(app: &SoundApp, ui: &mut Ui, field: Rect, tid: TrackId, ins: &Insert) {
     let t = Tokens::current();
-    let mut line = response_line(app, ins);
+    let mut line = response_line(app, tid, ins);
     let place = ins.sample.and_then(|id| app.engine.impulse_place(id, Path::new(&app.ui.impulse_folder)));
     if let Some((place, of)) = place {
         line.push_str(&crate::localized_format!(" · {place} of {of}", place = place, of = of));
@@ -137,11 +144,9 @@ fn response_field(app: &SoundApp, ui: &mut Ui, field: Rect, ins: &Insert) {
     }
     let loaded = ins.sample.filter(|id| app.engine.session().pool.get(*id).is_some()).and_then(|id| app.engine.session().source(id));
     let (words, font) = loaded.map_or_else(|| (line.clone(), regular(11.5)), |s| (s.name.clone(), bold(11.5)));
-    let mut job = egui::text::LayoutJob::simple_singleline(words, font, t.text);
-    job.wrap = egui::text::TextWrapping::truncate_at_width(room.width().max(1.0));
-    let galley = p.layout_job(job);
-    p.galley(Align2::LEFT_CENTER.anchor_size(room.left_center(), galley.size()).min, galley, t.text);
-    let said = ui.interact(field, ui.scope_id().with("impulse response"), Sense::hover());
+    let mut inside = ui.new_child(egui::UiBuilder::new().max_rect(room).layout(egui::Layout::left_to_right(egui::Align::Center)));
+    // Its words can be selected and copied.
+    let said = inside.add(crate::controls::report_text(egui::RichText::new(words).font(font).color(t.text)).truncate());
     said.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Label, true, &line));
     // A screen reader hears the new response when one is loaded or cleared.
     ui.ctx().accesskit_node_builder(said.id, |node| node.set_live(egui::accesskit::Live::Polite));

@@ -4,11 +4,203 @@
 
 use soundcraft_dsp::{Category, ParamAdmission, Plugin, Taper, Unit};
 
-use crate::common::{fixture_dir, set_fixture_activation_mode, set_fixture_echo_memory, set_fixture_gain_hidden, take_fixture_calls};
+use crate::common::{
+    fixture_dir, set_fixture_activation_mode, set_fixture_echo_memory, set_fixture_gain_hidden, set_fixture_gain_shown_doubled, take_fixture_calls,
+};
 
 fn id_of(name: &str) -> String {
     let found = soundcraft_vst3_host::scan_paths(&[fixture_dir().to_path_buf()]);
     found.into_iter().find(|d| d.name == name).unwrap().id
+}
+
+#[test]
+fn mapped_program_changes_reach_the_instrument_at_each_event_offset() {
+    let mut p = soundcraft_vst3_host::create(&id_of("Fixture Synth")).unwrap();
+    p.prepare(48_000.0, 64, 2);
+    p.midi(40, [0xC0, 2, 0]);
+    p.midi(10, [0xC0, 5, 0]);
+    let mut io = vec![vec![0.0f32; 64]; 2];
+    p.process(&mut io, 64);
+    assert_eq!(io[0][9], 0.0);
+    assert!((io[0][10] - 15.0).abs() < 1e-5, "program 5/7 was dropped, mis-scaled or delivered late");
+    assert!((io[0][39] - 15.0).abs() < 1e-5);
+    assert!((io[0][40] - 12.0).abs() < 1e-5, "program 2 must not replace program 5's earlier point");
+    assert!((io[0][63] - 12.0).abs() < 1e-5);
+}
+
+#[test]
+fn a_program_the_instrument_does_not_have_is_ignored() {
+    // Eight programs (0-7): Program Change 8 and 127 keep the current one, as a synth without
+    // those patches does, instead of picking the last.
+    let mut p = soundcraft_vst3_host::create(&id_of("Fixture Synth")).unwrap();
+    p.prepare(48_000.0, 64, 2);
+    p.midi(10, [0xC0, 5, 0]);
+    p.midi(20, [0xC0, 8, 0]);
+    p.midi(30, [0xC0, 127, 0]);
+    p.midi(40, [0xC0, 7, 0]);
+    let mut io = vec![vec![0.0f32; 64]; 2];
+    p.process(&mut io, 64);
+    assert!(io[0][10..40].iter().all(|&v| (v - 15.0).abs() < 1e-5), "program 5 stays through 8 and 127");
+    assert_ne!(io[0][40], 15.0, "program 7 replaced program 5");
+}
+
+#[test]
+fn a_bank_of_another_size_scales_program_changes_for_it() {
+    // The instrument loads a bank of 16 programs (step count 15): Program Change 12 is the 13th of
+    // 16, not out of range of the 8 it had when prepared.
+    let mut p = soundcraft_vst3_host::create(&id_of("Fixture Synth")).unwrap();
+    p.prepare(48_000.0, 64, 2);
+    assert!(p.load_state(&[15]));
+    p.midi(10, [0xC0, 12, 0]);
+    let mut io = vec![vec![0.0f32; 64]; 2];
+    p.process(&mut io, 64);
+    assert!((io[0][10] - 22.0).abs() < 1e-4, "program 12 of 16, got {}", io[0][10]);
+}
+
+#[test]
+fn mapped_program_and_cc7_both_play_in_one_sub_block() {
+    let mut p = soundcraft_vst3_host::create(&id_of("Fixture Synth")).unwrap();
+    p.prepare(48_000.0, 64, 2);
+    p.midi(0, [0xC0, 5, 0]);
+    p.midi(10, [0xB0, 7, 32]);
+    let mut io = vec![vec![0.0f32; 64]; 2];
+    p.process(&mut io, 64);
+    assert!(io[0][..10].iter().all(|&sample| (sample - 15.0).abs() < 1e-5));
+    assert!(io[0][10..].iter().all(|&sample| (sample - 32.0 / 127.0).abs() < 1e-5));
+}
+
+#[test]
+fn dense_program_changes_keep_each_offset_across_process_splits() {
+    let mut p = soundcraft_vst3_host::create(&id_of("Fixture Synth")).unwrap();
+    let frames = 1024;
+    p.prepare(48_000.0, 64, 2);
+    for offset in (0..frames).rev() {
+        p.midi(offset, [0xC0, if offset % 2 == 0 { 2 } else { 5 }, 0]);
+    }
+    let mut io = vec![vec![0.0f32; frames]; 2];
+    p.process(&mut io, frames);
+    for (offset, &sample) in io[0].iter().enumerate() {
+        let expected = if offset % 2 == 0 { 12.0 } else { 15.0 };
+        assert!((sample - expected).abs() < 1e-5, "program at offset {offset}");
+    }
+}
+
+/// Equal offsets play in call order, though the first CC 7 and the last share a parameter.
+#[test]
+fn a_controller_written_again_after_a_program_change_at_one_sample_wins() {
+    let mut p = soundcraft_vst3_host::create(&id_of("Fixture Synth")).unwrap();
+    p.prepare(48_000.0, 64, 2);
+    for offset in [0, 10] {
+        p.midi(offset, [0xB0, 7, 127]);
+        p.midi(offset, [0xC0, 5, 0]);
+        p.midi(offset, [0xB0, 7, 32]);
+    }
+    let mut io = vec![vec![0.0f32; 64]; 2];
+    p.process(&mut io, 64);
+    assert!(io[0].iter().all(|&v| (v - 32.0 / 127.0).abs() < 1e-5), "the program replaced the later CC 7: {:?}", &io[0][..12]);
+}
+
+/// A program split adds to the `max_block` splits, so no parameter queue (eight points) gets more
+/// controller points than without it.
+#[test]
+fn a_program_split_drops_no_controller_points() {
+    let mut p = soundcraft_vst3_host::create(&id_of("Fixture Synth")).unwrap();
+    p.prepare(48_000.0, 16, 2);
+    p.midi(10, [0xC0, 5, 0]);
+    for offset in 11..20u8 {
+        p.midi(usize::from(offset), [0xB0, 7, offset]);
+    }
+    let mut io = vec![vec![0.0f32; 32]; 2];
+    p.process(&mut io, 32);
+    assert!((io[0][10] - 15.0).abs() < 1e-5);
+    for (frame, &sample) in io[0].iter().enumerate().skip(11) {
+        let want = frame.min(19) as f32 / 127.0;
+        assert!((sample - want).abs() < 1e-5, "CC 7 at frame {frame}: {sample}");
+    }
+}
+
+/// Nine program points are one more than a parameter queue holds: each still needs its split after
+/// the plugin reassigns Program Change between the MIDI and the block.
+#[test]
+fn queued_program_changes_keep_their_splits_when_the_mapping_is_replaced() {
+    let mut p = soundcraft_vst3_host::create(&id_of("Fixture Synth")).unwrap();
+    p.prepare(48_000.0, 64, 2);
+    assert!(p.load_state(&[7, 3]));
+    for offset in 0..9 {
+        p.midi(offset, [0xC0, if offset % 2 == 0 { 2 } else { 5 }, 0]);
+    }
+    // The fixture assigns no Program Change from this setup on.
+    p.prepare(48_000.0, 64, 2);
+    let mut io = vec![vec![0.0f32; 64]; 2];
+    p.process(&mut io, 64);
+    for (offset, &sample) in io[0].iter().take(9).enumerate() {
+        let want = if offset % 2 == 0 { 12.0 } else { 15.0 };
+        assert!((sample - want).abs() < 1e-5, "program at offset {offset}: {sample}");
+    }
+}
+
+/// A plugin with 130 controllers per channel answers Program Change with the next channel's Bank
+/// Select: that parameter must not get the program number.
+#[test]
+fn the_next_channels_bank_select_does_not_take_the_program_number() {
+    let mut p = soundcraft_vst3_host::create(&id_of("Fixture Synth")).unwrap();
+    p.prepare(48_000.0, 64, 2);
+    assert!(p.load_state(&[7, 1]));
+    p.midi(10, [0xC0, 5, 0]);
+    let mut io = vec![vec![0.0f32; 64]; 2];
+    p.process(&mut io, 64);
+    assert!(io[0].iter().all(|&v| v == 0.0), "Bank Select got the program: {}", io[0][10]);
+}
+
+#[test]
+fn an_unreported_program_parameter_gets_the_program_over_127() {
+    let mut p = soundcraft_vst3_host::create(&id_of("Fixture Synth")).unwrap();
+    p.prepare(48_000.0, 64, 2);
+    assert!(p.load_state(&[7, 2]));
+    p.midi(10, [0xC0, 5, 0]);
+    let mut io = vec![vec![0.0f32; 64]; 2];
+    p.process(&mut io, 64);
+    assert!((io[0][10] - 5.0 / 127.0).abs() < 1e-5, "{}", io[0][10]);
+}
+
+#[test]
+fn an_unmapped_program_channel_does_not_select_channel_one_programs() {
+    let mut p = soundcraft_vst3_host::create(&id_of("Fixture Synth")).unwrap();
+    p.prepare(48_000.0, 64, 2);
+    p.midi(10, [0xC9, 5, 0]);
+    p.midi(12, [0xB1, 0, 127]);
+    p.midi(40, [0xC0, 5, 0]);
+    let mut io = vec![vec![0.0f32; 64]; 2];
+    p.process(&mut io, 64);
+    assert!(io[0][..40].iter().all(|&v| v == 0.0));
+    assert!((io[0][40] - 15.0).abs() < 1e-5);
+}
+
+#[test]
+fn program_and_max_block_splits_advance_the_transport_from_the_block_start() {
+    use soundcraft_dsp::Transport;
+    let mut p = soundcraft_vst3_host::create(&id_of("Fixture Synth")).unwrap();
+    p.prepare(48_000.0, 16, 2);
+    p.set_transport(&Transport {
+        playing: true,
+        recording: false,
+        tempo: 120.0,
+        numerator: 4,
+        denominator: 4,
+        samples: 48_000,
+        seconds: 1.0,
+        quarters: 2.0,
+        bar_start: 0.0,
+        bar: 0,
+    });
+    p.midi(10, [0xC0, 7, 0]);
+    p.midi(40, [0xC0, 7, 0]);
+    let mut io = vec![vec![0.0f32; 64]; 2];
+    p.process(&mut io, 64);
+    for start in [10usize, 16, 32, 40, 48] {
+        assert_eq!(io[0][start], (48_000 + start) as f32, "sample position at sub-block {start}");
+        assert!((io[1][start] - (2.0 + start as f32 / 24_000.0)).abs() < 1e-6, "quarter-note position at sub-block {start}");
+    }
 }
 
 #[test]
@@ -256,8 +448,9 @@ fn log_param_reaches_the_processor_at_the_frequency_set() {
 }
 
 /// "Shape" reads 0.5 over the middle half of its travel, so its plain value cannot say which of
-/// those settings a session saved. The processor must still get the saved one, also when the
-/// mixer sends the stored plain value again, until something changes the value.
+/// those settings a session saved. The processor has the saved one from the loaded state, so `prepare`
+/// sends none, and when the mixer sends the stored plain value, the processor gets the saved one,
+/// until something changes the value.
 #[test]
 fn a_setting_restored_on_a_flat_of_the_curve_reaches_the_processor_as_saved() {
     let saved = 0.4f64;
@@ -279,7 +472,7 @@ fn a_setting_restored_on_a_flat_of_the_curve_reaches_the_processor_as_saved() {
                 }
                 p.process(&mut vec![vec![0.0f32; 64]; 2], 64);
                 let calls = take_fixture_calls();
-                calls.iter().find_map(|c| c.strip_prefix("shape=")).expect("the processor got a shape").parse::<f64>().unwrap()
+                calls.iter().find_map(|c| c.strip_prefix("shape=")).map(|n| n.parse::<f64>().unwrap())
             })
             .join()
             .unwrap()
@@ -289,12 +482,12 @@ fn a_setting_restored_on_a_flat_of_the_curve_reaches_the_processor_as_saved() {
     assert!(p.load_state(&state));
     p.prepare(48_000.0, 64, 2);
     let stored = p.param("15").unwrap();
-    assert_eq!(received(p.as_mut(), None), saved, "prepare sends the saved setting");
-    assert_eq!(received(p.as_mut(), Some(stored)), saved, "the stored value sent again changes nothing");
-    let edited = received(p.as_mut(), Some(0.2));
+    assert_eq!(received(p.as_mut(), None), None, "the loaded state holds the saved setting");
+    assert_eq!(received(p.as_mut(), Some(stored)), Some(saved), "the stored value sent changes nothing");
+    let edited = received(p.as_mut(), Some(0.2)).unwrap();
     assert!((edited - 0.1).abs() < 1e-3, "an edit wins: {edited}");
     p.prepare(48_000.0, 64, 2);
-    assert_eq!(received(p.as_mut(), None), edited, "and is what the next prepare sends");
+    assert_eq!(received(p.as_mut(), None), Some(edited), "and is what the next prepare sends");
 }
 
 #[test]
@@ -617,6 +810,7 @@ fn at_a_shared_sample_the_later_of_host_value_and_controller_wins() {
     let mut p = prepared_gain();
     p.midi(0, [0xB0, 5, 32]);
     assert!(p.set_param("7", 2.0));
+    assert!(!p.moved_by_midi(0));
     let out = gain_block(&mut p);
     assert!((out[0] - 2.0).abs() < 1e-6, "the newer host value lost to an older controller point: {}", out[0]);
     assert!((gain_block(&mut p)[63] - 2.0).abs() < 1e-6, "the host value did not stay");
@@ -624,6 +818,7 @@ fn at_a_shared_sample_the_later_of_host_value_and_controller_wins() {
     let mut p = prepared_gain();
     assert!(p.set_param("7", 2.0));
     p.midi(0, [0xB0, 5, 32]);
+    assert!(p.moved_by_midi(0));
     let out = gain_block(&mut p);
     assert!((out[0] - cc).abs() < 1e-6, "the newer controller point lost to an older host value: {}", out[0]);
     assert!((gain_block(&mut p)[63] - cc).abs() < 1e-6, "the older host value came back");
@@ -954,6 +1149,7 @@ fn editor_view_is_probed_and_edits_come_back_as_plain_values() {
     let mut ed = soundcraft_dsp::Plugin::editor(&mut p).expect("editor handle");
     // The fixture "edits" Gain to 0.9 (normalized) when it gets the component handler.
     assert_eq!(ed.idle(), vec![("7".to_string(), 1.8)]);
+    assert_eq!(ed.gestures(), vec![soundcraft_dsp::ParamGesture { id: "7".into(), value: 1.8, before: None, held: false }]);
     assert!(ed.idle().is_empty());
     if cfg!(any(target_os = "macos", windows, unix)) {
         assert!(ed.open().unwrap_err().contains("main thread"), "test threads are not the main thread");
@@ -1045,6 +1241,65 @@ fn a_value_the_plugin_cannot_report_is_not_replaced_by_its_default() {
     p.reactivate().unwrap();
     assert_eq!(block(&mut p), 0.5, "the session's value is sent again");
     set_fixture_gain_hidden(false);
+}
+
+/// A plugin that shows another value than it saved plays what it saved: neither `prepare` nor
+/// `reactivate` sends the shown value back. One the session sets is sent, also again.
+/// A MIDI controller drives the gain, and the value shown is not its default (1): that makes no difference.
+#[test]
+fn a_value_shown_other_than_saved_is_not_sent_back() {
+    use soundcraft_dsp::Plugin;
+    let mut p = fixture_gain();
+    p.set_param("7", 0.25);
+    block(&mut p);
+    let state = p.save_state().unwrap();
+    set_fixture_gain_shown_doubled(true);
+    let mut p = soundcraft_vst3_host::instantiate_plugin(&id_of("Fixture Gain")).unwrap();
+    assert!(p.load_state(&state));
+    assert_eq!(p.param("7"), Some(0.5), "the plugin shows twice the gain");
+    p.prepare(44_100.0, 256, 2);
+    assert_eq!(block(&mut p), 0.25, "after prepare");
+    p.reactivate().unwrap();
+    assert_eq!(block(&mut p), 0.25, "after reactivate");
+    assert!(p.has_params_set());
+    p.set_param("7", 1.5);
+    p.prepare(44_100.0, 256, 2);
+    assert!(!p.has_params_set(), "it waits for a block");
+    assert_eq!(block(&mut p), 1.5, "the session's value");
+    assert!(p.has_params_set());
+    set_fixture_gain_shown_doubled(false);
+}
+
+/// A stand-in is no knob: the plugin gets the controller message, and which of its knobs that moves only the plugin
+/// knows. So after one, no knob counts as unmoved until the host sets it again.
+#[test]
+fn a_controller_played_through_a_stand_in_can_move_any_knob() {
+    let mut p = soundcraft_vst3_host::instantiate_plugin(&id_of("Fixture CC Synth")).unwrap();
+    p.prepare(48_000.0, 64, 2);
+    let knob = p.info().params.iter().position(|i| i.automatable).unwrap();
+    let id = p.info().params[knob].id;
+    p.set_param(id, 0.5);
+    assert!(!p.moved_by_midi(knob));
+    // What every start and stop sends moves nothing by itself.
+    p.midi(0, [0xB0, 121, 0]);
+    p.midi(0, [0xB0, 64, 0]);
+    assert!(!p.moved_by_midi(knob), "no controller has played");
+    p.midi(0, [0xB0, 7, 20]);
+    assert!(p.moved_by_midi(knob), "the synth can have moved it on CC 7");
+    p.set_param(id, 0.5);
+    assert!(!p.moved_by_midi(knob), "the host set it since");
+}
+
+/// Another program can set any of the plugin's knobs.
+#[test]
+fn a_program_change_can_move_any_knob() {
+    let mut p = soundcraft_vst3_host::instantiate_plugin(&id_of("Fixture CC")).unwrap();
+    p.prepare(48_000.0, 64, 2);
+    let knob = p.info().params.iter().position(|i| i.id == "1").unwrap();
+    p.set_param("1", 0.5);
+    assert!(!p.moved_by_midi(knob));
+    p.midi(0, [0xC0, 5, 0]);
+    assert!(p.moved_by_midi(knob));
 }
 
 /// A value read before a state load says nothing about the loaded state: when the plugin no longer
@@ -1152,4 +1407,131 @@ fn reactivate_flushes_internal_state_while_state_survives_without_it() {
     p.reactivate().unwrap();
     assert_eq!(block_of(&mut p, 0.0), 0.0, "reactivate clears the fixture's internal state");
     set_fixture_echo_memory(false);
+}
+
+fn gain_with_automation() -> (soundcraft_vst3_host::Vst3Plugin, usize, soundcraft_dsp::AutomationBases) {
+    let mut p = fixture_gain();
+    let index = p.info().params.iter().position(|x| x.id == "7").unwrap();
+    let bases = soundcraft_dsp::AutomationBases::new(p.info().params.len());
+    *p.automation_bases().unwrap() = bases.clone();
+    assert_eq!(block(&mut p), 0.5);
+    p.publish_automation_base(index, Some(0.5));
+    assert!(p.set_param("7", 1.5));
+    assert_eq!(block(&mut p), 1.5);
+    (p, index, bases)
+}
+
+/// A state read can fall between queueing the return to the plugin's own value and rendering it.
+#[test]
+fn a_vst3_release_stays_published_until_the_component_has_it() {
+    let (mut p, index, bases) = gain_with_automation();
+    let mut reader = p.state_reader().unwrap();
+    assert!(p.set_param("7", 0.5));
+    p.publish_automation_base(index, None);
+
+    let mut copy = fixture_gain();
+    assert!(copy.load_state(&reader.save_state().unwrap()));
+    assert_eq!(block(&mut copy), 1.5, "the component still saves the driven value");
+    assert_eq!(bases.get(index), Some(0.5));
+    assert_eq!(block(&mut p), 0.5);
+    assert_eq!(bases.get(index), None);
+    assert!(p.set_param("7", 0.75));
+    assert_eq!(block(&mut p), 0.75);
+    assert!(copy.load_state(&reader.save_state().unwrap()));
+    assert_eq!(block(&mut copy), 0.75);
+}
+
+#[test]
+fn a_vst3_restore_refused_by_the_processor_waits_for_that_parameter_again() {
+    let (mut p, index, bases) = gain_with_automation();
+    // This fixture rate rejects the first process call, leaving the component active.
+    p.prepare(123_456.0, 256, 2);
+    assert!(p.is_ready());
+    assert!(p.set_param("7", 0.5));
+    p.publish_automation_base(index, None);
+    block(&mut p);
+    assert!(!p.restored_params_applied());
+    assert_eq!(block(&mut p), 1.5);
+    assert!(!p.restored_params_applied());
+    assert!(p.set_param("3", 1.0), "an unrelated edit");
+    assert_eq!(block(&mut p), 1.5);
+    assert_eq!(bases.get(index), Some(0.5));
+    assert!(p.set_param("7", 0.5));
+    assert_eq!(block(&mut p), 0.5);
+    assert!(p.restored_params_applied());
+    assert_eq!(bases.get(index), None);
+}
+
+#[test]
+fn a_vst3_hold_can_start_again_before_its_previous_release_plays() {
+    let (mut p, index, bases) = gain_with_automation();
+    assert!(p.set_param("7", 0.5));
+    p.publish_automation_base(index, None);
+    p.publish_automation_base(index, Some(0.5));
+    assert!(p.set_param("7", 1.25));
+    assert_eq!(block(&mut p), 1.25);
+    assert_eq!(bases.get(index), Some(0.5));
+}
+
+#[test]
+fn a_vst3_release_can_finish_with_an_editor_flush_or_a_state_load() {
+    for load in [false, true] {
+        let (mut p, index, bases) = gain_with_automation();
+        assert!(p.set_param("7", 0.5));
+        p.publish_automation_base(index, None);
+        assert_eq!(bases.get(index), Some(0.5));
+        if load {
+            let mut other = fixture_gain();
+            assert!(other.set_param("7", 1.8));
+            assert_eq!(block(&mut other), 1.8);
+            assert!(p.load_state(&other.state_reader().unwrap().save_state().unwrap()));
+        } else {
+            let mut editor = p.editor().unwrap();
+            editor.pass_on("7", 1.8);
+            p.flush_edits();
+        }
+        assert_eq!(bases.get(index), None);
+        assert_eq!(block(&mut p), 1.8);
+    }
+}
+
+/// A SysEx message plays at its place, after a note-off and before a note given at the same sample, and one that waits is
+/// gone after a reset.
+#[test]
+fn a_sysex_message_reaches_the_plugin_in_order() {
+    let mut p = soundcraft_vst3_host::create(&id_of("Fixture Synth")).unwrap();
+    p.prepare(48_000.0, 64, 2);
+    let mut io = vec![vec![0.0f32; 64]; 2];
+    let half: [&[u8]; 2] = [&[0xF0], &[0x7D, 64, 0xF7]];
+    let long = vec![1; 40_000];
+    // The long messages do not fit at once, but each block makes room again.
+    for _ in 0..3 {
+        p.sysex(0, &mut [&[0xF0][..], &long, &[0xF7]].into_iter());
+        p.sysex(5, &mut half.into_iter());
+        p.sysex(20, &mut [&[0xF0, 0x7D, 0, 0xF7][..]].into_iter());
+        p.sysex(40, &mut half.into_iter());
+        p.note_on(40, 60, 127);
+        p.note_off(50, 60);
+        p.sysex(50, &mut half.into_iter());
+        p.process(&mut io, 64);
+        let level = |at: usize| io[0][at];
+        assert!((level(5) - 64.0 / 127.0).abs() < 1e-6 && level(20) == 0.0 && level(40) == 1.0, "{:?}", io[0]);
+        assert!((level(50) - 64.0 / 127.0).abs() < 1e-6, "{:?}", io[0]);
+    }
+    p.sysex(0, &mut [&[0xF0, 0x7D, 0, 0xF7][..]].into_iter());
+    p.reset();
+    p.process(&mut io, 64);
+    assert!((io[0][63] - 64.0 / 127.0).abs() < 1e-6, "a message from before the reset arrived");
+}
+
+/// A SysEx message can set any of the plugin's knobs: it may hold a whole patch.
+#[test]
+fn a_sysex_message_can_move_any_knob() {
+    let mut p = soundcraft_vst3_host::instantiate_plugin(&id_of("Fixture CC Synth")).unwrap();
+    p.prepare(48_000.0, 64, 2);
+    let knob = p.info().params.iter().position(|i| i.automatable).unwrap();
+    p.sysex(0, &mut [&[0xF0, 0x7D, 64, 0xF7][..]].into_iter());
+    assert!(p.moved_by_midi(knob));
+    p.set_param(p.info().params[knob].id, 0.5);
+    assert!(!p.moved_by_midi(knob), "the host set it since");
 }

@@ -236,24 +236,24 @@ impl Split {
         out
     }
 
-    /// Writes the response from sample `from` on, as `shape` has it, into `out`. Doesn't allocate.
-    pub fn shaped(&self, from: usize, shape: &Shape, out: &mut [Complex32]) {
+    /// Writes the response from sample `from` on, as `shape` has it, into the part `of` each number of `out`, which is 0
+    /// there. Doesn't allocate.
+    pub fn shaped(&self, from: usize, shape: &Shape, out: &mut [Complex32], of: fn(&mut Complex32) -> &mut f32) {
         for (k, chunk) in out.chunks_mut(STEP).enumerate() {
             let at = from + k * STEP;
             let whole = self.whole.get(at.min(self.whole.len())..).unwrap_or_default();
-            let sample = |v: &f32| Complex32::new(sane(*v), 0.0);
-            chunk.iter_mut().zip(whole.iter().map(sample).chain(std::iter::repeat(Complex32::default()))).for_each(|(o, v)| *o = v);
+            chunk.iter_mut().zip(whole).for_each(|(o, v)| *of(o) = sane(*v));
             if shape.is_neutral() {
                 continue;
             }
             let (top, slope) = shape.gain(BANDS - 1, at);
-            chunk.iter_mut().enumerate().for_each(|(i, o)| o.re *= top + slope * i as f32);
+            chunk.iter_mut().enumerate().for_each(|(i, o)| *of(o) *= top + slope * i as f32);
             for (b, lower) in self.lower.iter().enumerate() {
                 let (gain, rise) = shape.gain(b, at);
                 let (gain, rise) = (gain - top, rise - slope);
                 let own = lower.get(at.min(lower.len())..).unwrap_or_default();
                 for (i, (o, v)) in chunk.iter_mut().zip(own).enumerate() {
-                    o.re += v * (gain + rise * i as f32);
+                    *of(o) += v * (gain + rise * i as f32);
                 }
             }
         }

@@ -1,4 +1,6 @@
 use super::{Align2, Rect, Sense, SoundApp, Tokens, Ui, json, mono, pos2, vec2};
+use crate::controls::EditorUi as _;
+use crate::keymap::tip;
 use soundcraft_model::Session;
 use soundcraft_time::{Samples, TimeFormat, format_length};
 
@@ -23,17 +25,22 @@ pub(super) fn transport_window(app: &mut SoundApp, ctx: &egui::Context) {
         // The bars fill the window's width: room for the options on one line in English.
         .default_width(364.0)
         .show(ctx, |ui| {
-            let flags = app.engine.session().edit.flags.clone();
+            let flags = &app.engine.session().edit.flags;
+            let flags: std::collections::BTreeSet<String> = flags.iter().filter(|f| !f.starts_with(soundcraft_mix::SETTLED_FLAG)).cloned().collect();
             let expanded = flags.contains("view.transport.expanded");
             bar("Transport controls").show(ui, |ui, _| {
-                for (icon, cmd) in [
-                    ("rtz", "transport.rtz"),
-                    ("rewind", "transport.rewind"),
-                    ("stop", "transport.stop"),
-                    ("play", "transport.play"),
-                    ("ffwd", "transport.fast_forward"),
-                    ("end", "transport.go_to_end"),
-                    ("record", "transport.record"),
+                let mac = ui.ctx().os().is_mac();
+                // The names are the Edit toolbar's tooltips, so both transports read the same.
+                for (icon, cmd, name) in [
+                    ("rtz", "transport.rtz", "Return to Zero (Home)"),
+                    ("rewind", "transport.rewind", "Rewind"),
+                    ("stop", "transport.stop", "Stop (Space)"),
+                    ("play", "transport.play", "Play (Space)"),
+                    ("pause", "transport.pause", "Pause"),
+                    ("ffwd", "transport.fast_forward", "Fast Forward"),
+                    ("end", "transport.go_to_end", "Go to End (End)"),
+                    // Named by `record_tip`, as the Edit toolbar's Record key.
+                    ("record", "transport.record_ready", ""),
                 ] {
                     let size = vec2(34.0, 26.0);
                     if cmd == "transport.play" {
@@ -41,11 +48,21 @@ pub(super) fn transport_window(app: &mut SoundApp, ctx: &egui::Context) {
                         crate::toolbar::play_button(app, ui, size, face);
                         continue;
                     }
-                    let resp = crate::widgets::icon_button(ui, size, icon, cmd == "transport.record" && app.engine.transport.recording, cmd);
-                    if cmd == "transport.record"
-                        && let Some(why) = app.record_hint()
-                    {
-                        egui::Tooltip::for_widget(&resp).show(|ui| ui.label(why));
+                    let record = cmd == "transport.record_ready";
+                    let resp = if record {
+                        let name = crate::toolbar::record_tip(mac, app.pass_waits_for_note());
+                        let resp = crate::widgets::icon_button(ui, size, icon, crate::toolbar::record_lit(app, ui.ctx()), &name);
+                        // Its state for assistive technology holds while the button flashes.
+                        let on = app.engine.transport.recording || app.record_ready();
+                        resp.widget_info(|| egui::WidgetInfo::selected(egui::Role::Button, true, on, &*name));
+                        resp
+                    } else if cmd == "transport.pause" {
+                        crate::widgets::icon_button(ui, size, icon, app.engine.is_paused(), &tip(name, cmd, mac))
+                    } else {
+                        crate::widgets::icon_action(ui, size, icon, &tip(name, cmd, mac))
+                    };
+                    if record && let Some(why) = app.record_hint() {
+                        egui::Tooltip::for_widget(&resp).show(|ui| ui.caption(why));
                     }
                     // Rewind and Fast Forward act once when let go, even after a long hold.
                     let acts = if matches!(cmd, "transport.rewind" | "transport.fast_forward") {
@@ -54,7 +71,7 @@ pub(super) fn transport_window(app: &mut SoundApp, ctx: &egui::Context) {
                         resp.clicked()
                     };
                     if acts {
-                        let _ = app.run(cmd, json!({}));
+                        let _ = if cmd == "transport.record_ready" { app.record_ready_from_window() } else { app.run(cmd, json!({})) };
                     }
                 }
                 if flags.contains("view.transport.output_meters") {
@@ -71,25 +88,25 @@ pub(super) fn transport_window(app: &mut SoundApp, ctx: &egui::Context) {
             let s = app.engine.session_arc();
             let fmt = |x: i64| s.format_position(x, s.edit.main_counter);
             if flags.contains("view.transport.counters") || expanded || flags.is_empty() {
-                ui.label(egui::RichText::new(fmt(app.engine.counter_position())).font(mono(20.0)).color(t.counter_text));
+                ui.add(crate::controls::report_text(egui::RichText::new(fmt(app.engine.counter_position())).font(mono(20.0)).color(t.counter_text)));
             }
             if expanded {
                 let e = &s.edit;
                 let range = soundcraft_engine::playback_range(&s);
                 egui::Grid::new("tx_exp").num_columns(4).show(ui, |ui| {
-                    ui.label(crate::localization::text("Start"));
-                    ui.label(egui::RichText::new(fmt(range.start)).font(mono(11.0)));
-                    ui.label(crate::localization::text("Pre-roll"));
+                    ui.caption(crate::localization::text("Start"));
+                    ui.add(crate::controls::report_text(egui::RichText::new(fmt(range.start)).font(mono(11.0))));
+                    ui.caption(crate::localization::text("Pre-roll"));
                     roll_field(app, ui, Roll::Pre);
                     ui.end_row();
-                    ui.label(crate::localization::text("End"));
-                    ui.label(egui::RichText::new(fmt(range.end)).font(mono(11.0)));
-                    ui.label(crate::localization::text("Post-roll"));
+                    ui.caption(crate::localization::text("End"));
+                    ui.add(crate::controls::report_text(egui::RichText::new(fmt(range.end)).font(mono(11.0))));
+                    ui.caption(crate::localization::text("Post-roll"));
                     roll_field(app, ui, Roll::Post);
                     ui.end_row();
-                    ui.label(crate::localization::text("Length"));
+                    ui.caption(crate::localization::text("Length"));
                     let length = soundcraft_time::format_length(range.start, range.len(), e.main_counter, s.sample_rate, &s.tempo, s.frame_rate);
-                    ui.label(egui::RichText::new(length).font(mono(11.0)));
+                    ui.add(crate::controls::report_text(egui::RichText::new(length).font(mono(11.0))));
                     ui.end_row();
                 });
             }
@@ -98,7 +115,18 @@ pub(super) fn transport_window(app: &mut SoundApp, ctx: &egui::Context) {
                     let e = &app.engine.session().edit;
                     (e.click, e.countoff, e.midi_merge, e.loop_record, e.pre_post_roll)
                 };
+                // Wait for Note: lit while on, flashing while the transport waits for a MIDI event.
+                let wait_for_note = app.wait_for_note();
+                let wait_lit = crate::toolbar::note_wait_lit(app, ui.ctx()).unwrap_or(wait_for_note);
                 bar("Transport options").show(ui, |ui, _| {
+                    let resp = ui.selectable_label(wait_lit, crate::localization::text("Wait for Note"));
+                    // Its state for assistive technology holds while it flashes.
+                    resp.widget_info(|| {
+                        egui::WidgetInfo::selected(egui::Role::Button, true, wait_for_note, crate::localization::text("Wait for Note"))
+                    });
+                    if resp.on_hover_text(crate::toolbar::wait_for_note_tip()).clicked() {
+                        let _ = app.run("options.wait_for_note", json!({}));
+                    }
                     for (label, on, cmd) in [
                         ("Click", click, "options.click"),
                         ("Count Off", countoff, "options.countoff"),
@@ -106,7 +134,7 @@ pub(super) fn transport_window(app: &mut SoundApp, ctx: &egui::Context) {
                         ("Loop Rec", loop_rec, "options.loop_record"),
                         ("Pre/Post", prepost, "options.pre_post_roll"),
                     ] {
-                        if ui.selectable_label(on, crate::localization::text(label)).clicked() {
+                        if ui.choice(on, crate::localization::text(label)).clicked() {
                             let _ = app.run(cmd, json!({}));
                         }
                     }
@@ -114,11 +142,11 @@ pub(super) fn transport_window(app: &mut SoundApp, ctx: &egui::Context) {
                 let tick = app.engine.session().tempo.samples_to_ticks(app.position(), app.engine.session().sample_rate);
                 let bpm = app.engine.session().tempo.tempo_at_tick(tick);
                 let m = app.engine.session().tempo.meter_at_tick(tick);
-                ui.label(
+                ui.add(crate::controls::report_text(
                     egui::RichText::new(crate::localized_format!("♩ = {bpm:.2}   {n}/{d}", bpm = bpm, n = m.numerator, d = m.denominator))
                         .font(mono(12.0))
                         .color(t.counter_text),
-                );
+                ));
             }
         });
     super::escape::window(ctx, &shown, &mut open);
@@ -491,10 +519,13 @@ mod tests {
         );
         h.run_steps(4);
         let controls = h.get_by_role_and_label(Role::Toolbar, "Transport controls");
-        for name in ["transport.rtz", "transport.stop", "transport.record"] {
+        // Record names the record-now keys of the system it runs on (this harness: not macOS).
+        for name in ["Return to Zero (Home)", "Stop (Space)", "Record Ready (record at once: F12 or Ctrl+Space)"] {
             let name = crate::localization::text(name);
             assert!(controls.query_by_role_and_label(Role::Button, name).is_some(), "{name} is a button of the bar");
         }
+        // Record is named as the toolbar's Record button: it arms the transport (Record Ready).
+        assert!(controls.query_by_label_contains("Record Ready").is_some(), "Record is a button of the bar");
         // The last option is inside its bar, not cut off at the window's edge.
         let options = h.get_by_role_and_label(Role::Toolbar, "Transport options");
         assert!(options.rect().contains_rect(options.get_by_label("Pre/Post").rect()), "Pre/Post is cut off");

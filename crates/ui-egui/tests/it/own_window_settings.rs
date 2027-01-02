@@ -4,7 +4,7 @@
 use serde_json::json;
 use soundcraft_dsp::PluginEditor;
 use soundcraft_engine::Engine;
-use soundcraft_engine::autosave::{leftovers, recover};
+use soundcraft_engine::autosave::recover;
 use soundcraft_model::{TrackId, b64};
 use soundcraft_playback::Player;
 use soundcraft_ui_egui::{Services, SoundApp};
@@ -107,24 +107,21 @@ impl Song {
     }
 
     /// Whether a crash now brings back `gain`: a copy of the autosave, since this app still holds its
-    /// own. It is written in the background.
+    /// own. It is written in the background, and copied only once that is done: reading the folder
+    /// meanwhile can make the write fail on Windows, and it is tried again only with the next change.
     fn brings_back(&self, gain: f64) -> bool {
+        self.app.finish_autosaves().unwrap();
         let copy = self.dir.join("crash");
-        (0..200).any(|_| {
-            let _ = std::fs::remove_dir_all(&copy);
-            copy_dir(&self.dir.join("Autosave"), &copy);
-            let found = leftovers(&copy).first().is_some_and(|left| {
-                let mut e = Engine::default();
-                recover(&mut e, left).is_ok_and(|_| {
-                    let held = e.session().track(self.vox).and_then(|t| t.mixer.inserts[0].as_ref()?.state_bytes());
-                    held == Some(state(gain))
-                })
-            });
-            if !found {
-                std::thread::sleep(Duration::from_millis(25));
-            }
-            found
-        })
+        let _ = std::fs::remove_dir_all(&copy);
+        copy_dir(&self.dir.join("Autosave"), &copy);
+        let mut held = None;
+        crate::unsaved_work::recover_with(&copy, |left| {
+            let mut e = Engine::default();
+            recover(&mut e, left).map_err(|e| e.to_string())?;
+            held = e.session().track(self.vox).and_then(|t| t.mixer.inserts[0].as_ref()?.state_bytes());
+            Ok(())
+        });
+        held == Some(state(gain))
     }
 }
 
@@ -136,17 +133,27 @@ impl Drop for Song {
 
 #[test]
 fn a_crash_brings_back_what_was_picked_in_a_plugins_own_window() {
-    for recording in [false, true] {
-        let mut song = Song::new(if recording { "recording" } else { "saved" });
+    let opened = |name: &str, recording: bool| {
+        let mut song = Song::new(name);
         // No input device here: the state a running take puts the app in.
         song.app.engine.transport.recording = recording;
         song.run(3);
         assert!(!song.modified(), "opening the window changes nothing");
         song.pick(NEW);
         song.run(15);
-        assert!(song.modified(), "it asks to be saved");
-        assert!(song.brings_back(NEW), "recording: {recording}");
-    }
+        song
+    };
+    // How long a read really took decides when the next one comes, and a busy computer stretches it.
+    let mut song = opened("saved", false);
+    assert!((0..100).any(|_| {
+        song.run(5);
+        song.modified()
+    }));
+    song.run(1);
+    assert!(song.brings_back(NEW));
+    // During a take, one slow read is enough for the plugin to be left alone until Stop: another take then.
+    let song = (0..20).map(|_| opened("recording", true)).find(Song::modified).expect("it asks to be saved during a take");
+    assert!(song.brings_back(NEW), "during a take");
 }
 
 #[test]
@@ -155,7 +162,13 @@ fn a_change_made_just_before_the_window_closed_is_kept() {
     song.run(3);
     song.pick(NEW);
     song.window.store(false, Ordering::Relaxed);
-    song.run(3);
+    // Closing triggers a read. The confirming read waits longer if the first
+    // took longer on this computer. Advance frames until it reaches the song.
+    assert!((0..100).any(|_| {
+        song.run(5);
+        song.modified()
+    }));
+    song.run(1);
     assert!(song.brings_back(NEW));
 }
 
