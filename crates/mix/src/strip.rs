@@ -1445,7 +1445,8 @@ impl ArmedInput {
     }
 }
 
-/// The block being rendered: where it starts, its length, and whether the solo mutes the strip it is for.
+/// The block being rendered: where it starts, its length, and, for the strip it is for, whether the solo mutes it and
+/// the place in the session of the active VCA master its track belongs to.
 #[derive(Clone, Copy)]
 pub(crate) struct Block {
     pub(crate) pos: Samples,
@@ -1453,6 +1454,7 @@ pub(crate) struct Block {
     pub(crate) start: Option<Samples>,
     pub(crate) frames: usize,
     pub(crate) soloed_out: bool,
+    pub(crate) vca: Option<usize>,
     /// The solo mode switched into or out of Solo In Place with this block: a strip whose solo mute
     /// changes with it fades, by these steps a frame (muting, un-muting), instead of stepping.
     pub(crate) solo_ramp: Option<(f32, f32)>,
@@ -2344,7 +2346,7 @@ fn finish_strip(s: &Session, t: &Track, strip: &mut Strip, blk: Block) {
     }
     // A frozen track's sound is as late as its render plays, whatever its plugins' delay was.
     strip.clock = blk.clock(strip.send_post_age);
-    let vca = active_vca(s, t);
+    let vca = blk.vca.and_then(|i| s.tracks.get(i));
     apply_fader(t, vca, strip, frames);
     gate_mute_automation(t, vca, strip.clock, frames, &mut strip.buf);
     if !strip.muted && (from != 1.0 || to != 1.0) {
@@ -3101,7 +3103,7 @@ mod apply_params_tests {
         let (slot, sets) = recorder();
         let mut strip = Strip::new();
         strip.plugins = vec![Some(slot)];
-        let blk = Block { pos: 100, start: Some(0), frames: 16, soloed_out: false, pre_tap: false, solo_ramp: None };
+        let blk = Block { pos: 100, start: Some(0), frames: 16, soloed_out: false, vca: None, pre_tap: false, solo_ramp: None };
         // The input is as late as in the last block, which had nothing: the value before the step.
         note_insert_latency(tr, &mut strip, blk, SignalAge::Known(50));
         let slot = strip.plugins[0].as_mut().unwrap();

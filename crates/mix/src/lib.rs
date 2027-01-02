@@ -146,7 +146,7 @@ pub use parts::{MAX_OFFERS, Parts, PartsMaker, offers, swap_larger_map};
 use parts::{Offered, bus_channels, new_bus, structure_key};
 #[cfg(target_os = "linux")]
 pub use priority::{PriorityRefused, lower_audio_priority, raise_audio_priority};
-use routing::{FolderSolo, active_vca, any_solo, processing_order, solo_muted_tracks};
+use routing::{FolderSolo, Vcas, active_vca, any_solo, processing_order, solo_muted_tracks};
 pub use routing::{
     can_play_bus, feeds_itself, has_mix_input, hears_audio_input, live_input_start, midi_output_muted, midi_output_muted_fixed, plays_its_bus,
     plays_live_input, reads_bus, returns_behind, solo_mutes,
@@ -381,6 +381,8 @@ pub struct MixEngine {
     ordered: (usize, usize, usize),
     /// Whether the solo mutes each track of the session in this block.
     solo_muted: Vec<bool>,
+    /// The active VCA masters in this block.
+    vcas: Vcas,
     /// Current total compensation delay (samples) of the main mix: the slowest track and aux
     /// returns, and the master faders' inserts. With no Main route, take placement
     /// also accounts for the latest named output on the device.
@@ -631,6 +633,7 @@ impl MixEngine {
             folder_solo: FolderSolo::default(),
             ordered: (usize::MAX, usize::MAX, usize::MAX),
             solo_muted: Vec::new(),
+            vcas: Vcas::default(),
             latency: 0,
             track_latency: 0,
             aux_fed: Vec::new(),
@@ -1199,6 +1202,9 @@ impl MixEngine {
     /// Bring plugin instances in line with the session (creates/destroys as needed). Allocates;
     /// call outside the realtime thread when the document changes, or let `render` do it.
     pub fn sync(&mut self, s: &Session) {
+        self.vcas.reserve(s);
+        self.solo_muted.clear();
+        self.solo_muted.reserve(s.tracks.len());
         let key = structure_key(s);
         // An edit that keeps the structure comes without parts: what each frozen track hears stays too.
         let same_feeds = key == self.fed;
@@ -1560,9 +1566,10 @@ impl MixEngine {
         self.begin_block(s, pos, frames);
         stream::next_render_round();
         let start = (!self.monitor_only).then_some(self.moved_to);
+        self.vcas.find(s);
         let mut folders = std::mem::take(&mut self.folder_solo);
         folders.update(s);
-        solo_muted_tracks(s, &folders, &mut self.solo_muted);
+        solo_muted_tracks(s, &self.vcas, &folders, &mut self.solo_muted);
         self.folder_solo = folders;
         // AFL and PFL listen to the solos on their path: the main mix plays on, soloed or not.
         let listening = listen::listen_mode(s);
@@ -1582,7 +1589,7 @@ impl MixEngine {
         let fresh = std::mem::take(&mut self.fresh);
         let switched = listening.is_some() != std::mem::replace(&mut self.listened_before, listening.is_some()) && !fresh;
         let solo_ramp = switched.then_some((1.0 / (self.sample_rate * SOLO_MUTE_SECS), 1.0 / (self.sample_rate * SOLO_UNMUTE_SECS)));
-        let blk = Block { pos, start, frames, soloed_out: false, pre_tap, solo_ramp };
+        let blk = Block { pos, start, frames, soloed_out: false, vca: None, pre_tap, solo_ramp };
         let armed_input = self.armed_input(pos, frames);
         self.pick_frozen(s, solo_mutes_some(s), pos);
         self.drop_silent_auditions(s);
@@ -1622,12 +1629,12 @@ impl MixEngine {
                 }
             }
         }
-        let solo_muted = &self.solo_muted;
+        let (solo_muted, vcas) = (&self.solo_muted, &self.vcas);
         // A frozen track plays its render: its plugins get nothing.
         let here = |(i, st): &(usize, Strip)| !st.plays_frozen && s.tracks.get(*i).is_some_and(|t| moves_hosted_knobs(t, first));
         run_strips(&mut work, here, |(i, st)| {
             if let Some(t) = s.tracks.get(*i) {
-                let blk = Block { soloed_out: solo_muted.get(*i).copied().unwrap_or(false), ..blk };
+                let blk = Block { soloed_out: solo_muted.get(*i).copied().unwrap_or(false), vca: vcas.index_of(t), ..blk };
                 process_strip(s, t, st, Feeds { busses: &busses, strips: None }, &live_in, blk);
             }
         });
@@ -2042,7 +2049,7 @@ impl MixEngine {
                 continue;
             }
             let Some(mut st) = self.strips.remove(&t.id) else { continue };
-            let blk = Block { soloed_out: self.solo_muted.get(i).copied().unwrap_or(false), ..blk };
+            let blk = Block { soloed_out: self.solo_muted.get(i).copied().unwrap_or(false), vca: self.vcas.index_of(t), ..blk };
             if st.scratch.len() < self.max_block {
                 st.scratch.resize(self.max_block, 0.0);
             }
@@ -2650,7 +2657,7 @@ impl MixEngine {
         let (lfe_hz, sample_rate) = (self.lfe_lowpass_hz, self.sample_rate);
         // Mute automation gates the strip before its alignment delays; the filtered LFE feeds
         // are gated at the same frames, or the low-pass would ring on into the mute.
-        let track_muted = strip::mute_automation_at(t, active_vca(s, t));
+        let track_muted = strip::mute_automation_at(t, self.vcas.index_of(t).and_then(|i| s.tracks.get(i)));
         let gate = strip.clock;
         let muted_at = |delay: usize| {
             let clock = gate.delayed(delay);
@@ -2829,7 +2836,7 @@ impl MixEngine {
         let src_fmt = strip_format(t, strip.buf.len());
         let law = self.pan_law;
         let (lfe_hz, sample_rate) = (self.lfe_lowpass_hz, self.sample_rate);
-        let track_muted = strip::mute_automation_at(t, active_vca(s, t));
+        let track_muted = strip::mute_automation_at(t, self.vcas.index_of(t).and_then(|i| s.tracks.get(i)));
         let gate = strip.clock;
         let muted_at = |delay: usize| {
             let clock = gate.delayed(delay);

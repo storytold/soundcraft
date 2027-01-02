@@ -265,6 +265,39 @@ fn bounded_aux_depths(s: &Session, auxes: &[usize]) -> Vec<usize> {
     depths
 }
 
+/// The active VCA masters of a session by id, so finding a member's doesn't go through every track.
+#[derive(Default)]
+pub(crate) struct Vcas(pub(crate) Vec<(u64, usize)>);
+
+impl Vcas {
+    pub(crate) fn new(s: &Session) -> Vcas {
+        let mut vcas = Vcas::default();
+        vcas.reserve(s);
+        vcas.find(s);
+        vcas
+    }
+
+    /// Makes room for every VCA of `s`, so [`Vcas::find`] allocates nothing.
+    pub(crate) fn reserve(&mut self, s: &Session) {
+        self.0.clear();
+        self.0.reserve(s.tracks.iter().filter(|t| t.kind == TrackKind::Vca).count());
+    }
+
+    /// Finds the VCAs of `s` as it is now.
+    pub(crate) fn find(&mut self, s: &Session) {
+        self.0.clear();
+        self.0.extend(s.tracks.iter().enumerate().filter(|(_, t)| t.kind == TrackKind::Vca && !t.inactive).map(|(i, t)| (t.id.0, i)));
+        self.0.sort_unstable();
+    }
+
+    /// The place in the session of the active VCA master `t` belongs to.
+    pub(crate) fn index_of(&self, t: &Track) -> Option<usize> {
+        let id = t.mixer.vca?;
+        let at = self.0.binary_search_by_key(&id, |(id, _)| *id).ok()?;
+        self.0.get(at).map(|(_, i)| *i)
+    }
+}
+
 /// The tracks whose sound reaches `to` (the main mix or a bus) over `range` by their output, a send or an extra output of
 /// their instrument,
 /// straight or through auxes, folders and audio tracks that monitor a bus. `muted` tells which tracks are silent after
@@ -365,7 +398,11 @@ fn fader_opens(s: &Session, t: &Track, range: Range) -> bool {
 /// Implicit solo: an aux is not muted when a soloed track feeds its input, a bus or an output of its instrument.
 /// The input is looked at first: finding the VCA of a track goes through the whole session.
 pub(crate) fn receives_solo(s: &Session, t: &Track, folders: &FolderSolo) -> bool {
-    has_mix_input(t) && s.tracks.iter().enumerate().any(|(i, o)| feeds(o, t) && solo_source(s, i, o, folders))
+    receives_solo_with(s, None, t, folders)
+}
+
+fn receives_solo_with(s: &Session, vcas: Option<&Vcas>, t: &Track, folders: &FolderSolo) -> bool {
+    has_mix_input(t) && s.tracks.iter().enumerate().any(|(i, o)| feeds(o, t) && solo_source_with(s, vcas, i, o, folders))
 }
 
 /// `from` plays into `to`'s input: into its bus by its output or a send, or from an output of the instrument on `from`.
@@ -415,12 +452,21 @@ pub fn returns_behind(s: &Session, track: TrackId, range: Range) -> HashSet<Trac
 
 /// A track's own solo, or the solo of the active VCA master it belongs to: soloing a VCA solos its members.
 fn own_or_vca_solo(s: &Session, t: &Track) -> bool {
-    t.mixer.solo || active_vca(s, t).is_some_and(|v| v.mixer.solo)
+    own_or_vca_solo_with(s, None, t)
+}
+
+fn own_or_vca_solo_with(s: &Session, vcas: Option<&Vcas>, t: &Track) -> bool {
+    t.mixer.solo
+        || match vcas {
+            Some(vcas) => vcas.index_of(t).and_then(|i| s.tracks.get(i)),
+            None => active_vca(s, t),
+        }
+        .is_some_and(|v| v.mixer.solo)
 }
 
 /// `t`, at index `i` of the session's tracks, is soloed: itself, through its VCA or by a folder that holds it.
-fn soloed(s: &Session, i: usize, t: &Track, folders: &FolderSolo) -> bool {
-    own_or_vca_solo(s, t) || folders.holds(i)
+fn soloed_with(s: &Session, vcas: Option<&Vcas>, i: usize, t: &Track, folders: &FolderSolo) -> bool {
+    own_or_vca_solo_with(s, vcas, t) || folders.holds(i)
 }
 
 /// Whether a soloed folder holds a track, as far as [`FolderSolo::update`] has worked it out.
@@ -540,8 +586,8 @@ impl FolderSolo {
 
 /// `t` makes the solo: it plays and is soloed, by itself, through its VCA or by a folder. A VCA and a
 /// basic folder pass no audio, so neither is a source, whatever a session file says.
-fn solo_source(s: &Session, i: usize, t: &Track, folders: &FolderSolo) -> bool {
-    !t.inactive && !matches!(t.kind, TrackKind::Vca | TrackKind::BasicFolder) && soloed(s, i, t, folders)
+fn solo_source_with(s: &Session, vcas: Option<&Vcas>, i: usize, t: &Track, folders: &FolderSolo) -> bool {
+    !t.inactive && !matches!(t.kind, TrackKind::Vca | TrackKind::BasicFolder) && soloed_with(s, vcas, i, t, folders)
 }
 
 /// `t` makes the solo for AFL/PFL listening ([`super::listen`]): by its own solo or its VCA's, or
@@ -551,15 +597,19 @@ pub(crate) fn own_solo_source(s: &Session, t: &Track, folders: &FolderSolo) -> b
     !t.inactive && !matches!(t.kind, TrackKind::Vca | TrackKind::BasicFolder) && (own_or_vca_solo(s, t) || folders.holds_id(t.id))
 }
 
-/// The solo is on: a track makes it ([`solo_source`]). A soloed VCA with no members solos nothing.
+/// The solo is on: a track makes it ([`solo_source_with`]). A soloed VCA with no members solos nothing.
 pub(crate) fn any_solo(s: &Session) -> bool {
+    any_solo_with(s, None)
+}
+
+fn any_solo_with(s: &Session, vcas: Option<&Vcas>) -> bool {
     // Without an active explicit solo, no track can be a solo source: VCA membership only extends
     // an active track's solo. Avoid searching for every track's VCA otherwise.
     if !s.tracks.iter().any(|t| !t.inactive && t.mixer.solo) {
         return false;
     }
     // Folders need no look: a soloed folder that holds a track is a source itself.
-    s.tracks.iter().any(|t| !t.inactive && !matches!(t.kind, TrackKind::Vca | TrackKind::BasicFolder) && own_or_vca_solo(s, t))
+    s.tracks.iter().any(|t| !t.inactive && !matches!(t.kind, TrackKind::Vca | TrackKind::BasicFolder) && own_or_vca_solo_with(s, vcas, t))
 }
 
 /// Solo Safe keeps a return on for what still plays into it. An instrument plays into the returns of its extra outputs
@@ -575,21 +625,21 @@ fn solo_safe(s: &Session, t: &Track) -> bool {
 /// The solo is on, and `t`, at index `i` of the session's tracks, is neither soloed, Solo Safe nor fed by a soloed
 /// track. A VCA passes no audio, so the solo never mutes it: its fader still drives the members that sound. A folder
 /// may still be heard for what is in it ([`solo_muted_tracks`]).
-fn muted_by_itself(s: &Session, i: usize, t: &Track, any_solo: bool, folders: &FolderSolo) -> bool {
+fn muted_by_itself(s: &Session, vcas: &Vcas, i: usize, t: &Track, any_solo: bool, folders: &FolderSolo) -> bool {
     any_solo
         && !matches!(t.kind, TrackKind::Vca | TrackKind::BasicFolder)
         && !solo_safe(s, t)
-        && !soloed(s, i, t, folders)
-        && !receives_solo(s, t, folders)
+        && !soloed_with(s, Some(vcas), i, t, folders)
+        && !receives_solo_with(s, Some(vcas), t, folders)
 }
 
 /// Whether the solo mutes each track, in session order, into `muted`. A folder is heard when anything that
 /// plays into it is: the return of a soloed track, a Solo Safe track or another folder that is heard. So a
 /// return or a soloed track doesn't go silent when it is put in a folder.
-pub(crate) fn solo_muted_tracks(s: &Session, folders: &FolderSolo, muted: &mut Vec<bool>) {
-    let any_solo = any_solo(s);
+pub(crate) fn solo_muted_tracks(s: &Session, vcas: &Vcas, folders: &FolderSolo, muted: &mut Vec<bool>) {
+    let any_solo = any_solo_with(s, Some(vcas));
     muted.clear();
-    muted.extend(s.tracks.iter().enumerate().map(|(i, t)| muted_by_itself(s, i, t, any_solo, folders)));
+    muted.extend(s.tracks.iter().enumerate().map(|(i, t)| muted_by_itself(s, vcas, i, t, any_solo, folders)));
     // Each pass reaches one folder further out, and one that opens nothing is the last.
     let mut opened = any_solo;
     while opened {
@@ -613,15 +663,16 @@ pub(crate) fn solo_muted_tracks(s: &Session, folders: &FolderSolo, muted: &mut V
 
 /// The solo mutes `t` ([`solo_muted_tracks`]), for displays such as the implied-mute shade of a track's Mute key.
 pub fn solo_mutes(s: &Session, t: &Track) -> bool {
+    let vcas = Vcas::new(s);
     let mut folders = FolderSolo::default();
     folders.update(s);
     let i = s.track_index(t.id).unwrap_or(usize::MAX);
-    muted_with_feeders(s, i, t, any_solo(s), &folders, &mut Vec::new())
+    muted_with_feeders(s, &vcas, i, t, any_solo_with(s, Some(&vcas)), &folders, &mut Vec::new())
 }
 
 /// [`solo_mutes`], following only what plays into a folder. `seen` holds the folders on the way, so busses in a loop end.
-fn muted_with_feeders(s: &Session, i: usize, t: &Track, any_solo: bool, folders: &FolderSolo, seen: &mut Vec<TrackId>) -> bool {
-    if !muted_by_itself(s, i, t, any_solo, folders) {
+fn muted_with_feeders(s: &Session, vcas: &Vcas, i: usize, t: &Track, any_solo: bool, folders: &FolderSolo, seen: &mut Vec<TrackId>) -> bool {
+    if !muted_by_itself(s, vcas, i, t, any_solo, folders) {
         return false;
     }
     if t.kind != TrackKind::Folder || seen.contains(&t.id) {
@@ -632,7 +683,7 @@ fn muted_with_feeders(s: &Session, i: usize, t: &Track, any_solo: bool, folders:
         !o.inactive
             && !matches!(o.kind, TrackKind::Vca | TrackKind::BasicFolder)
             && feeds(o, t)
-            && !muted_with_feeders(s, j, o, any_solo, folders, seen)
+            && !muted_with_feeders(s, vcas, j, o, any_solo, folders, seen)
     })
 }
 

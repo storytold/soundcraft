@@ -14,7 +14,7 @@ use super::freeze;
 use super::instances::{INSTRUMENT_SLOT, PreparedInstance, create_instance_for, is_third_party, made_outside};
 use super::lfe::LfeFeeds;
 use super::midi::sample_source;
-use super::routing::{FolderSolo, processing_order, structure_fingerprint};
+use super::routing::{FolderSolo, Vcas, processing_order, structure_fingerprint};
 use super::send_automation::SignalAge;
 use super::settled::LiveValues;
 use super::strip::{
@@ -92,6 +92,7 @@ struct Larger {
     adopt: HashMap<(TrackId, usize), PreparedInstance>,
     work: Vec<(usize, Strip)>,
     solo_muted: Vec<bool>,
+    vcas: Vcas,
     aux_fed: Vec<BusId>,
     main_outputs: Vec<usize>,
     aux_fed_outputs: Vec<usize>,
@@ -380,6 +381,7 @@ impl MixEngine {
             swap_larger_map(&mut self.adopt, &mut l.adopt);
             swap_larger_vec(&mut self.work, &mut l.work);
             swap_larger_vec(&mut self.solo_muted, &mut l.solo_muted);
+            swap_larger_vec(&mut self.vcas.0, &mut l.vcas.0);
             swap_larger_vec(&mut self.aux_fed, &mut l.aux_fed);
             swap_larger_vec(&mut self.main_outputs, &mut l.main_outputs);
             swap_larger_vec(&mut self.aux_fed_outputs, &mut l.aux_fed_outputs);
@@ -749,6 +751,7 @@ impl Larger {
             adopt: HashMap::with_capacity(slots),
             work: Vec::with_capacity(tracks),
             solo_muted: Vec::with_capacity(tracks),
+            vcas: Vcas(Vec::with_capacity(tracks)),
             // One per aux at most, also for an aux whose bus is gone.
             aux_fed: Vec::with_capacity(busses.max(tracks)),
             main_outputs: Vec::with_capacity(outputs),

@@ -507,6 +507,23 @@ fn an_inactive_vca_leaves_its_members_alone() {
     }
 }
 
+#[test]
+fn a_member_follows_its_own_vca_after_the_vcas_are_moved() {
+    let (mut s, member) = session_with_dc(0.5, 4800);
+    let vcas: Vec<_> = (0..5).map(|_| s.add_track(TrackKind::Vca, ChannelFormat::Mono, None)).collect();
+    s.tracks.reverse();
+    let level = |s: &Session| render_range(s, Range::new(0, 4800), 512)[0][2000];
+    let alone = level(&s);
+    for v in &vcas {
+        s.track_mut(*v).unwrap().mixer.volume_db = -20.0;
+        for own in &vcas {
+            s.track_mut(member).unwrap().mixer.vca = Some(own.0);
+            assert_eq!(level(&s) < alone, own == v, "a member of {own:?}, with {v:?} turned down");
+        }
+        s.track_mut(*v).unwrap().mixer.volume_db = 0.0;
+    }
+}
+
 /// A member of a VCA that is not soloed itself, reaching an aux through its output or through a send, next to a
 /// track the solo mutes. Tracks: member, other, aux, VCA. The solo goes on the member, or on its VCA.
 fn member_through_aux(by_send: bool, solo_vca: bool) -> Session {
@@ -11613,6 +11630,31 @@ fn a_path_on_a_further_device_does_not_wait_for_a_wider_main_mix() {
     };
     assert_eq!(arrives(2), [1000]);
     assert!(arrives(0)[0] > 1000, "on one device the mix reaches those outputs too");
+}
+
+/// The list of VCA masters has room from the parts too: masters added during playback don't make it grow.
+#[test]
+fn vca_masters_added_during_playback_fit_the_room_made_ahead() {
+    let mut s = Session::default();
+    s.add_track(TrackKind::Audio, ChannelFormat::Stereo, None);
+    let mut eng = MixEngine::new(48_000.0, 512);
+    eng.set_external_instances(true);
+    let mut maker = PartsMaker::default();
+    let mut played = |eng: &mut MixEngine, s: &Session| {
+        let (parts, now) = maker.parts(s, 48_000.0, 512, &[], &[]).unwrap();
+        assert!(eng.offer(parts).is_none());
+        maker = now;
+        eng.render(s, 0, 512, &mut [vec![0.0; 512], vec![0.0; 512]]);
+        eng.take_offered(&mut offers());
+        crate::strip::place(&eng.vcas.0)
+    };
+    let before = played(&mut eng, &s);
+    for _ in 0..3 {
+        let vca = s.add_track(TrackKind::Vca, ChannelFormat::Mono, None);
+        s.tracks[0].mixer.vca = Some(vca.0);
+        assert_eq!(played(&mut eng, &s), before);
+    }
+    assert_eq!(eng.vcas.0.len(), 3);
 }
 
 /// Playback stops within the few milliseconds before a clip with an EQ. When the clip plays next, its EQ is as after any
