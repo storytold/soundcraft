@@ -44,6 +44,11 @@ pub enum Side {
     Hidden,
 }
 
+/// What the built-in plugin `id` was called before, which a search still finds it by.
+pub(crate) fn former_name(id: &str) -> &'static str {
+    if id == "ir_reverb" { "IR Reverb" } else { "" }
+}
+
 /// One plugin as `plugins.list` gave it.
 #[derive(Debug, Clone, PartialEq)]
 pub(crate) struct Plugin {
@@ -55,7 +60,7 @@ pub(crate) struct Plugin {
     pub(crate) category: String,
     pub(crate) favorite: bool,
     pub(crate) hidden: bool,
-    /// Lower-cased name, maker and category, for the search.
+    /// Lower-cased name, maker, category and former name, for the search.
     pub(crate) haystack: String,
     /// The picture kept for it (`plugins.set_thumbnail`), drawn on its tile.
     pub(crate) thumbnail: Option<std::path::PathBuf>,
@@ -72,7 +77,7 @@ impl Plugin {
         let s = |k: &str| v[k].as_str().unwrap_or_default().to_string();
         let id = v["id"].as_str()?.to_string();
         let (name, vendor, category) = (s("name"), s("vendor"), s("category"));
-        let haystack = format!("{name}\n{vendor}\n{}", category_label(&category)).to_lowercase();
+        let haystack = format!("{name}\n{vendor}\n{}\n{}", category_label(&category), former_name(&id)).to_lowercase();
         Some(Self {
             id,
             name,
@@ -821,7 +826,7 @@ fn apply_preset(app: &mut SoundApp, plugin: &str, track: soundcraft_model::Track
             .iter()
             .find(|p| p.id == plugin)
             .ok_or_else(|| crate::localization::text("no factory default for this plugin").to_string())?;
-        info.params.iter().map(|p| (p.id.to_string(), json!(p.default))).collect()
+        info.params.iter().map(|p| (p.id.to_string(), json!(info.start(p)))).collect()
     } else {
         let dir = crate::panels::preset_dir(app, plugin).ok_or_else(|| crate::localization::text("user presets need the desktop app").to_string())?;
         let file = crate::panels::preset_file(&dir, name, false).map_err(|e| e.to_string())?;

@@ -96,7 +96,11 @@ fn save_with_confirmation(e: &mut Engine, path: &str, sync: super::ConfirmDirect
     let held = e.clipboard.held_sources(e.session());
     let links: std::collections::HashSet<_> = e.session().sources.iter().filter(|src| linked(src)).map(|src| src.id).collect();
     // Keep the in-memory document in sync (paths, unsaved flags) without an undo step.
-    *e.session_mut() = fresh;
+    let before = std::mem::replace(e.session_mut(), fresh);
+    // The streams are bound already: a held take that plays from its file follows to the new one.
+    let mut takes = std::mem::take(&mut e.locked_takes);
+    takes.follow_save(&before, e.session());
+    e.locked_takes = takes;
     // Undo and Redo hold the session as it was: they play the copies too, not files that may go away.
     let copy_of = |s: &Session, src: &Source| {
         let audio = s.pool.get(src.id)?;
@@ -141,6 +145,7 @@ fn save_with_confirmation(e: &mut Engine, path: &str, sync: super::ConfirmDirect
             }
         }
         e.saved = Arc::new(saved);
+        e.recovered_over = None;
         e.file_replaced = false;
         // The file holds this document's tracks now, as after any save.
         e.id_floor = u64::MAX;
@@ -703,6 +708,12 @@ pub(super) fn install_session(e: &mut Engine, loaded: LoadedSession) -> Vec<Stri
         e.message(format!("missing media: {m}"));
     }
     missing
+}
+
+/// The sources the session file `file` names, in its folder and without their audio: what opening it would play.
+pub(crate) fn sources_of(file: &Path) -> Result<Session> {
+    let Session { sources, .. } = Session::from_json(&read_session_text(file)?).map_err(|err| EngineError::Io(err.to_string()))?;
+    Ok(Session { sources, folder: file.parent().map(Path::to_path_buf), ..Session::default() })
 }
 
 /// A fingerprint of what `file` holds, if it can be read.
@@ -1900,6 +1911,9 @@ mod save_tests {
         let mut original = Engine::default();
         original.execute("track.new", &json!({"count": 1, "format": "mono", "name": "Kick"})).unwrap();
         save_session(&mut original, song.to_str().unwrap()).unwrap();
+        // The autosave can get the same file time, which recovery counts as saved since.
+        let earlier = std::time::SystemTime::now() - std::time::Duration::from_secs(1);
+        std::fs::File::options().write(true).open(&song).unwrap().set_modified(earlier).unwrap();
 
         let root = scratch.0.join("Autosave");
         let writer = Autosaver::new(root.clone());

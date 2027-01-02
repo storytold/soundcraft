@@ -1966,9 +1966,9 @@ fn same_picture(movie: &soundcraft_model::VideoSource, found: &soundcraft_video:
     (found.width, found.height) == (movie.width, movie.height)
         // A file that counts in 1/600 s gives 24 for 23.976, 0.1 % more. The length tells a real 24 from it.
         && (found.frame_rate - movie.frame_rate).abs() < movie.frame_rate * 0.002
-        // macOS holds the last picture of an H.264 copy for some frames, as many as it reorders. Counting the pictures
-        // leaves that out.
-        && (long(found.duration) || long(found.frame_count as f64 / found.frame_rate))
+        // macOS can hold the last picture of a copy until its sound ends. Counting the pictures leaves that out.
+        // A session from an older version keeps the untrimmed length.
+        && (long(found.duration) || long(found.untrimmed_duration) || long(found.frame_count as f64 / found.frame_rate))
 }
 
 /// The browser has no files beside a session.
@@ -2010,6 +2010,28 @@ mod movie_tests {
         assert!(with(film, 1_440, found.duration + 2.0 / film), "the last picture is held for two more frames");
         assert!(!with(film, 1_441, 1_441.0 / film), "one frame longer");
         assert!(!with(24.0, 1_440, 60.0), "the same film at 24");
+    }
+
+    /// Older versions kept the length with what the movie's edit list leaves out.
+    #[test]
+    fn a_session_that_keeps_the_untrimmed_length_finds_its_movie() {
+        let mut found = soundcraft_video::probe(&soundcraft_video::synth::h264_mp4(30, 10).unwrap()).unwrap();
+        // Cut to one second of picture, with a last picture stored two frames too long.
+        (found.duration, found.untrimmed_duration) = (1.0, 32.0 / 24.0);
+        let kept = |duration: f64| soundcraft_model::VideoSource {
+            id: SourceId(1),
+            name: "picture".into(),
+            path: "picture.mov".into(),
+            width: found.width,
+            height: found.height,
+            frame_rate: found.frame_rate,
+            duration,
+            codec: found.codec.clone(),
+            offline: None,
+        };
+        assert!(same_picture(&kept(32.0 / 24.0), &found), "saved by an older version");
+        assert!(same_picture(&kept(1.0), &found));
+        assert!(!same_picture(&kept(27.0 / 24.0), &found), "another cut");
     }
 }
 

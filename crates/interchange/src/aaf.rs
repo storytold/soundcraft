@@ -1637,19 +1637,24 @@ pub struct WavInfo {
     pub channels: u16,
     pub sample_rate: u32,
     pub frames: u64,
+    /// The length of the samples in bytes, as the header gives it: a file cut short has fewer.
+    pub bytes: u64,
 }
 
 const KSDATAFORMAT_SUBTYPE_PCM: [u8; 16] = [1, 0, 0, 0, 0, 0, 0x10, 0, 0x80, 0, 0, 0xaa, 0, 0x38, 0x9b, 0x71];
 const KSDATAFORMAT_SUBTYPE_IEEE_FLOAT: [u8; 16] = [3, 0, 0, 0, 0, 0, 0x10, 0, 0x80, 0, 0, 0xaa, 0, 0x38, 0x9b, 0x71];
 
-/// Integer and floating-point PCM RIFF/WAVE only (formats 1 and 3, or WAVE_FORMAT_EXTENSIBLE with
-/// either subtype).
+/// Integer and floating-point PCM WAVE only (formats 1 and 3, or WAVE_FORMAT_EXTENSIBLE with either
+/// subtype). A file over 4 GiB is an RF64 (or BW64) one: its `ds64` chunk holds the length of the
+/// samples, which doesn't fit in the `data` chunk's own 32 bits (EBU Tech 3306).
 pub fn wav_info<R: Read + Seek>(mut r: R) -> std::result::Result<WavInfo, String> {
     let mut head = [0u8; 12];
     r.read_exact(&mut head).map_err(|_| "not a RIFF/WAVE file".to_string())?;
-    if &head[..4] != b"RIFF" || &head[8..] != b"WAVE" {
+    let long = matches!(&head[..4], b"RF64" | b"BW64");
+    if !(long || &head[..4] == b"RIFF") || &head[8..] != b"WAVE" {
         return Err("Only mono/stereo PCM WAV supported (not RIFF/WAVE)".into());
     }
+    let mut long_data: Option<u64> = None;
     let mut fmt: Option<(u32, u16, u16)> = None;
     for _ in 0..4096 {
         let mut ch = [0u8; 8];
@@ -1675,13 +1680,22 @@ pub fn wav_info<R: Read + Seek>(mut r: R) -> std::result::Result<WavInfo, String
                 fmt = Some((rate, channels, bits));
                 r.seek(SeekFrom::Current(i64::try_from(padded).unwrap_or(i64::MAX) - f.len() as i64)).map_err(|e| e.to_string())?;
             }
+            b"ds64" if long && size >= 16 => {
+                // The size of the whole file, then that of the samples.
+                let mut sizes = [0u8; 16];
+                r.read_exact(&mut sizes).map_err(|_| "truncated WAV ds64 chunk".to_string())?;
+                let [_, _, _, _, _, _, _, _, data @ ..] = sizes;
+                long_data = Some(u64::from_le_bytes(data));
+                r.seek(SeekFrom::Current(i64::try_from(padded - 16).map_err(|e| e.to_string())?)).map_err(|e| e.to_string())?;
+            }
             b"data" => {
+                let size = if long && size == u32::MAX { long_data.ok_or("WAV data size missing (no ds64 chunk)")? } else { u64::from(size) };
                 let (sample_rate, channels, bits) = fmt.ok_or("WAV data before fmt chunk")?;
                 let frame = u64::from(channels) * u64::from(bits.div_ceil(8));
                 if frame == 0 || sample_rate == 0 {
                     return Err("invalid WAV format".into());
                 }
-                return Ok(WavInfo { channels, sample_rate, frames: u64::from(size) / frame });
+                return Ok(WavInfo { channels, sample_rate, frames: size / frame, bytes: size });
             }
             _ => {
                 r.seek(SeekFrom::Current(i64::try_from(padded).map_err(|e| e.to_string())?)).map_err(|e| e.to_string())?;
@@ -1803,13 +1817,43 @@ mod tests {
     #[test]
     fn wav_headers_are_read_without_sample_data() {
         let info = wav_info(std::io::Cursor::new(wav(1, 2, 24, 6 * 1000, 3))).unwrap();
-        assert_eq!(info, WavInfo { channels: 2, sample_rate: 48000, frames: 1000 });
+        assert_eq!(info, WavInfo { channels: 2, sample_rate: 48000, frames: 1000, bytes: 6000 });
         let info = wav_info(std::io::Cursor::new(wav(3, 1, 32, 400, 0))).unwrap();
-        assert_eq!(info, WavInfo { channels: 1, sample_rate: 48000, frames: 100 });
+        assert_eq!(info, WavInfo { channels: 1, sample_rate: 48000, frames: 100, bytes: 400 });
         assert_eq!(wav_info(std::io::Cursor::new(wav(3, 1, 64, 800, 0))).unwrap().frames, 100);
         assert!(wav_info(std::io::Cursor::new(wav(3, 1, 16, 400, 0))).is_err(), "there is no 16-bit float");
         assert!(wav_info(std::io::Cursor::new(wav(17, 1, 4, 400, 0))).is_err(), "ADPCM");
         assert!(wav_info(std::io::Cursor::new(b"RIFX\0\0\0\0WAVE".to_vec())).is_err());
+    }
+
+    /// [`wav`] as an RF64 or BW64 file (`form`) whose `ds64` chunk, when there is one, gives the length of the samples.
+    fn long_wav(form: &[u8; 4], ds64: Option<u64>, data: u32) -> Vec<u8> {
+        let mut v = [&form[..], &[0xff; 4], b"WAVE"].concat();
+        if let Some(samples) = ds64 {
+            v.extend(b"ds64");
+            v.extend(28u32.to_le_bytes());
+            v.extend((samples + 100).to_le_bytes());
+            v.extend(samples.to_le_bytes());
+            v.extend([0; 12]);
+        }
+        v.extend(&wav(1, 2, 24, data, 3)[12..]);
+        v
+    }
+
+    #[test]
+    fn a_wav_over_4_gib_gives_its_length_in_a_chunk_of_its_own() {
+        let info = |wav: Vec<u8>| wav_info(std::io::Cursor::new(wav));
+        for form in [b"RF64", b"BW64"] {
+            let found = info(long_wav(form, Some(6 * 1_000_000_000), u32::MAX)).unwrap();
+            assert_eq!(found, WavInfo { channels: 2, sample_rate: 48000, frames: 1_000_000_000, bytes: 6_000_000_000 });
+            // A writer that ends up below 4 GiB may keep the length where a RIFF file has it.
+            assert_eq!(info(long_wav(form, Some(0), 6 * 1000)).unwrap().frames, 1000);
+            assert!(info(long_wav(form, None, u32::MAX)).is_err(), "nothing says how long it is");
+            let cut_off = long_wav(form, Some(6 * 1000), u32::MAX);
+            assert!(info(cut_off[..30].to_vec()).is_err());
+        }
+        // In a RIFF file such a chunk has no meaning.
+        assert_eq!(info(long_wav(b"RIFF", Some(6 * 1_000_000_000), 6 * 1000)).unwrap().frames, 1000);
     }
 
     /// The line of an edit that begins at `start` and has these points (position in it, gain): samples and decibels.

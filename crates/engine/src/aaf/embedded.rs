@@ -175,7 +175,7 @@ impl Media {
     fn cost(&self, source: usize, frames: u64, sr: u32) -> Option<u64> {
         match self.linked(source) {
             Some(file) if file.missing || self.takes_nothing(source) => Some(0),
-            Some(file) => super::held_cost(frames, file.channels, file.sample_rate != sr),
+            Some(file) => super::held_cost(file, frames, file.sample_rate != sr),
             None => frames.checked_mul(self.document().sources[source].channels.into()),
         }
     }
@@ -1067,7 +1067,7 @@ pub(super) fn import(engine: &Engine, token: &Value, params: &Value) -> Result<(
                     continue;
                 };
                 if file.missing || preview.takes_nothing(index) {
-                    let cost = super::held_cost(src.frames, file.channels, file.sample_rate != rate);
+                    let cost = super::held_cost(file, src.frames, file.sample_rate != rate);
                     held = add_held(held, cost)?;
                 }
                 incoming.pool.insert(id, audio);

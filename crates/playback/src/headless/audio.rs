@@ -89,8 +89,10 @@ pub(super) fn record(devices: &Devices, e: &mut Engine, id: &str, seconds: f64) 
     let pass = Pass { from: start, end: Some(end), looped: None, punch: Some(Range::new(start, end)), seconds };
     // Before the input is armed: a slow read is no part of the take.
     cue(e, pass);
-    let takes: Vec<Take> =
-        plan.iter().map(|(track, from, path)| Take { track: *track, path: path.clone(), channels: from.channels(), bus: false }).collect();
+    let takes: Vec<Take> = plan
+        .iter()
+        .map(|(track, from, path)| Take { track: *track, path: path.clone(), channels: from.channels(), bus: false, input_offset: 0 })
+        .collect();
     let inputs = plan.into_iter().filter_map(|(track, from, path)| match from {
         TakePlan::Input(channels) => Some((track, channels, path)),
         TakePlan::Bus(..) => None,
@@ -175,7 +177,7 @@ fn check(e: &Engine) -> Result<Result<Option<PathBuf>, EngineError>, String> {
         return Err("audio and MIDI tracks are both record-enabled: without the open SoundCraft window they record one after the other".into());
     }
     if io::take_inputs(s, 0).any(|(_, from)| matches!(from, TakePlan::Bus(..))) {
-        return needs_window("recording a bus");
+        return needs_window("recording a bus or an instrument's output");
     }
     if s.edit.loop_record && crate::loops(soundcraft_engine::playback_range(s)) {
         return needs_window("Loop Record on audio tracks (`options.loop_record`)");

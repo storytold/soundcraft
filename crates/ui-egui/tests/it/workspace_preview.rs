@@ -498,6 +498,54 @@ fn a_folder_kept_as_a_favorite_is_one_click_away() {
     assert!(h.state().ui.workspace_favorites.is_empty() && h.query_by_role_and_label(Role::Button, &name).is_none());
 }
 
+/// Drags the row of `name` to `to`, without letting go.
+fn drag_row(h: &mut Harness<'_, SoundApp>, name: &str, to: egui::Pos2) {
+    let from = h.get_by_role_and_label(Role::ListBoxOption, name).rect().center();
+    h.drag_at(from);
+    h.run_steps(1);
+    for part in [0.3, 0.7, 1.0] {
+        h.hover_at(from.lerp(to, part));
+        h.run_steps(1);
+    }
+}
+
+#[test]
+fn a_file_dragged_onto_a_track_lands_there_and_nowhere_else() {
+    let (mut h, _dir) = workspace(1);
+    let window = h.get_by_role_and_label(Role::ListBoxOption, "Bass.wav").rect();
+    // The lowest audio track in view, clear of the window.
+    let (track, lane) = {
+        let app = h.state();
+        let tl = app.edit_layout.timeline;
+        let audio = |id: &u64| app.engine.session().tracks.iter().any(|t| t.id.0 == *id && t.kind == soundcraft_model::TrackKind::Audio);
+        let mut rows = app.edit_layout.rows.iter().filter(|(id, r)| audio(id) && r[3] <= tl[3]);
+        let (id, r) = rows.next_back().unwrap();
+        (*id, egui::pos2(tl[2] - 60.0, f32::midpoint(r[1], r[3])))
+    };
+    assert!(lane.x > window.right() || lane.y > window.bottom() + 300.0, "{lane:?} is under the window {window:?}");
+    let clips = |h: &Harness<'_, SoundApp>| h.state().engine.session().tracks.iter().map(|t| (t.id.0, t.clips().len())).collect::<Vec<_>>();
+    let before = clips(&h);
+    let undo = h.state().engine.undo_history().len();
+
+    // Let go over the window, or after Escape, it goes nowhere.
+    drag_row(&mut h, "Bass.wav", window.center() + vec2(0.0, 40.0));
+    h.drop_at(window.center() + vec2(0.0, 40.0));
+    h.run_steps(3);
+    drag_row(&mut h, "Bass.wav", lane);
+    press(&mut h, Key::Escape);
+    h.drop_at(lane);
+    h.run_steps(3);
+    assert!(h.state().ui.show_workspace, "Escape only ends the drag");
+    assert_eq!((clips(&h), h.state().engine.undo_history().len()), (before.clone(), undo));
+
+    drag_row(&mut h, "Bass.wav", lane);
+    h.drop_at(lane);
+    until(&mut h, |h| clips(h) != before);
+    let grown: Vec<_> = clips(&h).iter().zip(&before).filter(|(a, b)| a != b).map(|(a, _)| a.0).collect();
+    assert_eq!(grown, [track]);
+    assert_eq!(h.state().engine.undo_history().len(), undo + 1);
+}
+
 /// A new favorite is saved at once, as a new recent session is, and not only when the app is closed.
 #[test]
 fn a_new_favorite_is_saved_at_once() {
@@ -506,6 +554,108 @@ fn a_new_favorite_is_saved_at_once() {
     click(&mut h, Role::Button, "Favorite folder");
     assert_eq!(h.state().ui.workspace_favorites.len(), 1);
     assert!(h.state_mut().take_recent_changed());
+}
+
+/// A spot on the lowest audio track in view, clear of the window.
+fn lane(h: &Harness<'_, SoundApp>) -> egui::Pos2 {
+    let app = h.state();
+    let tl = app.edit_layout.timeline;
+    let audio = |id: u64| app.engine.session().tracks.iter().any(|t| t.id.0 == id && t.kind == soundcraft_model::TrackKind::Audio);
+    let (_, r) = app.edit_layout.rows.iter().rev().find(|(id, r)| audio(*id) && r[3] <= tl[3]).unwrap();
+    egui::pos2(tl[2] - 60.0, f32::midpoint(r[1], r[3]))
+}
+
+/// Every clip's track and place.
+fn clips_of(h: &Harness<'_, SoundApp>) -> Vec<(u64, i64)> {
+    let tracks = &h.state().engine.session().tracks;
+    tracks.iter().flat_map(|t| t.clips().iter().map(|c| (t.id.0, c.start))).collect()
+}
+
+/// The clips of every track after "Bass.wav" was dragged onto a lane and let go there, with what `then` gives for that
+/// spot in the same input as the release.
+fn clips_after(then: impl Fn(egui::Pos2) -> Option<egui::Event>) -> Vec<(u64, i64)> {
+    let (mut h, _dir) = workspace(1);
+    let clips = clips_of;
+    let lane = lane(&h);
+    let before = clips(&h);
+    drag_row(&mut h, "Bass.wav", lane);
+    let up = egui::Event::PointerButton { pos: lane, button: egui::PointerButton::Primary, pressed: false, modifiers: Modifiers::NONE };
+    h.input_mut().events.extend(std::iter::once(up).chain(then(lane)));
+    for _ in 0..150 {
+        h.run_steps(1);
+        if clips(&h) != before {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    clips(&h)
+}
+
+#[test]
+fn a_dragged_file_lands_where_it_was_let_go() {
+    use egui::{Event, PointerButton::Primary};
+    let there = clips_after(|_| None);
+    assert_ne!(there, clips_of(&workspace(1).0), "it landed");
+    assert_eq!(clips_after(|p| Some(Event::PointerMoved(p - vec2(200.0, 0.0)))), there, "the mouse moved on");
+    let again = |p| Event::PointerButton { pos: p - vec2(200.0, 0.0), button: Primary, pressed: true, modifiers: Modifiers::NONE };
+    assert_eq!(clips_after(|p| Some(again(p))), there, "the button is down again");
+    assert_eq!(clips_after(|_| Some(Event::PointerGone)), there, "a finger or a pen");
+}
+
+/// A finger that goes up the list scrolls it, one that goes sideways takes the file along.
+#[test]
+fn a_swipe_over_the_files_scrolls_them() {
+    let (mut h, dir) = workspace(1);
+    for i in 0..60 {
+        std::fs::copy(dir.path().join("Bass.wav"), dir.path().join(format!("Take {i:02}.wav"))).unwrap();
+    }
+    let row = |h: &Harness<'_, SoundApp>| h.query_by_role_and_label(Role::ListBoxOption, "Take 03.wav").map(|n| n.rect());
+    until(&mut h, |h| row(h).is_some());
+    let at = row(&h).unwrap().center();
+    let touch = |h: &mut Harness<'_, SoundApp>, phase, pos: egui::Pos2| {
+        let (device_id, id) = (egui::TouchDeviceId(1), egui::TouchId(1));
+        h.event(egui::Event::Touch { device_id, id, phase, pos, force: None });
+        h.event(egui::Event::PointerMoved(pos));
+        if let egui::TouchPhase::Start | egui::TouchPhase::End = phase {
+            let pressed = phase == egui::TouchPhase::Start;
+            h.event(egui::Event::PointerButton { pos, button: egui::PointerButton::Primary, pressed, modifiers: Modifiers::NONE });
+        }
+        h.run_steps(2);
+    };
+    let clips = |h: &Harness<'_, SoundApp>| h.state().engine.session().tracks.iter().map(|t| t.clips().len()).sum::<usize>();
+    let lane = lane(&h);
+    let before = clips(&h);
+    let swipe = |h: &mut Harness<'_, SoundApp>, way: egui::Vec2| {
+        touch(h, egui::TouchPhase::Start, at);
+        for part in [0.3, 0.6, 1.0] {
+            touch(h, egui::TouchPhase::Move, at + way * part);
+        }
+        h.run_steps(3);
+        let y = row(h).map(|r| r.center().y);
+        touch(h, egui::TouchPhase::End, at + way);
+        y
+    };
+    let y = swipe(&mut h, vec2(0.0, -40.0));
+    assert!(y.is_some_and(|y| y < at.y - 30.0), "{y:?} from {}", at.y);
+    assert_eq!(clips(&h), before);
+    // Back down, for the same file to be under the finger again.
+    swipe(&mut h, vec2(0.0, 60.0));
+    assert_eq!(swipe(&mut h, lane - at), Some(at.y), "the list stays where it is");
+    until(&mut h, |h| clips(h) > before);
+    // The system takes the touch away: the file isn't dragged any more, and the next tap lets go of nothing.
+    let before = clips(&h);
+    touch(&mut h, egui::TouchPhase::Start, at);
+    touch(&mut h, egui::TouchPhase::Move, lane);
+    h.event(egui::Event::Touch { device_id: egui::TouchDeviceId(1), id: egui::TouchId(1), phase: egui::TouchPhase::Cancel, pos: lane, force: None });
+    h.event(egui::Event::PointerGone);
+    h.run_steps(2);
+    touch(&mut h, egui::TouchPhase::Start, lane);
+    touch(&mut h, egui::TouchPhase::End, lane);
+    for _ in 0..30 {
+        h.run_steps(1);
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    assert_eq!(clips(&h), before);
 }
 
 /// Going to a favorite opens nothing of the folder that is left, and the list there takes the keyboard.

@@ -1,4 +1,4 @@
-use super::automation::{automation_id, breakpoint_at, plugin_range, shown_automation};
+use super::automation::{automation_id, breakpoint_at, lane_range, plugin_range, shown_automation, trim_delta};
 use super::clips::fade_control_position;
 use super::drag::{ClipDrag, crossfade_drag_range, crossfade_drag_span, drag_snap, fade_curve_drag_value, fade_drag_range, refuse_drop, spot_or_run};
 use super::gain_line::{self, GainHit, GainLane};
@@ -144,6 +144,8 @@ struct LaneCtx<'a> {
     at: Samples,
     eff: Tool,
     fade_corner: Option<bool>,
+    /// The automation a drag from here moves up and down.
+    trim: Option<(AutoParam, Option<Range>)>,
     /// The clips a drag from here crossfades.
     crossfade: Option<(ClipId, ClipId)>,
     selector_press: bool,
@@ -339,6 +341,18 @@ fn fade_corner_at(inp: &LaneInput<'_>, hits: &LaneHits<'_>) -> Option<bool> {
     }
 }
 
+/// The automation the Smart tool trims where it points, with the part of it: the top quarter of a lane that shows
+/// automation, away from its breakpoints. Inside a selection on the track only that moves, elsewhere the whole line.
+fn trim_automation_at(inp: &LaneInput<'_>, hits: &LaneHits<'_>) -> Option<(AutoParam, Option<Range>)> {
+    if inp.tool != Tool::Smart || hits.point_hit.is_some() || inp.origin.y > inp.lane.min.y + inp.lane.height() * 0.25 {
+        return None;
+    }
+    let param = shown_automation(inp.track)?;
+    let e = &inp.s.edit;
+    let within = e.selected_tracks.contains(&inp.track.id) && e.selection.contains(inp.at_origin);
+    Some((param, within.then_some(e.selection)))
+}
+
 /// The two audio clips that touch where the Smart tool points: at the bottom of the boundary between them, where a drag
 /// pulls out a crossfade. Clips too narrow to hold both that and the trim edges have none.
 fn crossfade_at(inp: &LaneInput<'_>, hits: &LaneHits<'_>) -> Option<(ClipId, ClipId)> {
@@ -363,6 +377,31 @@ fn crossfade_at(inp: &LaneInput<'_>, hits: &LaneHits<'_>) -> Option<(ClipId, Cli
     };
     // Where other fades or clips leave no room for one, the edge trims.
     pair.filter(|pair| crossfade_drag_range(inp.track, *pair, soundcraft_time::MAX_POSITION).is_some())
+}
+
+/// The cursor over the boundary a drag crossfades: the longest pull tells whether either clip has audio past the
+/// boundary, for on a stretched clip one sample can round to no change in the file.
+fn crossfade_cursor(ui: &Ui, s: &Session, track: TrackId, clips: (ClipId, ClipId), p: Pos2) {
+    if crossfade_drag_span(s, track, clips, soundcraft_time::MAX_POSITION).is_some() {
+        crate::icons::crossfade_cursor(ui.ctx(), p);
+    } else {
+        ui.ctx().set_cursor_icon(egui::CursorIcon::NotAllowed);
+    }
+}
+
+/// The automation trim a press here starts, if any. Command adds a breakpoint there instead and Shift extends the
+/// selection. A clip's fades and edges (`clip_control`) take the drag first. A lane the command would refuse is not offered.
+fn offered_trim(
+    app: &SoundApp,
+    track: TrackId,
+    inp: &LaneInput<'_>,
+    hits: &LaneHits<'_>,
+    mods: egui::Modifiers,
+    clip_control: bool,
+) -> Option<(AutoParam, Option<Range>)> {
+    trim_automation_at(inp, hits)
+        .filter(|_| !mods.command && !mods.shift && !clip_control && hits.curve_handle.is_none())
+        .filter(|(param, _)| soundcraft_engine::cmd::trimmable(&app.engine, track, param))
 }
 
 /// What the press grabs on the clip gain line, unless a fade handle, a Smart-tool trim edge or the clip gain
@@ -422,6 +461,19 @@ fn start_gesture(app: &mut SoundApp, ui: &mut Ui, c: &LaneCtx<'_>, resp: &egui::
             track: track.id,
             fade_in,
             to: if fade_in { range.end } else { range.start },
+        });
+        ui.ctx().request_repaint();
+    } else if resp.drag_started()
+        && let Some((param, range)) = &c.trim
+    {
+        let delta = trim_delta(lane, lane_range(track, param), origin.y - p.y);
+        app.gesture = Some(Gesture::TrimAutomation {
+            track: track.id,
+            param: param.clone(),
+            range: *range,
+            was: super::drag::trim_source(app, track.id, param),
+            from: origin.y,
+            delta,
         });
         ui.ctx().request_repaint();
     } else if resp.drag_started()
@@ -664,6 +716,7 @@ pub(super) fn lane_interaction(app: &mut SoundApp, ui: &mut Ui, track: &Track, l
     let fade_corner = fade_corner_at(&inp, &hits);
     // A Smart-tool trim edge keeps its press too, so neither a drag nor a Ctrl/Cmd-click there edits the gain line.
     let trim_edge = inp.tool == Tool::Smart && hits.hit.as_ref().is_some_and(|c| near_edge(&inp, c).is_some());
+    let trim_auto = offered_trim(app, track.id, &inp, &hits, mods, trim_edge || fade_corner.is_some());
     let crossfade = crossfade_at(&inp, &hits).filter(|_| gain_icon_at(origin).is_none());
     let gain_blocked = fade_corner.is_some() || trim_edge || gain_icon_at(origin).is_some();
     let gain = gain_hit_at(&inp, &hits, gain_blocked, command_click);
@@ -701,13 +754,7 @@ pub(super) fn lane_interaction(app: &mut SoundApp, ui: &mut Ui, track: &Track, l
         && resp.hovered()
         && app.gesture.is_none()
     {
-        // The longest pull tells whether either clip has audio past the boundary: on a stretched clip one sample can
-        // round to no change in the file.
-        if crossfade_drag_span(&s, track.id, clips, soundcraft_time::MAX_POSITION).is_some() {
-            crate::icons::crossfade_cursor(ui.ctx(), p);
-        } else {
-            ui.ctx().set_cursor_icon(egui::CursorIcon::NotAllowed);
-        }
+        crossfade_cursor(ui, &s, track.id, clips, p);
     }
     // Ctrl/Cmd-click on a clip in the Clip Gain view adds a gain breakpoint, unless a clip control is there.
     let gain_lane = GainLane { s: &then, track, tl, lane };
@@ -719,7 +766,12 @@ pub(super) fn lane_interaction(app: &mut SoundApp, ui: &mut Ui, track: &Track, l
         && fade_corner.is_none()
         && curve_handle.is_none()
         && gain_icon_at(p).is_none();
-    let selector_press = eff == Tool::Selector && fade_corner.is_none() && curve_handle.is_none() && gain_icon_at(origin).is_none();
+    if trim_auto.is_some() && resp.hovered() {
+        ui.ctx().set_cursor_icon(egui::CursorIcon::ResizeVertical);
+    }
+    // The press leaves the selection alone where a drag trims it; a click still places the insertion point.
+    let selector_press =
+        trim_auto.is_none() && eff == Tool::Selector && fade_corner.is_none() && curve_handle.is_none() && gain_icon_at(origin).is_none();
     // A Command-click keeps the prior selection; real drags still start their normal selection gesture.
     if selector_press
         && (!mods.command || (shown_automation(track).is_none() && !gain_add))
@@ -729,7 +781,7 @@ pub(super) fn lane_interaction(app: &mut SoundApp, ui: &mut Ui, track: &Track, l
         place_insertion(app, ui, &s, track.id, at, mods.shift);
     }
     let gain_drag = if resp.drag_started() { gain_icon_at(origin) } else { None };
-    let cx = LaneCtx { inp, hits, mods, p, at, eff, fade_corner, crossfade, selector_press, command_point, gain };
+    let cx = LaneCtx { inp, hits, mods, p, at, eff, fade_corner, trim: trim_auto, crossfade, selector_press, command_point, gain };
     match gain.filter(|_| resp.drag_started() && gain_drag.is_none()) {
         Some(h) => gain_line::start_drag(app, &gain_lane, h, origin),
         None => start_gesture(app, ui, &cx, &resp, gain_drag),

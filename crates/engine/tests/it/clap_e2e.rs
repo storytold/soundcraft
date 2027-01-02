@@ -34,8 +34,9 @@ fn install_fixture_now() {
     let dir = Path::new(env!("CARGO_TARGET_TMPDIR")).join(format!("engine-clap-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&dir);
     std::fs::create_dir_all(&dir).unwrap();
-    install::build_and_copy(&manifest, &target, lib, &dir.join("Fixture.clap"));
-    assert_eq!(soundcraft_clap_host::add_search_dir(&dir), 12);
+    install::build_and_copy(&manifest, &target, lib, &dir.join("Fixture.clap"), &[]);
+    // The plugins it exports are checked by id below (their count belongs to the clap-host tests).
+    assert!(soundcraft_clap_host::add_search_dir(&dir) > 0);
 }
 
 #[test]
@@ -931,6 +932,118 @@ fn a_mono_in_clap_plugin_makes_a_mono_aux_stereo_and_hears_both_sides() {
     assert!(out[0][2000].abs() > 0.01 && out[1][2000].abs() > 0.01, "the right side of the bus is heard: {} {}", out[0][2000], out[1][2000]);
     assert!(e.undo());
     assert_eq!(e.session().track(aux).unwrap().format, ChannelFormat::Mono);
+}
+
+/// An instrument's extra outputs are in its own stem, and that of a track that monitors one in the stem of that track:
+/// not in those of other tracks, and not twice (#1549).
+#[test]
+fn an_instruments_outputs_are_each_in_one_stem() {
+    install_fixture();
+    let mut e = Engine::default();
+    let mut add =
+        |name: &str, kind: &str| e.execute("track.new", &json!({"name": name, "kind": kind, "format": "stereo"})).unwrap()["tracks"][0].clone();
+    let (kit, kick, snare, _) = (add("Kit", "instrument"), add("Kick", "aux"), add("Snare", "audio"), add("Vox", "audio"));
+    // It has 16 outputs. The command wouldn't take it, as it says it is an effect.
+    e.session_mut().tracks[0].instrument = Some(soundcraft_model::Insert::new("clap:org.soundcraft.test.wide16"));
+    e.execute("mix.mute", &json!({"tracks": [kit], "value": true})).unwrap();
+    for (track, output) in [(&kick, 1), (&snare, 2)] {
+        e.execute("track.input", &json!({"tracks": [track], "input": format!("inst:Kit:{output}")})).unwrap();
+    }
+    e.execute("mix.solo_safe", &json!({"tracks": [kick], "value": true})).unwrap();
+    e.execute("mix.input_monitor", &json!({"tracks": [snare], "value": true})).unwrap();
+    // Muting the instrument leaves its extra outputs on: the mix is the two of them. It needs a stem, so not here.
+    let mix = soundcraft_mix::render_range(e.session(), Range::new(0, 4800), 512)[0][2000];
+    e.execute("mix.mute", &json!({"tracks": [kit], "value": false})).unwrap();
+    let main = soundcraft_mix::render_range(e.session(), Range::new(0, 4800), 512)[0][2000] - mix;
+
+    let dir = Path::new(env!("CARGO_TARGET_TMPDIR")).join(format!("instrument-output-stems-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    e.execute("file.bounce_stems", &json!({"dir": dir.to_string_lossy(), "bit_depth": "32f", "start": 0, "end": 4800})).unwrap();
+    let stem = |name: &str| {
+        let file = std::fs::read_dir(&dir).unwrap().map(|f| f.unwrap().path()).find(|p| p.to_string_lossy().contains(name)).unwrap();
+        craft_audio::decode(&std::fs::read(file).unwrap(), None).unwrap().1.channels[0][2000]
+    };
+    let (kit, snare, vox) = (stem("Kit"), stem("Snare"), stem("Vox"));
+    assert!(mix > 0.0 && main > 0.0 && snare > 0.0);
+    assert!(vox.abs() < 1e-6, "the instrument is in the stem of Vox: {vox}");
+    assert!((kit + snare - mix - main).abs() < 1e-4, "stems {kit} + {snare}, mix {}", mix + main);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// Muting an instrument leaves its extra outputs on, so what an aux plays of them is in a stem.
+#[test]
+fn a_muted_instruments_stem_holds_its_extra_outputs() {
+    install_fixture();
+    let mut e = Engine::default();
+    let mut add =
+        |name: &str, kind: &str| e.execute("track.new", &json!({"name": name, "kind": kind, "format": "stereo"})).unwrap()["tracks"][0].clone();
+    let (kit, kick) = (add("Kit", "instrument"), add("Kick", "aux"));
+    e.session_mut().tracks[0].instrument = Some(soundcraft_model::Insert::new("clap:org.soundcraft.test.wide16"));
+    e.execute("mix.mute", &json!({"tracks": [kit], "value": true})).unwrap();
+    let dir = Path::new(env!("CARGO_TARGET_TMPDIR")).join(format!("muted-instrument-stems-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    let mut stems = |input: &str| {
+        e.execute("track.input", &json!({"tracks": [kick], "input": input})).unwrap();
+        let mix = soundcraft_mix::render_range(e.session(), Range::new(0, 4800), 512).swap_remove(0);
+        let done = e.execute("file.bounce_stems", &json!({"dir": dir.to_string_lossy(), "bit_depth": "32f", "start": 0, "end": 4800})).unwrap();
+        let read = |f: &serde_json::Value| craft_audio::decode(&std::fs::read(f.as_str().unwrap()).unwrap(), None).unwrap().1.channels.swap_remove(0);
+        (mix, done["files"].as_array().unwrap().iter().map(read).collect::<Vec<_>>())
+    };
+    let (mix, files) = stems("inst:Kit:1");
+    assert!(mix[2000] > 0.0);
+    assert_eq!(files, [mix]);
+    assert!(stems("none").1.is_empty(), "nothing plays the instrument");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// The extra outputs leave an instrument before its fader, so a frozen aux that plays one stays frozen when it moves.
+/// Once the instrument plays into the aux's bus as well, it doesn't.
+#[test]
+fn a_frozen_aux_on_an_instruments_output_stays_when_the_instruments_fader_moves() {
+    install_fixture();
+    let mut e = Engine::default();
+    let mut add =
+        |name: &str, kind: &str| e.execute("track.new", &json!({"name": name, "kind": kind, "format": "stereo"})).unwrap()["tracks"][0].clone();
+    let (kit, kick, drums) = (add("Kit", "instrument"), add("Kick", "aux"), add("Drums", "aux"));
+    let s = e.session_mut();
+    let clip = Clip::midi(s.new_clip_id(), "part", 0, 4800, soundcraft_midi::Sequence::default());
+    s.tracks[0].playlist_mut().unwrap().clips.push(clip);
+    s.tracks[0].instrument = Some(soundcraft_model::Insert::new("clap:org.soundcraft.test.wide16"));
+    e.execute("track.input", &json!({"tracks": [kick], "input": "inst:Kit:1"})).unwrap();
+    e.execute("track.output", &json!({"tracks": [kick], "output": "Drum bus", "create_bus": true})).unwrap();
+    e.execute("track.input", &json!({"tracks": [drums], "input": "Drum bus"})).unwrap();
+    let frozen = |e: &Engine, name: &str| e.session().track_by_name(name).unwrap().frozen;
+    for (output, stays) in [("none", true), ("Drum bus", false)] {
+        e.execute("track.output", &json!({"tracks": [kit], "output": output})).unwrap();
+        e.execute("track.freeze", &json!({"tracks": ["Kick", "Drums"], "value": true})).unwrap();
+        e.execute("mix.volume", &json!({"track": kit, "db": if stays { -9.0 } else { -3.0 }})).unwrap();
+        assert_eq!((frozen(&e, "Kick"), frozen(&e, "Drums")), (true, stays), "the instrument plays into {output}");
+        e.execute("track.freeze", &json!({"tracks": ["Kick", "Drums"], "value": false})).unwrap();
+    }
+}
+
+/// A trim of a hosted parameter starts from what the plugin plays, or is refused: never from a default nobody chose.
+#[test]
+fn trimming_an_unstored_hosted_param_does_not_start_from_the_reported_default() {
+    install_fixture();
+    let mut e = Engine::default();
+    let s = e.session_mut();
+    let t = s.add_track(TrackKind::Audio, ChannelFormat::Mono, None);
+    s.pool.insert(SourceId(81), Arc::new(SourceAudio::new(AudioBuffer { sample_rate: 48_000, channels: vec![vec![0.25; 4800]] })));
+    let id = s.new_clip_id();
+    s.track_mut(t).unwrap().playlist_mut().unwrap().clips.push(Clip::audio(id, "dc", SourceId(81), 0, 0, 4800));
+    let at = |s: &soundcraft_model::Session| soundcraft_mix::render_range(s, Range::new(0, 4800), 512)[0][2000];
+    let dry = at(e.session());
+    e.execute("mix.insert", &json!({"track": t.0, "slot": 0, "plugin": "clap:org.soundcraft.test.gain"})).unwrap();
+    // Its own window set the gain to 0.5, which only its state holds.
+    let state: Vec<u8> = [0.5f64, 0.0].iter().flat_map(|v| v.to_le_bytes()).collect();
+    e.execute("mix.insert_state", &json!({"track": t.0, "slot": 0, "state": soundcraft_model::b64::encode(&state)})).unwrap();
+    let own = at(e.session());
+    assert!((own - 0.5 * dry).abs() < 1e-3, "own {own} dry {dry}");
+    let done = e.execute("automation.trim", &json!({"track": t.0, "param": "plugin:a:7", "delta": -0.1}));
+    let trimmed = at(e.session());
+    let still = done.is_err() && (trimmed - own).abs() < 1e-3;
+    assert!(still || (trimmed - 0.4 * dry).abs() < 1e-3, "a trim by -0.1 took the gain from {} to {}", own / dry, trimmed / dry);
 }
 
 /// Two tracks with a clip each, the first through a hosted gain and the second through a hosted plugin

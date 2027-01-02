@@ -910,6 +910,25 @@ fn an_exported_song_comes_back_the_same() {
     std::fs::remove_dir_all(dir).unwrap();
 }
 
+/// A WAV over 4 GiB is an RF64 file, and some recorders write every WAV that way.
+#[test]
+fn a_song_whose_audio_files_are_rf64_comes_in() {
+    use craft_audio::{BitDepth, EncodeFormat, EncodeOptions};
+    let dir = scratch("rf64");
+    let (path, audio) = (dir.join("Song.aaf"), dir.join("Song Audio Files"));
+    let mut e = song(ChannelFormat::Mono, false);
+    export(&mut e, &path, json!({"audio": "files"}));
+    let options = EncodeOptions::new(EncodeFormat::Wav).with_bit_depth(BitDepth::Int24).with_force_rf64(true);
+    for file in std::fs::read_dir(&audio).unwrap().map(|f| f.unwrap().path()) {
+        let (_, wav) = craft_audio::decode(&std::fs::read(&file).unwrap(), Some("wav")).unwrap();
+        let rf64 = craft_audio::encode(&wav, &options).unwrap();
+        assert!(rf64.starts_with(b"RF64"));
+        std::fs::write(&file, rf64).unwrap();
+    }
+    assert_cancels(&e, &import(&path, &audio), "RF64 audio files");
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
 /// Lines in decibels, over a long and a short stretch, up and down, and cut by the clip's edge.
 #[test]
 fn gain_lines_come_back_as_loud_as_they_were() {

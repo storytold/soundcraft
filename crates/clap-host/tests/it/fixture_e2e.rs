@@ -3,7 +3,7 @@
 
 use soundcraft_dsp::{Category, ParamAdmission, Unit};
 
-use crate::common::fixture_dir;
+use crate::common::{FIXTURE_PLUGINS, fixture_dir};
 
 const GAIN: &str = "clap:org.soundcraft.test.gain";
 const SYNTH: &str = "clap:org.soundcraft.test.synth";
@@ -12,7 +12,7 @@ const SYNTH: &str = "clap:org.soundcraft.test.synth";
 fn scan_lists_both_fixture_plugins() {
     let dir = fixture_dir();
     let found = soundcraft_clap_host::scan_paths(&[dir.to_path_buf()]);
-    assert_eq!(found.len(), 12);
+    assert_eq!(found.len(), FIXTURE_PLUGINS);
     let g = found.iter().find(|d| d.id == GAIN).unwrap();
     assert_eq!(g.name, "Fixture Gain");
     assert_eq!(g.vendor, "SoundCraft tests");
@@ -254,6 +254,34 @@ fn a_synth_that_was_off_plays_only_the_notes_after_it_is_back() {
     let block = render_block(p.as_mut());
     assert!(block[..10].iter().all(|x| x.abs() < 1e-6));
     assert!(block[10..].iter().all(|x| (x - 1.0).abs() < 1e-6), "an old release cut the new note short: {block:?}");
+}
+
+#[test]
+fn every_output_can_be_read_on_its_own() {
+    fixture_dir();
+    let mut p = soundcraft_clap_host::create("clap:org.soundcraft.test.wide16").unwrap();
+    p.prepare(48_000.0, 64, 2);
+    let names: Vec<String> = p.output_buses().iter().map(|b| b.name.clone()).collect();
+    assert_eq!(names.first().map(String::as_str), Some("wide 1"), "the main output comes first");
+    assert_eq!(names.get(4).map(String::as_str), Some("wide 5"));
+
+    let level = |p: &dyn soundcraft_dsp::Plugin, bus: usize| {
+        let mut dst = vec![vec![9.0f32; 64]; 2];
+        p.tap_output(bus, &mut dst, 64);
+        assert!(dst.iter().flatten().all(|x| *x == dst[0][0]), "uneven output {bus}: {dst:?}");
+        dst[0][0]
+    };
+    let mut io = vec![vec![0.0f32; 64]; 2];
+    p.process(&mut io, 64);
+    let main = level(p.as_ref(), 0);
+    assert!(main > 0.0 && io[0][0] == main);
+    assert!(level(p.as_ref(), 4) > level(p.as_ref(), 1), "each output has its own sound");
+    assert_eq!(level(p.as_ref(), names.len()), 9.0, "there is no such output");
+
+    // A block the plugin didn't play leaves nothing of the one before it in the outputs.
+    io[0].fill(2000.0);
+    p.process(&mut io, 64);
+    assert_eq!(level(p.as_ref(), 4), 0.0, "the last block sounded again");
 }
 
 #[test]

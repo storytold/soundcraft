@@ -37,6 +37,10 @@ pub fn ask_to_save(app: &mut SoundApp, id: &str, params: &Value) -> bool {
             return false;
         }
     }
+    // An armed transport would start a pass behind the question, at the first note with Wait for
+    // Note on, and the command would then replace the session without placing the take: it is
+    // disarmed first, and says so.
+    app.disarm_record_ready("Record Ready off: a question about unsaved changes opened.");
     // A Quit waiting for a running clip export was answered before: asking again takes that answer back, so the
     // export finishing can't close the window while this question is open. Its answer quits anew.
     #[cfg(not(target_arch = "wasm32"))]
@@ -177,7 +181,9 @@ pub(super) fn open_pending_session(app: &mut SoundApp) {
     if crate::menus::refuse_while_recording(app, "session.open").is_some() {
         return;
     }
-    let _ = app.run("transport.stop", json!({}));
+    // Stopped here, not by a queued request: that would run after a failed open and replace its
+    // error on the status line.
+    app.stop_play();
     // A punch still in its tail is placed first, so its live plan isn't kept as one still waiting.
     app.settle_take_tail();
     app.finish_waiting_pass();

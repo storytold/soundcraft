@@ -11,11 +11,15 @@ pub(crate) fn route_name(app: &SoundApp, r: &Route) -> String {
         Route::Main => app.engine.session().outputs.first().map_or_else(|| crate::localization::text("Out 1-2").to_string(), |o| o.name.clone()),
         Route::Bus(b) => app.engine.session().bus(*b).map_or_else(|| "bus?".into(), |b| b.name.clone()),
         Route::Hardware(h) => h.clone(),
-        // Input-side only: a multi-out instrument's auxiliary bus picked as a track input
-        // (craft-libs scraft-format). Named by its track and output number.
         Route::Instrument { track, bus } => {
             let name = app.engine.session().track(*track).map_or_else(|| "?".into(), |t| t.name.clone());
-            format!("{name} — Out {}", u16::from(*bus) + 1)
+            let outs = app.player.as_ref().map_or_else(Vec::new, |p| p.instrument_outs());
+            let out = outs
+                .iter()
+                .find(|(t, _)| t == track)
+                .and_then(|(_, o)| o.get(usize::from(*bus)))
+                .map_or_else(|| format!("Out {}", u16::from(*bus) + 1), |o| o.name.clone());
+            format!("{name} — {out}")
         }
     }
 }
@@ -189,17 +193,19 @@ pub(crate) fn midi_output_selector(app: &SoundApp, track: &Track) -> MidiOutputS
 
 /// The output selector of a Mix strip: the track's audio output, and after it the port and channel a MIDI or instrument
 /// track plays to. A MIDI track with no instrument makes no sound of its own, so it shows only the port.
-pub(crate) fn strip_output(app: &SoundApp, track: &Track) -> MidiOutputSelector {
+pub(crate) fn strip_output(app: &SoundApp, track: &Track, hovered: bool) -> MidiOutputSelector {
     let audio = output_name(app, &track.mixer.output);
     let plays_out = track.kind.is_midi() && soundcraft_model::MidiOutput::of(&app.engine.session().edit, track.id).is_some();
+    if plays_out && track.kind == TrackKind::Midi && track.instrument.is_none() {
+        return midi_output_selector(app, track);
+    }
+    let details = app.player.as_ref().filter(|_| hovered).and_then(|player| route_details(app, track, false, player.device_channel_names()));
     if !plays_out {
-        return MidiOutputSelector { text: audio, missing: false, tooltip: crate::localization::text("Output").to_string() };
+        let tooltip = details.unwrap_or_else(|| crate::localization::text("Output").to_string());
+        return MidiOutputSelector { text: audio, missing: false, tooltip };
     }
     let midi = midi_output_selector(app, track);
-    if track.kind == soundcraft_model::TrackKind::Midi && track.instrument.is_none() {
-        return midi;
-    }
-    let tooltip = format!("{}\n{}", crate::localized_format!("Output: {output}", output = audio), midi.tooltip);
+    let tooltip = format!("{}\n{}", crate::localized_format!("Output: {output}", output = details.as_deref().unwrap_or(&audio)), midi.tooltip);
     MidiOutputSelector { text: format!("{audio} + {}", midi.text), missing: midi.missing, tooltip }
 }
 
@@ -337,26 +343,29 @@ fn track_destinations(s: &soundcraft_model::Session, source: TrackId) -> Vec<(Tr
 pub(crate) fn route_popup(app: &mut SoundApp, resp: &egui::Response, id: TrackId, input: bool) {
     let midi = input && app.engine.session().track(id).is_some_and(|t| t.kind.is_midi());
     let popup = egui::Popup::menu(resp).close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside);
-    let width_key = popup.get_id().with("input_width");
+    let input_key = popup.get_id().with("input_layout");
     let was_open = popup.is_open();
     popup.show(|ui| {
         if midi {
             midi_input_menu(app, ui, id);
             return;
         }
-        // Query only when opening the selector, never on each frame of the popup. The output
-        // selector lists the output paths, whatever the device's width.
-        let channels = if input {
-            let cached = was_open.then(|| ui.data(|data| data.get_temp(width_key))).flatten();
-            cached.unwrap_or_else(|| {
-                let channels = app.available_input_channels();
-                ui.data_mut(|data| data.insert_temp(width_key, channels));
-                channels
-            })
+        // The input is read anew when the selector opens, not on each frame of the popup, and in
+        // the background: what is known shows meanwhile. The output selector lists the output
+        // paths, whatever the device's width.
+        let (channels, names) = if input {
+            if !was_open {
+                ui.data_mut(|data| data.remove::<Looked>(input_key));
+            }
+            let again = looks_anew(app, ui, input_key);
+            if app.read_input(again) {
+                ui.ctx().request_repaint_after(ANSWER_CHECK);
+            }
+            app.available_input_layout()
         } else {
-            0
+            (0, app.player.as_ref().map(|player| player.device_channel_names().to_vec()).unwrap_or_default())
         };
-        route_menu(app, ui, id, input, channels);
+        route_menu(app, ui, id, input, channels, &names);
     });
 }
 
@@ -365,17 +374,36 @@ pub(crate) fn route_popup(app: &mut SoundApp, resp: &egui::Response, id: TrackId
 /// Setup holds are offered; Default there makes one for every pair of the device. A path whose
 /// device has not answered yet is labelled "Opening", and can still be chosen.
 pub(crate) fn output_path_choices(app: &SoundApp) -> Vec<(String, String)> {
+    output_path_rows(app).into_iter().map(|(label, value, ..)| (label, value)).collect()
+}
+
+/// [`output_path_choices`], each with the first hardware output (from 0) and the number of outputs
+/// it plays on.
+fn output_path_rows(app: &SoundApp) -> Vec<(String, String, usize, usize)> {
     let session = app.engine.session();
     let main_name = session.outputs.first().map_or_else(|| "Out 1-2".to_string(), |o| o.name.clone());
-    let mut choices = vec![(main_name, "main".to_string())];
-    choices.extend(session.outputs.iter().skip(1).map(|path| {
+    let (main_first, main_width) = main_span(app);
+    let mut rows = vec![(main_name, "main".to_string(), main_first, main_width)];
+    rows.extend(session.outputs.iter().skip(1).map(|path| {
         let (first, count) = (usize::from(path.first_channel), path.format.channels());
         // A path on a device that has not answered yet may still be refused: say so, as I/O Setup does.
         let opening = crate::panels::more_outputs::connected(app, first, count) && !crate::panels::more_outputs::confirmed(app, first, count);
         let label = if opening { format!("{} ({})", path.name, crate::localization::text("Opening")) } else { path.name.clone() };
-        (label, path.name.clone())
+        (label, path.name.clone(), first, count)
     }));
-    choices
+    rows
+}
+
+/// The first channel (from 0) and the number of channels of the main device that the main mix plays
+/// on: its path's, or from channel 0 when it does not fit there, folded to stereo or mono on a
+/// device narrower than the mix. With no device, what the session says.
+pub(crate) fn main_span(app: &SoundApp) -> (usize, usize) {
+    let session = app.engine.session();
+    let mix = soundcraft_mix::main_channels(session);
+    match app.player.as_ref().map(|player| usize::from(player.main_device_channels)).filter(|&device| device > 0) {
+        Some(device) => (soundcraft_mix::main_first_channel(session, device), if mix <= device { mix } else { device.min(2) }),
+        None => (session.outputs.first().map_or(0, |path| usize::from(path.first_channel)), mix),
+    }
 }
 
 /// What other tracks than `id` have as their input (`input`) or as their output, by the names the commands take: the
@@ -394,10 +422,165 @@ fn used_by_others(s: &soundcraft_model::Session, id: TrackId, input: bool) -> (H
             Route::Main if !input => paths.extend(["main".to_string()]),
             Route::Hardware(h) if s.outputs.first().is_some_and(|o| o.name.eq_ignore_ascii_case(h)) => paths.extend(["main".to_string()]),
             Route::Hardware(h) => paths.extend(s.outputs.iter().find(|o| o.name.eq_ignore_ascii_case(h)).map(|o| o.name.clone())),
+            Route::Instrument { track, bus } if input => paths.extend([format!("inst:{}:{bus}", track.0)]),
             Route::Main | Route::Instrument { .. } | Route::None => {}
         }
     }
     (paths, busses)
+}
+
+/// The device's name for `width` channels from `first` (0-based): "ADAT 1", "Analog 1-2",
+/// "Analog 8–Mic 9" for a pair across two groups, or every group of a wider span: "Phones 11-12,
+/// AES L-R, ADAT 1-2". `None` when the device leaves any of them unnamed or names them only by
+/// number.
+pub(crate) fn channel_span(names: &[String], first: usize, width: usize) -> Option<String> {
+    let span = names.get(first..first.checked_add(width)?)?;
+    fn named(name: &str) -> Option<&str> {
+        let name = name.trim();
+        (!name.is_empty() && !name.chars().all(|c| c.is_ascii_digit())).then_some(name)
+    }
+    let group = |name: &str| name.rsplit_once(' ').map(|(group, _)| group.to_string());
+    // Each run of channels of one group: its first name, and the number of its last channel.
+    let mut runs: Vec<(&str, Option<&str>)> = Vec::new();
+    for name in span {
+        let name = named(name)?;
+        match (runs.last_mut(), name.rsplit_once(' ')) {
+            (Some((first, last)), Some((same, number))) if group(first).as_deref() == Some(same) => *last = Some(number),
+            _ => runs.push((name, None)),
+        }
+    }
+    match runs.as_slice() {
+        [] => None,
+        [(a, None), (b, None)] if width == 2 => Some(format!("{a}–{b}")),
+        _ => Some(
+            runs.iter()
+                .map(|(first, last)| last.map_or_else(|| (*first).to_string(), |last| format!("{first}-{last}")))
+                .collect::<Vec<_>>()
+                .join(", "),
+        ),
+    }
+}
+
+/// A path's row of the input or output menu, as (label, the route the command is given, the names
+/// of its channels): the label is [`with_channel_names`], and the search also finds each channel's
+/// own name, one per line.
+fn named_row(label: String, value: String, names: &[String], first: usize, width: usize) -> (String, String, String) {
+    if names.is_empty() {
+        return (label, value, String::new());
+    }
+    let channels = names.iter().skip(first).take(width).map(|name| name.trim()).collect::<Vec<_>>().join("\n");
+    (with_channel_names(label, names, first, width), value, channels)
+}
+
+/// `label` followed by the device's name for its channels: "In 15 (ADAT 1)". Only the menu and
+/// tooltip text change; the route keeps the numbered name, so sessions open the same on any
+/// interface.
+fn with_channel_names(label: String, names: &[String], first: usize, width: usize) -> String {
+    match channel_span(names, first, width) {
+        Some(name) if !name.eq_ignore_ascii_case(&label) => format!("{label} ({name})"),
+        _ => label,
+    }
+}
+
+/// The route a selector shows, followed by the device's names for its channels: "In 15 (ADAT 1)",
+/// "Cue (Phones 9-10)". The closed selector keeps showing the path name alone, so it reads the same
+/// on any interface; the device's names appear in this tooltip instead. `None` for a bus, a MIDI
+/// input, no input, or when the device does not name every one of the channels. `names` are the
+/// device's names in that direction.
+pub(crate) fn route_details(app: &SoundApp, track: &Track, input: bool, names: &[String]) -> Option<String> {
+    let session = app.engine.session();
+    let (label, first, width) = if input {
+        if track.kind.is_midi() {
+            return None;
+        }
+        let Route::Hardware(route) = &track.mixer.input else { return None };
+        // The channel a saved spelling really takes: an aux or folder track plays it live, an
+        // audio track records it.
+        let first = if soundcraft_mix::reads_bus(track) {
+            soundcraft_mix::live_input_start(route)?
+        } else {
+            soundcraft_engine::no_input::recorded_input_start(route)
+        };
+        // A mono device feeds every channel of a track routed to its first input.
+        let width = if first == 0 && names.len() == 1 { 1 } else { track.channels().max(1) };
+        (input_name(app, track), first, width)
+    } else {
+        let label = route_name(app, &track.mixer.output);
+        match &track.mixer.output {
+            Route::Main => {
+                let (first, width) = main_span(app);
+                (label, first, width)
+            }
+            Route::Hardware(name) => {
+                let (index, path) = session.outputs.iter().enumerate().find(|(_, path)| path.name.eq_ignore_ascii_case(name))?;
+                // The first path by its name is the main mix.
+                let (first, width) = if index == 0 { main_span(app) } else { (usize::from(path.first_channel), path.format.channels()) };
+                (label, first, width)
+            }
+            _ => return None,
+        }
+    };
+    let detailed = with_channel_names(label.clone(), names, first, width);
+    (detailed != label).then_some(detailed)
+}
+
+/// When a selector last showed the audio input: the pass, and the devices' generation then.
+type Looked = (u64, u64);
+
+/// How often a selector that waits for the input to be read looks for the answer.
+const ANSWER_CHECK: std::time::Duration = std::time::Duration::from_millis(100);
+
+/// Whether the selector at `key` has just begun to show the audio input, so the input is to be
+/// read again: it did not show it in the pass before, or the audio devices have been replaced
+/// since. Nothing is remembered while an input is open (it answers itself) or while the output
+/// device has not answered (nothing is read then).
+fn looks_anew(app: &SoundApp, ui: &Ui, key: egui::Id) -> bool {
+    if app.recorder.is_some() || !app.input_answers() {
+        ui.data_mut(|data| data.remove::<Looked>(key));
+        return false;
+    }
+    let (pass, generation) = (ui.ctx().cumulative_pass_nr(), app.input_generation());
+    let kept = ui.data(|data| data.get_temp::<Looked>(key)).is_some_and(|(asked, of)| asked + 1 >= pass && of == generation);
+    ui.data_mut(|data| data.insert_temp(key, (pass, generation)));
+    !kept
+}
+
+/// The tooltip of a track's input or output selector at `rect`: [`route_details`] while the
+/// pointer is over it, else `fallback` ("Input" or "Output", translated). With no input open the
+/// input's names are read in the background, once per hover (on Core Audio on macOS only; other
+/// audio systems give no names, and the device is not asked): `fallback` shows until the first
+/// answer.
+pub(crate) fn selector_tooltip(app: &mut SoundApp, ui: &Ui, rect: egui::Rect, track: &Track, input: bool, fallback: &str) -> String {
+    tooltip_reading(app, ui, rect, track, input, fallback, SoundApp::read_input_names)
+}
+
+/// [`selector_tooltip`], having the input read with `read` ([`SoundApp::read_input_names`]).
+fn tooltip_reading(
+    app: &mut SoundApp,
+    ui: &Ui,
+    rect: egui::Rect,
+    track: &Track,
+    input: bool,
+    fallback: &str,
+    read: impl FnOnce(&mut SoundApp, bool) -> bool,
+) -> String {
+    // One mark for each selector drawn: the Edit window and a Mix window of its own show the same
+    // track, and the one without the pointer must not clear the other's.
+    let key = ui.scope_id().with(("route-selector-names", ui.ctx().viewport_id(), track.id.0, input));
+    if !ui.rect_contains_pointer(rect) {
+        ui.data_mut(|data| data.remove::<Looked>(key));
+        return fallback.to_string();
+    }
+    let names = if input {
+        let again = looks_anew(app, ui, key);
+        if read(app, again) {
+            ui.ctx().request_repaint_after(ANSWER_CHECK);
+        }
+        app.available_input_channel_names()
+    } else {
+        app.player.as_ref().map(|player| player.device_channel_names().to_vec()).unwrap_or_default()
+    };
+    route_details(app, track, input, &names).unwrap_or_else(|| fallback.to_string())
 }
 
 /// A path's row in the input or output menu, drawn by `draw`. One that another track uses is bold, and a screen reader
@@ -421,7 +604,8 @@ fn same_inputs(a: &str, b: &str, width: usize) -> bool {
 /// Input or output menu: no route and buses on both, plus the hardware inputs, or the output paths in I/O Setup and
 /// the Track submenu (not on a Master fader, whose output can't go to a track). `channels` is the device's input count (0 when unknown). Its search field takes typing at once
 /// and finds any of them, not just the buses: the tracks an output can go into show as "Track: name" rows.
-fn route_menu(app: &mut SoundApp, ui: &mut Ui, id: TrackId, input: bool, channels: usize) {
+/// `names` are the device's names for the channels in that direction (see [`channel_span`]).
+fn route_menu(app: &mut SoundApp, ui: &mut Ui, id: TrackId, input: bool, channels: usize, names: &[String]) {
     let hint = crate::localization::text(if input { "Search inputs…" } else { "Search outputs…" });
     let search = MenuSearch::show(ui, egui::Id::unique(("route-search", id.0, input)), hint);
     let many = many_tracks_hint(input, ui.ctx().os().is_mac());
@@ -429,8 +613,9 @@ fn route_menu(app: &mut SoundApp, ui: &mut Ui, id: TrackId, input: bool, channel
     // Room for the search field and, below the list, the "new bus" row and how to route more tracks.
     let list_height = (ui.ctx().content_rect().height() - 150.0).clamp(48.0, 420.0);
     let busses: Vec<String> = app.engine.session().busses.iter().map(|b| b.name.clone()).collect();
-    // (label, the route the command is given)
-    let mut fixed = vec![(crate::localization::text(if input { "no input" } else { "no output" }).to_string(), "none".to_string())];
+    // (label, the route the command is given, its channels' names)
+    let none = crate::localization::text(if input { "no input" } else { "no output" }).to_string();
+    let mut fixed = vec![(none, "none".to_string(), String::new())];
     let width = app.engine.session().track(id).map_or(1, |track| track.channels().max(1));
     if input {
         let highest = match channels {
@@ -440,22 +625,24 @@ fn route_menu(app: &mut SoundApp, ui: &mut Ui, id: TrackId, input: bool, channel
             1 => width,
             known => known,
         };
+        let named_width = if channels == 1 { 1 } else { width };
         fixed.extend((width..=highest).map(|last| {
             let first = last + 1 - width;
-            if width == 1 {
+            let (label, value) = if width == 1 {
                 (crate::localized_format!("In {}", first), format!("In {first}"))
             } else {
                 (crate::localized_format!("In {}-{}", first, last), format!("In {first}-{last}"))
-            }
+            };
+            named_row(label, value, names, first - 1, named_width)
         }));
         if let Some(track) = app.engine.session().track(id)
             && let Route::Hardware(name) = &track.mixer.input
-            && !fixed.iter().any(|(_, value)| value.eq_ignore_ascii_case(name) || same_inputs(value, name, width))
+            && !fixed.iter().any(|(_, value, _)| value.eq_ignore_ascii_case(name) || same_inputs(value, name, width))
         {
-            fixed.push((format!("{name} ({})", crate::localization::text("Unavailable")), name.clone()));
+            fixed.push((format!("{name} ({})", crate::localization::text("Unavailable")), name.clone(), String::new()));
         }
     } else {
-        fixed.extend(output_path_choices(app));
+        fixed.extend(output_path_rows(app).into_iter().map(|(label, value, first, width)| named_row(label, value, names, first, width)));
     }
     let to_tracks = !input && app.engine.session().track(id).is_some_and(|track| soundcraft_engine::cmd::output_routes_to_track(track.kind));
     let (used_paths, used_busses) = used_by_others(app.engine.session(), id, input);
@@ -465,12 +652,31 @@ fn route_menu(app: &mut SoundApp, ui: &mut Ui, id: TrackId, input: bool, channel
             || input && soundcraft_engine::no_input::numbered_inputs(value, width).any(|i| used_paths.contains(&format!("In {i}")))
     };
     let row = |ui: &mut Ui, highlighted: bool, label: &str, used: bool| path_row(ui, label, used, |ui, text| styled_menu_row(ui, highlighted, text));
+    // Multi-out instruments: each output bus a plugin reports, readable as an input on aux
+    // and folder tracks ("Drums — Out 2").
+    let inst_rows: Vec<(String, String)> = if input {
+        app.player
+            .as_ref()
+            .map_or_else(Vec::new, |p| p.instrument_outs())
+            .iter()
+            // One with a single output has nothing to send elsewhere.
+            .filter(|(_, outs)| outs.len() > 1)
+            .flat_map(|(t, outs)| {
+                let name = app.engine.session().track(*t).map_or_else(|| "?".to_string(), |tr| tr.name.clone());
+                outs.iter().enumerate().map(|(i, o)| (format!("{name} — {}", o.name), format!("inst:{}:{i}", t.0))).collect::<Vec<_>>()
+            })
+            .collect()
+    } else {
+        Vec::new()
+    };
     if search.typing() {
         // The fixed rows come first. A bus may have the name of a hardware input, so those rows say which they are.
-        let fixed_rows = fixed.iter().filter(|(l, _)| search.matches(l)).count();
-        let fixed = fixed.iter().map(|(label, value)| (label, value, path_used(value)));
-        let visible: Vec<(&String, &String, bool)> =
-            fixed.chain(busses.iter().map(|b| (b, b, used_busses.contains(b)))).filter(|(l, ..)| search.matches(l)).collect();
+        let found = |label: &str, channels: &str| search.matches(label) || search.matches(channels);
+        let fixed_rows = fixed.iter().filter(|(l, _, channels)| found(l, channels)).count();
+        let fixed = fixed.iter().filter(|(l, _, channels)| found(l, channels)).map(|(label, value, _)| (label, value, path_used(value)));
+        let busses = busses.iter().filter(|b| search.matches(b)).map(|b| (b, b, used_busses.contains(b)));
+        let instruments = inst_rows.iter().filter(|(l, _)| search.matches(l)).map(|(l, v)| (l, v, path_used(v)));
+        let visible: Vec<(&String, &String, bool)> = fixed.chain(busses).chain(instruments).collect();
         // The tracks the output can go into through a bus, found by name like the rest.
         let tracks: Vec<(TrackId, String)> = if to_tracks {
             track_destinations(app.engine.session(), id).into_iter().filter(|(_, name)| search.matches(name)).collect()
@@ -501,10 +707,12 @@ fn route_menu(app: &mut SoundApp, ui: &mut Ui, id: TrackId, input: bool, channel
     let mut picked = None;
     let bus_label = crate::localization::text("Bus");
     let mut bus_picked = false;
+    let mut instrument_picked = false;
     if input {
-        // One list for all of it, so the inputs of a wide interface and the buses below them can both be reached.
+        // One list for all of it, so the inputs of a wide interface and the buses and instruments' outputs below them
+        // can all be reached.
         egui::ScrollArea::vertical().id_salt("route_paths").max_height(list_height).show(ui, |ui| {
-            for (label, value) in &fixed {
+            for (label, value, _) in &fixed {
                 if path_row(ui, label, path_used(value), |ui, text| ui.action(text)) {
                     picked = Some(value);
                 }
@@ -517,17 +725,27 @@ fn route_menu(app: &mut SoundApp, ui: &mut Ui, id: TrackId, input: bool, channel
                     bus_picked = true;
                 }
             }
+            if !inst_rows.is_empty() {
+                ui.separator();
+                ui.strong(crate::localization::text("Instruments"));
+            }
+            for (label, value) in &inst_rows {
+                if row(ui, false, label, path_used(value)) {
+                    picked = Some(value);
+                    instrument_picked = true;
+                }
+            }
         });
     } else {
         let (no_output, paths) = fixed.split_at(1);
-        for (label, value) in no_output {
+        for (label, value, _) in no_output {
             if path_row(ui, label, false, |ui, text| ui.action(text)) {
                 picked = Some(value);
             }
         }
         let output = ui.menu_button(crate::localization::text("Output"), |ui| {
             egui::ScrollArea::vertical().id_salt("route_paths").max_height(list_height).show(ui, |ui| {
-                for (label, value) in paths {
+                for (label, value, _) in paths {
                     if path_row(ui, label, path_used(value), |ui, text| ui.action(text)) {
                         picked = Some(value);
                     }
@@ -556,8 +774,8 @@ fn route_menu(app: &mut SoundApp, ui: &mut Ui, id: TrackId, input: bool, channel
         }
     }
     if let Some(value) = picked {
-        // An input row other than "no input" is a hardware input, whatever bus has its name.
-        let hardware = input && !bus_picked && value.as_str() != "none";
+        // The input rows above the buses, other than "no input", are hardware inputs, whatever bus has their name.
+        let hardware = input && !bus_picked && !instrument_picked && value.as_str() != "none";
         assign_route(app, ui, id, input, value, hardware, bus_picked);
         ui.close();
         return;
@@ -667,6 +885,8 @@ fn track_targets(s: &Session, clicked: TrackId, reach: Reach, destination: Track
 enum Pick {
     HardwareInput,
     BusInput,
+    /// One output of a multi-output instrument.
+    InstrumentInput,
     NoInput,
     Output,
 }
@@ -678,6 +898,7 @@ impl Pick {
             (false, _) => Self::Output,
             (true, true) => Self::HardwareInput,
             (true, false) if value.eq_ignore_ascii_case("none") => Self::NoInput,
+            (true, false) if value.starts_with("inst:") => Self::InstrumentInput,
             (true, false) => Self::BusInput,
         }
     }
@@ -712,7 +933,7 @@ struct Reached {
 /// The tracks a pick reaches. The clicked track always takes the pick and comes first, as a new bus
 /// takes the format of the first track; the others follow in session order:
 /// - a hardware input goes to audio tracks and selected aux tracks. A pick for all tracks
-///   leaves aux returns on their buses. A bus input goes to audio and aux tracks;
+///   leaves aux returns on their buses. A bus or an instrument's output goes to audio and aux tracks;
 ///   "none" goes to both. An output also goes to instrument tracks, MIDI tracks that play an instrument
 ///   and routing folders. A folder's input stays: it is the bus its members play into, and another
 ///   would silence them;
@@ -812,7 +1033,7 @@ fn route_summary(input: bool, reached: &Reached, counted: Option<(String, String
 
 #[cfg(test)]
 mod tests {
-    use super::{input_name, route_menu};
+    use super::{input_name, route_details, route_menu};
     use crate::{Services, SoundApp};
     use egui_kittest::{
         Harness,
@@ -873,7 +1094,7 @@ mod tests {
         }
         engine.execute("track.midi_output", &json!({"tracks": ["instrument"], "output": "MIDI:2:Synth"})).unwrap();
         let mut app = SoundApp::new(engine, None, Services::default());
-        let shown = |app: &SoundApp| app.engine.session().tracks.iter().map(|t| super::strip_output(app, t).text).collect::<Vec<_>>();
+        let shown = |app: &SoundApp| app.engine.session().tracks.iter().map(|t| super::strip_output(app, t, false).text).collect::<Vec<_>>();
         let before = shown(&app);
         assert!(before.iter().all(|text| text.starts_with("Phones") && !text.contains("Unavailable")), "{before:?}");
         app.engine.session_mut().outputs.retain(|path| path.name != "Phones");
@@ -918,7 +1139,7 @@ mod tests {
                 let button = ui.button("Choose output");
                 egui::Popup::menu(&button)
                     .close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside)
-                    .show(|ui| route_menu(app, ui, id, false, 30));
+                    .show(|ui| route_menu(app, ui, id, false, 30, &[]));
             },
             app,
         );
@@ -972,7 +1193,7 @@ mod tests {
                     let button = ui.button("Choose path");
                     egui::Popup::menu(&button)
                         .close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside)
-                        .show(|ui| route_menu(app, ui, id, input, 8));
+                        .show(|ui| route_menu(app, ui, id, input, 8, &[]));
                 },
                 app,
             );
@@ -996,7 +1217,7 @@ mod tests {
     fn a_stereo_tracks_input_menu_offers_the_input_it_records() {
         let _palette = crate::theme::lock_test_palette();
         for (input, channels, take, offered) in
-            [("In 1-2", 1, Some([0, 0]), "In 1-2"), ("none", 1, None, "In 1-2"), ("In 3", 8, Some([2, 3]), "In 3-4")]
+            [("In 1-2", 1, Some(vec![0, 0]), "In 1-2"), ("none", 1, None, "In 1-2"), ("In 3", 8, Some(vec![2, 3]), "In 3-4")]
         {
             let mut engine = soundcraft_engine::Engine::default();
             engine.execute("track.new", &json!({"format": "stereo"})).unwrap();
@@ -1011,7 +1232,7 @@ mod tests {
             let mut h = Harness::builder().with_size(egui::vec2(360.0, 900.0)).with_max_steps(32).build_ui_state(
                 move |ui, app: &mut SoundApp| {
                     let button = ui.button("Choose input");
-                    egui::Popup::menu(&button).show(|ui| route_menu(app, ui, id, true, channels));
+                    egui::Popup::menu(&button).show(|ui| route_menu(app, ui, id, true, channels, &[]));
                 },
                 app,
             );
@@ -1038,7 +1259,7 @@ mod tests {
             let mut h = Harness::builder().with_size(egui::vec2(360.0, 900.0)).with_max_steps(32).build_ui_state(
                 move |ui, app: &mut SoundApp| {
                     let button = ui.button("Choose input");
-                    egui::Popup::menu(&button).show(|ui| route_menu(app, ui, id, true, channels));
+                    egui::Popup::menu(&button).show(|ui| route_menu(app, ui, id, true, channels, &[]));
                 },
                 app,
             );
@@ -1064,7 +1285,7 @@ mod tests {
         let mut h = Harness::builder().with_size(egui::vec2(360.0, 900.0)).with_max_steps(32).build_ui_state(
             move |ui, app: &mut SoundApp| {
                 let button = ui.button("Choose input");
-                egui::Popup::menu(&button).show(|ui| route_menu(app, ui, id, true, 2));
+                egui::Popup::menu(&button).show(|ui| route_menu(app, ui, id, true, 2, &[]));
             },
             app,
         );
@@ -1106,7 +1327,7 @@ mod tests {
                         egui::Popup::menu(&button)
                             .close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside)
                             // The named paths end the output list.
-                            .show(|ui| route_menu(app, ui, id, input, if input { ports } else { 0 }));
+                            .show(|ui| route_menu(app, ui, id, input, if input { ports } else { 0 }, &[]));
                     }
                 },
                 app,
@@ -1156,6 +1377,214 @@ mod tests {
                 assert_eq!(*actual, super::Route::Hardware(last));
             }
         }
+    }
+
+    #[test]
+    fn the_interfaces_channel_names_find_a_path_that_keeps_its_numbered_route() {
+        let _palette = crate::theme::lock_test_palette();
+        // Named like a Fireface UFX: Analog 1-8, Mic (in) or Phones (out) 9-12, AES L/R, ADAT 1-16.
+        let names = |middle: &str| -> Vec<String> {
+            (1..=8)
+                .map(|n| format!("Analog {n}"))
+                .chain((9..=12).map(|n| format!("{middle} {n}")))
+                .chain(["AES L".to_string(), "AES R".to_string()])
+                .chain((1..=16).map(|n| format!("ADAT {n}")))
+                .collect()
+        };
+        let (inputs, outputs) = (names("Mic"), names("Phones"));
+        let mut engine = soundcraft_engine::Engine::default();
+        engine.execute("track.new", &json!({"format": "mono"})).unwrap();
+        engine.execute("setup.io", &json!({"action": "create_output", "name": "Cue", "first_channel": 8, "format": "stereo"})).unwrap();
+        // Outputs 17-18 have a path of their default name (as I/O Setup's Default makes it).
+        engine.execute("setup.io", &json!({"action": "create_output", "name": "Out 17-18", "first_channel": 16, "format": "stereo"})).unwrap();
+        // Six channels on outputs 11-16, across three groups.
+        engine.execute("setup.io", &json!({"action": "create_output", "name": "Surround", "first_channel": 10, "format": "5.1"})).unwrap();
+        assert_eq!(super::channel_span(&outputs, 10, 6).as_deref(), Some("Phones 11-12, AES L-R, ADAT 1-2"), "the groups between the ends too");
+        let id = engine.session().tracks.first().unwrap().id;
+        let app = SoundApp::new(engine, None, Services::default());
+        let mut ready = false;
+        let mut h = Harness::builder().with_size(egui::vec2(360.0, 400.0)).with_max_steps(32).build_ui_state(
+            move |ui, app: &mut SoundApp| {
+                if !ready {
+                    crate::fonts::install(ui.ctx(), true);
+                    crate::theme::apply(ui.ctx(), false);
+                    ready = true;
+                }
+                for (label, input) in [("Choose input", true), ("Choose output", false)] {
+                    let button = ui.button(label);
+                    egui::Popup::menu(&button)
+                        .close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside)
+                        .show(|ui| route_menu(app, ui, id, input, inputs.len(), if input { &inputs } else { &outputs }));
+                }
+            },
+            app,
+        );
+        let mut pick = |button: &str, typed: &str| {
+            h.run();
+            h.get_by_label(button).click();
+            h.run();
+            h.event(egui::Event::Text(typed.into()));
+            h.run();
+            h.key_press(egui::Key::Enter);
+            h.run();
+            h.state().engine.session().track(id).unwrap().mixer.clone()
+        };
+        // The first input named ADAT 1 is the 15th; the routes stay numbered and named as before.
+        assert_eq!(pick("Choose input", "adat 1").input, super::Route::Hardware("In 15".into()));
+        assert_eq!(pick("Choose output", "phones").output, super::Route::Hardware("Cue".into()), "the path on channels 9-10 is found by their name");
+        // A path of a pair's default name is found by its channels' names too: outputs 17-18 are ADAT 3-4.
+        assert_eq!(pick("Choose output", "adat 3").output, super::Route::Hardware("Out 17-18".into()));
+        // So is a group inside a wide path, and the second channel of a pair.
+        assert_eq!(pick("Choose output", "aes").output, super::Route::Hardware("Surround".into()));
+        assert_eq!(pick("Choose output", "adat 4").output, super::Route::Hardware("Out 17-18".into()));
+    }
+
+    #[test]
+    fn the_selector_keeps_the_path_name_and_its_tooltip_names_the_channels() {
+        // Named like a Fireface UFX inputs: Analog 1-8, Mic 9-12, AES L/R, ADAT 1-16.
+        let names: Vec<String> = (1..=8)
+            .map(|n| format!("Analog {n}"))
+            .chain((9..=12).map(|n| format!("Mic {n}")))
+            .chain(["AES L".to_string(), "AES R".to_string()])
+            .chain((1..=16).map(|n| format!("ADAT {n}")))
+            .collect();
+        let outputs: Vec<String> = names.iter().map(|n| n.replace("Mic", "Phones")).collect();
+        let mut app = SoundApp::new(soundcraft_engine::Engine::default(), None, Services::default());
+        let mono = app.run("track.new", json!({"format": "mono"})).unwrap()["tracks"][0].as_u64().unwrap();
+        let stereo = app.run("track.new", json!({"format": "stereo"})).unwrap()["tracks"][0].as_u64().unwrap();
+        app.run("setup.io", json!({"action": "create_output", "name": "Cue", "first_channel": 8, "format": "stereo"})).unwrap();
+        app.run("track.input", json!({"track": mono, "input": "In 15"})).unwrap();
+        app.run("track.input", json!({"track": stereo, "input": "In 8-9"})).unwrap();
+        app.run("track.output", json!({"track": mono, "output": "Cue"})).unwrap();
+        app.run("track.output", json!({"track": stereo, "output": "Bus 1", "create_bus": true})).unwrap();
+        let fresh = app.run("track.new", json!({"format": "stereo"})).unwrap()["tracks"][0].as_u64().unwrap();
+        let track = |id: u64| app.engine.session().track(super::TrackId(id)).unwrap().clone();
+        let (mono, stereo, fresh) = (track(mono), track(stereo), track(fresh));
+
+        assert_eq!(input_name(&app, &mono), "In 15", "the closed selector keeps the path name");
+        assert_eq!(route_details(&app, &mono, true, &names).as_deref(), Some("In 15 (ADAT 1)"));
+        assert_eq!(route_details(&app, &stereo, true, &names).as_deref(), Some("In 8-9 (Analog 8–Mic 9)"));
+        assert_eq!(route_details(&app, &mono, false, &outputs).as_deref(), Some("Cue (Phones 9-10)"));
+        assert_eq!(route_details(&app, &stereo, false, &outputs), None, "a bus has no channels of the device");
+        assert_eq!(route_details(&app, &mono, true, &[]), None, "a device that names nothing leaves the tooltip as it was");
+        assert_eq!(route_details(&app, &fresh, true, &names).as_deref(), Some("In 1-2 (Analog 1-2)"), "the default input pair");
+        assert_eq!(route_details(&app, &fresh, false, &outputs).as_deref(), Some("Out 1-2 (Analog 1-2)"), "the main path");
+
+        let mut none = fresh.clone();
+        none.mixer.input = super::Route::None;
+        assert_eq!(route_details(&app, &none, true, &names), None, "no input records no channel of the device");
+        // An older session's spelling that recording doesn't read takes the first inputs.
+        let mut saved = fresh.clone();
+        saved.mixer.input = super::Route::Hardware("in 3-4".into());
+        assert_eq!(route_details(&app, &saved, true, &names).as_deref(), Some("in 3-4 (Analog 1-2)"));
+    }
+
+    /// The main path's tooltip names the channels playback uses: from the first one when the path
+    /// does not fit the device, one on a mono device, also in a session with no output paths.
+    #[test]
+    fn the_main_output_names_the_channels_playback_falls_back_to() {
+        let mut app = SoundApp::new(soundcraft_engine::Engine::default(), None, Services::default());
+        app.run("track.new", json!({"format": "stereo"})).unwrap();
+        app.engine.session_mut().outputs[0].first_channel = 2;
+        let track = app.engine.session().tracks[0].clone();
+        let names = ["Analog 1".to_string(), "Analog 2".to_string()];
+        for (channels, shown) in [(2, "Out 1-2 (Analog 1-2)"), (1, "Out 1-2 (Analog 1)")] {
+            let mut player = soundcraft_playback::Player::lost_for_tests(app.engine.session_arc(), "UFX", false);
+            player.main_device_channels = channels;
+            app.player = Some(player);
+            assert_eq!(route_details(&app, &track, false, &names[..usize::from(channels)]).as_deref(), Some(shown));
+        }
+        app.engine.session_mut().outputs.clear();
+        assert_eq!(route_details(&app, &track, false, &names[..1]).as_deref(), Some("Out 1-2 (Analog 1)"));
+    }
+
+    /// The Edit window and a Mix window of its own draw the selector of one track: the one without
+    /// the pointer doesn't make the other ask the device again in every pass. It asks again after a
+    /// pass it was not drawn in, and after the devices were replaced.
+    #[test]
+    fn a_hover_reads_the_input_names_once_until_they_may_have_changed() {
+        let mut app = SoundApp::new(soundcraft_engine::Engine::default(), None, Services::default());
+        app.run("track.new", json!({"format": "mono"})).unwrap();
+        let player = |app: &SoundApp| soundcraft_playback::Player::lost_for_tests(app.engine.session_arc(), "UFX", false);
+        app.player = Some(player(&app));
+        let track = app.engine.session().tracks[0].clone();
+        let (reads, drawn) = (std::rc::Rc::new(std::cell::Cell::new(0)), std::rc::Rc::new(std::cell::Cell::new(true)));
+        let (counted, shown) = (reads.clone(), drawn.clone());
+        let mut h = Harness::builder().with_size(egui::vec2(360.0, 200.0)).build_ui_state(
+            move |ui, app: &mut SoundApp| {
+                for (window, top) in [("edit", 10.0), ("mix", 60.0)] {
+                    let rect = egui::Rect::from_min_size(egui::pos2(10.0, top), egui::vec2(80.0, 20.0));
+                    let child = ui.new_child(egui::UiBuilder::new().id_salt(window).max_rect(rect));
+                    if shown.get() {
+                        super::tooltip_reading(app, &child, rect, &track, true, "Input", |_, again| {
+                            if again {
+                                counted.set(counted.get() + 1);
+                            }
+                            false
+                        });
+                    }
+                }
+            },
+            app,
+        );
+        h.hover_at(egui::pos2(20.0, 20.0));
+        h.run_steps(4);
+        assert_eq!(reads.get(), 1, "a resting pointer asks once");
+        drawn.set(false);
+        h.run_steps(2);
+        drawn.set(true);
+        h.run_steps(3);
+        assert_eq!(reads.get(), 2, "asked again after it was not drawn");
+        let replaced = player(h.state());
+        h.state_mut().set_player(Some(replaced));
+        h.run_steps(3);
+        assert_eq!(reads.get(), 3, "asked again of the new devices");
+    }
+
+    /// An input device that never answers holds up neither a hover nor `ui.audio_device`: it is
+    /// read on a thread of its own, and both say what is known meanwhile. Once a device answers,
+    /// both show its names.
+    #[test]
+    fn a_stuck_input_holds_up_neither_a_hover_nor_the_audio_device_command() {
+        use crate::app::InputDriver;
+        let hovering = |layout: fn(&soundcraft_playback::AudioConfig) -> (usize, Vec<String>)| {
+            let mut app = SoundApp::new(soundcraft_engine::Engine::default(), None, Services::default());
+            app.run("track.new", json!({"format": "mono"})).unwrap();
+            app.player = Some(soundcraft_playback::Player::lost_for_tests(app.engine.session_arc(), "UFX", false));
+            app.input_width.driver = InputDriver { layout, names_channels: |_| true };
+            let track = app.engine.session().tracks[0].clone();
+            let shown = std::rc::Rc::new(std::cell::RefCell::new(String::new()));
+            let tooltip = shown.clone();
+            let mut h = Harness::builder().with_size(egui::vec2(360.0, 200.0)).build_ui_state(
+                move |ui, app: &mut SoundApp| {
+                    let rect = egui::Rect::from_min_size(egui::pos2(10.0, 10.0), egui::vec2(80.0, 20.0));
+                    *tooltip.borrow_mut() = super::selector_tooltip(app, ui, rect, &track, true, "Input");
+                },
+                app,
+            );
+            h.hover_at(egui::pos2(20.0, 20.0));
+            h.run_steps(3);
+            (h, shown)
+        };
+        let names = |app: &mut SoundApp| app.run("ui.audio_device", json!({})).unwrap()["device"]["input_channel_names"].clone();
+
+        let (mut stuck, shown) = hovering(|_| {
+            loop {
+                std::thread::park();
+            }
+        });
+        assert!(stuck.state().input_width.reading(), "the hover asked for the input");
+        assert_eq!(*shown.borrow(), "Input");
+        assert_eq!(names(stuck.state_mut()), json!([]));
+
+        let (mut answering, shown) = hovering(|_| (1, vec!["Mic 1".to_string()]));
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        while *shown.borrow() != "In 1 (Mic 1)" {
+            assert!(std::time::Instant::now() < deadline, "the answer never arrived");
+            std::thread::sleep(std::time::Duration::from_millis(5));
+            answering.run_steps(1);
+        }
+        assert_eq!(names(answering.state_mut()), json!(["Mic 1"]));
     }
 }
 

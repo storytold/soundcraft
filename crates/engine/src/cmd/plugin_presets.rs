@@ -1,7 +1,8 @@
 //! Preset files of hosted plugins (`mix.plugin_presets`, `mix.load_plugin_preset`): VST3's `.vstpreset` and Audio
 //! Units' `.aupreset`, and the `.nam` files the Captured Amp plays. A preset file names its plugin, so a list goes by
-//! what the files say, not by how folders are named. `mix.set_plugin_settings` replaces a hosted plugin's settings with
-//! ones kept elsewhere: a user preset, or the other side of A/B.
+//! what the files say, not by how folders are named. With `factory`, both go by the presets an Audio Unit carries itself.
+//! `mix.set_plugin_settings` replaces a hosted plugin's settings with ones kept elsewhere: a user preset, or the other
+//! side of A/B.
 use super::mix::{PluginSlot, linked_plugin_tracks, plugin_mut, plugin_ref, plugin_slot_index, track_plugin_slot};
 use super::plugin_params::pagination;
 use super::{CommandSpec, bad, has_selection, str_param};
@@ -26,7 +27,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "List Plugin Presets",
             [],
             None,
-            "{track?, slot: 0..9 | a..j | \"instrument\", folder?: look here instead of the standard preset folders, filter?: part of the path, offset?: 0, limit?: 200 (1..1000)} → {plugin, total, offset, limit, next_offset (null on the last page), presets: [{name, path}], folders: [searched], skipped: [{path, reason}]: the first 100 folders and files not looked at, skipped_total, truncated: true when there was too much to look at all of it}. The preset files (.vstpreset for VST3, .aupreset for Audio Units) made for the plugin in the slot; for the Captured Amp, `.nam` files. Looks up to eight folders down and follows no links to folders. Under automation roots a standard folder outside the read roots is skipped, and such a `folder` is an error. CLAP and other built-in plugins have no preset files here.",
+            "{track?, slot: 0..9 | a..j | \"instrument\", folder?: look here instead of the standard preset folders, factory?: true for the presets an Audio Unit carries itself instead of files, filter?: part of the path (of the name with `factory`), offset?: 0, limit?: 200 (1..1000)} → {plugin, total, offset, limit, next_offset (null on the last page), presets: [{name, path}, or {name, factory: number} with `factory`], folders: [searched], skipped: [{path, reason}]: the first 100 folders and files not looked at, skipped_total, truncated: true when there was too much to look at all of it}. The preset files (.vstpreset for VST3, .aupreset for Audio Units) made for the plugin in the slot; for the Captured Amp, `.nam` files. Looks up to eight folders down and follows no links to folders. Under automation roots a standard folder outside the read roots is skipped, and such a `folder` is an error. With `factory` no folders are searched and the Audio Unit is loaded once to ask it, which can take seconds for a large one. CLAP and other built-in plugins have no preset files here.",
             has_selection,
             list
         ),
@@ -35,7 +36,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Load Plugin Preset",
             [],
             None,
-            "{track?, slot: 0..9 | a..j | \"instrument\", path: a .vstpreset or .aupreset file, or a .nam file for the Captured Amp} → {track, slot, plugin, preset, linked: [tracks whose linked insert took it too], skipped: linked tracks with another plugin there}. Replaces all the plugin's settings with the file's; the Captured Amp plays the file and keeps its levels. The plugin is loaded once to try the preset, which can take seconds for a large one. A preset of another plugin, one the plugin refuses, or a plugin that can't be loaded is an error and changes nothing.",
+            "{track?, slot: 0..9 | a..j | \"instrument\", path: a .vstpreset or .aupreset file, or a .nam file for the Captured Amp | factory: the number of a preset an Audio Unit carries itself (mix.plugin_presets with `factory`)} → {track, slot, plugin, preset, linked: [tracks whose linked insert took it too], skipped: linked tracks with another plugin there}. Replaces all the plugin's settings with the preset's; the Captured Amp plays the file and keeps its levels. The plugin is loaded once to try the preset, which can take seconds for a large one. A preset of another plugin, one the plugin refuses, or a plugin that can't be loaded is an error and changes nothing.",
             has_selection,
             load
         ),
@@ -105,9 +106,34 @@ impl Format {
     }
 }
 
+/// Which preset [`LOAD`] is asked for.
+enum Wanted<'a> {
+    File(&'a str),
+    /// The number of one the Audio Unit carries itself.
+    Factory(i32),
+}
+
+impl<'a> Wanted<'a> {
+    fn of(p: &'a Value, format: Format, plugin: &str) -> std::result::Result<Self, String> {
+        if !given(p, "factory") {
+            return str_param(p, "path").map(Self::File).ok_or_else(|| "`path` or `factory` required".into());
+        }
+        only_audio_units(format, plugin)?;
+        if given(p, "path") {
+            return Err("give `path` or `factory`, not both".into());
+        }
+        let number = p["factory"].as_i64().and_then(|n| i32::try_from(n).ok());
+        number.map(Self::Factory).ok_or_else(|| "`factory` must be a preset's number, from mix.plugin_presets with `factory`".into())
+    }
+}
+
 /// Whether `id`, [`LOAD`] or [`SET`], can get as far with `p` as replacing the settings of `plugin`.
 pub(super) fn can_replace(id: &str, plugin: &str, p: &Value) -> bool {
-    if id == SET { new_settings(plugin, p).is_ok() } else { Format::of(plugin).is_ok() && str_param(p, "path").is_some() }
+    if id == SET { new_settings(plugin, p).is_ok() } else { Format::of(plugin).is_ok_and(|format| Wanted::of(p, format, plugin).is_ok()) }
+}
+
+fn given(p: &Value, key: &str) -> bool {
+    p.get(key).is_some_and(|v| !v.is_null())
 }
 
 fn name(path: &Path) -> String {
@@ -124,6 +150,30 @@ fn list(e: &mut Engine, p: &Value) -> Result<Value> {
         Some(v) => v.as_str().map(Some).ok_or_else(|| bad(LIST, format!("`{key}` must be a string"))),
     };
     let filter = text("filter")?.map(str::to_lowercase);
+    match p.get("factory") {
+        None | Some(Value::Null | Value::Bool(false)) => {}
+        Some(Value::Bool(true)) if given(p, "folder") => return Err(bad(LIST, "give `folder` or `factory`, not both")),
+        Some(Value::Bool(true)) => {
+            only_audio_units(format, plugin).map_err(|why| bad(LIST, why))?;
+            let mut presets = soundcraft_au_host::factory_presets(plugin).map_err(|why| bad(LIST, why.to_string()))?;
+            presets.retain(|(_, name)| filter.as_ref().is_none_or(|part| name.to_lowercase().contains(part)));
+            let page: Vec<Value> = presets.iter().skip(offset).take(limit).map(|(n, name)| json!({"name": name, "factory": n})).collect();
+            let end = offset.saturating_add(page.len());
+            return Ok(json!({
+                "plugin": plugin,
+                "total": presets.len(),
+                "offset": offset,
+                "limit": limit,
+                "next_offset": (end < presets.len()).then_some(end),
+                "presets": page,
+                "folders": [],
+                "skipped": [],
+                "skipped_total": 0,
+                "truncated": false,
+            }));
+        }
+        Some(_) => return Err(bad(LIST, "`factory` must be true or false")),
+    }
     let folders = match text("folder")? {
         Some(folder) => {
             file_access::check_read(folder).map_err(EngineError::Io)?;
@@ -186,17 +236,28 @@ fn list(e: &mut Engine, p: &Value) -> Result<Value> {
     }))
 }
 
-fn load(e: &mut Engine, p: &Value) -> Result<Value> {
-    let (t, slot) = track_plugin_slot(e, p, LOAD)?;
-    let plugin = plugin_ref(e.session(), t, slot, LOAD)?.plugin.clone();
-    let format = Format::of(&plugin).map_err(|why| bad(LOAD, why))?;
-    let path = str_param(p, "path").ok_or_else(|| bad(LOAD, "`path` required"))?;
+fn only_audio_units(format: Format, plugin: &str) -> std::result::Result<(), String> {
+    match format {
+        Format::Au => Ok(()),
+        Format::Vst3 | Format::Nam => Err(format!("`factory` is only for Audio Units, and `{plugin}` is not one")),
+    }
+}
+
+/// The name and the state of the preset that `p` asks for.
+fn preset(p: &Value, format: Format, plugin: &str) -> Result<(String, Vec<u8>)> {
+    let path = match Wanted::of(p, format, plugin).map_err(|why| bad(LOAD, why))? {
+        Wanted::File(path) => path,
+        Wanted::Factory(number) => {
+            let made = soundcraft_au_host::factory_preset_state(plugin, number).map_err(|why| bad(LOAD, why.to_string()))?;
+            return made.ok_or_else(|| bad(LOAD, format!("`{plugin}` has no factory preset {number}, or can't use it")));
+        }
+    };
     let refuse = |why: &str| EngineError::Io(format!("{path}: {why}"));
     let data = io::read_file_capped(path, MAX_PRESET_BYTES as u64)?;
     if data.len() > MAX_PRESET_BYTES {
         return Err(refuse("too large for a preset"));
     }
-    match format.is_for(&data, &plugin) {
+    match format.is_for(&data, plugin) {
         None => return Err(refuse(&format!("not a .{} file", format.extension()))),
         Some(false) => return Err(refuse(&format!("a preset of another plugin, not of `{plugin}`"))),
         Some(true) => {}
@@ -209,6 +270,15 @@ fn load(e: &mut Engine, p: &Value) -> Result<Value> {
             data
         }
     };
+    Ok((name(Path::new(path)), state))
+}
+
+fn load(e: &mut Engine, p: &Value) -> Result<Value> {
+    let (t, slot) = track_plugin_slot(e, p, LOAD)?;
+    let plugin = plugin_ref(e.session(), t, slot, LOAD)?.plugin.clone();
+    let format = Format::of(&plugin).map_err(|why| bad(LOAD, why))?;
+    let (preset, state) = preset(p, format, &plugin)?;
+    let refuse = |why: &str| EngineError::Io(format!("{}: {why}", str_param(p, "path").unwrap_or(&preset)));
     if state.len() > MAX_PRESET_BYTES {
         return Err(refuse("too large for a preset"));
     }
@@ -218,7 +288,6 @@ fn load(e: &mut Engine, p: &Value) -> Result<Value> {
     if tried.refused_state {
         return Err(refuse("the plugin refused this preset"));
     }
-    let preset = name(Path::new(path));
     // The preset holds the new ones: they are not to be sent on top of it.
     replace(
         e,
