@@ -71,9 +71,11 @@ enum Drawing {
     Frequencies { change: Change, freq: &'static str, range: &'static str },
 }
 
-enum SideChain {
-    LowCut(LowCut),
-    Filters { listen: &'static str, filters: [KeyFilter; 2] },
+/// The filters of what the plugin listens to.
+struct SideChain {
+    /// The key that plays what they leave.
+    listen: &'static str,
+    filters: [KeyFilter; 2],
 }
 
 /// A filter the plugin's key goes through that is either a cut or only the band around its frequency.
@@ -84,16 +86,6 @@ struct KeyFilter {
     on: &'static str,
     kind: &'static str,
     freq: &'static str,
-}
-
-/// A cut that what the plugin listens to goes through.
-struct LowCut {
-    on: &'static str,
-    freq: &'static str,
-    label: &'static str,
-    /// What the switch is called; it stands beside the panel's title alone.
-    switch: &'static str,
-    says: &'static str,
 }
 
 struct Main {
@@ -133,13 +125,13 @@ const COMPRESSOR: Layout = Layout {
             crate::localized_format!("0 dB comes out at {level} dB, before makeup and mix", level = format!("{level:.1}"))
         },
     },
-    side_chain: Some(SideChain::LowCut(LowCut {
-        on: "sc_hpf_on",
-        freq: "sc_hpf_freq",
-        label: "Low cut",
-        switch: "Side-chain low cut",
-        says: "Keeps the low end from working the compressor",
-    })),
+    side_chain: Some(SideChain {
+        listen: "sc_listen",
+        filters: [
+            KeyFilter { label: "HF", name: "Side-chain HF", on: "sc_hf_on", kind: "sc_hf_type", freq: "sc_hf_freq" },
+            KeyFilter { label: "LF", name: "Side-chain LF", on: "sc_hpf_on", kind: "sc_lf_type", freq: "sc_hpf_freq" },
+        ],
+    }),
     title: "Compressor",
     knobs: &[
         [plain("knee"), plain("attack"), capped("makeup", GREEN)],
@@ -162,7 +154,7 @@ const GATE: Layout = Layout {
             crate::localized_format!("{from} dB comes out at {level} dB", from = format!("{from:.1}"), level = format!("{level:.1}"))
         },
     },
-    side_chain: Some(SideChain::Filters {
+    side_chain: Some(SideChain {
         listen: "sc_listen",
         filters: [
             KeyFilter { label: "HF", name: "Side-chain HF", on: "sc_hf_on", kind: "sc_hf_type", freq: "sc_hf_freq" },
@@ -248,10 +240,7 @@ pub(super) fn dynamics_panel(
         if let Some((chain, rect)) = chain {
             panel.rect = rect;
             panel.titled(ui, "Side-chain");
-            match chain {
-                SideChain::LowCut(cut) => panel.low_cut(ui, cut),
-                SideChain::Filters { listen, filters } => panel.key_filters(ui, listen, filters),
-            }
+            panel.key_filters(ui, chain);
         }
         panel.rect = main;
         panel.main(ui, layout);
@@ -293,29 +282,8 @@ impl Panel<'_> {
         }
     }
 
-    fn low_cut(&mut self, ui: &mut Ui, side_chain: &LowCut) {
-        self.lit = self.value(side_chain.on) >= 0.5;
-        if let Some(p) = self.info.param(side_chain.on) {
-            self.power(ui, p, text(side_chain.switch), self.inside(self.rect.width() - 17.0, 17.0));
-        }
-        self.row(
-            ui,
-            side_chain.freq,
-            text(side_chain.label),
-            &Row { x: INSET, y: 82.0, field: 72.0, knob: self.rect.width() - 50.0, radius: 20.0 },
-            |k| k.ticks(),
-        );
-        self.lit = true;
-        let t = Tokens::current();
-        let says = text(side_chain.says).to_owned();
-        let mut job = egui::text::LayoutJob::simple(says, self.font(regular(11.0)), t.text, 150.0);
-        job.sections.iter_mut().for_each(|s| s.format.line_height = Some(16.0));
-        let says = ui.painter().layout_job(job);
-        ui.painter().galley(self.inside(INSET, 134.0), says, t.text);
-    }
-
     /// Two filters one above the other, and the key that plays what they leave.
-    fn key_filters(&mut self, ui: &mut Ui, listen: &str, filters: &[KeyFilter]) {
+    fn key_filters(&mut self, ui: &mut Ui, SideChain { listen, filters }: &SideChain) {
         let t = Tokens::current();
         if let Some(p) = self.info.param(listen) {
             let rect = Rect::from_center_size(self.inside(self.rect.width() - 36.0, 17.0), vec2(52.0, 22.0));
