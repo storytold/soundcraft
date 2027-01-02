@@ -128,6 +128,7 @@ pub(super) fn translate(source: &str) -> Option<&'static str> {
         "Double-click to import audio/MIDI at the insertion point or open a session." => {
             "Clique duas vezes para importar áudio/MIDI no ponto de inserção ou abrir uma sessão."
         }
+        "Double Length" => "Dobrar duração",
         "Drag to change the tempo (Shift: fine steps), or click to type it" => {
             "Arraste para alterar o andamento (Shift: ajustes finos) ou clique para digitá-lo"
         }
@@ -149,6 +150,7 @@ pub(super) fn translate(source: &str) -> Option<&'static str> {
         "Format" => "Formato",
         "Grab bag" => "Diversos",
         "Grid" => "Grade",
+        "Halve Length" => "Reduzir duração pela metade",
         "Identify Beat: selection is" => "Identificar batida: a seleção tem",
         "in" => "em",
         "Includes alternate takes and muted clips. Refresh after editing." => {
@@ -173,6 +175,12 @@ pub(super) fn translate(source: &str) -> Option<&'static str> {
         "Loop Length" => "Duração do loop",
         "Loop Until End of Session or Next Clip" => "Repetir até o fim da sessão ou o próximo clipe",
         "Main output" => "Saída principal",
+        "Make the selected notes (or the whole clip) take half as long. Controller data, such as the sustain pedal, moves only with the whole clip." => {
+            "Faz as notas selecionadas (ou o clipe inteiro) durarem a metade. Os dados de controlador, como o pedal de sustentação, só se movem com o clipe inteiro."
+        }
+        "Make the selected notes (or the whole clip) take twice as long. Controller data, such as the sustain pedal, moves only with the whole clip." => {
+            "Faz as notas selecionadas (ou o clipe inteiro) durarem o dobro. Os dados de controlador, como o pedal de sustentação, só se movem com o clipe inteiro."
+        }
         "MIDI Operations" => "Operações MIDI",
         "MIDI Real-Time Properties" => "Propriedades MIDI em tempo real",
         "Min strip duration ms" => "Duração mínima do trecho (ms)",
@@ -236,7 +244,6 @@ pub(super) fn translate(source: &str) -> Option<&'static str> {
         "Quit" => "Sair",
         "Recall" => "Recuperar",
         "Reconnect audio device" => "Reconectar dispositivo de áudio",
-        "Record (F12 or Cmd+Space)" => "Gravar (F12 ou Cmd+Espaço)",
         "Recover" => "Recuperar",
         "Recover Unsaved Work" => "Recuperar trabalho não salvo",
         "Reduce motion" => "Reduzir animações",
@@ -1026,6 +1033,7 @@ fn menu_translate(source: &str) -> Option<&'static str> {
         "Voice for {}" => "Voz da faixa {}",
         "Input for {}" => "Entrada da faixa {}",
         "Output for {}" => "Saída da faixa {}",
+        "Record level" => "Nível de gravação",
         "Record enable" => "Habilitação de gravação",
         "Input monitoring" => "Monitoramento de entrada",
         "Solo" => "Solo",
@@ -2229,6 +2237,12 @@ fn menu_translate(source: &str) -> Option<&'static str> {
         "HPF Slope" => "Inclinação do HPF",
         "LPF Slope" => "Inclinação do LPF",
         "Punch Recording" => "Gravação punch",
+        "Punch Recording is off: Record during playback does not punch in audio tracks. Turn on Options › Punch Recording, or record from a selection." => {
+            "Gravação punch desligada: Gravar durante a reprodução não faz punch nas faixas de áudio. Ative Opções › Gravação punch ou grave a partir de uma seleção."
+        }
+        "Punch Recording is off: only the MIDI tracks punch in. Turn on Options › Punch Recording to punch in audio tracks too." => {
+            "Gravação punch desligada: só as faixas MIDI entram em punch. Ative Opções › Gravação punch para fazer punch também nas faixas de áudio."
+        }
         "Shift (seconds)" => "Deslocamento (segundos)",
         "Store Plugin State" => "Armazenar estado do plugin",
         "Tempo Sync" => "Sincronia de andamento",
@@ -2266,6 +2280,12 @@ fn menu_translate(source: &str) -> Option<&'static str> {
         "{} · {} Hz · {} · {} · {}" => "{} · {} Hz · {} · {} · {}",
         "1 track" => "1 faixa",
         "{n} tracks" => "{n} faixas",
+        "1 note now starts past the clip's end and won't play" => "1 nota agora começa depois do fim do clipe e não vai tocar",
+        "{count} notes now start past the clip's end and won't play" => "{count} notas agora começam depois do fim do clipe e não vão tocar",
+        "1 locked clip was left unchanged" => "1 clipe bloqueado não foi alterado",
+        "{count} locked clips were left unchanged" => "{count} clipes bloqueados não foram alterados",
+        "1 note starts past the clip's end and won't play" => "1 nota começa depois do fim do clipe e não vai tocar",
+        "{count} notes start past the clip's end and won't play" => "{count} notas começam depois do fim do clipe e não vão tocar",
         "{undo}   {ms:.1} ms/frame" => "{undo}   {ms:.1} ms/quadro",
         "{seconds:.2} s" => "{seconds:.2} s",
         "♩ = {bpm:.2}   {n}/{d}" => "♩ = {bpm:.2}   {n}/{d}",

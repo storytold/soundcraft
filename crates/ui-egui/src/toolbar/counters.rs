@@ -2,6 +2,7 @@
 //! solo, mute and freeze.
 
 use super::{SECTION, SMALL_VALUE, fitted, fmt_pos, format_menu_items, keys, paint_fitted, readout, section, solo_mode_items};
+use crate::controls::EditorUi as _;
 use crate::theme::{Tokens, regular};
 use crate::widgets::{context_menu, context_menu_by_key, expose_menu_button, show_focus};
 use crate::{SoundApp, icons};
@@ -96,11 +97,11 @@ fn pointer_row(app: &mut SoundApp, ui: &mut Ui, r: Rect, sub: Option<(TimeFormat
     expose_menu_button(&resp, crate::localization::text(name));
     resp.ctx.accesskit_node_builder(resp.id, |node| node.set_description(value));
     egui::Popup::menu(&resp).show(|ui| {
-        if ui.selectable_label(sub.is_none(), crate::localization::text("Cursor")).clicked() {
+        if ui.choice(sub.is_none(), crate::localization::text("Cursor")).clicked() {
             let _ = app.run("view.sub_counter", json!({"visible": false}));
         }
-        ui.separator();
-        ui.label(crate::localization::text("Sub Counter"));
+        ui.rule();
+        ui.caption(crate::localization::text("Sub Counter"));
         format_menu_items(app, ui, sub.as_ref().map(|s| s.0), "view.sub_counter");
     });
     resp.on_hover_text(crate::localization::text(if sub.is_some() {
@@ -135,7 +136,7 @@ fn under_pointer(app: &SoundApp, ui: &Ui) -> Option<UnderPointer> {
     }
     let (at, clip) = crate::edit_window::at_pointer(app, pointer)?;
     let s = app.engine.session();
-    let peak = clip.and_then(|(track, clip)| crate::waveform::peak_at(s, clip, track.channels(), at));
+    let peak = clip.and_then(|(track, clip)| crate::waveform::peak_at(ui.ctx(), s, clip, track.channels(), at));
     Some(UnderPointer { at, level: peak.map(|peak| 20.0 * peak.log10()) })
 }
 

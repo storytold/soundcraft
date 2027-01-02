@@ -5,7 +5,7 @@ use super::{Clip, ClipContent, Engine, Range, Samples, Session, TrackId, TrackKi
 use crate::edit::{TimeCtx, add_midi_part};
 use soundcraft_midi::ops::QuantizeOptions;
 use soundcraft_midi::{CtrlEvent, CtrlKind, Note, Sequence, SysExEvent};
-use soundcraft_model::{ClipId, MidiInput, Route};
+use soundcraft_model::{ClipId, MidiInput, MidiOutput, Route};
 use std::collections::{HashMap, HashSet};
 
 /// A MIDI message played during a record pass, at its timeline position; or, with the status
@@ -21,6 +21,12 @@ pub struct MidiTakeEvent {
     pub status: u8,
     pub data1: u8,
     pub data2: u8,
+    /// What SoundCraft's own clip output sent to this device came back on its input
+    /// ([`soundcraft_mix::LiveMidi::echo`]): not recorded on a track whose MIDI output was that
+    /// device and channel when the pass started (it is that track's own playback), recorded on
+    /// the others. A release that ends a key or the sustain pedal the take holds down is
+    /// recorded there too: it may be the player's own, taken for the echo of the clips'.
+    pub echo: bool,
 }
 
 impl MidiTakeEvent {
@@ -80,11 +86,13 @@ pub enum MidiPass {
 /// What a record pass made of the MIDI that was played.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct MidiTake {
-    /// The clips made, one per track that received something.
+    /// The clips made, or the edit-locked clips recorded into, for each track that received something.
     pub clips: Vec<ClipId>,
     /// Places within the pass where input was dropped ([`MidiTakeEvent::LOST`]): the take is
     /// incomplete when this is not zero.
     pub gaps: usize,
+    /// Which inputs those were, for a take placed by [`super::add_midi_tracks`].
+    pub dropped: super::DroppedMidi,
 }
 
 /// Whether a record pass would record MIDI: a record-enabled MIDI or instrument track exists.
@@ -170,6 +178,9 @@ pub struct MidiTakeBuilder {
     /// few samples apart may share a tick, and a press in the last samples of the range starts
     /// its note a tick earlier so that it plays.
     down: HashMap<(u8, u8, u8), (i64, u8, u32, Samples)>,
+    /// Sustain pedals recorded down: (device, channel). A release the track's own output echoes
+    /// is recorded when it lifts one of these, and not otherwise.
+    pedals: HashSet<(u8, u8)>,
     /// The notes that ended so far (in no particular order) and the controllers.
     seq: Sequence,
     /// Entries read so far, also those past [`MAX_MIDI_TAKE_EVENTS`], which are left out.
@@ -201,6 +212,7 @@ impl MidiTakeBuilder {
             round: 0,
             wrapped: false,
             down: HashMap::new(),
+            pedals: HashSet::new(),
             seq: Sequence::default(),
             entries: 0,
         }
@@ -263,6 +275,7 @@ impl MidiTakeBuilder {
         let range = self.range;
         let filter = self.input.filter;
         let input = MidiInput::of(&self.input.route);
+        let own = self.input.output.as_ref().map(|(device, channel)| MidiOutput { device, channel: *channel });
         let rounds = self.rounds(s);
         // The last tick a note can start at and still be played: a key pressed within the last
         // samples of the range may round to the tick of its end, where the clip no longer plays.
@@ -288,8 +301,22 @@ impl MidiTakeBuilder {
             }
             // Loss, close and wrap markers belong to the pass regardless of channel or filter.
             let channel = e.status & 0x0F;
+            let device = devices.get(usize::from(e.device)).map(String::as_str);
+            // What this track's own playback sent is not recorded, except a release that ends a
+            // key or the pedal the take holds down: a release of the player's that was taken for
+            // the echo of the clips' identical one must not leave the note to run to the end of
+            // the take.
+            let ends_held = e.echo
+                && match e.status & 0xF0 {
+                    0x80 => self.down.contains_key(&(e.device, channel, e.data1 & 0x7F)),
+                    0x90 => e.data2 & 0x7F == 0 && self.down.contains_key(&(e.device, channel, e.data1 & 0x7F)),
+                    0xB0 => e.data1 & 0x7F == 64 && e.data2 & 0x7F < 64 && self.pedals.contains(&(e.device, channel)),
+                    _ => false,
+                };
             if !e.ends_notes()
-                && (filter[usize::from(e.status >> 4)] || !input.accepts(devices.get(usize::from(e.device)).map(String::as_str), channel))
+                && (filter[usize::from(e.status >> 4)]
+                    || !input.accepts(device, channel)
+                    || (e.echo && !ends_held && soundcraft_mix::own_echo(own, device, channel)))
             {
                 continue;
             }
@@ -335,7 +362,16 @@ impl MidiTakeBuilder {
                     }
                 }
                 0xA0 => self.seq.ctrls.push(ctrl(CtrlKind::PolyPressure(d1), i32::from(d2))),
-                0xB0 => self.seq.ctrls.push(ctrl(CtrlKind::Cc(d1), i32::from(d2))),
+                0xB0 => {
+                    if d1 == 64 {
+                        if d2 >= 64 {
+                            self.pedals.insert((e.device, channel));
+                        } else {
+                            self.pedals.remove(&(e.device, channel));
+                        }
+                    }
+                    self.seq.ctrls.push(ctrl(CtrlKind::Cc(d1), i32::from(d2)));
+                }
                 0xC0 => self.seq.ctrls.push(ctrl(CtrlKind::Program, i32::from(d1))),
                 0xD0 => self.seq.ctrls.push(ctrl(CtrlKind::ChannelPressure, i32::from(d1))),
                 0xE0 => self.seq.ctrls.push(ctrl(CtrlKind::PitchBend, (i32::from(d2) << 7 | i32::from(d1)) - 8192)),
@@ -451,19 +487,23 @@ pub const MAX_MIDI_TAKE_EVENTS: usize = 1 << 20;
 /// MIDI and instrument track that is record-enabled now, each taking the events of its MIDI input
 /// (device and channel). `devices` names the devices by [`MidiTakeEvent::device`]. A track that
 /// received nothing gets no clip. One undo step ("Record"); with `same_pass` the clips join the
-/// step the audio takes of this pass already made. The result says where input was dropped
+/// step the audio takes of this pass already made. A take cuts a time-locked clip around itself and
+/// is recorded into an edit-locked MIDI clip ([`crate::edit::record_midi_take`]); it is never held.
+/// The result says where input was dropped
 /// during the pass.
 pub fn add_midi_recording(e: &mut Engine, range: Range, events: &[MidiTakeEvent], devices: &[String], same_pass: bool) -> MidiTake {
     let inputs = midi_record_inputs(e);
     add_midi_recording_from(e, range, MidiPass::Linear, events, devices, &inputs, same_pass)
 }
 
-/// Input, message kinds and Input Quantize selected for a track at the start of a MIDI record pass.
+/// MIDI input, output, message kinds and Input Quantize captured at the start of a MIDI record pass.
 #[derive(Clone, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct MidiRecordInput {
     track: TrackId,
     route: Route,
     filter: [bool; 16],
+    /// Device and channel captured for echo filtering.
+    output: Option<(String, u8)>,
     /// Input Quantize, when it is on.
     quantize: Option<QuantizeOptions>,
 }
@@ -487,24 +527,42 @@ impl MidiRecordInput {
 /// `Vec<MidiRecordInput>` intact and pass it by slice. The pairs alone cannot recover the filter
 /// in effect at pass start. The `setup.midi_input_filter` command still accepts `filter` and `allow`.
 pub fn midi_record_inputs(e: &Engine) -> Vec<MidiRecordInput> {
-    let s = e.session();
-    let filter = midi_filter(s);
-    let quantize = crate::cmd::event_more::input_quantize_options(s);
-    let input = |t: &soundcraft_model::Track| MidiRecordInput { track: t.id, route: t.mixer.input.clone(), filter, quantize };
-    s.tracks.iter().filter(|t| records_midi_on(t)).map(input).collect()
+    midi_inputs_where(e, records_midi_on)
 }
 
 /// [`midi_record_inputs`] for the MIDI and instrument tracks among `tracks`, record-enabled or
 /// not: what Retrospective Record puts the notes of the last playback on.
 pub fn midi_inputs_of(e: &Engine, tracks: &[TrackId]) -> Vec<MidiRecordInput> {
+    midi_inputs_where(e, |t| tracks.contains(&t.id) && matches!(t.kind, TrackKind::Instrument | TrackKind::Midi))
+}
+
+/// [`midi_record_inputs`] for the MIDI and instrument tracks Record Safe took out of record during
+/// the pass under way ([`Engine::safe_takes`]), active ones as with [`midi_record_inputs`]: their
+/// takes go on to its end, from these inputs.
+pub fn midi_safe_take_inputs(e: &Engine) -> Vec<MidiRecordInput> {
+    let kept = e.safe_takes();
+    if kept.is_empty() {
+        return Vec::new();
+    }
+    midi_inputs_where(e, |t| kept.contains(&t.id) && !t.inactive && matches!(t.kind, TrackKind::Instrument | TrackKind::Midi))
+}
+
+/// The MIDI inputs of the tracks `pick` picks, as they are now.
+fn midi_inputs_where(e: &Engine, pick: impl Fn(&soundcraft_model::Track) -> bool) -> Vec<MidiRecordInput> {
     let s = e.session();
     let filter = midi_filter(s);
     let quantize = crate::cmd::event_more::input_quantize_options(s);
-    let input = |t: &soundcraft_model::Track| MidiRecordInput { track: t.id, route: t.mixer.input.clone(), filter, quantize };
-    s.tracks.iter().filter(|t| tracks.contains(&t.id) && matches!(t.kind, TrackKind::Instrument | TrackKind::Midi)).map(input).collect()
+    let input = |t: &soundcraft_model::Track| MidiRecordInput {
+        track: t.id,
+        route: t.mixer.input.clone(),
+        filter,
+        quantize,
+        output: MidiOutput::of(&s.edit, t.id).map(|o| (o.device.to_owned(), o.channel)),
+    };
+    s.tracks.iter().filter(|t| pick(t)).map(input).collect()
 }
 
-/// Input Quantize `seq`, recorded over `range`, to the grid of the session: a clip may start between two of its lines.
+/// Input Quantize `seq`, recorded over `range`, to the grid Quantize uses: it counts from the bar the take begins in.
 /// Returns the notes as played, for Restore Performance, when any moved. These stay where they were played:
 /// - a note at the very start, which may be a key held into the range or around the loop, and the end of one held to its
 ///   end;
@@ -513,11 +571,12 @@ pub fn midi_inputs_of(e: &Engine, tracks: &[TrackId]) -> Vec<MidiRecordInput> {
 fn input_quantized(s: &Session, range: Range, opts: &QuantizeOptions, seq: &mut Sequence) -> Option<Sequence> {
     let base = s.tempo.samples_to_ticks(range.start, s.sample_rate);
     let length = s.tempo.samples_to_ticks(range.end, s.sample_rate).saturating_sub(base);
+    let into_grid = crate::cmd::event::ticks_into_grid(&s.tempo, base, opts.grid_ticks);
     let played = seq.clone();
     let on_grid = |n: &Note| {
-        let mut moved = Note { start: n.start.saturating_add(base), ..*n };
+        let mut moved = Note { start: n.start.saturating_add(into_grid), ..*n };
         soundcraft_midi::ops::quantize(std::slice::from_mut(&mut moved), opts);
-        moved.start = moved.start.saturating_sub(base);
+        moved.start = moved.start.saturating_sub(into_grid);
         if n.start == 0 || !(0..length).contains(&moved.start) {
             return *n;
         }
@@ -586,7 +645,8 @@ fn keep_repeats_apart(played: &[Note], notes: &mut [Note], key: &[usize]) {
 /// from (as [`midi_record_inputs`] gives them), over `range` of a pass that went as `pass` says.
 /// A track listed takes the events of its input in `range`, whatever its input, filter or record
 /// enable is now: changing the filter, device or channel while recording does not throw away what
-/// it already recorded, and neither does taking it out of record. Input Quantize applies as it was
+/// it already recorded, and neither does taking it out of record. The captured output identifies
+/// echoes of the track’s own playback to leave out. Input Quantize applies as it was
 /// then too, and keeps the notes as played for Restore Performance. A track not listed gets
 /// nothing. The caller lists the tracks that recorded over `range`: those in record from the start
 /// of a pass to its end over the pass, and a track whose take started or ended during the pass over
@@ -663,15 +723,21 @@ pub fn add_midi_recording_parts(e: &mut Engine, range: Range, parts: &[MidiTakeP
             .filter(|(_, _, seq, _)| !seq.notes.is_empty() || !seq.ctrls.is_empty() || !seq.sysex.is_empty())
             .collect()
     };
+    let mut report = std::mem::take(&mut e.locked_takes);
+    let mut locks = super::TakesOverLocked { over: e.over_edit_locked, report: &mut report };
     for (tid, name, seq, played) in takes {
         let s = e.session_mut();
         let cid = s.new_clip_id();
-        crate::edit::place_clip(s, tid, Clip::midi(cid, name, range.start, range.len(), seq));
+        // A note still held where the take begins ends there, rather than ringing over what was just played.
+        crate::edit::end_held_notes(s, tid, range.start, true);
+        // Restore Performance keeps the notes as played by the clip's id; a take recorded into an edit-locked
+        // clip hands them on to that clip ([`crate::edit::record_midi_take`]).
         if let Some(played) = played {
             s.midi_originals.insert(cid.0, played);
         }
-        out.clips.push(cid);
+        out.clips.extend(super::place_take_clips(s, tid, vec![Clip::midi(cid, name, range.start, range.len(), seq)], &mut locks));
     }
+    e.locked_takes = report;
     if !out.clips.is_empty() && !same_pass {
         e.push_undo("Record", before);
     }
@@ -784,9 +850,11 @@ fn set_edit_locked(e: &mut Engine, clips: &[ClipId], on: bool) {
 
 /// Put into the new clip `cid` what the clips of `made` on its track held within its range in
 /// `before`, the session without it: placing it cleared that. The first of them also gives it its
-/// name and colour. Muted and locked clips were not cleared.
+/// name and colour. Muted and locked clips were not cleared. An edit-locked `cid` is no new clip but one
+/// the take was recorded into, which keeps its own name and material.
 fn keep_made(s: &mut Session, before: &Session, cid: ClipId, made: &[ClipId]) {
-    let Some((track, range, ClipContent::Midi { sequence })) = s.find_clip(cid).map(|(t, c)| (t, c.range(), c.content.clone())) else { return };
+    let new = s.find_clip(cid).filter(|(_, c)| !c.edit_locked);
+    let Some((track, range, ClipContent::Midi { sequence })) = new.map(|(t, c)| (t, c.range(), c.content.clone())) else { return };
     let earlier: Vec<&Clip> = before
         .track(track)
         .into_iter()
@@ -865,7 +933,7 @@ mod tests {
 
     /// A track with the MIDI input `input`, as a pass that starts now records it.
     fn record_input(s: &Session, input: &MidiInput<'_>) -> MidiRecordInput {
-        MidiRecordInput { track: TrackId(1), route: input.route(), filter: midi_filter(s), quantize: None }
+        MidiRecordInput { track: TrackId(1), route: input.route(), filter: midi_filter(s), quantize: None, output: None }
     }
 
     /// A pass settles what it records when it starts, so protecting the track doesn't lose the take.
@@ -894,7 +962,7 @@ mod tests {
     }
 
     fn ev(at: Samples, device: u8, status: u8, data1: u8, data2: u8) -> MidiTakeEvent {
-        MidiTakeEvent { at, device, status, data1, data2 }
+        MidiTakeEvent { at, device, status, data1, data2, echo: false }
     }
 
     fn sequence(e: &Engine, t: TrackId, range: Range) -> Sequence {
@@ -1092,6 +1160,213 @@ mod tests {
     }
 
     #[test]
+    fn an_echo_of_the_clip_output_is_left_out_of_the_take_of_the_track_that_played_it_only() {
+        // Track "Keys" plays its clips to SYN on channel 3 and records from every device; SYN
+        // sends them straight back (a loop). Track "Copy" records SYN on purpose (D21: a
+        // loopback recording of another track's output).
+        let mut e = Engine::default();
+        let keys = armed(&mut e, "Keys", "MIDI:*:*");
+        let copy = armed(&mut e, "Copy", "MIDI:*:SYN");
+        e.execute("track.midi_output", &json!({"tracks": [keys.0], "output": "MIDI:3:SYN"})).unwrap();
+        e.execute("track.midi_output", &json!({"tracks": [copy.0], "output": "MIDI:1:Synth"})).unwrap();
+        let echo = |at, status, data1, data2| MidiTakeEvent { echo: true, ..ev(at, 1, status, data1, data2) };
+        let events = [
+            // Played on the keyboard (device 0, KB): both kinds of track keep it where they listen.
+            ev(48_000, 0, 0x90, 60, 100),
+            ev(60_000, 0, 0x80, 60, 0),
+            // The clips' own notes, back from SYN on channel 3.
+            echo(50_000, 0x92, 64, 90),
+            echo(70_000, 0x82, 64, 0),
+            // An echo on another channel is not the playback of "Keys" (its output is channel 3).
+            echo(52_000, 0x90, 67, 90),
+            echo(62_000, 0x80, 67, 0),
+        ];
+        let devices = ["KB".to_string(), "SYN".to_string()];
+        let range = Range::new(48_000, 96_000);
+        add_midi_recording(&mut e, range, &events, &devices, false);
+        let pitches = |t| sequence(&e, t, range).notes.iter().map(|n| (n.channel, n.pitch)).collect::<Vec<_>>();
+        assert_eq!(pitches(keys), [(0, 60), (0, 67)], "its own playback is not recorded over its clips again");
+        assert_eq!(pitches(copy), [(2, 64), (0, 67)], "another track records the loop back");
+    }
+
+    #[test]
+    fn a_release_taken_for_the_echo_of_the_own_output_still_ends_the_key_and_pedal_the_take_holds() {
+        // A keyboard "SYN" is the input of "Keys" and its output (channel 3). The player's release
+        // matched a clip release sent to it within the echo window, so it carries the echo flag.
+        let devices = ["KB".to_string(), "SYN".to_string()];
+        let range = Range::new(48_000, 96_000);
+        let take = |echoed: bool| {
+            let mut e = Engine::default();
+            let keys = armed(&mut e, "Keys", "MIDI:*:*");
+            e.execute("track.midi_output", &json!({"tracks": [keys.0], "output": "MIDI:3:SYN"})).unwrap();
+            let release = |at, status, data1, data2| MidiTakeEvent { echo: echoed, ..ev(at, 1, status, data1, data2) };
+            let events = [
+                ev(50_000, 1, 0x92, 64, 90),
+                ev(50_000, 1, 0xB2, 64, 127),
+                release(60_000, 0x82, 64, 0),
+                release(60_000, 0xB2, 64, 0),
+                // The clips' own press and its unmatched release are still left out.
+                MidiTakeEvent { echo: true, ..ev(70_000, 1, 0x92, 67, 90) },
+                MidiTakeEvent { echo: true, ..ev(80_000, 1, 0xB2, 64, 0) },
+                MidiTakeEvent { echo: true, ..ev(80_000, 1, 0x82, 72, 0) },
+            ];
+            add_midi_recording(&mut e, range, &events, &devices, false);
+            let s = sequence(&e, keys, range);
+            (s.notes.iter().map(|n| (n.pitch, n.length)).collect::<Vec<_>>(), s.ctrls.len())
+        };
+        let (plain, plain_ctrls) = take(false);
+        let (echoed, echoed_ctrls) = take(true);
+        assert_eq!(plain.len(), 1);
+        assert_eq!((echoed, echoed_ctrls), (plain, plain_ctrls), "the note ends where the player let go, as does the pedal");
+        assert_eq!(plain_ctrls, 2);
+    }
+
+    #[test]
+    fn the_echo_check_uses_the_outputs_the_tracks_had_when_the_pass_started() {
+        // "Keys" played to SYN on channel 3 when the pass started; during the pass it moves to
+        // Synth, and "Other" moves onto SYN channel 3. The echoes on SYN channel 3 are still the
+        // playback of "Keys": it leaves them out, and "Other" records them.
+        let mut e = Engine::default();
+        let keys = armed(&mut e, "Keys", "MIDI:*:SYN");
+        let other = armed(&mut e, "Other", "MIDI:*:SYN");
+        e.execute("track.midi_output", &json!({"tracks": [keys.0], "output": "MIDI:3:SYN"})).unwrap();
+        e.execute("track.midi_output", &json!({"tracks": [other.0], "output": "MIDI:1:Synth"})).unwrap();
+        let inputs = midi_record_inputs(&e);
+        e.execute("track.midi_output", &json!({"tracks": [keys.0], "output": "MIDI:3:Synth"})).unwrap();
+        e.execute("track.midi_output", &json!({"tracks": [other.0], "output": "MIDI:3:SYN"})).unwrap();
+        let echo = |at, status, data1, data2| MidiTakeEvent { echo: true, ..ev(at, 1, status, data1, data2) };
+        let events = [echo(50_000, 0x92, 64, 90), echo(70_000, 0x82, 64, 0)];
+        let devices = ["KB".to_string(), "SYN".to_string()];
+        let range = Range::new(48_000, 96_000);
+        add_midi_recording_from(&mut e, range, MidiPass::Linear, &events, &devices, &inputs, false);
+        assert!(e.session().track(keys).unwrap().clips().is_empty(), "its own playback is not recorded");
+        let pitches = sequence(&e, other, range).notes.iter().map(|n| (n.channel, n.pitch)).collect::<Vec<_>>();
+        assert_eq!(pitches, [(2, 64)], "another track's playback is recorded");
+    }
+
+    #[test]
+    fn a_take_ends_the_note_it_cuts_into_and_leaves_the_others_alone() {
+        let mut e = Engine::default();
+        let t = armed(&mut e, "Keys", "none");
+        let clip = e.execute("midi.new_clip", &json!({"track": t.0, "start": 0, "end": 192_000})).unwrap()["clip"].as_u64().unwrap();
+        for (pitch, start, length) in [(60, 0, 5000), (64, 100, 200), (67, 3000, 4000)] {
+            e.execute("midi.note_add", &json!({"clip": clip, "pitch": pitch, "start_ticks": start, "length_ticks": length})).unwrap();
+        }
+        let range = Range::new(48_000, 72_000);
+        add_midi_recording(&mut e, range, &[ev(50_000, 0, 0x90, 72, 100)], &["Keys".to_string()], false);
+        let s = e.session();
+        let mut notes = Vec::new();
+        for c in s.track(t).unwrap().clips() {
+            let ClipContent::Midi { sequence } = &c.content else { panic!("not a MIDI clip") };
+            let base = s.tempo.samples_to_ticks(c.start, s.sample_rate);
+            notes.extend(sequence.notes.iter().map(|n| (n.pitch, base + n.start, n.length)));
+        }
+        notes.sort_unstable();
+        // The take starts at tick 1920.
+        assert_eq!(notes, [(60, 0, 1920), (64, 100, 200), (67, 3000, 4000), (72, 2000, 880)]);
+    }
+
+    #[test]
+    fn a_take_after_a_clip_ends_the_note_still_ringing_from_it() {
+        for locked in [false, true] {
+            let mut e = Engine::default();
+            let t = armed(&mut e, "Keys", "none");
+            let clip = e.execute("midi.new_clip", &json!({"track": t.0, "start": 0, "end": 48_000})).unwrap()["clip"].as_u64().unwrap();
+            e.execute("midi.note_add", &json!({"clip": clip, "pitch": 60, "start_ticks": 0, "length_ticks": 1000})).unwrap();
+            let c = e.session_mut().find_clip_mut(soundcraft_model::ClipId(clip)).unwrap();
+            (c.length, c.edit_locked) = (12_000, locked);
+            let end = |e: &Engine| soundcraft_mix::notes_end(e.session(), e.session().track(t).unwrap(), 48_000 * 600);
+            let before = end(&e);
+            crate::edit::place_midi_take(e.session_mut(), t, Clip::midi(soundcraft_model::ClipId(999), "take", 12_000, 24_000, Sequence::default()));
+            assert_eq!(end(&e), if locked { before } else { 12_000 });
+        }
+    }
+
+    #[test]
+    fn restore_performance_does_not_bring_back_a_note_that_a_later_take_ended() {
+        // The first take is on the grid, its performance isn't, and its note is held to the end of the clip.
+        // The second take begins inside the clip of the first, and then after it, where the note rings on.
+        for (clip_end, take) in [(48_000, 24_000), (12_000, 24_000)] {
+            let mut e = Engine::default();
+            let t = armed(&mut e, "Keys", "none");
+            let clip = e.execute("midi.new_clip", &json!({"track": t.0, "start": 0, "end": clip_end})).unwrap()["clip"].as_u64().unwrap();
+            e.execute("midi.note_add", &json!({"clip": clip, "pitch": 60, "start_ticks": 100, "length_ticks": 1820})).unwrap();
+            e.execute("event.flatten_performance", &json!({"clips": [clip]})).unwrap();
+            e.execute("event.quantize", &json!({"clips": [clip], "grid": "1/4"})).unwrap();
+            crate::edit::place_midi_take(e.session_mut(), t, Clip::midi(soundcraft_model::ClipId(999), "take", take, 24_000, Sequence::default()));
+            let end = |e: &Engine| soundcraft_mix::notes_end(e.session(), e.session().track(t).unwrap(), 48_000 * 600);
+            assert!((take - 25..=take).contains(&end(&e)), "as quantized: {}", end(&e));
+            e.execute("event.restore_performance", &json!({"clips": [clip]})).unwrap();
+            let ClipContent::Midi { sequence } = &e.session().track(t).unwrap().clips()[0].content else { panic!() };
+            assert_eq!(sequence.notes[0].start, 100, "as played");
+            assert!((take - 25..=take).contains(&end(&e)), "as played: {}", end(&e));
+        }
+    }
+
+    /// docs/midi-input.md, "Record": an earlier note ends where the take begins, except one that can't be stored
+    /// short enough. At 1000% duration one tick plays as ten. That note stays and runs a few ticks into the take.
+    #[test]
+    fn a_take_keeps_a_note_that_is_too_short_to_end_where_it_begins() {
+        // The take begins at tick 1920. Each note's start and length, and how far past the take it plays.
+        for (start, length, past) in [(1900, 10, 0), (1910, 5, 0), (1911, 5, 1), (1919, 5, 9), (1919, 1, 9)] {
+            let mut e = Engine::default();
+            let t = armed(&mut e, "Keys", "none");
+            let clip = e.execute("midi.new_clip", &json!({"track": t.0, "start": 0, "end": 48_000})).unwrap()["clip"].as_u64().unwrap();
+            e.execute("midi.note_add", &json!({"clip": clip, "pitch": 60, "start_ticks": start, "length_ticks": length})).unwrap();
+            e.session_mut().edit.values.insert(format!("rtp.{}.duration", t.0), 1000.0);
+            crate::edit::place_midi_take(e.session_mut(), t, Clip::midi(soundcraft_model::ClipId(999), "take", 48_000, 24_000, Sequence::default()));
+            let s = e.session();
+            let end = soundcraft_mix::notes_end(s, s.track(t).unwrap(), 48_000 * 600);
+            assert_eq!(end, s.tempo.tick_to_samples(1920 + past, s.sample_rate), "{length} ticks from {start}");
+        }
+    }
+
+    #[test]
+    fn a_take_leaves_a_note_alone_that_another_clip_already_ended() {
+        let mut e = Engine::default();
+        let t = armed(&mut e, "Keys", "none");
+        for (start, length) in [(0, 9600), (24_000, 240)] {
+            let clip = e.execute("midi.new_clip", &json!({"track": t.0, "start": start, "end": start + 24_000})).unwrap()["clip"].as_u64().unwrap();
+            e.execute("midi.note_add", &json!({"clip": clip, "pitch": 60, "start_ticks": 0, "length_ticks": length})).unwrap();
+        }
+        let first = |e: &Engine| e.session().track(t).unwrap().clips()[0].content.clone();
+        let before = first(&e);
+        crate::edit::place_midi_take(e.session_mut(), t, Clip::midi(soundcraft_model::ClipId(999), "take", 72_000, 24_000, Sequence::default()));
+        assert!(first(&e) == before);
+    }
+
+    #[test]
+    fn a_take_ends_a_held_note_that_real_time_properties_stretch() {
+        for (properties, length) in
+            [(json!({"duration": 200}), 3000), (json!({"duration": 200}), 1500), (json!({"duration": 50, "delay": 300}), 5000)]
+        {
+            let mut e = Engine::default();
+            let t = armed(&mut e, "Keys", "none");
+            let clip = e.execute("midi.new_clip", &json!({"track": t.0, "start": 0, "end": 192_000})).unwrap()["clip"].as_u64().unwrap();
+            e.execute("midi.note_add", &json!({"clip": clip, "pitch": 60, "start_ticks": 0, "length_ticks": length})).unwrap();
+            for (k, v) in properties.as_object().unwrap() {
+                e.session_mut().edit.values.insert(format!("rtp.{}.{k}", t.0), v.as_f64().unwrap());
+            }
+            assert!(soundcraft_mix::notes_end(e.session(), e.session().track(t).unwrap(), 48_000 * 600) > 48_000);
+            crate::edit::place_midi_take(e.session_mut(), t, Clip::midi(soundcraft_model::ClipId(999), "take", 48_000, 24_000, Sequence::default()));
+            let end = soundcraft_mix::notes_end(e.session(), e.session().track(t).unwrap(), 48_000 * 600);
+            assert!((47_900..=48_000).contains(&end), "{properties}, {length} ticks: ends at {end}");
+        }
+        // With a negative delay a note after the take can play before it. It isn't the take's to change.
+        let mut e = Engine::default();
+        let t = armed(&mut e, "Keys", "none");
+        let clip = e.execute("midi.new_clip", &json!({"track": t.0, "start": 0, "end": 192_000})).unwrap()["clip"].as_u64().unwrap();
+        e.execute("midi.note_add", &json!({"clip": clip, "pitch": 60, "start_ticks": 2500, "length_ticks": 2000})).unwrap();
+        e.session_mut().edit.values.insert(format!("rtp.{}.delay", t.0), -1000.0);
+        crate::edit::place_midi_take(e.session_mut(), t, Clip::midi(soundcraft_model::ClipId(999), "take", 48_000, 2500, Sequence::default()));
+        let lengths = e.session().track(t).unwrap().clips().iter().filter_map(|c| match &c.content {
+            ClipContent::Midi { sequence } => sequence.notes.first().map(|n| n.length),
+            _ => None,
+        });
+        assert_eq!(lengths.collect::<Vec<_>>(), [2000]);
+    }
+
+    #[test]
     fn midi_played_during_a_pass_becomes_a_clip_on_each_record_enabled_midi_track() {
         let mut e = Engine::default();
         let all = armed(&mut e, "Keys", "none");
@@ -1226,6 +1501,125 @@ mod tests {
         assert!(e.session().track(keys).unwrap().clips().is_empty() && e.session().midi_originals.is_empty());
     }
 
+    /// Restore Performance still has the original timing after Cancel Take, even in the history of later mix edits.
+    #[test]
+    fn discarding_a_quantized_punch_restores_the_performance_it_covered() {
+        let range = Range::new(0, 96_000);
+        for punch in [range, Range::new(48_000, 96_000), Range::new(48_000, 80_000)] {
+            let mut e = Engine::default();
+            let keys = armed(&mut e, "Keys", "none");
+            e.execute("event.input_quantize", &json!({"enabled": true, "grid": "1/4"})).unwrap();
+            let notes = [ev(22_000, 0, 0x90, 60, 100), ev(28_000, 0, 0x80, 60, 0), ev(70_000, 0, 0x90, 62, 100), ev(76_000, 0, 0x80, 62, 0)];
+            let old = add_midi_recording(&mut e, range, &notes, &[], false).clips[0];
+            let before = e.session_arc();
+            let played = &before.midi_originals[&old.0];
+            assert_ne!(&sequence(&e, keys, range), played);
+
+            let replacement = [ev(71_000, 0, 0x90, 64, 100), ev(75_000, 0, 0x80, 64, 0)];
+            let take = add_midi_recording(&mut e, punch, &replacement, &[], false).clips[0];
+            let step = e.undo_step().unwrap();
+            assert!(e.session().midi_originals.contains_key(&take.0));
+            e.execute("mix.mute", &json!({"tracks": [keys.0], "value": true})).unwrap();
+            e.execute("mix.volume", &json!({"track": keys.0, "db": -3.0})).unwrap();
+            assert!(e.undo());
+            assert!(e.discard_take(step));
+
+            let check = |e: &Engine, muted, db| {
+                assert_eq!(e.session().midi_originals, before.midi_originals);
+                let mix = &e.session().track(keys).unwrap().mixer;
+                assert_eq!((mix.mute, mix.volume_db), (muted, db));
+            };
+            check(&e, true, 0.0);
+            assert!(e.undo());
+            check(&e, false, 0.0);
+            assert!(e.redo() && e.redo());
+            check(&e, true, -3.0);
+            e.execute("event.restore_performance", &json!({"clips": [old.0]})).unwrap();
+            assert_eq!(&sequence(&e, keys, range), played);
+        }
+    }
+
+    /// Flatten changes what Restore Performance would play, even though the notes on the playlist stay put.
+    #[test]
+    fn cancel_take_protects_a_later_flatten_on_either_side_of_the_punch() {
+        for (punch, kept, on) in [(Range::new(48_000, 96_000), 0, 22_000), (Range::new(24_000, 48_000), 48_000, 70_000)] {
+            let mut e = Engine::default();
+            let keys = armed(&mut e, "Keys", "none");
+            e.execute("event.input_quantize", &json!({"enabled": true, "grid": "1/4"})).unwrap();
+            let notes = |at| [ev(at, 0, 0x90, 60, 100), ev(at + 6_000, 0, 0x80, 60, 0)];
+            let old = add_midi_recording(&mut e, Range::new(0, 96_000), &notes(on), &[], false).clips[0];
+            let other = add_midi_recording(&mut e, Range::new(96_000, 144_000), &notes(118_000), &[], false).clips[0];
+            let before = e.session_arc();
+            add_midi_recording(&mut e, punch, &notes(punch.start + 10_000), &[], false);
+            let step = e.undo_step().unwrap();
+            let placed = e.session_arc();
+            let piece = placed.track(keys).unwrap().clips().iter().find(|c| c.start == kept).unwrap().id;
+            assert_eq!(piece == old, kept == 0, "only the left piece keeps its id");
+
+            e.execute("event.flatten_performance", &json!({"clips": [piece.0]})).unwrap();
+            let flattened = e.session_arc();
+            let flatten = e.undo_step();
+            assert_eq!(placed.track(keys).unwrap().clips(), flattened.track(keys).unwrap().clips());
+            assert_ne!(placed.midi_originals[&piece.0], flattened.midi_originals[&piece.0]);
+            assert!(!e.discard_take(step));
+            assert_eq!(e.session().midi_originals, flattened.midi_originals);
+            assert!(e.undo());
+            assert_eq!(e.session().midi_originals, placed.midi_originals);
+            assert!(!e.discard_take(step), "Redo still holds the flatten");
+            assert_eq!(e.redo_step(), flatten);
+            assert!(e.redo());
+            assert_eq!(e.session().midi_originals, flattened.midi_originals);
+
+            // Branching from before Flatten leaves an edit to a different clip on the very same playlist.
+            assert!(e.undo());
+            e.execute("event.flatten_performance", &json!({"clips": [other.0]})).unwrap();
+            let changed = e.session_arc();
+            assert_ne!(changed.midi_originals[&other.0], before.midi_originals[&other.0]);
+            assert!(e.discard_take(step));
+            assert_eq!(e.session().track(keys).unwrap().clips(), before.track(keys).unwrap().clips());
+            assert_eq!(e.session().midi_originals[&other.0], changed.midi_originals[&other.0]);
+            assert!(e.undo());
+            assert_eq!(e.session().midi_originals, before.midi_originals);
+        }
+    }
+
+    /// With the only offbeat under the punch, clearing Step Swing changes no notes on the piece left over.
+    #[test]
+    fn cancel_take_does_not_put_swung_notes_back_after_swing_was_turned_off() {
+        let mut e = Engine::default();
+        let keys = armed(&mut e, "Keys", "none");
+        let notes = [ev(0, 0, 0x90, 60, 100), ev(3_000, 0, 0x80, 60, 0), ev(54_000, 0, 0x90, 62, 100), ev(57_000, 0, 0x80, 62, 0)];
+        let old = add_midi_recording(&mut e, Range::new(0, 96_000), &notes, &[], false).clips[0];
+        e.execute("midi.step_swing", &json!({"clip": old.0, "amount": 50})).unwrap();
+        assert!(crate::clip_effects::swing_state(e.session(), old).is_some());
+        e.execute("event.input_quantize", &json!({"enabled": true, "grid": "1/4"})).unwrap();
+        let before = e.session_arc();
+        let replacement = [ev(70_000, 0, 0x90, 64, 100), ev(76_000, 0, 0x80, 64, 0)];
+        let take = add_midi_recording(&mut e, Range::new(48_000, 96_000), &replacement, &[], false).clips[0];
+        let step = e.undo_step().unwrap();
+        let placed = e.session_arc();
+        assert!(placed.midi_originals.contains_key(&take.0));
+        e.execute("midi.step_swing", &json!({"clip": old.0, "amount": 0})).unwrap();
+        assert_eq!(placed.track(keys).unwrap().clips(), e.session().track(keys).unwrap().clips());
+        let key = crate::clip_effects::step_swing_key(old);
+        assert!(placed.edit.values.contains_key(&key) && !e.session().edit.values.contains_key(&key));
+        assert!(!e.discard_take(step));
+        assert!(e.undo());
+        assert!(!e.discard_take(step));
+        assert!(e.redo());
+        assert!(!e.session().edit.values.contains_key(&key));
+
+        // Deleting the track also clears the setting. No edit to the surviving notes would be lost here.
+        assert!(e.undo());
+        e.execute("track.delete", &json!({"tracks": [keys.0]})).unwrap();
+        assert!(e.discard_take(step));
+        assert!(e.session().track(keys).is_none() && !e.session().edit.values.contains_key(&key));
+        assert!(!e.session().midi_originals.contains_key(&take.0));
+        assert!(e.undo());
+        assert_eq!(e.session().track(keys).unwrap().clips(), before.track(keys).unwrap().clips());
+        assert_eq!(crate::clip_effects::swing_state(e.session(), old), crate::clip_effects::swing_state(&before, old));
+    }
+
     /// Quantized notes of `keys` (press, release) in ticks, all of one pitch, over `range` ticks.
     fn quantized(grid: &str, range: std::ops::Range<i64>, pass: MidiPass, keys: &[(i64, i64)]) -> Vec<(i64, i64)> {
         let mut e = Engine::default();
@@ -1305,6 +1699,34 @@ mod tests {
         let repeats: Vec<_> = seq.notes.iter().filter(|n| n.pitch == 60).collect();
         assert!(repeats.windows(2).all(|w| w[0].end() <= w[1].start), "{repeats:?}");
         assert!(seq.notes.contains(&other), "a chord moves together");
+    }
+
+    /// One bar of 7/8, then 4/4: the beats of bar 2 aren't on lines that count from the start of the session.
+    #[test]
+    fn input_quantize_keeps_what_is_played_on_the_beat_after_a_bar_of_another_meter() {
+        const BAR_2: i64 = 3360;
+        let take = |from: i64, keys: &[i64]| {
+            let mut e = Engine::default();
+            let track = armed(&mut e, "Keys", "none");
+            e.execute("event.meter", &json!({"numerator": 7, "denominator": 8, "at": 0})).unwrap();
+            e.execute("event.meter", &json!({"numerator": 4, "denominator": 4, "at": BAR_2 * 25})).unwrap();
+            assert_eq!(e.session().tempo.meters()[1].tick, BAR_2);
+            e.execute("event.input_quantize", &json!({"enabled": true, "grid": "1/4"})).unwrap();
+            let press = |at: i64| [ev(at * 25, 0, 0x90, 60, 100), ev((at + 200) * 25, 0, 0x80, 60, 0)];
+            let events: Vec<_> = keys.iter().flat_map(|k| press(BAR_2 + k)).collect();
+            let range = Range::new((BAR_2 + from) * 25, (BAR_2 + 2 * 3840) * 25);
+            add_midi_recording(&mut e, range, &events, &[], false);
+            let starts = |e: &Engine| sequence(e, track, range).notes.iter().map(|n| n.start + from).collect::<Vec<_>>();
+            let recorded = starts(&e);
+            e.execute("edit.select", &json!({"tracks": ["Keys"], "start": range.start, "end": range.end})).unwrap();
+            e.execute("event.quantize", &json!({"grid": "1/4"})).unwrap();
+            assert_eq!(starts(&e), recorded, "Quantize leaves it where Input Quantize put it");
+            recorded
+        };
+        // From the bar line, from beat 3 of the bar, and from just ahead of the bar.
+        assert_eq!(take(0, &[960, 1900, 3000, 4800]), [960, 1920, 2880, 4800]);
+        assert_eq!(take(1920, &[2880, 3900, 4700]), [2880, 3840, 4800]);
+        assert_eq!(take(-100, &[960, 1900]), [960, 1920]);
     }
 
     #[test]
