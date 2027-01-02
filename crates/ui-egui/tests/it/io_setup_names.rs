@@ -1,11 +1,12 @@
 use egui::vec2;
-use egui_kittest::{Harness, kittest::Queryable};
+use egui_kittest::{
+    Harness,
+    kittest::{NodeT, Queryable},
+};
 use serde_json::json;
 use soundcraft_ui_egui::{Services, SoundApp, menus};
 
-/// Setup › I/O shows a bus's whole name in its name field, as wide as an output path's.
-#[test]
-fn a_bus_name_field_is_wide_enough_for_its_name() {
+fn bus_setup() -> Harness<'static, SoundApp> {
     let mut app = SoundApp::new(soundcraft_engine::Engine::default(), None, Services::default());
     app.run("mix.new_bus", json!({"name": "Verb Bus"})).unwrap();
     menus::invoke_menu(&mut app, "window.io_setup", "Setup > I/O...");
@@ -21,13 +22,36 @@ fn a_bus_name_field_is_wide_enough_for_its_name() {
     for _ in 0..3 {
         h.step();
     }
+    h
+}
+
+#[test]
+fn leaving_a_renamed_bus_commits_its_new_name() {
+    for key in [egui::Key::Enter, egui::Key::Tab, egui::Key::Escape] {
+        let mut h = bus_setup();
+        h.get_by_label("Bus name: Verb Bus").click();
+        h.run_steps(2);
+        h.key_press_modifiers(egui::Modifiers::COMMAND, egui::Key::A);
+        h.run_steps(1);
+        h.event(egui::Event::Text("Hall".into()));
+        h.run_steps(2);
+        assert_eq!(h.get_by_label("Bus name: Verb Bus").value().as_deref(), Some("Hall"));
+        h.key_press(key);
+        h.run_steps(3);
+        assert_eq!(h.state().engine.session().busses[0].name, "Hall", "{key:?}");
+    }
+}
+
+/// Setup › I/O shows a bus's whole name in its name field, as wide as an output path's.
+#[test]
+fn a_bus_name_field_is_wide_enough_for_its_name() {
+    let h = bus_setup();
     let bus = h.get_by_label("Bus name: Verb Bus").rect();
-    let output = h.get_by_label("Output path name").rect();
+    let output = h.get_by_label("Output path name: Out 1-2").rect();
     assert!(bus.width() >= output.width() - 0.5, "bus name field {:.0} pt, output path name field {:.0} pt", bus.width(), output.width());
 }
 
-/// Setup › I/O's Default restores Pro Tools' default output paths (Reference Guide, printed p. 58
-/// and 82–83): the unused path is deleted and the main path is "Out 1-2" on channels 1-2 again.
+/// Setup › I/O's Default restores the default output paths: the unused path is deleted and the main path is "Out 1-2" on channels 1-2 again.
 #[test]
 fn default_restores_the_default_output_paths() {
     let mut app = SoundApp::new(soundcraft_engine::Engine::default(), None, Services::default());
@@ -83,9 +107,9 @@ fn new_bus_skips_an_output_path_name() {
     assert_eq!(busses, ["Bus 2"]);
 }
 
-/// Setup › I/O says why it refused an edit in its own window, in plain words, as Pro Tools tells
-/// you in the I/O Setup what to correct (Reference Guide, printed p. 55, 77 and 87). The field
-/// goes back to the path's name.
+/// Setup › I/O says why it refused an edit in its own window, in plain words, so the window
+/// itself says what to correct, and announces it, as focus stays in the field. The field goes
+/// back to the path's name. Each row's fields are named after its path.
 #[test]
 fn a_refused_edit_is_explained_in_the_io_setup_window() {
     let mut app = SoundApp::new(soundcraft_engine::Engine::default(), None, Services::default());
@@ -104,7 +128,8 @@ fn a_refused_edit_is_explained_in_the_io_setup_window() {
     for _ in 0..3 {
         h.step();
     }
-    h.get_all_by_label("Output path name").nth(1).expect("the Cue row").click();
+    assert!(h.query_by_label("First channel: Cue").is_some(), "each row's channel field names its path");
+    h.get_by_label("Output path name: Cue").click();
     h.step();
     let key = |key, modifiers| egui::Event::Key { key, physical_key: None, pressed: true, repeat: false, modifiers };
     h.input_mut().events.push(key(egui::Key::A, egui::Modifiers::COMMAND));
@@ -112,11 +137,44 @@ fn a_refused_edit_is_explained_in_the_io_setup_window() {
     h.input_mut().events.push(egui::Event::Text("Verb".into()));
     h.step();
     h.input_mut().events.push(key(egui::Key::Enter, egui::Modifiers::NONE));
-    for _ in 0..3 {
+    h.step();
+    let said = craft_ui::runtime::frame::take_output(&h.ctx).announcements;
+    assert!(said.iter().any(|text| text.contains("a bus named `Verb` exists")), "the refusal is announced: {said:?}");
+    for _ in 0..2 {
         h.step();
     }
     assert_eq!(h.state().engine.session().outputs[1].name, "Cue");
-    assert!(h.query_by_label_contains("a bus named `Verb` exists").is_some(), "the reason shows in I/O Setup");
+    // The announcement is a label too, but without drawn text.
+    let drawn = h.query_all_by_label_contains("a bus named `Verb` exists").any(|node| NodeT::children(&node).next().is_some());
+    assert!(drawn, "the reason shows in I/O Setup");
     assert!(h.query_by_label_contains("bad parameters").is_none());
     assert!(!h.state().ui.status.contains("bad parameters"), "{}", h.state().ui.status);
+}
+
+/// An output path takes every format the mixer carries; the main output, which is narrower, stops at 16 channels.
+#[test]
+fn an_output_path_offers_higher_order_ambisonics_and_the_main_output_does_not() {
+    use soundcraft_model::ChannelFormat;
+    let mut app = SoundApp::new(soundcraft_engine::Engine::default(), None, Services::default());
+    app.run("setup.io", json!({"action": "create_output", "name": "Dome", "first_channel": 2})).unwrap();
+    menus::invoke_menu(&mut app, "window.io_setup", "Setup > I/O...");
+    let mut h =
+        Harness::builder().with_context_setup(soundcraft_ui_egui::framework::install_headless).with_size(vec2(1600.0, 1000.0)).build_ui_state(
+            |ui, app: &mut SoundApp| {
+                let ctx = ui.ctx().clone();
+                app.logic(&ctx);
+                app.ui(ui);
+            },
+            app,
+        );
+    h.run_steps(3);
+    for (list, wide) in [("Main output", false), ("Format", true)] {
+        h.get_by_role_and_label(egui::accesskit::Role::ComboBox, list).click();
+        h.run_steps(3);
+        let offered = |h: &Harness<'_, SoundApp>, order| h.query_all_by_label(ChannelFormat::Ambisonics(order).label()).count() > 0;
+        assert!(offered(&h, 3), "{list}");
+        assert_eq!([4, 5, 6, 7].map(|order| offered(&h, order)), [wide; 4], "{list}");
+        h.key_press(egui::Key::Escape);
+        h.run_steps(3);
+    }
 }

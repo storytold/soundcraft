@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Check an Apple-silicon Nightly archive as the Launcher unpacks it, then ask the GUI its version.
+# Check a macOS Nightly archive as the Launcher unpacks it, then ask the GUI its version.
 # For a job without signing material (it refuses to run with any), after nightly-sign.sh:
 #
 #   nightly-verify.sh --input /abs/soundcraft-<version>-macos-aarch64-nightly.zip --expect signed [--team ID]
@@ -36,13 +36,15 @@ done
 [[ "$EXPECT" == unsigned || "$TEAM" =~ ^[A-Z0-9]{10}$ ]] || mac_nightly_die 'a signed check needs the Apple team ID (--team or NIGHTLY_APPLE_TEAM_ID)'
 [[ "$INPUT" == /* && -f "$INPUT" && ! -L "$INPUT" ]] || mac_nightly_die '--input must be an absolute regular file'
 VERSION="$(mac_nightly_version_from_asset "$(basename -- "$INPUT")")" || mac_nightly_die 'the input is not a prepared Nightly archive name'
-[[ "$(uname -s)" == Darwin && "$(uname -m)" == arm64 ]] || mac_nightly_die 'needs an Apple silicon Mac'
+ARCH="${INPUT##*-macos-}"
+ARCH="${ARCH%-nightly.zip}"
+[[ "$(uname -s)" == Darwin && "$(uname -m)" == "$(mac_nightly_cpu "$ARCH")" ]] || mac_nightly_die 'use a Mac matching the nightly architecture'
 
 WORK="$(mktemp -d "${RUNNER_TEMP:-${TMPDIR:-/tmp}}/soundcraft-nightly-verify.XXXXXX")"
 trap 'rm -rf -- "$WORK"' EXIT
 mac_nightly_check_zip_entries "$INPUT"
 ditto -x -k --norsrc --noextattr "$INPUT" "$WORK/payload"
-mac_nightly_check_bundle "$WORK/payload" "$VERSION"
+mac_nightly_check_bundle "$WORK/payload" "$VERSION" "$ARCH"
 APP="$WORK/payload/$MAC_NIGHTLY_APP"
 
 if [[ "$EXPECT" == signed ]]; then
@@ -50,10 +52,11 @@ if [[ "$EXPECT" == signed ]]; then
   mac_nightly_check_signature "$(codesign -d --verbose=2 "$APP" 2>&1)" "$TEAM" \
     || mac_nightly_die 'the bundle is not the required Developer ID signature'
   mac_nightly_validate_staple "$APP" || mac_nightly_die 'no notarization ticket is stapled into the bundle'
-  for attempt in 1 2 3 4 5; do
+  # spctl's lookup can lag minutes behind notarytool's "Accepted" (nightly-sign.sh).
+  for attempt in 1 2 3 4 5 6 7 8 9 10; do
     assessment="$(spctl --assess --type execute -vv "$APP" 2>&1)" || true
     mac_nightly_check_assessment "$assessment" && break
-    [[ "$attempt" = 5 ]] || sleep 10
+    [[ "$attempt" = 10 ]] || sleep 30
   done
   printf '%s\n' "$assessment"
   mac_nightly_check_assessment "$assessment" || mac_nightly_die 'Gatekeeper does not accept the bundle as notarized'

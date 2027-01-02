@@ -1,7 +1,35 @@
-use super::{ChannelFormat, MAX_CHANNELS, PanLaw, Speaker, SpeakerPos, SurroundPan, SurroundParams, db_to_gain, gains};
+use super::{ChannelFormat, MAX_CHANNELS, PANNED_CHANNELS, PanLaw, Speaker, SpeakerPos, SurroundPan, SurroundParams, db_to_gain, gains};
 
-/// Per-block routing gains: `m[src][dst]`.
-type Matrix = [[f32; MAX_CHANNELS]; MAX_CHANNELS];
+/// Per-block routing gains: `m[src][dst]` between the first [`PANNED_CHANNELS`] channels. Only Ambisonics has more,
+/// and those are never panned: they go channel for channel or nowhere, which keeps this small enough to make per block.
+#[derive(Clone, Copy)]
+pub(crate) struct Matrix {
+    gains: [[f32; PANNED_CHANNELS]; PANNED_CHANNELS],
+    /// The channels from [`PANNED_CHANNELS`] up to this one go to the same channel of the destination.
+    through: usize,
+}
+
+impl Matrix {
+    pub(crate) const SILENT: Matrix = Matrix { gains: [[0.0; PANNED_CHANNELS]; PANNED_CHANNELS], through: 0 };
+
+    /// The channels past the panned ones that go to the same channel of the destination.
+    pub(crate) fn straight(&self) -> std::ops::Range<usize> {
+        PANNED_CHANNELS..self.through.max(PANNED_CHANNELS)
+    }
+}
+
+impl std::ops::Deref for Matrix {
+    type Target = [[f32; PANNED_CHANNELS]; PANNED_CHANNELS];
+    fn deref(&self) -> &Self::Target {
+        &self.gains
+    }
+}
+
+impl std::ops::DerefMut for Matrix {
+    fn deref_mut(&mut self) -> &mut Self::Target {
+        &mut self.gains
+    }
+}
 
 /// How a source is panned: the stereo pan pair (mono uses `[0]`) and the optional surround pan.
 pub(crate) struct PanSpec<'a> {
@@ -9,8 +37,14 @@ pub(crate) struct PanSpec<'a> {
     pub(crate) surround: Option<&'a SurroundPan>,
 }
 
+/// Where the two channels of a mono instrument, which renders in stereo, go with its one panner at `pan`: in the middle
+/// it leaves them left and right, and towards a side it brings both there.
+pub fn mono_instrument_pan(pan: f32) -> [f32; 2] {
+    [(2.0 * pan - 1.0).max(-1.0), (2.0 * pan + 1.0).min(1.0)]
+}
+
 pub(crate) fn identity_matrix(n: usize) -> Matrix {
-    let mut m = [[0.0; MAX_CHANNELS]; MAX_CHANNELS];
+    let mut m = Matrix { through: n, ..Matrix::SILENT };
     for (i, row) in m.iter_mut().enumerate().take(n) {
         if let Some(g) = row.get_mut(i) {
             *g = 1.0;
@@ -36,12 +70,12 @@ pub fn itu_stereo_fold(sp: Speaker) -> (f32, f32) {
 }
 
 /// Speaker directions of a format (for the DSP panner). Returns the count written.
-fn layout_of(fmt: ChannelFormat, out: &mut [SpeakerPos; MAX_CHANNELS]) -> usize {
+fn layout_of(fmt: ChannelFormat, out: &mut [SpeakerPos; PANNED_CHANNELS]) -> usize {
     let sp = fmt.speakers();
     for (o, s) in out.iter_mut().zip(sp.iter()) {
         *o = SpeakerPos { az: s.azimuth(), el: s.elevation(), lfe: s.is_lfe() };
     }
-    sp.len().min(MAX_CHANNELS)
+    sp.len().min(PANNED_CHANNELS)
 }
 
 fn surround_params(sp: &SurroundPan, dx: f32) -> SurroundParams {
@@ -67,9 +101,14 @@ fn add_gain(m: &mut Matrix, s: usize, d: usize, g: f32) {
 /// Routing gains from a source (`ns` channels of `src_fmt`) into a destination (`nd` channels of
 /// `dst_fmt`). See the crate docs for the rules.
 pub(crate) fn build_matrix(src_fmt: ChannelFormat, ns: usize, dst_fmt: ChannelFormat, nd: usize, pan: &PanSpec<'_>, law: PanLaw) -> Matrix {
-    let mut m = [[0.0f32; MAX_CHANNELS]; MAX_CHANNELS];
+    let mut m = Matrix::SILENT;
     let (ns, nd) = (ns.min(MAX_CHANNELS), nd.min(MAX_CHANNELS));
     if ns == 0 || nd == 0 {
+        return m;
+    }
+    if ns == 1 && nd == 1 {
+        // Mono into mono has no panner: it passes at unity.
+        m[0][0] = 1.0;
         return m;
     }
     if nd == 1 {
@@ -96,7 +135,7 @@ pub(crate) fn build_matrix(src_fmt: ChannelFormat, ns: usize, dst_fmt: ChannelFo
 
 /// Routing into a stereo destination.
 fn stereo_dest(l: &Link<'_>, src_amb: bool) -> Matrix {
-    let mut m = [[0.0f32; MAX_CHANNELS]; MAX_CHANNELS];
+    let mut m = Matrix::SILENT;
     let src_sp = l.src_fmt.speakers();
     match l.ns {
         1 => {
@@ -107,7 +146,7 @@ fn stereo_dest(l: &Link<'_>, src_amb: bool) -> Matrix {
         2 if !src_amb => {
             let (a_l, a_r) = gains(l.pan.stereo[0], PanLaw::Zero);
             let (b_l, b_r) = gains(l.pan.stereo[1], PanLaw::Zero);
-            m[0] = [0.0; MAX_CHANNELS];
+            m[0] = [0.0; PANNED_CHANNELS];
             m[0][0] = a_l;
             m[0][1] = a_r;
             m[1][0] = b_l;
@@ -155,13 +194,13 @@ fn spread_dx(ns: usize, s: usize) -> f32 {
 
 /// Routing into an ambisonic destination.
 fn ambisonic_dest(l: &Link<'_>, src_amb: bool) -> Matrix {
-    let mut m = [[0.0f32; MAX_CHANNELS]; MAX_CHANNELS];
+    let mut m = Matrix::SILENT;
     let (ns, nd) = (l.ns, l.nd);
     if src_amb || (l.src_fmt.is_ambisonic() && ns > 2) {
         return identity_matrix(ns.min(nd));
     }
     let src_sp = l.src_fmt.speakers();
-    let mut g = [0.0f32; MAX_CHANNELS];
+    let mut g = [0.0f32; PANNED_CHANNELS];
     let mut enc = |m: &mut Matrix, s: usize, az: f32, el: f32, spread: f32| {
         soundcraft_dsp::pan::ambisonic_encode(az, el, spread, &mut g);
         for (d, gd) in g.iter().enumerate().take(nd) {
@@ -195,7 +234,7 @@ fn ambisonic_dest(l: &Link<'_>, src_amb: bool) -> Matrix {
 fn surround_into_layout(m: &mut Matrix, l: &Link<'_>, layout: &[SpeakerPos], sp: &SurroundPan) {
     let (ns, nd) = (l.ns, l.nd);
     let dst_sp = l.dst_fmt.speakers();
-    let mut g = [0.0f32; MAX_CHANNELS];
+    let mut g = [0.0f32; PANNED_CHANNELS];
     for s in 0..ns {
         soundcraft_dsp::pan::surround_gains(layout, &surround_params(sp, spread_dx(ns, s)), &mut g);
         for (d, gd) in g.iter().enumerate().take(nd) {
@@ -211,10 +250,10 @@ fn surround_into_layout(m: &mut Matrix, l: &Link<'_>, layout: &[SpeakerPos], sp:
 
 /// Routing into a speaker layout other than stereo or ambisonic.
 fn layout_dest(l: &Link<'_>, src_amb: bool) -> Matrix {
-    let mut m = [[0.0f32; MAX_CHANNELS]; MAX_CHANNELS];
+    let mut m = Matrix::SILENT;
     let (ns, nd) = (l.ns, l.nd);
     let src_sp = l.src_fmt.speakers();
-    let mut layout = [SpeakerPos::default(); MAX_CHANNELS];
+    let mut layout = [SpeakerPos::default(); PANNED_CHANNELS];
     let nl = layout_of(l.dst_fmt, &mut layout);
     let layout = layout.get(..nl).unwrap_or(&[]);
     let dst_sp = l.dst_fmt.speakers();
@@ -224,7 +263,7 @@ fn layout_dest(l: &Link<'_>, src_amb: bool) -> Matrix {
     }
     let find = |sp: Speaker| dst_sp.iter().position(|x| *x == sp).filter(|i| *i < nd);
     let (li, ri) = (find(Speaker::L), find(Speaker::R));
-    let mut g = [0.0f32; MAX_CHANNELS];
+    let mut g = [0.0f32; PANNED_CHANNELS];
     match (ns, l.pan.surround) {
         (1 | 2, Some(sp)) if !src_amb => surround_into_layout(&mut m, l, layout, sp),
         (1, None) => {
@@ -274,16 +313,18 @@ fn layout_dest(l: &Link<'_>, src_amb: bool) -> Matrix {
     m
 }
 
-/// `dst[d] += Σ_s src[s] × gain × m[s][d]` for every destination channel (no allocation).
-pub(crate) fn apply_matrix(src: &[Vec<f32>], frames: usize, dst: &mut [Vec<f32>], m: &Matrix, gain: f32) {
-    apply_matrix_span(src, 0..frames, dst, m, gain);
-}
-
-/// [`apply_matrix`] over the frames in `span` only.
+/// `dst[d] += Σ_s src[s] × gain × m[s][d]` for each destination channel over the frames in `span` (no allocation).
 pub(crate) fn apply_matrix_span(src: &[Vec<f32>], span: std::ops::Range<usize>, dst: &mut [Vec<f32>], m: &Matrix, gain: f32) {
-    let ns = src.len().min(MAX_CHANNELS);
-    for (d, out) in dst.iter_mut().enumerate().take(MAX_CHANNELS) {
-        let mut idx = [(0usize, 0.0f32); MAX_CHANNELS];
+    for c in m.straight() {
+        let (Some(from), Some(to)) = (src.get(c), dst.get_mut(c)) else { break };
+        let end = span.end.min(from.len()).min(to.len());
+        if let (Some(from), Some(to)) = (from.get(span.start..end), to.get_mut(span.start..end)) {
+            to.iter_mut().zip(from).for_each(|(o, x)| *o += x * gain);
+        }
+    }
+    let ns = src.len().min(PANNED_CHANNELS);
+    for (d, out) in dst.iter_mut().enumerate().take(PANNED_CHANNELS) {
+        let mut idx = [(0usize, 0.0f32); PANNED_CHANNELS];
         let mut k = 0;
         for (s, row) in m.iter().enumerate().take(ns) {
             let g = row.get(d).copied().unwrap_or(0.0);
