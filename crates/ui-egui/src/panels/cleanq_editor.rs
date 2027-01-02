@@ -527,7 +527,7 @@ fn snapshot(ins: &Insert) -> Vec<(&'static str, f32)> {
 /// Seconds without movement that end a run of the wheel.
 const WHEEL_PAUSE: f64 = 0.4;
 /// What the plugin window adds above and below the editor: its title, its row of buttons and its margins.
-const WINDOW_CHROME: Vec2 = vec2(20.0, 84.0);
+pub(super) const WINDOW_CHROME: Vec2 = vec2(20.0, 84.0);
 
 /// The editor in its window: whole where the screen has room, and scrolling on a screen too small for it.
 pub(super) fn show(app: &mut SoundApp, ui: &mut Ui, tid: TrackId, slot: usize, ins: &Insert) {

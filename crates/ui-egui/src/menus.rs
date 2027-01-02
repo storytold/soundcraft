@@ -32,6 +32,7 @@ pub const UI_COMMANDS: &[(&str, &str, &str, Option<&str>)] = &[
     ("window.edit", "Edit", "Window > Edit", Some("Cmd+=")),
     ("window.toggle_mix_edit", "Toggle Mix/Edit", "", Some("Cmd+=")),
     ("window.mix_separate", "Mix in Separate Window", "", None),
+    ("window.plugins_separate", "Plugins in Separate Windows", "", None),
     ("window.transport", "Transport", "Window > Transport", Some("Cmd+1")),
     ("window.big_counter", "Big Counter", "Window > Big Counter", Some("Cmd+3")),
     ("window.memory_locations", "Memory Locations", "Window > Memory Locations", Some("Cmd+5")),
@@ -446,6 +447,11 @@ pub fn menu_tree(mac: bool) -> Vec<MenuNode> {
         setup.children.retain(|node| node.path != "Setup > Preferences...");
     }
     roots
+}
+
+/// Whether plugin windows can be native windows here (`window.plugins_separate`).
+pub(crate) fn plugins_can_separate(app: &SoundApp) -> bool {
+    !app.docking_context.as_ref().map_or(crate::video_window::EMBEDDED_UNTIL_ASKED, egui::Context::embed_viewports)
 }
 
 /// The in-window menu bar, drawn through the shared craft-menu bar (`crate::menubar`).
@@ -901,6 +907,10 @@ pub fn invoke_menu(app: &mut SoundApp, id: &str, path: &str) {
         let _ = app.run(id, json!({"value": true}));
         return;
     }
+    if id == "transport.record" {
+        let _ = app.record_from_window();
+        return;
+    }
     // Setup › MIDI › MIDI Studio opens the system's MIDI setup, as Pro Tools does (p.196).
     if id == "setup.midi_studio" {
         let _ = app.run(id, json!({"open": true}));
@@ -1064,6 +1074,11 @@ pub fn invoke_shortcut_dialog(app: &mut SoundApp, id: &str) -> bool {
         app.ui.say(crate::localized_format!("`{item}` isn't available yet: {why}", item = id, why = crate::localization::text(why)));
         return true;
     }
+    // Record from the window asks about takes over edit-locked clips, by whichever key.
+    if id == "transport.record" {
+        let _ = app.record_from_window();
+        return true;
+    }
     // The command of an item that opens a window does so from the window command, as the menu item does.
     if let Some(window) = window_command_of(id) {
         let _ = app.run(window, json!({"value": true}));
@@ -1186,7 +1201,7 @@ fn request_scroll_into_view(app: &mut SoundApp, track: TrackId) {
     }
 }
 
-/// Whether `ui.set` may take the state `ns`: its window layouts hold, and the record offset is in range.
+/// Whether `ui.set` may take the state `ns`: its window layouts hold, and the record offset and the input offsets are in range.
 fn validate_ui(ns: &crate::UiState) -> Result<(), String> {
     crate::docking::validate(&ns.docking)?;
     crate::docking::validate_mix(&ns.mix_docking)?;
@@ -1194,7 +1209,7 @@ fn validate_ui(ns: &crate::UiState) -> Result<(), String> {
     if !(-limit..=limit).contains(&ns.record_offset) {
         return Err(format!("`record_offset` must be a whole number of samples within ±{limit}"));
     }
-    Ok(())
+    crate::input_offsets::validate(&ns.input_offsets)
 }
 
 /// The commands that act on the MIDI inputs themselves.
@@ -1318,6 +1333,13 @@ pub fn run_ui_command(app: &mut SoundApp, id: &str, p: &Value) -> Option<Result<
             let v = toggle(&mut app.ui.mix_separate);
             crate::mix_window::bring_forward(app, MainWindow::Mix);
             v
+        }
+        "window.plugins_separate" => {
+            let on = p.get("value").and_then(Value::as_bool).unwrap_or(!app.ui.plugins_separate);
+            if on && !plugins_can_separate(app) {
+                return Some(Err("window.plugins_separate: this build cannot open more than one native window".into()));
+            }
+            toggle(&mut app.ui.plugins_separate)
         }
         "window.edit" => {
             app.ui.window = MainWindow::Edit;

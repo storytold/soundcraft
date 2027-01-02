@@ -22,6 +22,7 @@ pub mod file_access;
 pub mod folders;
 pub mod freeze;
 pub mod hosted;
+pub mod input_offsets;
 pub mod inspect;
 pub mod io;
 pub mod keys;
@@ -208,14 +209,17 @@ pub enum TransportRequest {
     PlayFrom(Samples),
     Stop,
     TogglePlay,
-    Record,
+    /// Record, or punch out of the running pass. A Record that starts a pass gives it this choice
+    /// over edit-locked clips ([`Engine::over_edit_locked`]); one that ends a pass keeps the pass's.
+    Record(io::OverEditLocked),
     /// Cmd+. (Ctrl+. off macOS): while recording, or in the post-roll after an automatic punch-out,
     /// stop and discard the take (in Loop Record every pass of it), leaving no clip, file or undo
     /// step; otherwise Stop.
     CancelTake,
     /// Record, into this selection: the one that was played ([`playback_range`]) when the Record was asked. A command
-    /// after it (Return to Zero) moved the selection before the host started the pass.
-    RecordInto(soundcraft_time::Range),
+    /// after it (Return to Zero) moved the selection before the host started the pass. It carries that Record's choice
+    /// over edit-locked clips.
+    RecordInto(soundcraft_time::Range, io::OverEditLocked),
     /// Move the transport here. A move during a record pass (a loop pass too) ends the pass at
     /// the moment of the move, and the transport plays on from here in a line, without recording.
     Locate(Samples),
@@ -281,6 +285,17 @@ pub struct TransportStatus {
     /// while stopped; the host clears it when a pass or playback starts.
     pub record_ready: bool,
     pub position: Samples,
+    /// True after Pause: the next Play continues from `position` instead of the edit selection.
+    /// It holds only while the edit selection is still the one Pause left ([`Engine::is_paused`]);
+    /// `edit.select` with a start or clips clears it, even onto the same selection. So does a
+    /// locate that lands on the start of the edit selection (the usual locate, which moves the
+    /// insertion there): Play then starts at that point in the normal way, with its pre-roll.
+    /// A locate inside a range that stays selected keeps the pause and moves the playhead.
+    pub paused: bool,
+    /// The edit selection at the moment of Pause, updated by a locate that keeps the pause. A
+    /// different selection since then ends the pause. The host clears it with `paused`.
+    #[serde(skip)]
+    pub paused_selection: Option<soundcraft_time::Range>,
 }
 
 /// Clipboard contents: per-track clip copies relative to the copied range start.
@@ -1059,6 +1074,11 @@ pub struct Engine {
     pub last_selection: Option<(soundcraft_time::Range, Vec<TrackId>)>,
     /// Audio decoded off the UI thread, waiting for its `file.import_audio` (see `offer_import`).
     imports: Vec<io::DecodedImport>,
+    /// What a record pass does with a take that would change an edit-locked clip, as the last
+    /// `transport.record` said.
+    pub over_edit_locked: io::OverEditLocked,
+    /// What placing the last record pass's takes did about locked clips, and the takes it held.
+    pub locked_takes: io::LockedTakes,
     /// Preferences › Operation › Link Record and Play Faders (see [`record_level`]).
     link_record_play_faders: bool,
     /// The copy this engine saved last, kept only after [`Engine::keep_saved_copy`].
@@ -1350,6 +1370,8 @@ impl Engine {
             messages_total: 0,
             last_selection: None,
             imports: Vec::new(),
+            over_edit_locked: io::OverEditLocked::default(),
+            locked_takes: io::LockedTakes::default(),
             link_record_play_faders: false,
             saved_copy: None,
             offered_session: None,
@@ -1557,10 +1579,22 @@ impl Engine {
         &self.doc
     }
 
+    /// Whether Play would continue from the paused playhead: Pause left the transport stopped and
+    /// the selection that is played has not changed since and was not set again (`edit.select`). A click
+    /// or new range makes the selection the place to play from again.
+    pub fn is_paused(&self) -> bool {
+        self.transport.paused && !self.transport.playing && self.transport.paused_selection == Some(playback_range(&self.doc))
+    }
+
+    /// Where the transport is: the playhead while playing or paused, else where Play starts.
+    pub fn transport_position(&self) -> Samples {
+        if self.transport.playing || self.is_paused() { self.transport.position } else { playback_range(&self.doc).start }
+    }
+
     /// Position shown by the transport counters and used for the next Main Counter step.
     /// A stopped step inside the selection that is played moves the playhead without moving where Play starts.
     pub fn counter_position(&self) -> Samples {
-        if self.transport.playing {
+        if self.transport.playing || self.is_paused() {
             self.transport.position
         } else if self.stopped_step_revision == Some(self.revision) {
             self.session().edit.playhead
@@ -1699,6 +1733,8 @@ impl Engine {
         self.merge_key = None;
         self.merge_start = None;
         self.last_selection = None;
+        // The held takes belong to the old session's tracks.
+        self.locked_takes = io::LockedTakes::default();
         self.tap_times.clear();
         self.tap_step = None;
         self.note_steps = None;
@@ -2264,6 +2300,9 @@ impl Engine {
         }
         let played_to = self.keep_timeline_selection(&cur, h.played_to);
         self.keep_runtime_track_states(&cur);
+        self.locked_takes.follow_history(&cur, &self.doc, true);
+        self.locked_takes.restore_cleared(&self.doc, Some(h.step));
+        self.locked_takes.keep_files(&cur, &mut self.doc);
         let past = self.history_doc(Arc::clone(&cur));
         self.keep_recording_inputs(&cur);
         self.keep_armed_input_monitoring(&cur);
@@ -2302,6 +2341,11 @@ impl Engine {
         }
         let played_to = self.keep_timeline_selection(&cur, h.played_to);
         self.keep_runtime_track_states(&cur);
+        self.locked_takes.follow_history(&cur, &self.doc, false);
+        // Redo of a Clear clears again the takes whose files Undo of it brought back.
+        self.locked_takes.redo_clear(h.step);
+        self.locked_takes.restore_cleared(&self.doc, None);
+        self.locked_takes.keep_files(&cur, &mut self.doc);
         let past = self.history_doc(Arc::clone(&cur));
         self.keep_recording_inputs(&cur);
         self.keep_armed_input_monitoring(&cur);
@@ -2904,10 +2948,15 @@ impl Engine {
 
     /// (recording, Record Ready, playing) once the requests already waiting for the host have run.
     fn after_requests(&self) -> (bool, bool, bool) {
-        use TransportRequest as R;
         let start = (self.transport.recording, self.transport.record_ready, self.transport.playing);
-        self.transport_requests.iter().fold(start, |(recording, ready, playing), r| match r {
-            R::Record | R::RecordInto(_) => (!recording, false, playing || !recording),
+        self.transport_requests.iter().fold(start, |state, r| self.after_request(state, r))
+    }
+
+    /// The state (recording, Record Ready, playing) once the host has run `r` from `state`.
+    pub(crate) fn after_request(&self, (recording, ready, playing): (bool, bool, bool), r: &TransportRequest) -> (bool, bool, bool) {
+        use TransportRequest as R;
+        match r {
+            R::Record(_) | R::RecordInto(..) => (!recording, false, playing || !recording),
             // The Record buttons from stop arm or disarm; otherwise they record as Record does.
             R::RecordReady if !recording && !playing => (false, !ready, false),
             R::RecordReady => (!recording, false, true),
@@ -2928,7 +2977,7 @@ impl Engine {
             // A jump ends the take. A cue leaves it running.
             R::Locate(_) | R::Step(_) | R::GoToEnd(_) | R::ReturnToZero => (false, ready, playing),
             _ => (recording, ready, playing),
-        })
+        }
     }
 
     /// Whether a take runs that a request already waiting for the host ends, such as a Stop. Until the host has run
@@ -3301,7 +3350,8 @@ impl Engine {
     }
 
     /// Cancel the gesture `key`: the document goes back to how it was before the gesture, as Undo
-    /// does (the view, the Edit mode, the locators and live input states stay as they are now), and the history
+    /// does (the view, the Edit mode, the locators, live input states and the files of held takes stay as they are now,
+    /// see [`io::LockedTakes::keep_files`]), and the history
     /// as it was, the gesture's step gone and what it displaced (the Redo list, entries past the
     /// history limit) back. False, changing nothing, when `key` is not the gesture going on, it
     /// pushed no step, or it is joined into a held step (see `hold_merge`); the caller then puts the
@@ -3318,11 +3368,25 @@ impl Engine {
         let Some(h) = self.undo.pop() else { return false };
         let cur = std::mem::replace(&mut self.doc, h.doc);
         self.state_gens = h.gens;
-        self.takes = h.takes;
+        let noted = std::mem::replace(&mut self.takes, h.takes);
         self.zoom_fit.forget_gone(&cur, &self.doc);
         self.keep_edit_mode(&cur);
         self.keep_view(&cur);
         self.keep_runtime_track_states(&cur);
+        // As Undo: a held take's file stays (a pass that only held takes makes no step of its own, so the gesture's
+        // step can come before it), and so does the note that it is a recording, so closing without saving still
+        // warns. No gesture command adds or deletes the playlists a take is held on, so the takes' places stay as
+        // they are; `follow_history` would note an Undo that a later Redo would wrongly take back.
+        self.locked_takes.keep_files(&cur, &mut self.doc);
+        let held = self.locked_takes.sources();
+        let gone: Vec<RecordedTake> = noted
+            .iter()
+            .filter(|t| t.source.is_some_and(|id| held.contains(&id)) && !self.takes.iter().any(|k| k.number == t.number))
+            .copied()
+            .collect();
+        if !gone.is_empty() {
+            Arc::make_mut(&mut self.takes).extend(gone);
+        }
         self.keep_locators(&cur);
         // As Undo: an insert the gesture changed is taken back.
         self.follow_auditions(&cur, false);

@@ -811,7 +811,7 @@ mod tests {
             placement_offset: 0,
             record_offset: 0,
             rate: 48_000,
-            takes: vec![io::Take { track, path: take, channels: 1, bus: false }],
+            takes: vec![io::Take { track, path: take, channels: 1, bus: false, input_offset: 0 }],
             new_playlists: false,
             placed: Vec::new(),
         });

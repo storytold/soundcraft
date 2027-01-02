@@ -94,6 +94,8 @@ pub fn show_separate(app: &mut SoundApp, ctx: &egui::Context) {
         let keyboard = ui.ctx().viewport_id() == id && ui.input(|i| i.viewport().focused) == Some(true);
         let last_pass = keyboard.then(|| ui.data(|d| d.get_temp::<bool>(seen))).flatten();
         let dialog = last_pass.unwrap_or_else(|| dialog_in_main(app));
+        // Before the shortcuts take them.
+        let keys = keys_pressed(ui.ctx());
         // Embedded viewports share the root pass, which already dispatched clipboard chords and shortcuts.
         // Only a native viewport has its own event stream and needs its own conversion.
         if class != egui::ViewportClass::EmbeddedWindow {
@@ -122,7 +124,7 @@ pub fn show_separate(app: &mut SoundApp, ctx: &egui::Context) {
         // A dialog asked for here opens in the main window, and has the keyboard until it is answered.
         let dialog_now = dialog_in_main(app);
         if !dialog && dialog_now {
-            bring_forward(app, crate::MainWindow::Edit);
+            bring_forward_after(app, crate::MainWindow::Edit, keys, true);
         }
         ui.data_mut(|d| d.insert_temp(seen, dialog_now));
         come_forward(app, ui.ctx());
@@ -145,7 +147,7 @@ pub fn show_separate(app: &mut SoundApp, ctx: &egui::Context) {
 }
 
 /// Whether one of the dialogs that open in the main window is up, also one that floats there.
-fn dialog_in_main(app: &SoundApp) -> bool {
+pub(crate) fn dialog_in_main(app: &SoundApp) -> bool {
     app.dialogs.open.is_some() || app.ui.show_preferences || app.ui.show_search || app.ui.show_shortcuts
 }
 
@@ -185,31 +187,59 @@ pub(crate) struct Forward {
     /// The keys pressed in the pass that asked, and the window they were pressed in.
     keys: Vec<egui::Key>,
     pressed_in: egui::ViewportId,
+    /// Asked for because a dialog opened in the main window: it comes only while a dialog is up.
+    for_dialog: bool,
 }
 
-/// Brings the Edit or the Mix window to the front, when Mix has a window of its own. Asked for with a key, it comes
-/// once the key is up: the OS sends the auto-repeats of a held key to the window in front, which takes the first for
-/// a new press, so a held Mix/Edit key would switch back and forth.
+/// Brings the Edit or the Mix window to the front, when Mix has a window of its own, or the main window from a native
+/// plugin window. Asked for with a key, it comes once the key is up: the OS sends the auto-repeats of a held key to the
+/// window in front, which takes the first for a new press, so a held Mix/Edit key would switch back and forth.
 pub(crate) fn bring_forward(app: &mut SoundApp, window: crate::MainWindow) {
+    let keys = app.docking_context.as_ref().map_or_else(Vec::new, keys_pressed);
+    bring_forward_after(app, window, keys, false);
+}
+
+/// The keys pressed in this pass that nothing has taken yet.
+pub(crate) fn keys_pressed(ctx: &egui::Context) -> Vec<egui::Key> {
     let pressed = |event: &egui::Event| match event {
         egui::Event::Key { key, pressed: true, .. } => Some(*key),
         _ => None,
     };
-    let ctx = app.docking_context.as_ref();
-    let keys = ctx.map_or_else(Vec::new, |ctx| ctx.input(|i| i.events.iter().filter_map(pressed).collect()));
-    let pressed_in = ctx.map_or(egui::ViewportId::ROOT, egui::Context::viewport_id);
-    app.forward = app.ui.mix_separate.then_some(Forward { window, keys, pressed_in });
+    ctx.input(|i| i.events.iter().filter_map(pressed).collect())
+}
+
+/// [`bring_forward`] once `keys`, pressed in this pass's window, are up. With `for_dialog`, the window is brought
+/// forward for a dialog that just opened in the main window, and only while one is up: one closed in between (by a
+/// command, with the key still down) leaves the keyboard where it is.
+pub(crate) fn bring_forward_after(app: &mut SoundApp, window: crate::MainWindow, keys: Vec<egui::Key>, for_dialog: bool) {
+    let pressed_in = app.docking_context.as_ref().map_or(egui::ViewportId::ROOT, egui::Context::viewport_id);
+    let others = app.ui.mix_separate || app.native_plugins.has(pressed_in);
+    app.forward = others.then_some(Forward { window, keys, pressed_in, for_dialog });
 }
 
 /// Gives the keyboard to the window [`bring_forward`] asked for, unless its key is still down. Called in the Mix
-/// window's pass. Who leaves the window with the key down, for another program say, stays where they went.
-fn come_forward(app: &mut SoundApp, ctx: &egui::Context) {
+/// window's pass, or without one in a native plugin window's. Who leaves the window with the key down, for another
+/// program say, stays where they went.
+pub(crate) fn come_forward(app: &mut SoundApp, ctx: &egui::Context) {
+    if app.forward.as_ref().is_some_and(|next| next.for_dialog) && !dialog_in_main(app) {
+        app.forward = None;
+        return;
+    }
     let key_up = |next: &mut Forward| !ctx.input_for(next.pressed_in, |i| next.keys.iter().any(|key| i.key_down(*key)));
     let Some(next) = app.forward.take_if(key_up) else { return };
     if !next.keys.is_empty() && ctx.input_for(next.pressed_in, |i| i.viewport().focused) == Some(false) {
         return;
     }
-    let to = if next.window == crate::MainWindow::Mix { ctx.viewport_id() } else { egui::ViewportId::ROOT };
+    // A dialog asked for in a plugin window has the keyboard in its own window, where it has one. Mix inside the main
+    // window comes forward with that.
+    let dialog = crate::os_dialog::take_modal(ctx).filter(|_| next.for_dialog && app.native_plugins.has(next.pressed_in));
+    let to = if let Some(dialog) = dialog {
+        dialog
+    } else if next.window == crate::MainWindow::Mix && app.ui.mix_separate {
+        ctx.viewport_id()
+    } else {
+        egui::ViewportId::ROOT
+    };
     ctx.send_viewport_cmd_to(to, egui::ViewportCommand::Focus);
 }
 
@@ -227,8 +257,8 @@ pub(super) fn scrolled_menu(ui: &mut Ui, add: impl FnOnce(&mut Ui)) {
     egui::ScrollArea::vertical().id_salt("destinations").max_height(max_h).show(ui, add);
 }
 
-/// Scrolls an entry of a [`scrolled_menu`] into view when the keyboard moves to it.
-pub(super) fn keep_in_view(entry: &egui::Response) {
+/// Scrolls an entry of a [`scrolled_menu`], or of any other scrolled list, into view when the keyboard moves to it.
+pub(crate) fn keep_in_view(entry: &egui::Response) {
     if entry.gained_focus() {
         entry.scroll_to_me(None);
     }

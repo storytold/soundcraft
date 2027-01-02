@@ -925,7 +925,10 @@ pub(crate) fn play_button(app: &mut SoundApp, ui: &mut Ui, size: egui::Vec2, fac
     resp.widget_info(|| egui::WidgetInfo::selected(egui::Role::Button, ui.is_enabled(), playing, name));
     (face.paint)(ui.painter(), r, &resp, if playing { t.play_on } else { (face.off)(&resp) });
     let ink = if playing { t.play_on_mark } else { t.counter_text };
-    if looped {
+    // While it plays, the key pauses: Play then goes on from the playhead.
+    if playing {
+        icons::draw(ui.painter(), r.shrink(3.0), "pause", ink);
+    } else if looped {
         icons::draw(ui.painter(), r, "loop", ink);
         icons::draw(ui.painter(), Rect::from_center_size(r.center(), vec2(12.0, 10.0)), "play", ink);
     } else {
@@ -936,7 +939,7 @@ pub(crate) fn play_button(app: &mut SoundApp, ui: &mut Ui, size: egui::Vec2, fac
     }
     let mac = ui.ctx().os().is_mac();
     let resp = resp.on_hover_ui(|ui| {
-        ui.caption(&*tip("Play (Space)", "transport.play", mac));
+        ui.caption(&*tip(if playing { "Pause (Space)" } else { "Play (Space)" }, "transport.play", mac));
         ui.caption(crate::localization::text("Shift-click for Half-Speed Playback when stopped"));
         if mac {
             ui.caption(crate::localization::text("Control-click to toggle Loop Playback when stopped"));
@@ -963,7 +966,7 @@ pub(crate) fn play_button(app: &mut SoundApp, ui: &mut Ui, size: egui::Vec2, fac
                     let _ = app.run("transport.half_speed", json!({}));
                 }
             } else {
-                let _ = app.run("transport.play", json!({}));
+                let _ = app.run(if playing { "transport.pause" } else { "transport.play" }, json!({}));
             }
         }
     }
@@ -1020,7 +1023,7 @@ fn transport(app: &mut SoundApp, ui: &mut Ui) {
             egui::Tooltip::always_open(ui.ctx().clone(), resp.layer_id, resp.id, below).show(|ui| ui.caption(why));
         }
         if resp.clicked() {
-            let _ = app.run("transport.record_ready", json!({}));
+            let _ = app.record_ready_from_window();
         }
         let mut bottom = key_row(ui, g, SMALL);
         bottom.spacing_mut().item_spacing.x = PITCH - KEY.x;

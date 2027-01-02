@@ -50,9 +50,11 @@ const PROP_PARAMETER_VALUE_STRINGS: u32 = 16;
 const PROP_AUDIO_CHANNEL_LAYOUT: u32 = 19;
 const PROP_TAIL_TIME: u32 = 20;
 const PROP_SET_RENDER_CALLBACK: u32 = 23;
+const PROP_FACTORY_PRESETS: u32 = 24;
 const PROP_HOST_CALLBACKS: u32 = 27;
 const PROP_OFFLINE_RENDER: u32 = 37;
 const PROP_PARAMETER_STRING_FROM_VALUE: u32 = 33;
+const PROP_PRESENT_PRESET: u32 = 36;
 const PROP_PARAMETER_VALUE_FROM_STRING: u32 = 38;
 const PROP_COCOA_UI: u32 = 31;
 
@@ -347,6 +349,13 @@ struct AudioUnitParameterInfo {
     max_value: f32,
     default_value: f32,
     flags: u32,
+}
+
+/// `AUPreset`.
+#[repr(C)]
+struct AuPreset {
+    number: i32,
+    name: CFTypeRef,
 }
 
 #[repr(C)]
@@ -1151,6 +1160,45 @@ impl Instance {
         };
         release(arr);
         out
+    }
+
+    /// Calls `each` with the presets the unit carries itself, in its order, until it returns `Some`, and gives that.
+    fn find_factory_preset<T>(&self, mut each: impl FnMut(&AuPreset) -> Option<T>) -> Option<T> {
+        let mut arr: CFTypeRef = ptr::null();
+        let mut size = std::mem::size_of::<CFTypeRef>() as u32;
+        // SAFETY: the property is a `CFArrayRef` (returned +1); `arr` is a local pointer.
+        let st = unsafe { AudioUnitGetProperty(self.unit, PROP_FACTORY_PRESETS, SCOPE_GLOBAL, 0, (&mut arr as *mut CFTypeRef).cast(), &mut size) };
+        if st != 0 || arr.is_null() {
+            return None;
+        }
+        // SAFETY: `arr` is a live CFArray we own.
+        let n = unsafe { CFArrayGetCount(arr) };
+        let found = (0..n).find_map(|i| {
+            // SAFETY: `i` is below the count. The elements are pointers to `AUPreset`s, which the live unit and array keep.
+            let preset = unsafe { CFArrayGetValueAtIndex(arr, i).cast::<AuPreset>().as_ref() }?;
+            // A negative number marks a user's preset.
+            if preset.number < 0 { None } else { each(preset) }
+        });
+        release(arr);
+        found
+    }
+
+    /// The numbers and names of the presets the unit carries itself.
+    pub fn factory_presets(&self) -> Vec<(i32, String)> {
+        let mut all = Vec::new();
+        self.find_factory_preset(|p| {
+            all.push((p.number, cf_string(p.name)));
+            None::<()>
+        });
+        all
+    }
+
+    /// Sets the unit to its own preset `number` and gives the preset's name; `None` when it has none or refuses it.
+    pub fn use_factory_preset(&self, number: i32) -> Option<String> {
+        self.find_factory_preset(|p| {
+            (p.number == number).then(|| (self.set_property(PROP_PRESENT_PRESET, SCOPE_GLOBAL, 0, p) == 0).then(|| cf_string(p.name)))
+        })
+        .flatten()
     }
 
     /// The link for state handles.
