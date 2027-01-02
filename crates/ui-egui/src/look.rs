@@ -105,6 +105,11 @@ impl DisplayPalette {
         color.lerp_to_gamma(target, lightness.abs())
     }
 
+    /// Keep the colour that identifies the active edit mode at either end of the brightness slider.
+    pub(crate) fn active_mode_key(self) -> Self {
+        Self { lightness: self.lightness.clamp(-85, 85), ..self }
+    }
+
     pub(crate) fn fill(self, fill: Color32) -> Color32 {
         shade_surface(self.color(fill), self.surface_brightness)
     }

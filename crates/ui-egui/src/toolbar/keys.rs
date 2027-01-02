@@ -87,7 +87,7 @@ pub(super) fn palette_face(
         green_face(p, r, resp, fill, corners);
         return ink;
     }
-    let fill = palette.color(fill);
+    let fill = palette.fill(fill);
     let toward = if crate::theme::contrast_ratio(Color32::BLACK, fill) >= crate::theme::contrast_ratio(Color32::WHITE, fill) {
         Color32::BLACK
     } else {
@@ -130,20 +130,20 @@ pub(super) fn panel_row<const N: usize>(p: &Painter, r: Rect, widths: [f32; N], 
 }
 
 /// The face of a key of a [`panel_row`], and its focus. `[face, ink]` are its colours. Returns the ink.
-pub(crate) fn panel_face(p: &Painter, r: Rect, resp: &Response, corners: CornerRadius, [fill, ink]: [Color32; 2]) -> Color32 {
+pub(crate) fn panel_face(p: &Painter, r: Rect, resp: &Response, corners: CornerRadius, [base, ink]: [Color32; 2]) -> Color32 {
     let fill = if resp.is_pointer_button_down_on() {
-        shade(fill, PRESSED_SHADE[0])
+        shade(base, PRESSED_SHADE[0])
     } else if resp.hovered() {
-        shade(fill, 0.06)
+        shade(base, 0.06)
     } else {
-        fill
+        base
     };
     let corners = inside(corners);
     p.rect_filled(r, corners, fill);
     let light = r.min.x + f32::from(corners.nw)..=r.max.x - f32::from(corners.ne);
     p.hline(light, r.min.y + 0.5, Stroke::new(1.0, Color32::from_white_alpha(20)));
     show_focus_round(p, r, corners, resp);
-    ink
+    if fill == base { ink } else { crate::waveform_appearance::ensure_contrast(ink, fill) }
 }
 
 /// What a key of a [`panel_row`] says.

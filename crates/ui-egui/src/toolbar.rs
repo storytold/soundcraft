@@ -172,6 +172,7 @@ fn draw_mode_cell(
     let on = state.cur == m || (m == EditMode::Grid && state.cur == EditMode::GridRelative);
     // `on` means `cur == m`, or Grid showing Relative Grid: the active colour is always cur's.
     let colors = if on { (t.mode_on_text, t.edit_mode_on(state.cur)) } else { (t.mode_off_text, t.mode_off) };
+    let palette = if on { palette.active_mode_key() } else { palette };
     let fg = keys::palette_face(p, cell, resp, corners, colors, (on, palette));
     if m == EditMode::Grid && state.snap {
         // The Snap to Grid outline wears the Grid colour, so it never reads as the green of Slip.
