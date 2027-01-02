@@ -399,7 +399,7 @@ fn card(app: &mut SoundApp, ctx: &egui::Context, screen: Rect, hole: Option<Rect
     let menus = open_menus(ctx);
     let covers = |at: &Pos2| menus.iter().any(|menu| menu.intersects(Rect::from_min_size(*at, size)));
     if app.tour.moved.is_none()
-        && places.get(app.tour.place % places.len().max(1)).is_some_and(&covers)
+        && places.get(app.tour.place % places.len().max(1)).is_some_and(covers)
         && let Some(free) = places.iter().position(|at| !covers(at))
     {
         app.tour.place = free;
