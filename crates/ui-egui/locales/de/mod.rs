@@ -1978,6 +1978,7 @@ pub(super) fn translate(source: &str) -> Option<&'static str> {
         "SoundCraft Preferences" => "SoundCraft-Einstellungen",
         "SoundCraft failed to start: {}" => "SoundCraft konnte nicht starten: {}",
         "Spanish" => "Spanisch",
+        "Japanese" => "Japanisch",
         "Speed Ramp" => "Tempo-Rampe",
         "Speed Up" => "Schneller",
         "Standard VCA Logic for Group Attributes" => "Standard-VCA-Logik für Gruppeneigenschaften",

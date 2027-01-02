@@ -1761,6 +1761,7 @@ fn menu_translate(source: &str) -> Option<&'static str> {
         "Finnish" => "Suomi",
         "French" => "Ranska",
         "Spanish" => "Espanja",
+        "Japanese" => "Japani",
         "Simplified Chinese" => "Kiina (yksinkertaistettu)",
         "key:Space" => "Välilyönti",
         "key:Up" => "Ylänuoli",

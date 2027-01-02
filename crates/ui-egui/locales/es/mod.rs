@@ -1824,6 +1824,7 @@ pub(super) fn translate(source: &str) -> Option<&'static str> {
         "Space Clips…" => "Espaciar clips…",
         "Spanish" => "Español",
         "Simplified Chinese" => "Chino simplificado",
+        "Japanese" => "Japonés",
         "German" => "Alemán",
         "Finnish" => "Finlandés",
         "Speed Ramp" => "Speed Ramp",
