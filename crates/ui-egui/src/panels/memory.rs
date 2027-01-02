@@ -1,6 +1,15 @@
 use super::{SoundApp, Ui, json, mono};
 use crate::controls::EditorUi as _;
-use crate::widgets::follow_focus;
+use craft_behavior::{ColumnKey, ColumnWidth, DisplayOrder, EditEvent, IconId, ItemSource, SizeHint};
+use craft_ui::buttons::{Button, FILLED, IconButton};
+use craft_ui::contract::{Bind, CollectionEvent, ColumnSpec, Props as _, SelectMode, ShowCollection as _, Sizing};
+use craft_ui::list::ListRow;
+use craft_ui::primitives::Span;
+use craft_ui::table::Table;
+use craft_ui::text::{SelectableText, TextField};
+use soundcraft_model::MarkerId;
+use std::borrow::Cow;
+use std::cell::RefCell;
 
 /// Deferred engine action triggered from a visible memory-location row.
 enum MemoryAction {
@@ -10,30 +19,60 @@ enum MemoryAction {
     Delete(u32),
 }
 
-/// Fixed column widths for the virtualized Memory Locations list.
+const NUM: ColumnKey = ColumnKey::new("num");
+const NAME: ColumnKey = ColumnKey::new("name");
+const LOCATION: ColumnKey = ColumnKey::new("location");
+const LENGTH: ColumnKey = ColumnKey::new("length");
+const KIND: ColumnKey = ColumnKey::new("kind");
+const TRACK: ColumnKey = ColumnKey::new("track");
+const EDIT: ColumnKey = ColumnKey::new("edit");
+const DELETE: ColumnKey = ColumnKey::new("delete");
+
+/// The room craft-ui's cells leave at the two sides of what they hold.
+const CELL_INSET: f32 = 12.0;
+
+/// What the cells of each column need, without the cells' own inset.
 struct Columns {
     num: f32,
+    /// The least of the name field; it takes the room the other columns leave.
     name: f32,
     loc: f32,
     len: f32,
     kind: f32,
     track: f32,
-    actions: f32,
+    edit: f32,
+    delete: f32,
 }
 
-/// Fixed-width cell for virtualized memory-location rows.
-fn cell<R>(ui: &mut Ui, width: f32, height: f32, add: impl FnOnce(&mut Ui) -> R) -> R {
-    ui.allocate_ui_with_layout(egui::vec2(width, height), egui::Layout::left_to_right(egui::Align::Center), |ui| {
-        ui.set_min_width(width);
-        ui.set_max_width(width);
-        add(ui)
-    })
-    .inner
+/// The memory locations in the session's order, by id.
+struct Locations<'a> {
+    markers: &'a [soundcraft_model::MemoryLocation],
+    row_height: f32,
+}
+
+impl DisplayOrder<MarkerId> for Locations<'_> {
+    fn len(&self) -> usize {
+        self.markers.len()
+    }
+
+    fn key(&self, at: usize) -> MarkerId {
+        self.markers[at].id
+    }
+
+    fn text(&self, at: usize) -> Option<Cow<'_, str>> {
+        self.markers.get(at).map(|m| Cow::Borrowed(m.name.as_str()))
+    }
+}
+
+impl ItemSource<MarkerId> for Locations<'_> {
+    fn size_hint(&self, _at: usize) -> SizeHint {
+        SizeHint::Height(self.row_height)
+    }
 }
 
 /// Fixed column widths derived from font metrics, the active time counter, and distinct track names
 /// referenced by track markers — without formatting every memory location.
-fn column_widths(ui: &mut Ui, s: &soundcraft_model::Session, avail: f32) -> Columns {
+fn column_widths(ui: &mut Ui, s: &soundcraft_model::Session) -> Columns {
     let measure_body = |text: egui::WidgetText| text.into_galley(ui, Some(egui::TextWrapMode::Extend), f32::INFINITY, egui::TextStyle::Body).size().x;
     let measure_btn = |text: &str| {
         egui::WidgetText::from(text).into_galley(ui, Some(egui::TextWrapMode::Extend), f32::INFINITY, egui::TextStyle::Button).size().x
@@ -144,106 +183,137 @@ fn column_widths(ui: &mut Ui, s: &soundcraft_model::Session, avail: f32) -> Colu
         }
     }
 
-    let gap = ui.spacing().item_spacing.x;
-    let close_w = crate::widgets::close_button_size(ui).x.max(ui.spacing().interact_size.y) + 4.0;
-    let actions = measure_btn(crate::localization::text("Edit")) + gap + close_w;
-
-    // The name field gives way when the row wouldn't fit the window, but keeps room for a short name,
-    // also where the system's font is a wide one.
+    // Room for a short name, also where the system's font is a wide one.
     let font = egui::TextStyle::Body.resolve(ui.style());
-    let least = (ui.fonts_mut(|f| f.glyph_width(&font, 'n')) * 7.0 + 12.0).clamp(64.0, 140.0);
-    let fixed_and_gaps = num + loc + len + kind + track + actions + 6.0 * gap;
-    let name = (avail - fixed_and_gaps).floor().clamp(least, 140.0);
-
-    Columns { num, name, loc, len, kind, track, actions }
+    let name = (ui.fonts_mut(|f| f.glyph_width(&font, 'n')) * 7.0 + 12.0).clamp(64.0, 140.0);
+    Columns {
+        num,
+        name,
+        loc,
+        len,
+        kind,
+        track,
+        edit: measure_btn(crate::localization::text("Edit")),
+        delete: crate::widgets::close_button_size(ui).x,
+    }
 }
 
-/// One memory-location row: number button, editable name, time, length, kind, track, Edit and delete. Says whether the
-/// keyboard focus is in it.
-fn draw_row(
-    ui: &mut Ui,
+/// A button of a row, as a place for the keyboard focus.
+#[derive(Clone, Copy, PartialEq)]
+enum RowButton {
+    Recall,
+    Edit,
+    Delete,
+}
+
+/// What the rows of one pass report.
+#[derive(Default)]
+struct Seen {
+    actions: Vec<MemoryAction>,
+    /// The rows whose name field was built.
+    fields: Vec<MarkerId>,
+    /// The name being typed, and its row.
+    typed: Option<(MarkerId, String)>,
+    /// The buttons built, by row.
+    buttons: Vec<(MarkerId, RowButton, egui::Id)>,
+    /// The button Tab goes to from the row's name field, which keeps the arrows for its text.
+    tab_to: Option<(MarkerId, RowButton)>,
+    /// The row deleted with its button in focus.
+    deleted: Option<MarkerId>,
+    /// The control in focus, in the last pass and in this one.
+    focus: (Option<egui::Id>, Option<egui::Id>),
+}
+
+impl Seen {
+    /// Scrolls to `control` when the keyboard moves to it.
+    fn follow(&mut self, control: &egui::Response) {
+        if craft_ui::runtime::focus::has(&control.ctx, control.id) {
+            self.focus.1 = Some(control.id);
+            if self.focus.0 != self.focus.1 {
+                control.scroll_to_me(None);
+            }
+        }
+    }
+}
+
+/// One memory location: the recall button, the name field, the time, length, type and track, Edit and delete.
+fn row<'a>(
     s: &soundcraft_model::Session,
     m: &soundcraft_model::MemoryLocation,
-    cols: &Columns,
-    row_height: f32,
-    actions: &mut Vec<MemoryAction>,
-) -> bool {
-    let mut focused = false;
-    let n = m.number;
-    let name = m.name.as_str();
+    cells: &[(ColumnKey, egui::Rect)],
+    seen: &'a RefCell<Seen>,
+) -> ListRow<'a> {
+    let (id, n, name) = (m.id, m.number, m.name.clone());
     let track = m.track.and_then(|t| s.track(t)).map_or("", |t| t.name.as_str());
+    let kind = match m.kind {
+        soundcraft_model::MarkerKind::Marker => "marker",
+        soundcraft_model::MarkerKind::Selection => "selection",
+        soundcraft_model::MarkerKind::None => "none",
+    };
+    // The row's name says which memory location it is, and the track a track marker is on.
+    let full = if track.is_empty() { format!("{n} {name}") } else { format!("{n} {name}, {track}") };
+    // A control of the row that is clicked, or that the keyboard moves to in a narrow window, where it may be out of sight.
+    let act = move |button: RowButton, control: &egui::Response, run: bool, action: MemoryAction| {
+        seen.borrow_mut().follow(control);
+        seen.borrow_mut().buttons.push((id, button, control.id));
+        if run {
+            seen.borrow_mut().actions.push(action);
+        }
+    };
+    let recall = crate::localization::text("Recall");
+    let edit = crate::localization::text("Edit");
+    let delete = crate::localization::text("Delete marker");
+    let value = |text: String| SelectableText::spans(text.clone(), vec![Span::new(text)]);
     let loc = s.format_position(m.start, s.edit.main_counter);
     let len = if m.kind == soundcraft_model::MarkerKind::Selection {
         soundcraft_time::format_length(m.start, m.end - m.start, s.edit.main_counter, s.sample_rate, &s.tempo, s.frame_rate)
     } else {
         String::new()
     };
-    let kind = match m.kind {
-        soundcraft_model::MarkerKind::Marker => "marker",
-        soundcraft_model::MarkerKind::Selection => "selection",
-        soundcraft_model::MarkerKind::None => "none",
-    };
-
-    cell(ui, cols.num, row_height, |ui| {
-        // The recall button's name says which memory location it is, and the track a track marker is on.
-        let recall = ui.action(n.to_string());
-        let a11y = if track.is_empty() { format!("{n} {name}") } else { format!("{n} {name}, {track}") };
-        recall.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, true, &a11y));
-        focused |= follow_focus(&recall);
-        if recall.on_hover_text(crate::localization::text("Recall")).clicked() {
-            actions.push(MemoryAction::Recall(n));
-        }
-    });
-    cell(ui, cols.name, row_height, |ui| {
-        let key = egui::Id::unique(("mem_name", n));
-        let mut edit: String = ui.ctx().memory(|mem| mem.data.get_temp(key)).unwrap_or_else(|| name.to_string());
-        let r = crate::widgets::named_text_field(
-            ui.add(egui::TextEdit::singleline(&mut edit).desired_width(cols.name).min_size(egui::vec2(cols.name, 0.0))),
-            crate::localization::text("Name"),
-        );
-        focused |= follow_focus(&r);
-        if r.changed() {
-            ui.ctx().memory_mut(|mem| mem.data.insert_temp(key, edit.clone()));
-        }
-        if r.lost_focus() {
-            if edit != name {
-                actions.push(MemoryAction::Rename(n, edit));
+    ListRow::new(full)
+        .cells(cells)
+        .cell_field(
+            NUM,
+            Button::new(format!("{recall} #{n} {}", m.name)).painted(n.to_string()).variant(FILLED).tight().tooltip(recall),
+            move |out| {
+                act(RowButton::Recall, &out.response, out.clicked(), MemoryAction::Recall(n));
+            },
+        )
+        .cell_field(NAME, TextField::new(crate::localization::text("Name"), Bind::given(name.clone())).limit(None), move |out| {
+            let mut seen = seen.borrow_mut();
+            seen.follow(&out.response);
+            seen.fields.push(id);
+            if let Some(forward) = out.left_by_tab {
+                seen.tab_to = Some((id, if forward { RowButton::Edit } else { RowButton::Recall }));
             }
-            // Drop the typed text even when it ended as it was, so a later rename shows here.
-            ui.ctx().memory_mut(|mem| mem.data.remove::<String>(key));
-        }
-    });
-    cell(ui, cols.loc, row_height, |ui| {
-        ui.add(crate::controls::report_text(egui::RichText::new(loc).font(mono(11.0))));
-    });
-    cell(ui, cols.len, row_height, |ui| {
-        ui.add(crate::controls::report_text(egui::RichText::new(len).font(mono(11.0))));
-    });
-    cell(ui, cols.kind, row_height, |ui| {
-        ui.caption(crate::localization::text(kind));
-    });
-    cell(ui, cols.track, row_height, |ui| {
-        ui.add(crate::controls::report_text(track));
-    });
-    cell(ui, cols.actions, row_height, |ui| {
-        // Every field of the location, track markers included, from the keyboard.
-        let label = crate::localization::text("Edit");
-        let edit = ui.action(label);
-        let a11y = format!("{label} #{n} {name}");
-        edit.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, true, &a11y));
-        focused |= follow_focus(&edit);
-        if edit.clicked() {
-            actions.push(MemoryAction::Edit(m.id));
-        }
-        let delete = crate::widgets::close_button(ui, "Delete marker");
-        let a11y = format!("{} #{n} {name}", crate::localization::text("Delete marker"));
-        delete.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, true, &a11y));
-        focused |= follow_focus(&delete);
-        if delete.clicked() {
-            actions.push(MemoryAction::Delete(n));
-        }
-    });
-    focused
+            for event in out.events {
+                match event {
+                    EditEvent::Update { value, .. } => seen.typed = Some((id, value)),
+                    EditEvent::Commit { after, .. } | EditEvent::Set { after, .. } => {
+                        seen.typed = None;
+                        if after != name {
+                            seen.actions.push(MemoryAction::Rename(n, after));
+                        }
+                    }
+                    EditEvent::Cancel { .. } => seen.typed = None,
+                    _ => {}
+                }
+            }
+        })
+        .cell_field(LOCATION, value(loc).mono(), |_| {})
+        .cell_field(LENGTH, value(len).mono(), |_| {})
+        .cell(KIND, crate::localization::text(kind))
+        .cell_field(TRACK, value(track.to_owned()), |_| {})
+        .cell_field(EDIT, Button::new(format!("{edit} #{n} {}", m.name)).painted(edit).variant(FILLED).tight(), move |out| {
+            act(RowButton::Edit, &out.response, out.clicked(), MemoryAction::Edit(id));
+        })
+        .cell_field(DELETE, IconButton::new(IconId::new("close")).label(format!("{delete} #{n} {}", m.name)), move |out| {
+            let focused = craft_ui::runtime::focus::has(&out.response.ctx, out.response.id);
+            if out.clicked() && focused {
+                seen.borrow_mut().deleted = Some(id);
+            }
+            act(RowButton::Delete, &out.response, out.clicked(), MemoryAction::Delete(n));
+        })
 }
 
 pub(crate) fn memory_locations(app: &mut SoundApp, ui: &mut Ui) {
@@ -256,48 +326,83 @@ pub(crate) fn memory_locations(app: &mut SoundApp, ui: &mut Ui) {
             app.dialogs.open_new_marker(&app.engine, soundcraft_model::MarkerKind::Selection, None, 1);
         }
     });
-    let mut actions = Vec::new();
+    let typed_key = egui::Id::unique("memory_location_typed");
+    let next_key = egui::Id::unique("memory_location_delete_next");
+    let typed = ui.data_mut(|d| d.remove_temp::<(MarkerId, String)>(typed_key));
+    let focus_key = egui::Id::unique("memory_location_focus");
+    let focus = (ui.data_mut(|d| d.remove_temp::<Option<egui::Id>>(focus_key)).flatten(), None);
+    let seen = RefCell::new(Seen { typed, focus, ..Seen::default() });
+    let s = app.engine.session();
+    let cols = column_widths(ui, s);
+    let text = crate::localization::text;
+    let fixed = |key, header: &'static str, width: f32| ColumnSpec::new(key, text(header), ColumnWidth::Fixed((width + CELL_INSET).ceil()));
+    let mut columns = vec![
+        fixed(NUM, "#", cols.num),
+        ColumnSpec::new(NAME, text("Name"), ColumnWidth::fill_at_least(1.0, cols.name + CELL_INSET)),
+        fixed(LOCATION, "Location", cols.loc),
+    ];
+    // Only selections have a length, and only track markers a track: without any, the names get the room.
+    if s.markers.iter().any(|m| m.kind == soundcraft_model::MarkerKind::Selection) {
+        columns.push(fixed(LENGTH, "Length", cols.len));
+    }
+    columns.push(fixed(KIND, "Type", cols.kind));
+    if s.markers.iter().any(|m| m.track.is_some_and(|t| s.track(t).is_some())) {
+        columns.push(fixed(TRACK, "Track", cols.track));
+    }
+    columns.extend([fixed(EDIT, "", cols.edit), fixed(DELETE, "", cols.delete)]);
+    let source = Locations { markers: &s.markers, row_height: ui.spacing().interact_size.y + 8.0 };
+    let least: f32 = columns.iter().map(|c| if let ColumnWidth::Fixed(width) = c.width { width } else { c.width.least() }).sum();
+    let size = egui::vec2(ui.available_width().max(least), ui.available_height());
+    // The table scrolls its rows; in a window narrower than the columns this scrolls sideways, also to a control the
+    // keyboard moves to, which the table leaves where it is.
+    let out = egui::ScrollArea::horizontal().id_salt("mem_scroll").auto_shrink([false, false]).show(ui, |ui| {
+        ui.allocate_ui(size, |ui| {
+            Table::<MarkerId>::new(text("Memory Locations"), columns)
+                .id_salt("memory_locations")
+                .sizing(Sizing::Fill)
+                .select(SelectMode::None)
+                .plain_header_menu(true)
+                .striped(true)
+                // A click leaves the keyboard with the session, so Space still plays.
+                .focus_on_press(false)
+                .show_items(ui, &source, &mut |id, icx| {
+                    s.markers.iter().find(|m| m.id == *id).map_or_else(ListRow::spacer, |m| row(s, m, icx.cells(), &seen))
+                })
+        })
+    });
+    for event in out.inner.inner.events {
+        // Enter on a row, or a double click beside its controls.
+        if let CollectionEvent::Activate(id) = event
+            && let Some(m) = s.markers.iter().find(|m| m.id == id)
+        {
+            seen.borrow_mut().actions.push(MemoryAction::Recall(m.number));
+        }
+    }
+    let Seen { mut actions, fields, typed, buttons, tab_to, deleted, focus } = seen.into_inner();
+    if focus.1.is_some() {
+        ui.data_mut(|d| d.insert_temp(focus_key, focus.1));
+    }
+    if let Some((id, name)) = typed {
+        if fields.contains(&id) {
+            ui.data_mut(|d| d.insert_temp(typed_key, (id, name)));
+        } else if let Some(m) = s.markers.iter().find(|m| m.id == id && m.name != name) {
+            // The table builds only the rows in sight: a name scrolled out while it is typed is taken as it is, before a
+            // button clicked in the same pass acts on it.
+            actions.insert(0, MemoryAction::Rename(m.number, name));
+        }
+    }
+    let next = ui.data_mut(|d| d.remove_temp::<MarkerId>(next_key)).map(|id| (id, RowButton::Delete));
+    if let Some(to) = tab_to.or(next)
+        && let Some((.., button)) = buttons.iter().find(|(id, button, _)| (*id, *button) == to)
     {
-        let s = app.engine.session();
-        let avail = ui.available_width();
-        let cols = column_widths(ui, s, avail);
-        let button_h = ui.text_style_height(&egui::TextStyle::Button) + 2.0 * ui.spacing().button_padding.y;
-        let body_h = ui.text_style_height(&egui::TextStyle::Body) + 4.0;
-        let row_height = crate::widgets::close_button_size(ui).y.max(ui.spacing().interact_size.y).max(button_h).max(body_h);
-        let headers = [
-            ("#", cols.num),
-            ("Name", cols.name),
-            ("Location", cols.loc),
-            ("Length", cols.len),
-            ("Type", cols.kind),
-            ("Track", cols.track),
-            ("", cols.actions),
-        ];
-        let total_width = cols.num + cols.name + cols.loc + cols.len + cols.kind + cols.track + cols.actions + 6.0 * ui.spacing().item_spacing.x;
-        let area = egui::ScrollArea::both().id_salt("mem_scroll");
-        crate::widgets::long_list(ui, area, row_height, s.markers.len() + 1, |ui, row_index| {
-            ui.set_min_width(total_width);
-            let Some(index) = row_index.checked_sub(1) else {
-                ui.horizontal(|ui| {
-                    for (h, w) in headers {
-                        cell(ui, w, row_height, |ui| {
-                            ui.caption(egui::RichText::new(crate::localization::text(h)).strong());
-                        });
-                    }
-                });
-                return false;
-            };
-            let m = &s.markers[index];
-            ui.push_id(index, |ui| {
-                let bg = (index % 2 == 1).then(|| ui.painter().add(egui::Shape::Noop));
-                let row = ui.horizontal(|ui| draw_row(ui, s, m, &cols, row_height, &mut actions));
-                if let Some(bg) = bg {
-                    ui.painter().set(bg, egui::Shape::rect_filled(row.response.rect, 0.0, ui.visuals().faint_bg_color));
-                }
-                row.inner
-            })
-            .inner
-        });
+        craft_ui::runtime::focus::request(ui.ctx(), craft_ui::runtime::focus::FocusTarget::Id(*button));
+    }
+    if let Some(at) = deleted.and_then(|id| s.markers.iter().position(|m| m.id == id))
+        && let Some(next) = s.markers.get(at + 1).or_else(|| s.markers.get(at.checked_sub(1)?))
+    {
+        // The keyboard goes on from the location that takes the deleted one's place.
+        ui.data_mut(|d| d.insert_temp(next_key, next.id));
+        ui.ctx().request_repaint();
     }
     for action in actions {
         match action {

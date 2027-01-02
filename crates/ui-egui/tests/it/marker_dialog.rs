@@ -3,7 +3,10 @@
 
 use egui::accesskit::Role;
 use egui::{Event, Key, Modifiers, PointerButton, Pos2, RawInput, Rect, Shape, epaint::ClippedShape, pos2, vec2};
-use egui_kittest::{Harness, kittest::Queryable};
+use egui_kittest::{
+    Harness,
+    kittest::{NodeT as _, Queryable},
+};
 use serde_json::json;
 use soundcraft_model::{MarkerKind, MemoryLocation};
 use soundcraft_time::Range;
@@ -1270,4 +1273,55 @@ fn deleting_a_middle_memory_location_by_keyboard_keeps_focus_on_the_next_delete_
         h.get_by_role_and_label(Role::Button, "Delete marker #3 Bridge").is_focused(),
         "focus stays on the delete button of the location that moved into the deleted slot"
     );
+}
+
+/// The list is one Tab stop: Tab from its first row leaves it, and Enter on the row the arrows reach recalls that location.
+#[test]
+fn enter_on_a_memory_location_recalls_it_and_tab_leaves_the_list() {
+    let mut app = SoundApp::new(engine(), None, Services::default());
+    app.run("markers.add", json!({"number": 2, "name": "Chorus", "at": 144_000})).unwrap();
+    app.run("ui.dock", json!({"operation": "open", "panel": "memory"})).unwrap();
+    let mut h = harness(app);
+    let row = |h: &Harness<'_, SoundApp>, name: &str| h.get_by_role_and_label(Role::ListItem, name).is_focused();
+    h.get_by_role_and_label(Role::ListItem, "1 Verse").focus();
+    h.run_steps(2);
+    press(&mut h, Key::ArrowDown);
+    assert!(row(&h, "2 Chorus"), "the arrows walk the rows");
+    press(&mut h, Key::Enter);
+    assert_eq!(h.state().engine.session().edit.selection.start, 144_000);
+    press(&mut h, Key::Tab);
+    for name in ["Recall #1 Verse", "Recall #2 Chorus", "Edit #2 Chorus", "Delete marker #2 Chorus"] {
+        assert!(!h.get_by_role_and_label(Role::Button, name).is_focused(), "Tab leaves the list, not for {name}");
+    }
+    assert!(!row(&h, "1 Verse") && !row(&h, "2 Chorus"), "Tab leaves the list");
+}
+
+/// Escape takes back what was typed in a name field.
+#[test]
+fn escape_in_a_memory_location_name_keeps_the_old_name() {
+    let mut app = SoundApp::new(engine(), None, Services::default());
+    app.run("ui.dock", json!({"operation": "open", "panel": "memory"})).unwrap();
+    let mut h = harness(app);
+    h.get_by_role_and_label(Role::TextInput, "Name").focus();
+    h.run_steps(2);
+    h.event(Event::Text("x".into()));
+    h.run_steps(2);
+    press(&mut h, Key::Escape);
+    assert_eq!(markers(&h)[0].name, "Verse");
+}
+
+/// Edit clicked while a name is still being typed in its row opens the dialog with that name, so its OK keeps it.
+#[test]
+fn edit_beside_a_name_still_being_typed_opens_with_that_name() {
+    let mut app = SoundApp::new(engine(), None, Services::default());
+    app.run("ui.dock", json!({"operation": "open", "panel": "memory"})).unwrap();
+    let mut h = harness(app);
+    retype(&mut h, "Name", "Bridge");
+    let edit = h.get_all_by_role(Role::Button).find(|b| b.accesskit_node().label().is_some_and(|l| l.starts_with("Edit #1"))).unwrap();
+    edit.click();
+    h.run_steps(3);
+    assert!(h.state().dialogs.open.is_some(), "Edit opens the dialog");
+    assert_eq!(markers(&h)[0].name, "Bridge", "the name typed in the row is kept");
+    click(&mut h, Role::Button, "OK");
+    assert_eq!(markers(&h)[0].name, "Bridge", "and the dialog does not put the old one back");
 }
