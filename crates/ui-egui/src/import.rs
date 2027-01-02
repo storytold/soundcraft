@@ -88,7 +88,7 @@ impl Queued {
     }
 
     fn new(app: &SoundApp, kind: Kind, params: Value) -> Self {
-        let doc = (kind == Kind::Movie).then_some(app.doc_epoch);
+        let doc = (kind != Kind::Audio).then_some(app.doc_epoch);
         Self { kind, params, roots: file_access::current(), doc, ready: None, tries: 0 }
     }
 
@@ -105,6 +105,8 @@ enum Kind {
     Audio,
     /// `file.import_video`: the picture and the soundtrack.
     Movie,
+    /// `file.import_dawproject`: the tracks of another program's song.
+    Dawproject,
 }
 
 impl Kind {
@@ -112,6 +114,7 @@ impl Kind {
         match self {
             Kind::Audio => "file.import_audio",
             Kind::Movie => "file.import_video",
+            Kind::Dawproject => "file.import_dawproject",
         }
     }
 }
@@ -121,6 +124,7 @@ impl Kind {
 enum Ready {
     Audio(Box<soundcraft_engine::io::DecodedImport>),
     Movie(Box<soundcraft_engine::io::PreparedMovie>),
+    Dawproject(Box<soundcraft_engine::dawproject::DawprojectRead>),
 }
 
 type Roots = std::sync::Arc<file_access::AutomationRoots>;
@@ -176,6 +180,8 @@ struct Running {
     /// ([`soundcraft_engine::io::remaining_decoded_audio`]); 0 for a hover decode, which [`needs_reading`] judges.
     room: u64,
     rx: Worker,
+    /// A song that is read and waits for its place ([`finish`]).
+    ready: Option<Ready>,
     /// Stops a conversion ([`soundcraft_engine::io::LargeImport::cancel`]).
     cancel: std::sync::Arc<std::sync::atomic::AtomicBool>,
 }
@@ -332,6 +338,24 @@ pub fn start_video(app: &mut SoundApp, params: Value) {
     queue(app, Kind::Movie, params);
 }
 
+/// Imports the tracks of the DAWproject file `params["path"]` names (the `file.import_dawproject` params) in the background, in
+/// the same queue as audio files.
+pub fn start_dawproject(app: &mut SoundApp, params: Value) {
+    if crate::bounce::refuse_during_publication(app) {
+        return;
+    }
+    queue(app, Kind::Dawproject, params);
+}
+
+/// [`start_dawproject`] for a file opened as [`open_movie`] opens one: the session given with it gets the tracks.
+pub(crate) fn open_dawproject(app: &mut SoundApp, params: Value) {
+    let from = app.imports.waiting();
+    start_dawproject(app, params);
+    if let Some(job) = app.imports.queue.get_mut(from) {
+        job.doc = None;
+    }
+}
+
 /// [`start_video`] for a movie opened as a file ([`crate::dialogs::open_path`]) rather than chosen in the open
 /// session: as an opened audio file, it goes to whichever session is open when it is placed. A session file given
 /// after it on the command line, or dropped with it, gets it. As with an audio file, one that a bounce is writing is
@@ -379,8 +403,18 @@ pub(crate) fn place(app: &mut SoundApp, params: Value, prepared: Prepared) {
             // stop early, is waited for before the next file is read.
             let name = file_name(job.params.get("path").and_then(Value::as_str).unwrap_or_default());
             let (session, cancel) = (app.engine.session_serial(), Default::default());
-            app.imports.running =
-                Some(Running { job, name, rate, session, converts_into: None, room: 0, rx: Worker::Hover(rx), cancel, cancelled: false });
+            app.imports.running = Some(Running {
+                job,
+                name,
+                rate,
+                session,
+                converts_into: None,
+                room: 0,
+                rx: Worker::Hover(rx),
+                cancel,
+                cancelled: false,
+                ready: None,
+            });
         }
         _ if cfg!(target_arch = "wasm32") || !has_path => {
             file_access::confine(job.roots.as_ref(), || run_now(app, job.kind, job.params));
@@ -498,7 +532,7 @@ fn spawn(app: &mut SoundApp, job: Queued, ctx: &egui::Context) {
     // converted the same way, and without the folder the movie comes in without one that doesn't fit.
     // An import linked, or copied into a Media Folder, is never converted.
     let into_media_folder = params.get("media_folder").is_some_and(Value::is_string);
-    let (unsaved, no_folder) = if app.engine.path.is_some() || linking(params) || into_media_folder {
+    let (unsaved, no_folder) = if app.engine.path.is_some() || linking(params) || into_media_folder || kind == Kind::Dawproject {
         (None, None)
     } else {
         match app.unsaved_media_dir() {
@@ -508,7 +542,8 @@ fn spawn(app: &mut SoundApp, job: Queued, ctx: &egui::Context) {
     };
     let large = file_access::confine(roots.as_ref(), || soundcraft_engine::io::LargeImport::for_session(&app.engine, unsaved.as_deref()));
     let cancel = large.as_ref().map_or_else(Default::default, |l| std::sync::Arc::clone(&l.cancel));
-    let converts_into = large.as_ref().filter(|_| !linking(params) && !into_media_folder).map(|l| l.dir.clone());
+    let converts_into = large.as_ref().filter(|_| !linking(params) && !into_media_folder && kind != Kind::Dawproject).map(|l| l.dir.clone());
+    let (into, wanted, stop) = (soundcraft_engine::dawproject::Target::of(&app.engine), params.clone(), std::sync::Arc::clone(&cancel));
     let (tx, rx) = std::sync::mpsc::channel();
     let ctx = ctx.clone();
     #[cfg(any(unix, windows))]
@@ -544,6 +579,10 @@ fn spawn(app: &mut SoundApp, job: Queued, ctx: &egui::Context) {
                         None => m,
                     }))
                 }),
+                Kind::Dawproject => {
+                    let stopped = || stop.load(std::sync::atomic::Ordering::Relaxed);
+                    soundcraft_engine::dawproject::DawprojectRead::new(into, &wanted, &stopped).map(|read| Ready::Dawproject(Box::new(read)))
+                }
             };
             ready.map_err(|e| e.to_string())
         });
@@ -557,11 +596,12 @@ fn spawn(app: &mut SoundApp, job: Queued, ctx: &egui::Context) {
     match worker(work) {
         // No status line here: it may hold the previous file's failure, and the progress note names this file.
         Ok(_) => {
-            app.imports.running = Some(Running { job, name, rate, session, converts_into, room, rx: Worker::Queue(rx), cancel, cancelled: false })
+            app.imports.running =
+                Some(Running { job, name, rate, session, converts_into, room, rx: Worker::Queue(rx), cancel, cancelled: false, ready: None })
         }
         // No thread to spare. A movie is read on a worker or not at all: decoding its soundtrack here would hold
-        // the window up.
-        Err(why) if kind == Kind::Movie => {
+        // the window up. The same goes for a song.
+        Err(why) if kind != Kind::Audio => {
             say_problem(app, crate::localized_format!("{name}: could not start reading it ({why})", name = name, why = why));
             keep_warnings(app);
         }
@@ -612,8 +652,20 @@ fn finish(app: &mut SoundApp) {
     if app.work.busy() {
         return;
     }
-    let Some(r) = &app.imports.running else { return };
-    let done = match r.rx.try_recv() {
+    // Its tracks are added once playback has stopped, the take is written, and a drag has ended, which holds the session for Undo.
+    let taking = app.engine.transport.recording || app.take_tail.is_some() || app.finishing.is_some();
+    let held = app.engine.transport.playing || taking || app.gesture.is_some();
+    let Some(r) = &mut app.imports.running else { return };
+    let held = held && r.job.kind == Kind::Dawproject;
+    if held && r.ready.is_some() {
+        return;
+    }
+    let done = match r.ready.take().map_or_else(|| r.rx.try_recv(), |ready| Ok(Ok(ready))) {
+        // What could not be read is told at once.
+        Ok(Ok(ready)) if held => {
+            r.ready = Some(ready);
+            return;
+        }
         Ok(done) => done,
         Err(std::sync::mpsc::TryRecvError::Empty) => return,
         Err(std::sync::mpsc::TryRecvError::Disconnected) => Err(format!("{}: the import stopped", r.name)),
@@ -633,6 +685,7 @@ fn finish(app: &mut SoundApp) {
         Ok(Ready::Audio(decoded)) if matches!(rx, Worker::Hover(_)) => needs_reading(app, decoded),
         Ok(Ready::Audio(decoded)) => filled_up() && !decoded.fits_beside_disk(app.engine.session()),
         Ok(Ready::Movie(movie)) => filled_up() && !movie.fits_beside_disk(app.engine.session()),
+        Ok(Ready::Dawproject(_)) => false,
         Err(_) => matches!(rx, Worker::Hover(_)),
     };
     if read_in_turn {
@@ -644,6 +697,13 @@ fn finish(app: &mut SoundApp) {
         // With a movie handed over, the command places that one or none: it reads no file on this thread.
         Ok(Ready::Movie(movie)) => {
             app.engine.offer_movie(*movie);
+            run_job(app, job);
+            app.engine.drop_offered_imports();
+        }
+        // A track was added to the empty session meanwhile, or the like: read it again for the session as it is now.
+        Ok(Ready::Dawproject(read)) if !read.fits(&app.engine) => app.imports.queue.push_front(job),
+        Ok(Ready::Dawproject(read)) => {
+            app.engine.offer_dawproject(*read);
             run_job(app, job);
             app.engine.drop_offered_imports();
         }
@@ -672,6 +732,13 @@ fn run_job(app: &mut SoundApp, job: Queued) {
                 in_part = true;
             }
         },
+        Some(result) if job.kind == Kind::Dawproject => {
+            app.ui.status = dawproject_status(&name, &result);
+            in_part = app.ui.status != imported(&name);
+            if in_part {
+                app.imports.warnings.push((app.engine.session_serial(), app.ui.status.clone()));
+            }
+        }
         // The status line has the warning.
         Some(result) if !result["warning"].is_null() => app.imports.warnings.push((app.engine.session_serial(), app.ui.status.clone())),
         Some(_) if linking(&job.params) => app.ui.status = crate::localized_format!("Linked {name}", name = name),
@@ -790,6 +857,21 @@ fn movie_status(name: &str, result: &Value) -> Result<String, String> {
     if problems.is_empty() { Ok(imported(name)) } else { Err(problems.join("; ")) }
 }
 
+/// The status line for the song of a DAWproject file: what kinds of things didn't come along. Their names are in the command's result.
+fn dawproject_status(name: &str, result: &Value) -> String {
+    let warnings = || result["warnings"].as_array().into_iter().flatten().filter_map(Value::as_str);
+    let kind = |line: &str| line.split_once(": ").map_or(line, |(kind, _)| kind).to_owned();
+    let left_out: Vec<_> = warnings().filter_map(|w| w.strip_prefix("Left out: ")).map(kind).collect();
+    let mut said = vec![imported(name)];
+    if !left_out.is_empty() {
+        said.push(crate::localized_format!("Left out: {what}", what = left_out.join(", ")));
+    }
+    // The files that are missing are named: without them the song is not whole.
+    let told = |w: &str| if w.starts_with(soundcraft_engine::dawproject::MISSING) { w.to_owned() } else { kind(w) };
+    said.extend(warnings().filter(|w| !w.starts_with("Left out: ")).map(told));
+    said.join(". ")
+}
+
 fn imported(name: &str) -> String {
     crate::localized_format!("Imported {name}", name = name)
 }
@@ -904,6 +986,7 @@ mod tests {
             rx: Worker::Queue(rx),
             cancel: Default::default(),
             cancelled: false,
+            ready: None,
         });
         app.run("session.new", json!({"sample_rate":96000})).unwrap();
         let wav = tone_wav("next.wav");
@@ -1480,6 +1563,7 @@ mod tests {
             rx: Worker::Queue(rx),
             cancel: Default::default(),
             cancelled: false,
+            ready: None,
         });
         assert!(app.imports.uses(&folder.join("long.wav")));
         assert!(!app.imports.uses(&folder.join("long.mp3")));
@@ -1726,6 +1810,7 @@ mod tests {
                 rx: Worker::Queue(rx),
                 cancel: Default::default(),
                 cancelled: false,
+                ready: None,
             });
             tx.send(Ok(Ready::Movie(Box::new(read.clone())))).unwrap();
             // The handoff alone: no worker is started here, so anything placed was read on this thread.
@@ -1779,6 +1864,7 @@ mod tests {
             rx: Worker::Queue(rx),
             cancel: Default::default(),
             cancelled: false,
+            ready: None,
         });
         tx.send(Ok(Ready::Movie(Box::new(read)))).unwrap();
         // The handoff alone: no worker is started here, so anything placed was read on this thread.
@@ -1933,5 +2019,71 @@ mod tests {
             }
             assert!(heard.len() == 2 && heard[0].starts_with(&file_name(&first)), "{heard:?}");
         }
+    }
+
+    /// The audio of a song from another program can be long: it is read off the UI thread, and its tracks are added in one
+    /// step once playback has stopped.
+    #[test]
+    fn a_dawproject_imports_in_the_background_from_its_menu_item() {
+        use std::io::Write as _;
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("Song.dawproject");
+        let xml = r#"<Project version="1.0"><Application name="Test" version="1"/><Structure><Track contentType="audio" id="a" name="Vox"/>
+            <Track contentType="notes" id="b" name="Bass"/></Structure><Arrangement><Lanes timeUnit="beats"><Lanes track="a"><Clips>
+            <Clip time="0" duration="1" contentTimeUnit="seconds"><Audio channels="1" duration="0.1" sampleRate="48000"><File path="a.wav"/></Audio></Clip>
+            </Clips></Lanes></Lanes></Arrangement></Project>"#;
+        let mut zip = zip::ZipWriter::new(std::fs::File::create(&path).unwrap());
+        let stored = zip::write::SimpleFileOptions::default().compression_method(zip::CompressionMethod::Stored);
+        for (name, bytes) in [("project.xml", xml.as_bytes().to_vec()), ("a.wav", std::fs::read(tone_wav("dawproject.wav")).unwrap())] {
+            zip.start_file(name, stored).unwrap();
+            zip.write_all(&bytes).unwrap();
+        }
+        zip.finish().unwrap();
+
+        let ctx = egui::Context::default();
+        let mut app = SoundApp::new(soundcraft_engine::Engine::default(), None, Services::default());
+        crate::menus::invoke_menu(&mut app, "file.import_dawproject", "File > Import > Session Data (DAWproject)...");
+        assert_eq!(app.dialogs.open_name(), Some("path"), "it asks for the file");
+        // Saved, it has an Audio Files folder. The song converts nothing into it, so a bounce may go there.
+        app.engine.path = Some(dir.path().join("Mine.scraft").to_string_lossy().into_owned());
+        assert!(crate::dialogs::open_path(&mut app, &path));
+        assert!(app.imports.busy() && app.engine.session().tracks.is_empty(), "nothing is placed before the file is read");
+        app.engine.transport.playing = true;
+        step(&mut app, &ctx);
+        assert!(app.imports.running.is_some(), "the file is being read");
+        assert!(!app.imports.uses(&dir.path().join("Audio Files/Mix.wav")), "a bounce beside the song's audio is free to go");
+        app.engine.path = None;
+        std::thread::sleep(std::time::Duration::from_millis(300));
+        step(&mut app, &ctx);
+        assert!(app.imports.busy() && app.engine.session().tracks.is_empty(), "it waits for playback to stop");
+        app.engine.transport.playing = false;
+        // A punch that still takes in its end: placing the song would wait for it and hold the window up.
+        let soon = app.clock_now() + std::time::Duration::from_secs(5);
+        app.take_tail = Some(crate::TakeTail { until: soon, frames: None, bound: soon, defer: false, end: app.take_end(None, false) });
+        step(&mut app, &ctx);
+        assert!(app.take_tail.is_some() && app.imports.busy() && app.engine.session().tracks.is_empty(), "it waits for the take");
+        app.take_tail = None;
+        settle(&mut app, &ctx);
+        let s = app.engine.session();
+        assert_eq!((s.tracks.len(), s.tracks[0].name.as_str(), s.tracks[0].clips().len()), (1, "Vox", 1));
+        assert_eq!(app.ui.status, "Imported Song.dawproject. Left out: MIDI and instrument tracks");
+        assert_eq!(app.ui.announcement, app.ui.status);
+        app.run("edit.undo", json!({})).unwrap();
+        assert!(app.engine.session().tracks.is_empty(), "one undo step");
+
+        // What didn't come in stays on the line behind a file that follows. The session opened with the song gets both.
+        assert!(crate::dialogs::open_path(&mut app, &path));
+        start(&mut app, json!({"path": tone_wav("after-dawproject.wav")}));
+        app.doc_epoch += 1;
+        settle(&mut app, &ctx);
+        assert!(app.engine.session().tracks.iter().any(|t| t.name == "Vox"));
+        assert!(app.ui.status.contains("Left out: MIDI and instrument tracks"), "{}", app.ui.status);
+
+        // A file that can't be read is told while playback goes on, and doesn't keep the next one waiting.
+        std::fs::write(&path, b"not a song").unwrap();
+        app.engine.transport.playing = true;
+        assert!(crate::dialogs::open_path(&mut app, &path));
+        settle(&mut app, &ctx);
+        assert!(!app.imports.busy() && app.ui.status.contains("not a DAWproject file"), "{}", app.ui.status);
     }
 }

@@ -513,6 +513,7 @@ pub use import::{
 };
 #[cfg(test)]
 pub(crate) use import::{ImportLimit, SessionAudioLimit, WHOLE_READS};
+pub(crate) use import::{add_source_audio, decode_import_bytes};
 #[cfg(any(unix, windows))]
 pub use import::{decode_into, decode_link};
 pub(crate) use in_memory::{InMemory, is_short, noted};
@@ -6452,6 +6453,22 @@ pub(crate) fn read_interchange_file(path: &Path, limit: u64) -> Result<Vec<u8>> 
         return Err(EngineError::Io("media exceeds import byte limit".into()));
     }
     Ok(bytes)
+}
+
+/// A file opened for reading by [`open_checked`].
+pub(crate) type CheckedFile = std::fs::File;
+
+/// Opens the regular file at `path` for reading, checked against the automation read roots before and after its links
+/// are followed. Also gives the folder it is in, as `path` names it.
+pub(crate) fn open_checked(path: &str) -> Result<(CheckedFile, PathBuf)> {
+    crate::file_access::check_read(path).map_err(EngineError::Io)?;
+    let real = std::fs::canonicalize(path).map_err(|e| EngineError::Io(format!("{path}: {e}")))?;
+    crate::file_access::check_read_canonical(&real).map_err(EngineError::Io)?;
+    if !real.is_file() {
+        return Err(EngineError::Io(format!("{path}: not a file")));
+    }
+    let file = std::fs::File::open(&real).map_err(|e| EngineError::Io(format!("{path}: {e}")))?;
+    Ok((file, Path::new(path).parent().map(Path::to_path_buf).unwrap_or_default()))
 }
 
 /// Open only the user-selected regular AAF after checking both automation read roots.

@@ -164,7 +164,7 @@ fn build(engine: &Engine, params: &Value) -> Result<(Imported, Decode)> {
 }
 
 /// Whether nothing is in the session yet, so that it takes the song's sample rate and timecode.
-fn is_empty(session: &Session) -> bool {
+pub(crate) fn is_empty(session: &Session) -> bool {
     session.tracks.is_empty() && session.sources.is_empty()
 }
 

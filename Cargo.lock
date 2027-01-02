@@ -6915,6 +6915,7 @@ dependencies = [
  "craft-score",
  "craft-scraft-format",
  "craft-xml",
+ "craft-zip",
  "exacl",
  "getrandom 0.4.3",
  "icu_normalizer",
@@ -6951,6 +6952,7 @@ version = "0.21.0"
 dependencies = [
  "cfb",
  "craft-aaf",
+ "craft-xml",
  "serde",
  "serde_json",
  "soundcraft-model",
@@ -7080,6 +7082,7 @@ dependencies = [
  "unicode-segmentation",
  "web-time",
  "zbus 6.3.0",
+ "zip",
 ]
 
 [[package]]

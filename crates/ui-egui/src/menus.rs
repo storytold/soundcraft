@@ -414,6 +414,12 @@ pub fn tree() -> Vec<MenuNode> {
             }
         }
     }
+    // Not in the incumbent catalog: the open format other programs save a song in, right under the AAF and OMF import.
+    if let Some(import) = roots.iter_mut().find(|n| n.path == "File").and_then(|n| n.children.iter_mut().find(|n| n.path == "File > Import")) {
+        let label = "Session Data (DAWproject)...";
+        let at = import.children.iter().position(|n| n.path == "File > Import > Session Data...").map_or(import.children.len(), |i| i + 1);
+        import.children.insert(at, MenuNode { label: label.into(), path: format!("File > Import > {label}"), children: Vec::new() });
+    }
     // Not in the incumbent catalog either: hopping from marker to marker (#2893).
     insert_path(&mut roots, "Event > Go to Next Marker");
     insert_path(&mut roots, "Event > Go to Previous Marker");

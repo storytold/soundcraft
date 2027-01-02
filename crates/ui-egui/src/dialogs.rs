@@ -2628,6 +2628,10 @@ fn run_dialog_action(app: &mut SoundApp, d: &mut Dialog, cmd: &str, mut params: 
         crate::import::start_video(app, params);
         return (d.floats(), true);
     }
+    if cmd == "file.import_dawproject" {
+        crate::import::start_dawproject(app, params);
+        return (d.floats(), true);
+    }
     // Asked once: a load with `use_sources` has its answer.
     let (path, answered) = (params["path"].clone(), !params["use_sources"].is_null());
     match run_then(app, cmd, params, if matches!(d, Dialog::SaveChanges { .. }) { crate::opening::answer } else { crate::opening::run }) {

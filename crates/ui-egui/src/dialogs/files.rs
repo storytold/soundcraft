@@ -118,6 +118,9 @@ pub fn open_path(app: &mut SoundApp, path: &std::path::Path) -> bool {
         run_or_ask(app, "session.open", json!({"path": p}))
     } else if lower.ends_with(".aaf") || lower.ends_with(".omf") {
         app.run("window.import_aaf", json!({"path": p}))
+    } else if lower.ends_with(".dawproject") {
+        crate::import::open_dawproject(app, json!({"path": p}));
+        Ok(Value::Null)
     } else if lower.ends_with(".mid") || lower.ends_with(".midi") || lower.ends_with(".smf") {
         app.run("file.import_midi", json!({"path": p}))
     } else if crate::edit_window::file_drop::is_movie(path) {
