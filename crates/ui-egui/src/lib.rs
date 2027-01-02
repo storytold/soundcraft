@@ -600,6 +600,8 @@ pub struct MeterDisplay {
     /// Seconds since each channel's peak hold was last set.
     pub hold_age: [f32; METER_BARS],
     pub clip: bool,
+    /// The highest peak of any channel (linear) since it was last cleared (`view.mix_clear_peaks`).
+    pub peak: f32,
     pub gr: f32,
     /// Gain reduction of each insert, dB, by slot.
     pub insert_gr: [f32; soundcraft_model::INSERT_SLOTS],

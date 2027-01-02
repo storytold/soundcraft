@@ -162,7 +162,8 @@ fn controls(h: &Harness<'_, SoundApp>) -> Vec<Rect> {
     let strip_w = soundcraft_ui_egui::mix_window::strip_width(h.state().ui.narrow_mix);
     h.root()
         .children_recursive()
-        // The menu bar's titles sit above the Mix and are not a strip's controls.
+        // The menu bar's titles sit above the Mix, and the sections button under it: they are not a strip's controls.
+        .filter(|n| n.accesskit_node().label().as_deref() != Some("Show or hide strip sections"))
         .filter(|n| !matches!(n.accesskit_node().role(), Role::Group | Role::MenuBar | Role::Menu | Role::MenuItem | Role::MenuItemCheckBox))
         .filter_map(|n| n.accesskit_node().bounding_box())
         .map(|b| Rect::from_min_max(egui::pos2(b.x0 as f32, b.y0 as f32), egui::pos2(b.x1 as f32, b.y1 as f32)))
@@ -523,7 +524,7 @@ fn a_fader_never_runs_into_its_volume_readout() {
         h.run_steps(4);
         for track in ["Rhythm", "Drums", "Kick", "Snare", "Bass", "Keys"] {
             let fader = h.get_by_role_and_label(Role::Slider, &format!("{track} level")).rect();
-            let readout = h.get_by_role_and_label(Role::Button, &format!("Type {track} volume")).rect();
+            let readout = h.get_by_label_contains(&format!("{track} volume")).rect();
             assert!(fader.max.y <= readout.min.y, "at {height} pt, {track}'s fader {fader:?} runs into its readout {readout:?}");
         }
     }
@@ -542,7 +543,7 @@ fn showing_track_color_never_runs_a_fader_into_its_readout() {
     assert!(h.state().ui.mix_views.iter().any(|v| v == "color"), "Track Color is shown");
     for track in ["Rhythm", "Drums", "Kick", "Snare", "Bass", "Keys"] {
         let fader = h.get_by_role_and_label(Role::Slider, &format!("{track} level")).rect();
-        let readout = h.get_by_role_and_label(Role::Button, &format!("Type {track} volume")).rect();
+        let readout = h.get_by_label_contains(&format!("{track} volume")).rect();
         assert!(fader.max.y <= readout.min.y, "{track}'s fader {fader:?} runs into its readout {readout:?}");
     }
 }
@@ -561,8 +562,8 @@ fn the_comments_box_is_centred_between_the_lines_down_its_strip() {
         for track in ["Keys", "Rhythm", "Drums", "Snare", "Bass"] {
             let strip = column(&h, track);
             let field = h.get_by_label(&format!("Comments for {track}")).rect();
-            // The inner edges of every vertical line painted down the strip beside the box: a line segment or a
-            // frame's side.
+            // The inner edges of every vertical line painted down the strip beside the box: a line segment, a thin bar
+            // or a frame's side.
             let mut sides: Vec<(f32, f32)> = Vec::new();
             for shape in shapes(&h) {
                 match shape {
@@ -570,6 +571,14 @@ fn the_comments_box_is_centred_between_the_lines_down_its_strip() {
                         if (a.x - b.x).abs() < 0.01 && a.y.min(b.y) <= field.min.y && a.y.max(b.y) >= field.max.y =>
                     {
                         sides.push((a.x - stroke.width / 2.0, a.x + stroke.width / 2.0));
+                    }
+                    Shape::Rect(r)
+                        if r.fill.a() > 0
+                            && r.rect.width() < 2.0
+                            && r.rect.y_range().contains(field.min.y)
+                            && r.rect.y_range().contains(field.max.y) =>
+                    {
+                        sides.push((r.rect.min.x, r.rect.max.x));
                     }
                     Shape::Rect(r)
                         if r.fill.a() == 0

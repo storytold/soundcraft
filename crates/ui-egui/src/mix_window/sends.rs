@@ -93,14 +93,16 @@ pub(crate) fn send_slot(app: &mut SoundApp, ui: &mut Ui, track: &Track, slot: us
     if !enabled {
         egui::Popup::close_id(ui.ctx(), egui::Popup::default_response_id(&route_resp));
     }
-    let mark = Mark::Send { letter: (!compact).then_some(letter), pre_fader, muted, enabled };
+    // An empty slot of a Mix strip has the arrow alone: the section's caption says which sends it holds.
+    let lettered = !compact && (snd.is_some() || super::slots::in_edit_column(ui));
+    let mark = Mark::Send { letter: lettered.then_some(letter), pre_fader, muted, enabled };
     match &snd {
         Some(s) => {
             let name = output_name(app, &s.target);
             let shown_db = displayed_send_db(app, track, slot, s.level_db);
             let level = soundcraft_model::fader_db_to_pos(shown_db);
             // A send that cannot be used keeps its mute colour, dimmed.
-            let faces = t.slot_face.map(|f| dimmed(f, t.slot_empty, enabled));
+            let faces = t.insert_face.map(|f| dimmed(f, t.slot_empty, enabled));
             let color = dimmed(if muted { t.muted_send } else { t.text }, t.text_dim, enabled);
             used_slot(ui.painter(), r, faces, mark, &name, color, Some(level));
             let shown = app.ui.send_window == Some((id, slot));
@@ -363,7 +365,11 @@ fn send_window_contents(app: &mut SoundApp, ctx: &egui::Context) {
                             &format!("send-pan:{}:{slot}", id.0),
                         );
                     }
-                    ui.caption(egui::RichText::new(pan_text(send.pan)).color(t.counter_text).small());
+                    let (pr, presp) = ui.allocate_exact_size(vec2(32.0, 13.0), Sense::hover());
+                    let panned = pan_text(send.pan);
+                    presp.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Label, true, &panned));
+                    let painted = crate::widgets::centred_pan_text(&panned);
+                    crate::widgets::paint_pan_text(ui.painter(), pr.center(), Align2::CENTER_CENTER, painted, regular(9.0), t.counter_text);
                 }
                 let (fr, fresp) = ui.allocate_exact_size(vec2(56.0, 220.0), Sense::hover());
                 fresp.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Slider, true, crate::localization::text("Send level")));
@@ -390,6 +396,7 @@ fn send_window_contents(app: &mut SoundApp, ctx: &egui::Context) {
                         edit_initial: &format!("{shown_db:.1}"),
                         parse: parse_db,
                         reset: 0.0,
+                        centred_pan: false,
                     },
                 );
                 if let Some(db) = typed {
@@ -628,13 +635,15 @@ pub(crate) struct Readout<'a> {
     pub(crate) parse: fn(&str) -> Option<f32>,
     /// The value an Alt-click sets.
     pub(crate) reset: f32,
+    /// A pan that stands in the middle at 0, see [`crate::widgets::centred_pan_text`].
+    pub(crate) centred_pan: bool,
 }
 
 /// Paint a value until clicked, then replace it with a focused text field. Enter or clicking away
 /// commits a valid value that was typed; Escape cancels, and so does the field losing focus while hidden.
 /// Alt-click returns `reset`. The interaction response remains available for dragging.
 pub(crate) fn editable_readout(ui: &mut Ui, r: Rect, id: egui::Id, readout: Readout<'_>) -> (Option<egui::Response>, Option<f32>) {
-    let Readout { name, display, edit_initial, parse, reset } = readout;
+    let Readout { name, display, edit_initial, parse, reset, centred_pan } = readout;
     let t = Tokens::current();
     let active_id = id.with("active");
     let text_id = id.with("text");
@@ -673,7 +682,11 @@ pub(crate) fn editable_readout(ui: &mut Ui, r: Rect, id: egui::Id, readout: Read
                 d.insert_temp(by_key_id, by_key);
             });
         } else {
-            ui.painter().with_clip_rect(r).text(r.center(), Align2::CENTER_CENTER, display, regular(9.0), t.counter_text);
+            let painted = if centred_pan { crate::widgets::centred_pan_text(display) } else { display };
+            // Smaller where it would be cut.
+            let wide = ui.painter().layout_no_wrap(painted.to_owned(), regular(9.0), t.counter_text).size().x > r.width();
+            let font = regular(if wide { 7.5 } else { 9.0 });
+            crate::widgets::paint_pan_text(&ui.painter().with_clip_rect(r), r.center(), Align2::CENTER_CENTER, painted, font, t.counter_text);
         }
         response = Some(resp);
     }

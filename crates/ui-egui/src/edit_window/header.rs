@@ -1241,11 +1241,11 @@ fn io_column(app: &mut SoundApp, ui: &mut Ui, track: &Track, r: Rect) {
             ui.painter().vline(vr.center().x, vr.min.y + 16.0..=vr.max.y - 3.0, Stroke::new(1.0, t.readouts.rule));
             (left.as_str(), right.as_str())
         } else {
-            ("pan", pan.as_str())
+            ("pan", crate::widgets::centred_pan_text(&pan))
         };
         for (y, (left, right)) in [(7.5, ("vol", vol_text.as_str())), (22.0_f32.min(vr.height() - 6.0), pan_texts)] {
-            ui.painter().text(pos2(vr.min.x + 7.0, vr.min.y + y), Align2::LEFT_CENTER, left, bold(10.0), ink);
-            ui.painter().text(pos2(vr.max.x - 6.5, vr.min.y + y), Align2::RIGHT_CENTER, right, bold(10.0), ink);
+            crate::widgets::paint_pan_text(ui.painter(), pos2(vr.min.x + 7.0, vr.min.y + y), Align2::LEFT_CENTER, left, bold(10.0), ink);
+            crate::widgets::paint_pan_text(ui.painter(), pos2(vr.max.x - 6.5, vr.min.y + y), Align2::RIGHT_CENTER, right, bold(10.0), ink);
         }
         ui.painter().hline(vr.min.x + 7.0..=vr.max.x - 6.0, vr.min.y + 14.5, Stroke::new(1.0, t.readouts.rule));
         volume_readout_fader(app, &ui, &vol, track, alt);
@@ -1562,6 +1562,7 @@ fn volume_fader(app: &mut SoundApp, ui: &mut Ui, track: &Track, interactive: boo
                 edit_initial: &format!("{db:.1}"),
                 parse: crate::mix_window::parse_db,
                 reset: 0.0,
+                centred_pan: false,
             },
         )
         .1

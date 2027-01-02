@@ -942,6 +942,40 @@ fn clear_all_clip_indicators_clears_every_meter() {
     assert!(!app.meters[&kick].clip && !app.main_meter.clip);
 }
 
+/// The peak under a Mix fader stays until it is pressed, by mouse or keyboard: that clears the track's own, and with Alt
+/// every track's.
+#[test]
+fn pressing_a_peak_level_clears_it_and_with_alt_every_tracks() {
+    use egui_kittest::kittest::{NodeT, Queryable};
+    let mut app = SoundApp::new(soundcraft_engine::demo::demo_engine(), None, Services::default());
+    let [kick, snare] = ["Kick", "Snare"].map(|n| app.engine.session().track_by_name(n).unwrap().id);
+    app.run("window.mix", json!({})).unwrap();
+    let mut h =
+        egui_kittest::Harness::builder().with_context_setup(crate::framework::install_headless).with_size(egui::vec2(1600.0, 1000.0)).build_ui_state(
+            |ui, app: &mut SoundApp| {
+                app.logic(ui.ctx());
+                app.ui(ui);
+            },
+            app,
+        );
+    h.run_steps(4);
+    for (modifiers, snare_kept) in [(egui::Modifiers::NONE, true), (egui::Modifiers::ALT, false)] {
+        for t in [kick, snare] {
+            h.state_mut().meters.entry(t).or_default().peak = 0.5;
+        }
+        // Long enough for the meters and their two-second holds to fall.
+        h.run_steps(300);
+        let node = h.get_by_label("Clear peak level of Kick");
+        assert_eq!(node.accesskit_node().value().as_deref(), Some("-6.0"), "the peak stays while nothing plays");
+        node.focus();
+        h.run_steps(1);
+        h.key_press_modifiers(modifiers, egui::Key::Enter);
+        h.run_steps(2);
+        assert_eq!(h.state().meters[&kick].peak, 0.0, "{modifiers:?}");
+        assert_eq!(h.state().meters[&snare].peak > 0.0, snare_kept, "{modifiers:?}");
+    }
+}
+
 /// The demo session in the Edit window, with Kick's and Snare's clip lights lit; returns their ids.
 fn clipped_kick_and_snare() -> (egui_kittest::Harness<'static, SoundApp>, TrackId, TrackId) {
     let app = SoundApp::new(soundcraft_engine::demo::demo_engine(), None, Services::default());
@@ -1790,6 +1824,24 @@ fn set_player_installs_live_plugins_and_none_clears_them() {
     app.set_player(None);
     assert!(app.player().is_none());
     assert!(!app.engine.has_live_plugins(), "clearing the player clears the live source");
+}
+
+/// A new session's tracks can have the ids of the old one's, and do not show the peaks those reached.
+#[test]
+fn a_new_sessions_strips_do_not_show_the_old_ones_peaks() {
+    let engine = soundcraft_engine::demo::demo_engine();
+    let player = soundcraft_playback::Player::new(engine.session_arc());
+    let mut app = SoundApp::new(engine, Some(player), Services::default());
+    let kick = app.engine.session().track_by_name("Kick").unwrap().id;
+    app.meter_snapshot.tracks.insert(kick, soundcraft_mix::StripMeter { peak: [0.9; 2], ..Default::default() });
+    app.meter_snapshot.main.peak = [1.2; 2];
+    app.last_meter_poll = app.uptime;
+    app.handle_transport(0.01);
+    assert!(app.meters[&kick].peak > 0.8 && app.main_meter.clip);
+    app.engine.transport_requests.push(soundcraft_engine::TransportRequest::ResetSession);
+    app.handle_transport(0.01);
+    assert!(app.meters.get(&kick).is_none_or(|m| m.peak < 0.1), "the old session's peak is shown");
+    assert!(!app.main_meter.clip, "the old session's clip light is lit");
 }
 
 #[test]

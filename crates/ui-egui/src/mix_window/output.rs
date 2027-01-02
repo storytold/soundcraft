@@ -4,10 +4,10 @@
 use super::routing::output_name;
 use super::sends::{Readout, editable_readout, parse_db, parse_pan};
 use super::{
-    SoundApp, Tokens, TrackId, TrackKind, db_text, json, mixer_display_volume_db, pan_knob, pan_text, pos2, surround_panned, text_toggle,
-    track_fader, vec2,
+    SoundApp, Tokens, TrackId, TrackKind, db_text, json, mixer_display_volume_db, pan_knob, pan_text, pos2, surround_panned, text_toggle, vec2,
 };
 use crate::controls::EditorUi as _;
+use crate::widgets::track_fader;
 
 /// Open the Output window on `track`, or close it when it already shows that track.
 pub(crate) fn toggle_output_window(app: &mut SoundApp, track: TrackId) {
@@ -91,6 +91,7 @@ fn output_window_contents(app: &mut SoundApp, ctx: &egui::Context) {
                                         edit_initial: &format!("{:.0}", v * 100.0),
                                         parse: parse_pan,
                                         reset: 0.0,
+                                        centred_pan: n == 1,
                                     },
                                 );
                                 // The strip's merge key, so a typed value joins a running automation pass.
@@ -127,6 +128,7 @@ fn output_window_contents(app: &mut SoundApp, ctx: &egui::Context) {
                         edit_initial: &format!("{display_db:.1}"),
                         parse: parse_db,
                         reset: 0.0,
+                        centred_pan: false,
                     },
                 );
                 if let Some(db) = typed {

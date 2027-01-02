@@ -1,5 +1,5 @@
-//! With Comments shown, a Mix strip's comments box sits at the foot of the strip, under the name plate
-//! and down to the track colour band, and only the fader gives up room for it.
+//! With Comments shown, a Mix strip's comments box sits at the foot of the strip, under the name plate,
+//! as tall in every window, and nothing above it moves to make room.
 
 use egui::accesskit::Role;
 use egui::{Key, Modifiers, Rangef, Rect, Shape, vec2};
@@ -19,7 +19,7 @@ enum Views {
 }
 
 fn mix(views: Views) -> Harness<'static, SoundApp> {
-    mix_sized(views, 900.0)
+    mix_sized(views, 880.0)
 }
 
 fn mix_sized(views: Views, height: f32) -> Harness<'static, SoundApp> {
@@ -87,7 +87,7 @@ fn footer(h: &Harness<'_, SoundApp>, track: &str) -> Footer {
     let near = |a: f32, b: f32| (a - b).abs() < 1.0;
     Footer {
         readout: painted_rect(h, track, "volume readout", |r| near(r.height(), 15.0) && near(r.width(), w - 16.0)),
-        plate: painted_rect(h, track, "name plate", |r| near(r.height(), 18.0) && near(r.width(), w - 8.0)),
+        plate: rect_of(h, &format!("{track} track name")),
         band: colour_band(h, track),
     }
 }
@@ -135,13 +135,13 @@ fn assert_strip_stacks(h: &Harness<'_, SoundApp>, track: &str, comments: bool) {
     stacked(&parts);
 }
 
-/// The comments box runs down to meet the colour band, leaving no gap of strip between them.
+/// A taller window leaves the comments box as it is.
 #[test]
-fn the_comments_box_comes_down_to_the_colour_band() {
-    let h = mix(Views::Comments);
+fn the_comments_box_is_as_tall_in_every_window() {
+    let (low, tall) = (mix_sized(Views::Comments, 880.0), mix_sized(Views::Comments, 1300.0));
     for track in ["Kick", "Keys"] {
-        let (comments, band) = (rect_of(&h, &format!("Comments for {track}")), footer(&h, track).band);
-        assert!((band.min.y - comments.max.y).abs() < 0.5, "{track}: the comments box ends at {}, the band starts at {}", comments.max.y, band.min.y);
+        let label = format!("Comments for {track}");
+        assert_eq!(rect_of(&low, &label), rect_of(&tall, &label));
     }
 }
 
@@ -154,22 +154,27 @@ fn the_comments_box_sits_under_the_name_and_over_the_colour_band() {
     assert_eq!(rect_of(&h, "Comments for Kick").min.y, rect_of(&h, "Comments for Keys").min.y, "strips line up");
 }
 
+/// Showing the comments moves nothing above them: they take the room under the name plate.
 #[test]
-fn comments_take_their_room_from_the_fader_only() {
-    let off = mix(Views::Default);
-    let on = mix(Views::Comments);
+fn comments_leave_the_fader_and_the_name_where_they_are() {
+    // Tall enough that neither Mix scrolls.
+    let off = mix_sized(Views::Default, 1000.0);
+    let on = mix_sized(Views::Comments, 1000.0);
     assert_strip_stacks(&off, "Keys", false);
-    for label in ["Output for Keys", "Automation mode for Keys"] {
+    for label in ["Output for Keys", "Automation mode for Keys", "Keys level"] {
         assert_eq!(rect_of(&on, label), rect_of(&off, label), "{label} keeps its place");
     }
-    let (fader_on, fader_off) = (rect_of(&on, "Keys level"), rect_of(&off, "Keys level"));
-    assert_eq!(fader_on.min.y, fader_off.min.y, "the fader starts where it did");
     let (foot_on, foot_off) = (footer(&on, "Keys"), footer(&off, "Keys"));
-    let footer_gain = foot_off.readout.min.y - foot_on.readout.min.y;
-    assert!(footer_gain > 0.0, "the footer grows upward to make room");
-    assert_eq!(foot_off.plate.min.y - foot_on.plate.min.y, footer_gain, "readout and name plate move together");
-    assert_eq!(fader_off.height() - fader_on.height(), footer_gain, "the fader gives up exactly what the footer gains");
-    assert_eq!(foot_on.band, foot_off.band, "the colour band stays at the very bottom");
+    assert_eq!((foot_on.readout, foot_on.plate), (foot_off.readout, foot_off.plate), "the readout and the name plate keep theirs");
+    assert!(foot_on.band.min.y > foot_off.band.max.y, "the strip grows by the comments, down to its colour band");
+}
+
+/// A taller window leaves the fader and the whole strip as they are: its spare room goes under the strips.
+#[test]
+fn a_fader_is_as_tall_in_every_window() {
+    let (low, tall) = (mix_sized(Views::Default, 900.0), mix_sized(Views::Default, 1300.0));
+    assert_eq!(rect_of(&low, "Keys level"), rect_of(&tall, "Keys level"));
+    assert_eq!(footer(&low, "Keys").band, footer(&tall, "Keys").band);
 }
 
 /// In a window too short for the strips, the fader keeps its least height and the strips grow tall enough for
@@ -253,7 +258,10 @@ fn the_comments_box_follows_the_volume_readout_in_focus_order() {
     let Footer { readout, plate, .. } = footer(&h, "Kick");
     let order: Vec<(Option<String>, Rect)> = h.get_all_by(|n| n.bounding_box().is_some()).map(|n| (n.accesskit_node().label(), n.rect())).collect();
     let at = |label: &str| order.iter().position(|(l, _)| l.as_deref() == Some(label)).unwrap_or_else(|| panic!("no {label} in {order:?}"));
-    let at_readout = order.iter().position(|(_, r)| *r == readout).expect("the volume readout has a node");
+    let volume = h.get_by_label_contains("Kick volume").rect();
+    let at_readout = order.iter().position(|(_, r)| *r == volume).expect("the volume has a node");
+    let peak = rect_of(&h, "Clear peak level of Kick");
+    assert!(readout.contains_rect(peak) && readout.contains_rect(volume), "the two share the box under the fader");
     let comments = at("Comments for Kick");
     assert!(at("Output for Kick") < at("Kick level") && at("Kick level") < at_readout && at_readout < comments, "{order:?}");
     assert!(comments < at("Insert A for Keys"), "the next strip comes after: {order:?}");
@@ -264,7 +272,7 @@ fn the_comments_box_follows_the_volume_readout_in_focus_order() {
     press(&mut h, Modifiers::SHIFT, Key::Tab);
     assert_eq!(focused(&h), Some(plate), "Shift+Tab leaves the box for the name plate above it");
     press(&mut h, Modifiers::SHIFT, Key::Tab);
-    assert_eq!(focused(&h), Some(readout), "then the volume readout over the name");
+    assert_eq!(focused(&h), Some(peak), "then the peak level over the name");
     press(&mut h, Modifiers::NONE, Key::Tab);
     press(&mut h, Modifiers::NONE, Key::Tab);
     assert_eq!(focused(&h), Some(comments_rect), "Tab comes back through the name plate into the box");
@@ -293,8 +301,8 @@ fn tab_reveals_the_box_for_a_long_mix_comment_without_horizontal_scroll() {
     let scrolled_x = scrolled.center().x;
     assert!(scrolled_x < unscrolled_x - 20.0 && scrolled.left() > 0.0 && scrolled.right() < size.x);
     let viewport = |h: &Harness<'_, SoundApp>| h.get_by_role_and_label(Role::ScrollBar, "Mix").rect().y_range();
-    // The fixed box runs from 4 pt below the name plate down to the colour band.
-    let box_y = |f: &Footer| Rangef::new(f.plate.bottom() + 4.0, f.band.top());
+    // The fixed box runs from 4 pt below the name plate to just above the colour band.
+    let box_y = |f: &Footer| Rangef::new(f.plate.bottom() + 4.0, f.band.top() - 3.0);
 
     let plate = footer(&h, track).plate;
     h.get_all_by(|node| node.bounding_box().is_some()).find(|node| node.rect() == plate).expect("the name plate has a focus node").focus();
@@ -320,6 +328,27 @@ fn tab_reveals_the_box_for_a_long_mix_comment_without_horizontal_scroll() {
     assert!((rect_of(&h, anchor).center().x - scrolled_x).abs() < 2.0, "Tab changed horizontal scroll");
     let saved = &h.state().engine.session().tracks.iter().find(|t| t.name == track).unwrap().comments;
     assert_eq!(saved, &text);
+}
+
+/// A comment that fits leaves nothing to scroll, so pointing at its box shows no scroll bar.
+#[test]
+fn pointing_at_a_comment_that_fits_paints_no_scroll_bar() {
+    let mut h = mix(Views::Comments);
+    let field = rect_of(&h, "Comments for Kick");
+    // Slim rectangles inside the box: a scroll bar's track and thumb.
+    let bars = |h: &Harness<'_, SoundApp>| {
+        h.output()
+            .shapes
+            .iter()
+            .filter(|s| matches!(&s.shape, Shape::Rect(r) if field.expand(1.0).contains_rect(r.rect) && r.rect.width() < 15.0 && r.fill.a() > 0))
+            .count()
+    };
+    h.hover_at(field.center());
+    h.run_steps(20);
+    assert_eq!(bars(&h), 0, "a bar over an empty comment");
+    h.state_mut().run("track.comments", json!({"track": "Kick", "comments": "one\ntwo\nthree\nfour\nfive\nsix"})).unwrap();
+    h.run_steps(20);
+    assert_eq!(bars(&h), 0, "a bar over six lines, which fit");
 }
 
 /// A long comment stays in its box: the editor scrolls inside it rather than growing over the colour band and
@@ -384,8 +413,8 @@ fn painted_rows(h: &Harness<'_, SoundApp>, text: &str) -> (Vec<(String, Rect)>, 
         .unwrap_or_else(|| panic!("the comment {text:?} is not painted"))
 }
 
-/// At every interface scale, where each painted line is rounded to whole pixels, the box still shows six whole lines
-/// of a longer comment.
+/// At every interface scale, where each painted line is rounded to whole pixels, the box still shows six whole
+/// lines of a longer comment.
 #[test]
 fn six_whole_lines_show_at_every_interface_scale() {
     for scale in [0.75_f32, 0.8, 0.9, 1.1, 1.25, 1.5] {

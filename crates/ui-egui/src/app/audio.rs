@@ -1982,6 +1982,7 @@ pub(super) fn feed_meter(d: &mut MeterDisplay, peak: [f32; 2], peaks: &[f32], gr
         if *age > 2.0 {
             *hold = *lvl;
         }
+        d.peak = d.peak.max(v);
         if v >= 1.0 {
             d.clip = true;
         }
@@ -2154,6 +2155,17 @@ mod tests {
         assert_eq!(d.level.last(), Some(&1.0));
         assert!(d.clip, "a clip on a channel without a bar lights the clip light");
         assert!(d.level.iter().rev().skip(1).all(|v| *v == 0.1));
+    }
+
+    /// The highest peak is of any channel, and a quieter sound or silence after it leaves it.
+    #[test]
+    fn the_highest_peak_outlasts_the_sound_that_made_it() {
+        let mut d = MeterDisplay::default();
+        feed_meter(&mut d, [0.2, 0.7], &[0.2, 0.7], 0.0, 0.05);
+        for _ in 0..200 {
+            feed_meter(&mut d, [0.1, 0.1], &[0.1, 0.1], 0.0, 0.05);
+        }
+        assert_eq!(d.peak, 0.7);
     }
 
     #[test]

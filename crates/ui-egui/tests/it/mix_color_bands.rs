@@ -1,7 +1,7 @@
-//! With Track Color shown, every Mix strip has a band in its track's colour across its top and its foot, as tall as
-//! its name plate, so strips can be told apart by colour from across the room. A member's band starts at its outer
+//! With Track Color shown, every Mix strip has a band in its track's colour across its top and its foot, so
+//! strips can be told apart by colour from across the room. A member's band starts at its outer
 //! edge with the colours of the folders round it, outermost first. Without Track Color, only a folder's strip keeps
-//! its top bar.
+//! a bar at its top.
 
 use egui::epaint::Shape;
 use egui::{Color32, Rect, vec2};
@@ -37,7 +37,7 @@ fn harness_wide(mut app: SoundApp, width: f32) -> Harness<'static, SoundApp> {
     app.run("view.mix_section", json!({"section": "comments"})).unwrap();
     assert!(app.ui.mix_views.iter().any(|v| v == "color"), "Track Color is shown by default");
     app.engine.session_mut().edit.selected_tracks.clear();
-    let mut h = Harness::builder().with_context_setup(soundcraft_ui_egui::framework::install_headless).with_size(vec2(width, 900.0)).build_ui_state(
+    let mut h = Harness::builder().with_context_setup(soundcraft_ui_egui::framework::install_headless).with_size(vec2(width, 1000.0)).build_ui_state(
         |ui, app: &mut SoundApp| {
             app.logic(ui.ctx());
             app.ui(ui);
@@ -164,7 +164,7 @@ fn runs(rows: &[(Rect, Color32)]) -> Vec<Color32> {
     out
 }
 
-/// A band is as tall as the strip's name plate. A plain strip's and a folder's own band are all their own colour; a
+/// A plain strip's and a folder's own band are all their own colour; a
 /// member's starts at its outer edge with its folder's colour, then its own, a gutter in neither colour between them so
 /// alike colours still read apart.
 #[test]
@@ -174,12 +174,6 @@ fn a_members_band_starts_with_its_folders_colour_at_the_outer_edge() {
         for (track, own) in COLOURS {
             let rows = band_rows(&h, track, top);
             let what = format!("{track}, {} band", if top { "top" } else { "foot" });
-            let (first, last) = (rows.first().expect("a band").0, rows.last().expect("a band").0);
-            let height = (first.max.y.max(last.max.y)) - first.min.y.min(last.min.y);
-            let plate =
-                h.get_all_by_label(&format!("{track} track name")).map(|n| n.rect()).find(|r| r.min.y > rect_of(&h, &format!("{track} level")).max.y);
-            let plate = plate.unwrap_or_else(|| panic!("{track}: no name plate"));
-            assert!(height >= plate.height() - 0.5, "{what} is {height} pt tall, under its name plate's {}", plate.height());
             let shown = runs(&rows);
             if track == "Snare" {
                 let (folder, gutter) = (colour(COLOURS[2].1), shown.get(1).copied());
@@ -359,4 +353,73 @@ fn the_folders_rows_line_up_with_closed_split_and_deep_frames() {
     let h = harness(app);
     let outer: Vec<(&str, [u8; 3])> = deep.iter().take(3).map(|(n, c)| (n.as_str(), *c)).collect();
     assert_folder_rows(&h, "Leaf", &outer);
+}
+
+/// Selecting a track changes its name plate alone: the rest of its strip is painted as before.
+#[test]
+fn selecting_a_track_changes_only_its_name_plate() {
+    let mut h = mix();
+    let plate = rect_of(&h, "Keys track name");
+    let fader = rect_of(&h, "Keys level");
+    let body = egui::pos2(fader.center().x, plate.min.y - 3.0);
+    let body_mesh = |h: &Harness<'_, SoundApp>| {
+        let meshes = shapes(h).into_iter().filter_map(|s| match s {
+            Shape::Mesh(m) if m.calc_bounds().contains(body) => Some(m.vertices.iter().map(|v| v.color).collect::<Vec<_>>()),
+            _ => None,
+        });
+        meshes.collect::<Vec<_>>()
+    };
+    let corner = plate.min + vec2(3.0, 3.0);
+    let (before, plain) = (body_mesh(&h), painted_at(&h, corner));
+    h.get_by_label("Keys track name").click();
+    h.run_steps(4);
+    assert_eq!(h.state().engine.session().edit.selected_tracks.len(), 1);
+    assert!(!before.is_empty() && body_mesh(&h) == before, "the strip's body changed");
+    assert_ne!(painted_at(&h, corner), plain, "the name plate shows the selection");
+}
+
+/// A click on a strip's colour, at its top or its foot, selects its track as a click on its name does, Shift and all.
+/// The top band still does when the strips are scrolled down under it.
+#[test]
+fn clicking_a_colour_band_selects_its_track() {
+    let mut h = mix();
+    let selected = |h: &Harness<'_, SoundApp>| -> Vec<String> {
+        let s = h.state().engine.session();
+        s.tracks.iter().filter(|t| s.edit.selected_tracks.contains(&t.id)).map(|t| t.name.clone()).collect()
+    };
+    let click = |h: &mut Harness<'_, SoundApp>, at: egui::Pos2, modifiers: egui::Modifiers| {
+        h.event(egui::Event::ModifiersChanged(modifiers));
+        h.event(egui::Event::PointerMoved(at));
+        for pressed in [true, false] {
+            h.event(egui::Event::PointerButton { pos: at, button: egui::PointerButton::Primary, pressed, modifiers });
+        }
+        h.run_steps(3);
+        h.event(egui::Event::ModifiersChanged(egui::Modifiers::NONE));
+    };
+    for k in [0, 1] {
+        for (name, colour) in [COLOURS[0], COLOURS[1]] {
+            let band = bands(&h, name, colour, false)[k];
+            click(&mut h, band.center(), egui::Modifiers::NONE);
+            assert_eq!(selected(&h), [name], "band {k}");
+        }
+    }
+    let kick = bands(&h, "Kick", COLOURS[0].1, false)[0].center();
+    click(&mut h, kick, egui::Modifiers::SHIFT);
+    assert!(selected(&h).len() > 1 && selected(&h).contains(&"Kick".to_owned()), "{:?}", selected(&h));
+
+    h.set_size(vec2(1400.0, 500.0));
+    h.run_steps(6);
+    h.event(egui::Event::PointerMoved(rect_of(&h, "Kick level").center_top() - vec2(0.0, 100.0)));
+    let before = rect_of(&h, "Kick level").min.y;
+    h.event(egui::Event::MouseWheel {
+        unit: egui::MouseWheelUnit::Point,
+        delta: vec2(0.0, -200.0),
+        modifiers: egui::Modifiers::NONE,
+        phase: egui::TouchPhase::Move,
+        source: egui::MouseWheelSource::Unknown,
+    });
+    h.run_steps(30);
+    assert!(rect_of(&h, "Kick level").min.y < before - 10.0, "the strips scrolled");
+    click(&mut h, kick, egui::Modifiers::NONE);
+    assert_eq!(selected(&h), ["Kick"], "under it the strips are scrolled");
 }
