@@ -144,27 +144,44 @@ fn placed_separately(e: &Engine, id: ClipId, current: &[CtrlEvent], last: CtrlEv
     if !tail.contains(&last) {
         return false;
     }
-    let matching = |c: &&CtrlEvent| c.tick >= last.tick && c.channel == last.channel && c.kind == last.kind && c.value == last.value;
+    let Some((_, host)) = e.session().find_clip(id) else { return false };
+    let mut start = host.start;
+    let mut shift = 0i64;
+    let matching = |c: &&CtrlEvent| c.channel == last.channel && c.kind == last.kind && c.value == last.value;
     for step in e.undo.iter().rev() {
         let did = |command| crate::find_command(command).is_some_and(|spec| spec.label == step.label);
         let Some((_, clip)) = step.doc.find_clip(id) else {
-            // New MIDI Clip allocates the empty clip first. Other new IDs can be pieces of an existing clip.
-            return step.doc.next_id == id.0 && did("midi.new_clip");
+            // Import brings in the file's own events. New MIDI Clip allocates an empty clip first.
+            // Other new IDs can be pieces of an existing clip, including its temporary copies.
+            return did("file.import_midi") || (step.doc.next_id == id.0 && did("midi.new_clip"));
         };
         let ClipContent::Midi { sequence } = &clip.content else { return false };
+        // Merge MIDI can extend the clip to the left. Compare the old controllers in the
+        // current clip's ticks so that even a notes-only paste cannot claim a moved release.
+        if clip.start != start && did("edit.paste_merge_midi") {
+            let tick = |at| step.doc.tempo.samples_to_ticks(at, step.doc.sample_rate);
+            shift = shift.saturating_add(tick(clip.start).saturating_sub(tick(start)));
+        }
+        start = clip.start;
         let before = &sequence.ctrls;
         // Unrelated edits normally leave the entire end intact. Avoid walking all the earlier
         // controllers for each channel and each Undo step. Older lists need not be sorted.
-        if before.len() == current.len() && before.ends_with(tail) {
-            continue;
+        if before.len() == current.len() {
+            let end = &before[before.len() - tail.len()..];
+            let moved = |c: &CtrlEvent| CtrlEvent { tick: c.tick.saturating_add(shift), ..*c };
+            let same = if shift == 0 { end == tail } else { end.iter().map(moved).eq(tail.iter().copied()) };
+            if same {
+                continue;
+            }
         }
-        if before.iter().filter(matching).eq(tail.iter().filter(matching)) {
+        let mut old = before.iter().filter(matching).map(|c| c.tick.saturating_add(shift)).filter(|&tick| tick >= last.tick);
+        if old.clone().eq(tail.iter().filter(matching).map(|c| c.tick)) {
             continue;
         }
         // A paste only proves the pair is new if one side was missing. It could just have
         // added another event alongside a copy still needed by a different, open insert.
         return (did("edit.paste_merge_midi") || did("edit.paste") || did("midi.notes_paste"))
-            && (!before.contains(&last) || !before.iter().filter(matching).any(|c| c.tick > last.tick));
+            && (!old.clone().any(|tick| tick == last.tick) || !old.any(|tick| tick > last.tick));
     }
     false
 }
@@ -688,5 +705,86 @@ mod tests {
         e.push_undo("Paste", before);
         e.execute("midi.range_cut", &json!({"clip": clip, "start_ticks": 100, "end_ticks": 200, "shift": true})).unwrap();
         assert_eq!(seq(&mut e, clip).ctrls, [release(end - 101, 0), release(end - 1, 1), release(end - 1, 0)]);
+    }
+
+    // Write our own controller-only MIDI file so the editor records a real File > Import step.
+    fn import_ctrls(e: &mut Engine, at: i64, ctrls: Vec<CtrlEvent>) -> (u64, u64) {
+        let sequence = Sequence { ctrls: ctrls.clone(), ..Default::default() };
+        let smf = soundcraft_midi::Smf { tracks: vec![soundcraft_midi::SmfTrack { name: "Pedal".into(), sequence }], ..Default::default() };
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("Pedal.mid");
+        std::fs::write(&path, soundcraft_midi::write_smf(&smf).unwrap()).unwrap();
+        let r = e.execute("file.import_midi", &json!({"path": path, "at": at, "tempo_map": false})).unwrap();
+        let track = soundcraft_model::TrackId(r["tracks"][0].as_u64().unwrap());
+        let id = e.session().track(track).unwrap().clips()[0].id;
+        assert_eq!(seq(e, id.0).ctrls, ctrls);
+        (track.0, id.0)
+    }
+
+    #[test]
+    fn closing_an_unrelated_gap_keeps_both_imported_releases_after_a_trim() {
+        let mut e = Engine::default();
+        let end = 3840;
+        let original = vec![cc(end - 1, 64, 0), cc(end + 20, 64, 0)];
+        let (_, clip) = import_ctrls(&mut e, 0, original.clone());
+        let at = e.session().tempo.tick_to_samples(end, e.session().sample_rate);
+        e.execute("edit.trim_clip", &json!({"clip": clip, "end": at})).unwrap();
+        assert_eq!(played_before(&e, ClipId(clip)), end);
+        assert_eq!(seq(&mut e, clip).ctrls, original);
+        e.execute("midi.range_delete", &json!({"clip": clip, "start_ticks": 0, "end_ticks": 960, "shift": true})).unwrap();
+        assert_eq!(seq(&mut e, clip).ctrls, [cc(end - 961, 64, 0), cc(end - 940, 64, 0)]);
+        assert!(e.undo());
+        assert_eq!(seq(&mut e, clip).ctrls, original);
+        assert!(e.redo());
+        assert_eq!(seq(&mut e, clip).ctrls, [cc(end - 961, 64, 0), cc(end - 940, 64, 0)]);
+    }
+
+    // An insert and a trimmed import make identical controller lists here. Merge only notes
+    // 200 ticks before the clip. It moves both lists by 200 ticks without adding a controller.
+    fn merged_earlier_notes(temporary: bool) {
+        let mut e = Engine::default();
+        let s = e.session();
+        let [start, end, overlap] = [200, 3200, 400].map(|t| s.tempo.tick_to_samples(t, s.sample_rate));
+        let ctrls = if temporary { vec![cc(2950, 64, 0), cc(2999, 11, 1)] } else { vec![cc(2999, 64, 0), cc(3050, 64, 0), cc(3099, 11, 1)] };
+        let (track, clip) = import_ctrls(&mut e, start, ctrls);
+        if temporary {
+            e.execute("midi.range_insert", &json!({"clip": clip, "at_ticks": 100, "length_ticks": 100})).unwrap();
+        } else {
+            e.execute("edit.trim_clip", &json!({"clip": clip, "end": end})).unwrap();
+        }
+        assert_eq!(played_before(&e, ClipId(clip)), 3000);
+        assert_eq!(seq(&mut e, clip).ctrls, [cc(2999, 64, 0), cc(3050, 64, 0), cc(3099, 11, 1)]);
+        let from = e.session_mut().add_track(TrackKind::Instrument, ChannelFormat::Stereo, Some("Notes"));
+        let source = e.execute("midi.new_clip", &json!({"track": from.0, "start": 0, "end": overlap})).unwrap()["clip"].as_u64().unwrap();
+        e.execute("midi.note_add", &json!({"clip": source, "pitch": 2, "start_ticks": 50, "length_ticks": 5})).unwrap();
+        assert!(seq(&mut e, source).ctrls.is_empty());
+        e.execute("edit.copy", &json!({"tracks": [from.0], "start": 0, "end": overlap})).unwrap();
+        let merged = e.execute("edit.paste_merge_midi", &json!({"tracks": [track], "at": 0})).unwrap();
+        assert_eq!(merged["merged"], 1);
+        assert_eq!(e.session().find_clip(ClipId(clip)).unwrap().1.start, 0);
+        assert_eq!(played_before(&e, ClipId(clip)), 3200);
+        let rebased = [cc(3199, 64, 0), cc(3250, 64, 0), cc(3299, 11, 1)];
+        assert_eq!(seq(&mut e, clip).ctrls, rebased);
+        e.execute("midi.range_delete", &json!({"clip": clip, "start_ticks": 300, "end_ticks": 400, "shift": true})).unwrap();
+        let mut expected = vec![cc(3150, 64, 0), cc(3199, 11, 1)];
+        if !temporary {
+            expected.insert(0, cc(3099, 64, 0));
+        }
+        assert_eq!(seq(&mut e, clip).ctrls, expected);
+        assert_eq!(spans(&mut e, clip), [(50, 5, 2)]);
+        assert!(e.undo());
+        assert_eq!(seq(&mut e, clip).ctrls, rebased);
+        assert!(e.redo());
+        assert_eq!(seq(&mut e, clip).ctrls, expected);
+    }
+
+    #[test]
+    fn merging_earlier_notes_leaves_the_insert_copy_temporary() {
+        merged_earlier_notes(true);
+    }
+
+    #[test]
+    fn merging_earlier_notes_keeps_both_imported_releases() {
+        merged_earlier_notes(false);
     }
 }
