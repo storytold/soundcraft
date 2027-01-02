@@ -236,7 +236,10 @@ impl WaveformAppearance {
     pub(crate) fn track_timeline_background(&self, base: Color32, track_color: Option<[u8; 3]>, folder_color: Option<[u8; 3]>) -> Color32 {
         let appearance = self.appearance();
         let color = if appearance.is_some_and(Values::folder_tint_only) { folder_color } else { track_color };
-        let base = color.map_or(base, |color| base.lerp_to_gamma(rgb(color), 0.2 * self.timeline_tint()));
+        // Give light surfaces more tint without clipping the range of the tint control.
+        let positive_brightness = appearance.map_or(0, |values| values.timeline_brightness.clamp(0, 100));
+        let max_tint = 0.2 + 0.8 * f32::from(positive_brightness) / 100.0;
+        let base = color.map_or(base, |color| base.lerp_to_gamma(rgb(color), max_tint * self.timeline_tint()));
         appearance.map_or(base, |values| values.timeline_background(base))
     }
 
@@ -1078,6 +1081,35 @@ mod tests {
                     > relative_luminance(half_tint.lerp_to_gamma(Color32::RED, 0.5))
             );
             appearance.values.timeline_brightness = 0;
+        }
+    }
+
+    #[test]
+    fn positive_timeline_brightness_increases_the_usable_tint_range() {
+        let track = [224, 58, 63];
+        let mut appearance = WaveformAppearance { custom_appearance: Some(true), ..WaveformAppearance::default() };
+        let spread = |color: Color32| color.r().max(color.g()).max(color.b()) - color.r().min(color.g()).min(color.b());
+        for mode in [craft_theme::Mode::Dark, craft_theme::Mode::Light] {
+            let base = crate::theme::builtin_tokens(mode).playlist_bg;
+            let faded_tint = base.lerp_to_gamma(rgb(track), 0.2);
+            for brightness in [-60, 0] {
+                appearance.values.timeline_brightness = brightness;
+                appearance.values.timeline_tint = Some(1.0);
+                assert_eq!(appearance.track_timeline_background(base, Some(track), None), appearance.values.timeline_background(faded_tint));
+            }
+            for brightness in [50, 75] {
+                appearance.values.timeline_brightness = brightness;
+                appearance.values.timeline_tint = Some(0.0);
+                let neutral = appearance.track_timeline_background(base, Some(track), None);
+                assert_eq!(neutral, appearance.values.timeline_background(base));
+
+                appearance.values.timeline_tint = Some(0.75);
+                let partial = appearance.track_timeline_background(base, Some(track), None);
+                appearance.values.timeline_tint = Some(1.0);
+                let full = appearance.track_timeline_background(base, Some(track), None);
+                assert!(spread(full) > spread(partial));
+                assert!(spread(full) > spread(appearance.values.timeline_background(faded_tint)));
+            }
         }
     }
 
