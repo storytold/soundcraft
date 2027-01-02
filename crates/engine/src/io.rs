@@ -2035,7 +2035,7 @@ impl Bounce {
                 if live.transport.recording {
                     return Err(EngineError::Disabled("file.bounce_mix".into(), "stop recording first".into()));
                 }
-                preflight_bounce_destination(live, &self.destination, self.replace)?;
+                preflight_export_destination(live, "file.bounce_mix", &self.destination, self.replace)?;
             }
             if self.replace && bounce_targets_media(&self.session, &self.destination, None, true) {
                 return Err(EngineError::BadParams("file.bounce_mix".into(), "choose a destination not used by session media".into()));
@@ -2102,20 +2102,20 @@ fn bounce_targets_media(session: &Session, destination: &Path, original_document
 }
 
 /// The original document supplies the saved-media base after crash recovery; the session folder
-/// can instead be the autosave folder. Check both before preparing a mix or stem export.
-pub(crate) fn preflight_bounce_destination(e: &Engine, path: &Path, replace: bool) -> Result<()> {
-    preflight_destination(e.session(), e.path.as_deref().map(Path::new), path, replace)
+/// can instead be the autosave folder. Check both before preparing a mix, stem or other audio export.
+pub(crate) fn preflight_export_destination(e: &Engine, id: &str, path: &Path, replace: bool) -> Result<()> {
+    preflight_destination(e.session(), e.path.as_deref().map(Path::new), id, path, replace)
 }
 
-/// [`preflight_bounce_destination`] for the session opened from `original_document`.
-fn preflight_destination(s: &Session, original_document: Option<&Path>, path: &Path, replace: bool) -> Result<()> {
+/// [`preflight_export_destination`] for the session opened from `original_document`.
+fn preflight_destination(s: &Session, original_document: Option<&Path>, id: &str, path: &Path, replace: bool) -> Result<()> {
     crate::file_access::check_write(path).map_err(EngineError::Io)?;
     if !cfg!(target_arch = "wasm32") {
         if original_document.is_some_and(|open| same_save_destination(open, path)) {
-            return Err(bounce_error("choose a destination other than the open session"));
+            return Err(EngineError::BadParams(id.into(), "choose a destination other than the open session".into()));
         }
         if bounce_targets_media(s, path, original_document, replace) {
-            return Err(EngineError::BadParams("file.bounce_mix".into(), "choose a destination not used by session media".into()));
+            return Err(EngineError::BadParams(id.into(), "choose a destination not used by session media".into()));
         }
         if !replace && writable_entry_found(path) {
             return Err(EngineError::Io(format!("{}: {}", path.display(), std::io::Error::from(std::io::ErrorKind::AlreadyExists))));
@@ -2226,23 +2226,36 @@ impl Out {
 
 /// Prefer an atomic no-replace publish. Some FAT-family filesystems do not support
 /// either exclusive rename or hard links. On those volumes, copy the already-complete
-/// render into a newly and exclusively created file, never rename over a reservation.
-#[cfg(any(unix, windows))]
-fn publish_new_bounce(file: tempfile::NamedTempFile, path: &Path, len: u64) -> std::io::Result<()> {
+/// staged bytes into a newly and exclusively created file, never rename over a reservation.
+#[cfg(unix)]
+fn publish_new_file(file: tempfile::NamedTempFile, path: &Path, len: u64, private: bool, what: &str) -> std::io::Result<()> {
     match file.persist_noclobber(path) {
         Ok(_) => Ok(()),
-        #[cfg(unix)]
         Err(mut err) if no_replace_unsupported(&err.error) => {
             use std::io::{Seek, SeekFrom};
             // The source is our own private staged output, accessed through its open handle.
             err.file.as_file_mut().seek(SeekFrom::Start(0))?;
-            copy_new_bounce(err.file.as_file_mut(), path, len)
+            copy_new_file(err.file.as_file_mut(), path, len, private, what)
         }
-        Err(err) => {
-            let _ = len;
-            Err(err.error)
-        }
+        Err(err) => Err(err.error),
     }
+}
+
+/// On Windows publication renames the staged file, so close its handle first: the staging
+/// handle allows no sharing while it is written. There is no copy fallback on Windows.
+#[cfg(windows)]
+fn publish_new_file(file: tempfile::NamedTempFile, path: &Path, len: u64, private: bool, what: &str) -> std::io::Result<()> {
+    let _ = (len, private, what);
+    let staged = file.into_temp_path();
+    match staged.persist_noclobber(path) {
+        Ok(()) => Ok(()),
+        Err(err) => Err(err.error),
+    }
+}
+
+#[cfg(any(unix, windows))]
+fn publish_new_bounce(file: tempfile::NamedTempFile, path: &Path, len: u64) -> std::io::Result<()> {
+    publish_new_file(file, path, len, false, "bounce")
 }
 
 /// On macOS ENOTSUP and EOPNOTSUPP are distinct, and std::io::ErrorKind does
@@ -2259,18 +2272,54 @@ fn no_replace_unsupported(error: &std::io::Error) -> bool {
 /// Unlike atomic publication, the destination is visible while copying. A failed transfer
 /// is explicitly reported and may leave an incomplete new file; it is not safe to delete
 /// that name automatically because another process may have replaced it in the meantime.
+/// `private` keeps owner-only mode for an export new file, as [`write_file`] makes it.
 #[cfg(unix)]
-fn copy_new_bounce(source: &mut impl std::io::Read, path: &Path, len: u64) -> std::io::Result<()> {
+fn copy_new_file(source: &mut impl std::io::Read, path: &Path, len: u64, private: bool, what: &str) -> std::io::Result<()> {
+    use std::os::unix::fs::OpenOptionsExt as _;
     crate::file_access::check_write(path).map_err(std::io::Error::other)?;
-    let mut output = std::fs::OpenOptions::new().write(true).create_new(true).open(path)?;
+    let mut options = std::fs::OpenOptions::new();
+    options.write(true).create_new(true);
+    if private {
+        options.mode(0o600);
+    }
+    let mut output = options.open(path)?;
     let copied = (|| {
         let written = std::io::copy(source, &mut output)?;
         if written != len {
-            return Err(std::io::Error::new(std::io::ErrorKind::UnexpectedEof, "staged bounce length changed"));
+            return Err(std::io::Error::new(std::io::ErrorKind::UnexpectedEof, format!("staged {what} length changed")));
         }
-        craft_atomic::sync_file(&output)
+        craft_atomic::sync_file(&output)?;
+        if output.metadata()?.len() != len {
+            return Err(std::io::Error::new(std::io::ErrorKind::UnexpectedEof, format!("{what} length changed while it was copied")));
+        }
+        check_copied_destination(&output, path)
     })();
-    copied.map_err(|err| std::io::Error::new(err.kind(), format!("bounce copy failed; the new destination may be incomplete: {err}")))
+    copied.map_err(|err| std::io::Error::new(err.kind(), format!("{what} copy failed; the new destination may be incomplete or changed: {err}")))
+}
+
+/// The destination path must still name the file the fallback copied into. Another writer with
+/// leave in the folder may have removed or replaced the name while the copy ran; the bytes then
+/// went to an unnamed file and success would point automation at the wrong one.
+#[cfg(unix)]
+fn check_copied_destination(output: &std::fs::File, path: &Path) -> std::io::Result<()> {
+    use std::os::unix::fs::MetadataExt as _;
+    let written = output.metadata()?;
+    let named = match std::fs::symlink_metadata(path) {
+        Ok(named) => named,
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+            return Err(std::io::Error::other("the new destination disappeared while it was being copied"));
+        }
+        Err(err) => return Err(err),
+    };
+    if (named.dev(), named.ino()) != (written.dev(), written.ino()) {
+        return Err(std::io::Error::other("the new destination was replaced while it was being copied"));
+    }
+    Ok(())
+}
+
+#[cfg(all(test, unix))]
+fn copy_new_bounce(source: &mut impl std::io::Read, path: &Path, len: u64) -> std::io::Result<()> {
+    copy_new_file(source, path, len, false, "bounce")
 }
 
 #[cfg(all(test, unix))]
@@ -2547,6 +2596,136 @@ mod bounce_publication_tests {
         assert_eq!(err.kind(), std::io::ErrorKind::UnexpectedEof);
         assert!(err.to_string().contains("may be incomplete"));
         assert_eq!(std::fs::read(&path).unwrap(), b"short");
+    }
+
+    #[test]
+    fn exclusive_export_copy_creates_a_private_file_and_preserves_an_existing_one() {
+        use std::os::unix::fs::PermissionsExt as _;
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("ltc.wav");
+        let bytes = b"completed export";
+        std::fs::write(&path, b"original audio").unwrap();
+        let mut source = &bytes[..];
+        assert!(copy_new_file(&mut source, &path, bytes.len() as u64, true, "export").is_err());
+        assert_eq!(std::fs::read(&path).unwrap(), b"original audio");
+        std::fs::remove_file(&path).unwrap();
+        copy_new_file(&mut &bytes[..], &path, bytes.len() as u64, true, "export").unwrap();
+        assert_eq!(std::fs::read(&path).unwrap(), bytes);
+        assert_eq!(std::fs::metadata(&path).unwrap().permissions().mode() & 0o077, 0);
+    }
+
+    #[test]
+    fn exclusive_export_copy_reads_the_staged_handle_used_for_new_exports() {
+        use std::io::{Seek as _, SeekFrom};
+        use std::os::unix::fs::PermissionsExt as _;
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("ltc.wav");
+        let bytes = b"completed export";
+        let (tmp, f) = new_beside_read_write(&path).unwrap();
+        let mut staged = tempfile::NamedTempFile::from_parts(f, tempfile::TempPath::try_from_path(tmp).unwrap());
+        std::io::Write::write_all(staged.as_file_mut(), bytes).unwrap();
+        craft_atomic::sync_file(staged.as_file()).unwrap();
+        staged.as_file_mut().seek(SeekFrom::Start(0)).unwrap();
+        copy_new_file(staged.as_file_mut(), &path, bytes.len() as u64, true, "export").unwrap();
+        drop(staged);
+        assert_eq!(std::fs::read(&path).unwrap(), bytes);
+        assert_eq!(std::fs::metadata(&path).unwrap().permissions().mode() & 0o077, 0);
+        assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 1, "no temporary file is left");
+    }
+
+    #[test]
+    fn exclusive_export_copy_reports_a_destination_replaced_during_copy() {
+        struct Replaced {
+            path: std::path::PathBuf,
+            bytes: &'static [u8],
+            at: usize,
+            replaced: bool,
+        }
+        impl std::io::Read for Replaced {
+            fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+                if !self.replaced {
+                    self.replaced = true;
+                    std::fs::remove_file(&self.path)?;
+                    std::fs::write(&self.path, b"someone else's")?;
+                }
+                let left = &self.bytes[self.at..];
+                let n = left.len().min(buf.len());
+                buf[..n].copy_from_slice(&left[..n]);
+                self.at += n;
+                Ok(n)
+            }
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("ltc.wav");
+        let bytes = b"completed export";
+        let mut source = Replaced { path: path.clone(), bytes, at: 0, replaced: false };
+        let err = copy_new_file(&mut source, &path, bytes.len() as u64, true, "export").unwrap_err();
+        assert!(err.to_string().contains("replaced while it was being copied"), "{err}");
+        assert_eq!(std::fs::read(&path).unwrap(), b"someone else's");
+    }
+
+    #[test]
+    fn exclusive_export_copy_reports_a_destination_removed_during_copy() {
+        struct Removed {
+            path: std::path::PathBuf,
+            bytes: &'static [u8],
+            at: usize,
+            removed: bool,
+        }
+        impl std::io::Read for Removed {
+            fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+                if !self.removed {
+                    self.removed = true;
+                    std::fs::remove_file(&self.path)?;
+                }
+                let left = &self.bytes[self.at..];
+                let n = left.len().min(buf.len());
+                buf[..n].copy_from_slice(&left[..n]);
+                self.at += n;
+                Ok(n)
+            }
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("ltc.wav");
+        let bytes = b"completed export";
+        let mut source = Removed { path: path.clone(), bytes, at: 0, removed: false };
+        let err = copy_new_file(&mut source, &path, bytes.len() as u64, true, "export").unwrap_err();
+        assert!(err.to_string().contains("disappeared while it was being copied"), "{err}");
+        assert!(!path.exists());
+    }
+
+    #[test]
+    fn exclusive_export_copy_reports_a_destination_shortened_during_copy() {
+        struct Shortened {
+            path: std::path::PathBuf,
+            bytes: &'static [u8],
+            at: usize,
+            shortened: bool,
+        }
+        impl std::io::Read for Shortened {
+            fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+                let left = &self.bytes[self.at..];
+                if left.is_empty() {
+                    if !self.shortened {
+                        self.shortened = true;
+                        let file = std::fs::OpenOptions::new().write(true).open(&self.path)?;
+                        file.set_len(2)?;
+                    }
+                    return Ok(0);
+                }
+                let n = left.len().min(buf.len());
+                buf[..n].copy_from_slice(&left[..n]);
+                self.at += n;
+                Ok(n)
+            }
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("ltc.wav");
+        let bytes = b"completed export";
+        let mut source = Shortened { path: path.clone(), bytes, at: 0, shortened: false };
+        let err = copy_new_file(&mut source, &path, bytes.len() as u64, true, "export").unwrap_err();
+        assert!(err.to_string().contains("length changed while it was copied"), "{err}");
+        assert_eq!(std::fs::metadata(&path).unwrap().len(), 2);
     }
 }
 
@@ -2915,7 +3094,7 @@ impl StemBounce {
         // Keep repeat-stem exports compatible, but publish new stems exclusively. A fresh
         // destination does not require the stronger checks needed to replace existing media.
         let replace = writable_entry_found(&path);
-        preflight_destination(&self.session, self.document.as_deref(), &path, replace)?;
+        preflight_destination(&self.session, self.document.as_deref(), BOUNCE_STEMS_ID, &path, replace)?;
         // The plugins of the tracks a stem leaves out are not made for it, but the ones it plays keep their timing: an
         // aux's chorus or an automated knob would otherwise land elsewhere than in the mix, and the stems not add up to
         // it. Measuring that makes every plugin of the session, so it waits until there is a file to write.
@@ -4026,6 +4205,7 @@ pub fn replaces(e: &Engine, command: &str, file: &Path) -> bool {
         // Nothing is written over a folder, and in a path prompt it is on the way to a file inside.
         "file.export_session_text"
         | "file.export_midi"
+        | "file.stripe_ltc"
         | "file.export_sibelius"
         | "file.send_to_sibelius"
         | "file.print_score"
@@ -4956,6 +5136,57 @@ pub fn write_file(path: &str, bytes: &[u8]) -> Result<()> {
     replace_resolved(&path, metadata.as_ref(), bytes, false, std::io::Write::write_all)
 }
 
+/// Like [`write_file`], but for a file that must not exist yet: an existing file at `path` is
+/// refused, as is another one that takes the name while the bytes are staged. The name is claimed
+/// by an exclusive publication, so no other file is replaced. The new file has the same privacy as
+/// one [`write_file`] creates.
+///
+/// Where the volume has no exclusive publication (some FAT-family volumes on Unix), the staged
+/// bytes are copied into a destination opened exclusively instead. That fallback exposes the final
+/// name while it copies; if the copy fails the command reports the error and leaves the partial file
+/// there. Another writer may have taken that name in the meantime, so retry with a fresh path rather
+/// than removing or replacing the file unless you have verified it is still the incomplete export.
+pub(crate) fn write_file_new(path: &str, bytes: &[u8]) -> Result<()> {
+    if cfg!(target_arch = "wasm32") {
+        return write_file(path, bytes);
+    }
+    #[cfg(any(unix, windows))]
+    {
+        let (path, metadata) = export_target(path)?;
+        if metadata.is_some() {
+            return Err(EngineError::Io(format!("{}: {}", path.display(), std::io::Error::from(std::io::ErrorKind::AlreadyExists))));
+        }
+        write_new_resolved(&path, bytes, std::io::Write::write_all)
+    }
+    #[cfg(not(any(unix, windows)))]
+    {
+        let _ = (path, bytes);
+        Err(EngineError::Io("saving new files is not available in this build".into()))
+    }
+}
+
+/// [`write_file_new`] once the target is resolved and does not exist. `write` puts the bytes in
+/// the new file beside `path`, before it is published there without replacing anything.
+#[cfg(any(unix, windows))]
+fn write_new_resolved(file: &Path, bytes: &[u8], write: impl Fn(&mut std::fs::File, &[u8]) -> std::io::Result<()>) -> Result<()> {
+    let failed = |err: &dyn std::fmt::Display| EngineError::Io(format!("{}: {err}", file.display()));
+    let (tmp, f) = new_beside_read_write(file)?;
+    let tmp = match tempfile::TempPath::try_from_path(&tmp) {
+        Ok(tmp) => tmp,
+        Err(err) => {
+            drop(f);
+            let _ = std::fs::remove_file(&tmp);
+            return Err(failed(&err));
+        }
+    };
+    let mut staged = tempfile::NamedTempFile::from_parts(f, tmp);
+    write(staged.as_file_mut(), bytes).and_then(|()| craft_atomic::sync_file(staged.as_file())).map_err(|err| failed(&err))?;
+    let len = u64::try_from(bytes.len()).unwrap_or(u64::MAX);
+    publish_new_file(staged, file, len, true, "export").map_err(|err| failed(&err))?;
+    sync_dir(file.parent().unwrap_or(Path::new("")));
+    Ok(())
+}
+
 /// Whether [`write_file`] could write to `path` now, for an export that writes other files first: refused here, it
 /// leaves none of them behind. Leaves `path` as it is, and nothing beside it.
 pub(crate) fn check_export_target(path: &str) -> Result<()> {
@@ -5096,9 +5327,22 @@ fn replace_resolved(
 /// Makes the file that is written beside `file` to take its place, under the first of [`temp_names`]
 /// nothing holds yet: an entry already there, even a link, is never opened or removed.
 fn new_beside(file: &Path) -> Result<(PathBuf, std::fs::File)> {
+    new_beside_with(file, false)
+}
+
+/// [`new_beside`] for a new export that the Unix no-replace fallback may copy from this same handle.
+#[cfg(any(unix, windows))]
+fn new_beside_read_write(file: &Path) -> Result<(PathBuf, std::fs::File)> {
+    new_beside_with(file, true)
+}
+
+fn new_beside_with(file: &Path, readable: bool) -> Result<(PathBuf, std::fs::File)> {
     for tmp in temp_names(file) {
         crate::file_access::check_write(&tmp).map_err(EngineError::Io)?;
         let mut options = std::fs::OpenOptions::new();
+        if readable {
+            options.read(true);
+        }
         options.write(true).create_new(true);
         // The file being replaced may be private: the new one starts private and only takes the
         // old file's permissions before anything is written to it.
@@ -7877,6 +8121,36 @@ mod export_replacement_tests {
         assert_eq!(std::fs::read(&path).unwrap(), b"someone else's");
         assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 1, "no temporary file is left");
         std::fs::remove_dir_all(dir).unwrap();
+    }
+    /// An export that must create a new file refuses an existing one and keeps it as it is.
+    #[test]
+    fn a_new_file_export_writes_only_a_free_name() {
+        let dir = scratch("new-export");
+        let path = dir.join("new.wav");
+        let path_str = path.to_str().unwrap();
+        write_file_new(path_str, b"new").unwrap();
+        assert_eq!(std::fs::read(&path).unwrap(), b"new");
+        #[cfg(unix)]
+        assert_eq!(std::fs::metadata(&path).unwrap().permissions().mode() & 0o077, 0, "a new export is private");
+        let refused = write_file_new(path_str, b"newer");
+        assert!(refused.is_err());
+        assert_eq!(std::fs::read(&path).unwrap(), b"new");
+        assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 1, "no temporary file is left");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+    /// A file that takes the name while a new export is staged is not replaced when it is published.
+    #[test]
+    fn a_new_file_export_does_not_replace_a_file_put_there_while_it_was_written() {
+        let dir = scratch("new-export-taken");
+        let path = dir.join("new.wav");
+        let result = write_new_resolved(&path, b"new", |file, bytes| {
+            std::fs::write(&path, b"someone else's")?;
+            std::io::Write::write_all(file, bytes)
+        });
+        assert!(result.is_err());
+        assert_eq!(std::fs::read(&path).unwrap(), b"someone else's");
+        assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 1, "no temporary file is left");
+        let _ = std::fs::remove_dir_all(&dir);
     }
     /// A file its owner may not write (mode 0460: the group may) is not replaced by that owner
     /// just because the folder takes new files: the export is refused, as it was when exports

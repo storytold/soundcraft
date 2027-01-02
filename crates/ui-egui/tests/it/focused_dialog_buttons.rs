@@ -284,6 +284,7 @@ fn browse_in_an_export_asks_where_to_save() {
     for id in [
         "file.export_selected_tracks_as_session",
         "file.export_session_text",
+        "file.stripe_ltc",
         "file.export_sibelius",
         "file.print_score",
         "file.export_clip_groups",

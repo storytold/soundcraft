@@ -276,6 +276,7 @@ fn writes(dir: &Path) -> Vec<(&'static str, Value)> {
         ("file.bounce_stems", json!({"dir": p("stems"), "start": 0, "end": 4800})),
         ("file.export_midi", json!({"path": p("f.mid")})),
         ("file.export_session_text", json!({"path": p("g.txt")})),
+        ("file.stripe_ltc", json!({"path": p("n.wav"), "seconds": 0.1})),
         ("file.export_clips", json!({"dir": p("clips"), "clips": [clip]})),
         ("file.export_selected_tracks_as_session", json!({"path": p("h.scraft"), "tracks": ["Kick"]})),
         ("file.export_sibelius", json!({"path": p("i.musicxml")})),

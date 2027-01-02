@@ -245,6 +245,7 @@ pub(super) fn path_dialog(id: &str, home: &str, name: &str) -> Option<Dialog> {
     let importing = id.contains("import") || id.contains("open");
     let ext = match id {
         "file.export_midi" => ".mid",
+        "file.stripe_ltc" => ".wav",
         "file.export_sibelius" => ".musicxml",
         "file.print_score" => ".svg",
         "file.export_clip_groups" => ".scgrp",

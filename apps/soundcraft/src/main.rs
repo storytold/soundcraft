@@ -459,6 +459,7 @@ fn save_filter(purpose: &str) -> Option<(&'static str, &'static [&'static str])>
     match purpose {
         "file.bounce_mix" => Some(("Audio", craft_audio::ENCODE_EXTENSIONS)),
         "file.export_midi" => Some(("MIDI", &["mid", "midi", "smf"])),
+        "file.stripe_ltc" => Some(("WAV", &["wav"])),
         "file.export_sibelius" => Some(("MusicXML", &["musicxml"])),
         "file.print_score" => Some(("SVG", &["svg"])),
         "file.export_session_text" => Some(("Text", &["txt"])),
@@ -1159,6 +1160,7 @@ mod tests {
             "session.save_template",
             "file.export_selected_tracks_as_session",
             "file.export_session_text",
+            "file.stripe_ltc",
             "file.export_sibelius",
             "file.print_score",
             "file.export_clip_groups",

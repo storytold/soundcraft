@@ -7,9 +7,9 @@ use super::{
 use crate::io::ImportTo;
 use crate::{Engine, EngineError, Result, cmd};
 use serde_json::{Value, json};
-use soundcraft_ltc::Decoder;
+use soundcraft_ltc::{Decoder, Encoder};
 use soundcraft_model::{Session, TrackId, TrackKind};
-use soundcraft_time::{FrameRate, SampleRate};
+use soundcraft_time::{FrameRate, SampleRate, Timecode};
 use std::collections::BTreeSet;
 
 pub fn specs() -> Vec<CommandSpec> {
@@ -202,6 +202,16 @@ pub fn specs() -> Vec<CommandSpec> {
             e.wrote_other_session(std::path::Path::new(&path));
             Ok(json!({"path": path, "bytes": bytes.len()}))
         }),
+        cmd!(
+            noundo
+            "file.stripe_ltc",
+            "Linear Timecode...",
+            ["File", "Export"],
+            None,
+            "{path, start?: '01:00:00:00', seconds?: 60 (max 3600), rate?: frame-rate label (default session rate), sample_rate?: integer Hz (default session rate), level_db?: -20 (-60..0), replace?: false} — writes a mono 24-bit WAV of LTC at `level_db`",
+            always,
+            stripe_ltc
+        ),
         cmd!(
             query
             "file.read_ltc",
@@ -401,6 +411,88 @@ fn read_ltc_bytes(path: &str, limit: u64) -> Result<Vec<u8>> {
         return Err(EngineError::Io(format!("{path}: too large to read (at most {limit} bytes)")));
     }
     Ok(bytes)
+}
+
+/// Longest LTC file `file.stripe_ltc` writes, in seconds.
+const MAX_LTC_SECONDS: f64 = 3600.0;
+
+fn stripe_ltc(e: &mut Engine, p: &Value) -> Result<Value> {
+    let id = "file.stripe_ltc";
+    let path = str_param(p, "path").ok_or_else(|| bad(id, "`path` required"))?.to_string();
+    let wav = std::path::Path::new(&path).extension().and_then(std::ffi::OsStr::to_str).is_some_and(|ext| ext.eq_ignore_ascii_case("wav"));
+    if !wav {
+        return Err(bad(id, "`path` must end in .wav"));
+    }
+    let replace = bool_or(p, "replace", false);
+    refuse_replacing(e, id, std::path::Path::new(&path), p)?;
+    crate::io::preflight_export_destination(e, id, std::path::Path::new(&path), replace)?;
+    let rate = ltc_rate(e, p, id)?;
+    let start_text = match p.get("start") {
+        None => "01:00:00:00",
+        Some(value) => value.as_str().ok_or_else(|| bad(id, "`start` must be a timecode string such as `01:00:00:00`"))?,
+    };
+    let start = Timecode::parse(start_text).map_err(|err| bad(id, err.to_string()))?;
+    let seconds = match p.get("seconds") {
+        None => 60.0,
+        Some(value) => value.as_f64().filter(|seconds| seconds.is_finite()).ok_or_else(|| bad(id, "`seconds` must be a finite number"))?,
+    };
+    if seconds <= 0.0 {
+        return Err(bad(id, "`seconds` must be greater than 0"));
+    }
+    if seconds > MAX_LTC_SECONDS {
+        return Err(bad(id, format!("`seconds` must be at most {MAX_LTC_SECONDS:.0} s")));
+    }
+    let level_db = match p.get("level_db") {
+        None => -20.0,
+        Some(value) => value.as_f64().filter(|level| level.is_finite()).ok_or_else(|| bad(id, "`level_db` must be a finite number"))?,
+    };
+    if !(-60.0..=0.0).contains(&level_db) {
+        return Err(bad(id, "`level_db` must be between -60 and 0 dBFS"));
+    }
+    let sample_rate = match p.get("sample_rate") {
+        None => e.session().sample_rate,
+        Some(value) => {
+            let hz = value.as_u64().and_then(|n| u32::try_from(n).ok()).ok_or_else(|| bad(id, "`sample_rate` must be an integer number of Hz"))?;
+            SampleRate::new(hz).map_err(|err| bad(id, err.to_string()))?
+        }
+    };
+    let frames_f = sample_rate.as_f64() * seconds;
+    if !frames_f.is_finite() || frames_f <= 0.0 || frames_f > crate::io::render_limit(1) as f64 {
+        return Err(bad(id, "`seconds` is too long to generate at this sample rate"));
+    }
+    let frames = frames_f.round() as usize;
+    if frames == 0 {
+        return Err(bad(id, "`seconds` is too short to generate any samples"));
+    }
+    let mut encoder = Encoder::new(sample_rate, rate, level_db as f32).map_err(|err| bad(id, err.to_string()))?;
+    encoder.start(start).map_err(|err| bad(id, err.to_string()))?;
+    let mut samples = Vec::new();
+    samples.try_reserve_exact(frames).map_err(|_| bad(id, "not enough memory to generate this LTC file"))?;
+    samples.resize(frames, 0.0);
+    encoder.fill(&mut samples);
+    let buffer = craft_audio::AudioBuffer { sample_rate: sample_rate.hz(), channels: vec![samples] };
+    let options = craft_audio::EncodeOptions::new(craft_audio::EncodeFormat::Wav).with_bit_depth(craft_audio::BitDepth::Int24);
+    let bytes = craft_audio::encode(&buffer, &options).map_err(|err| EngineError::Io(err.to_string()))?;
+    write_ltc_file(e, id, &path, &bytes, replace)?;
+    e.wrote_other_session(std::path::Path::new(&path));
+    Ok(json!({
+        "path": path,
+        "bytes": bytes.len(),
+        "channels": 1,
+        "sample_rate": sample_rate.hz(),
+        "frames": frames,
+        "seconds": frames as f64 / sample_rate.as_f64(),
+        "rate": rate.label(),
+        "start": start.format(rate),
+        "level_db": level_db,
+    }))
+}
+
+/// Write the encoded LTC bytes after rechecking the destination: encoding can take a while, and
+/// another process may have retargeted the path at session media or the open session meanwhile.
+fn write_ltc_file(e: &Engine, id: &str, path: &str, bytes: &[u8], replace: bool) -> Result<()> {
+    crate::io::preflight_export_destination(e, id, std::path::Path::new(path), replace)?;
+    if replace { crate::io::write_file(path, bytes) } else { crate::io::write_file_new(path, bytes) }
 }
 
 fn read_ltc(e: &mut Engine, p: &Value) -> Result<Value> {
@@ -1032,7 +1124,7 @@ pub fn bounce_job(e: &Engine, p: &Value) -> Result<crate::io::Bounce> {
     let target = loudness_target(p)?;
     let path = std::path::Path::new(&path);
     let replace = bool_or(p, "replace", false);
-    crate::io::preflight_bounce_destination(e, path, replace)?;
+    crate::io::preflight_export_destination(e, "file.bounce_mix", path, replace)?;
     let job = match p.get("sample_rate") {
         None => crate::io::Bounce::new(e.session_arc(), path, r, &opts, bus, normalize, fold)?,
         Some(value) => {
