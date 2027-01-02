@@ -6082,7 +6082,7 @@ pub fn records_audio(e: &Engine) -> bool {
 /// The zero-based input channel the take of `t` starts at: the one its hardware input route names, else 0.
 fn input_start(t: &soundcraft_model::Track) -> usize {
     match &t.mixer.input {
-        soundcraft_model::Route::Hardware(h) => crate::no_input::hardware_input_start(h).unwrap_or(0),
+        soundcraft_model::Route::Hardware(h) => crate::no_input::recorded_input_start(h),
         _ => 0,
     }
 }

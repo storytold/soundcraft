@@ -480,10 +480,12 @@ pub(crate) fn share<T: cpal::SizedSample + cpal::FromSample<f32>>(mix: &[f32], w
     }
 }
 
-/// The output went on with another device: it is no longer known to be the one the input is on.
+/// The output went on with another device: it is no longer known to be the one the input is on,
+/// nor the one whose channel names were read. Only stores flags: this may run on the audio thread.
 pub(crate) fn note_reroute(shared: &Shared, e: &cpal::Error) {
     if e.kind() == cpal::ErrorKind::DeviceChanged {
         shared.one_device.store(false, std::sync::atomic::Ordering::Relaxed);
+        shared.moved.store(true, std::sync::atomic::Ordering::Relaxed);
     }
 }
 

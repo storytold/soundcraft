@@ -39,7 +39,8 @@ pub(crate) use plugin_menu::{held_name, held_text};
 pub use plugin_menu::{instrument_menu, plugin_failure, plugin_info, plugin_menu};
 pub(crate) use route_context::path_context_menu;
 pub(crate) use routing::{
-    free_bus_name, input_name, midi_output_popup, midi_output_selector, output_available, output_name, route_popup, strip_output,
+    channel_span, free_bus_name, input_name, main_span, midi_output_popup, midi_output_selector, output_available, output_name, route_popup,
+    selector_tooltip, strip_output,
 };
 #[cfg(test)]
 use sends::dragged_send_db;
@@ -1257,23 +1258,20 @@ fn io_section(app: &mut SoundApp, ui: &mut Ui, cx: &StripCtx<'_>, mut y: f32) ->
         if has_input {
             let mut c = ui.new_child(egui::UiBuilder::new().id_salt(("mix-input", id.0)).max_rect(in_r));
             let input = input_name(app, track);
+            let tooltip = selector_tooltip(app, &c, in_r, track, true, crate::localization::text("Input"));
             let resp = selector_box_named(
                 &mut c,
                 in_r.width(),
                 in_r.height(),
                 &input,
                 t.text,
-                SelectorLabels {
-                    name: &crate::localized_format!("Input for {}", track.name),
-                    value: &input,
-                    tooltip: crate::localization::text("Input"),
-                },
+                SelectorLabels { name: &crate::localized_format!("Input for {}", track.name), value: &input, tooltip: &tooltip },
             );
             route_popup(app, &resp, id, true);
             path_context_menu(app, &resp, id, true);
         }
         let mut c = ui.new_child(egui::UiBuilder::new().id_salt(("mix-output", id.0)).max_rect(out_r));
-        let output = strip_output(app, track);
+        let output = strip_output(app, track, c.rect_contains_pointer(out_r));
         let color = if output.missing { c.visuals().warn_fg_color } else { t.text };
         let resp = selector_box_named(
             &mut c,

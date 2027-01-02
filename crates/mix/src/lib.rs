@@ -148,8 +148,8 @@ use parts::{Offered, bus_channels, new_bus, structure_key};
 pub use priority::{PriorityRefused, lower_audio_priority, raise_audio_priority};
 use routing::{FolderSolo, active_vca, any_solo, processing_order, solo_muted_tracks};
 pub use routing::{
-    can_play_bus, feeds_itself, hears_audio_input, midi_output_muted, midi_output_muted_fixed, plays_its_bus, plays_live_input, reads_bus,
-    returns_behind, solo_mutes,
+    can_play_bus, feeds_itself, hears_audio_input, live_input_start, midi_output_muted, midi_output_muted_fixed, plays_its_bus, plays_live_input,
+    reads_bus, returns_behind, solo_mutes,
 };
 pub use settled::{LiveValues, SETTLED_FLAG, note_settled, settled_flag, settled_flags, settled_values};
 pub use stream::disk_trouble;
