@@ -1,7 +1,7 @@
 use super::{Arc, Pos2, Rect, Samples, Session, Track, Ui, pos2};
 use soundcraft_engine::Engine;
 use soundcraft_engine::cmd::INSERT_SECTIONS;
-use soundcraft_model::ZoomState;
+use soundcraft_model::{TrackId, ZoomState};
 
 pub const HEADER_W: f32 = 136.0;
 

@@ -3,8 +3,8 @@ use super::routing::{free_bus_name, output_name, output_path_choices, route_name
 use super::slot_copy::{SlotKind, keyboard};
 use super::slots::{COMPACT_SLOT, Mark, brighten_active_slot, dimmed, empty_slot, level_icon, used_slot};
 use super::{
-    Align2, Color32, Rect, Route, Sense, SoundApp, Stroke, StrokeKind, Tokens, Track, TrackId, Ui, db_text, fader, json, pan_knob, pan_text, pos2,
-    regular, text_toggle, vec2,
+    Align2, Rect, Route, Sense, SoundApp, Stroke, StrokeKind, Tokens, Track, TrackId, Ui, db_text, fader, json, pan_knob, pan_text, pos2, regular,
+    text_toggle, vec2,
 };
 use crate::controls::EditorUi as _;
 use crate::widgets::show_focus;
