@@ -145,6 +145,7 @@ build input, an absolute path to a checkout:
 
 ```sh
 git clone https://github.com/storytold/craft-i18n ../craft-i18n
+git -C ../craft-i18n checkout "$(cat craft-i18n.rev)"
 CRAFT_I18N_DIR=$PWD/../craft-i18n cargo run --release -p soundcraft
 ```
 
