@@ -45,7 +45,7 @@ pub struct Work {
     /// name of one they use.
     kept: Vec<Arc<Session>>,
     follow: Arc<Follow>,
-    /// Whether it plays a track through a hosted plugin, and who renders that.
+    /// Whether it plays a track or a clip through a hosted plugin, and who renders that.
     hosted: bool,
     asks: Option<Sender<Ask>>,
 }
@@ -179,7 +179,11 @@ impl Engine {
             return Err(EngineError::Unsupported(format!("`{id}` can't run in the background")));
         }
         self.check_available(spec, params)?;
-        let hosted = id == "track.commit" && crate::cmd::track::commit_runs_hosted_plugins(self, params);
+        let hosted = match id {
+            "track.commit" => crate::cmd::track::commit_runs_hosted_plugins(self, params),
+            "audiosuite.process" => crate::cmd::audiosuite::runs_hosted_plugin(params),
+            _ => false,
+        };
         let copied = match id {
             "track.commit" | "track.split_into_mono" => {
                 Copied { tracks: crate::cmd::tracks_required(self, id, params)?, with_plugins: id == "track.commit" }

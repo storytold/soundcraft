@@ -13,7 +13,7 @@ pub use track_paths::{PathRef, PathView, feeds_output, path_view, tracks_using_p
 mod aaf;
 pub(crate) mod afl_pfl;
 mod audio_midi;
-mod audiosuite;
+pub(crate) mod audiosuite;
 mod auto_rename;
 mod batch_names;
 pub(crate) mod clap;
