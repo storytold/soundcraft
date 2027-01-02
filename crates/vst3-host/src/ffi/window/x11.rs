@@ -1,6 +1,6 @@
 use soundcraft_dsp::Dock;
 use std::collections::HashSet;
-use std::ffi::{c_char, c_void};
+use std::ffi::{CStr, c_void};
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::{Mutex, OnceLock, PoisonError};
 use x11rb::connection::Connection;
@@ -13,7 +13,7 @@ use x11rb::protocol::xproto::{
 use x11rb::rust_connection::RustConnection;
 use x11rb::wrapper::ConnectionExt as _;
 
-pub const PLATFORM_TYPE: Option<*const c_char> = Some(vst3::Steinberg::kPlatformTypeX11EmbedWindowID);
+pub const PLATFORM_TYPE: Option<&CStr> = Some(c"X11EmbedWindowID");
 
 /// The thread the host registered as its UI thread. A thread name is not identity: any worker
 /// can be called "main", while plugin callbacks documented as UI-thread calls must not follow it.

@@ -1,7 +1,7 @@
 use super::sizer::{ViewSizer, sizing_rect};
 use soundcraft_dsp::Dock;
 use std::cell::RefCell;
-use std::ffi::{c_char, c_void};
+use std::ffi::{CStr, c_void};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, OnceLock};
 use windows_sys::Win32::Foundation::{
@@ -35,7 +35,7 @@ use windows_sys::Win32::UI::WindowsAndMessaging::{
 };
 use windows_sys::core::{PCWSTR, w};
 
-pub const PLATFORM_TYPE: Option<*const c_char> = Some(vst3::Steinberg::kPlatformTypeHWND);
+pub const PLATFORM_TYPE: Option<&CStr> = Some(c"HWND");
 
 /// The thread the host registered as its UI thread. A thread name is not identity: any worker
 /// can be called "main", while plugin callbacks documented as UI-thread calls must not follow it.
@@ -1397,6 +1397,18 @@ fn pump_timers() {
     }
 }
 
+/// Hides every top-level window of the calling thread: the app's own window and any plugin editor
+/// windows. Used at exit, so the windows vanish at once while plugins are still being unloaded.
+pub(crate) fn hide_thread_windows() {
+    unsafe extern "system" fn hide(hwnd: HWND, _: LPARAM) -> i32 {
+        // SAFETY: `hwnd` is a window handle Windows just handed to this callback.
+        unsafe { ShowWindow(hwnd, SW_HIDE) };
+        1
+    }
+    // SAFETY: the callback only hides the windows it is given and does not outlive the call.
+    unsafe { EnumThreadWindows(GetCurrentThreadId(), Some(hide), 0) };
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -2270,16 +2282,4 @@ mod tests {
             .join()
             .expect("join");
     }
-}
-
-/// Hides every top-level window of the calling thread: the app's own window and any plugin editor
-/// windows. Used at exit, so the windows vanish at once while plugins are still being unloaded.
-pub(crate) fn hide_thread_windows() {
-    unsafe extern "system" fn hide(hwnd: HWND, _: LPARAM) -> i32 {
-        // SAFETY: `hwnd` is a window handle Windows just handed to this callback.
-        unsafe { ShowWindow(hwnd, SW_HIDE) };
-        1
-    }
-    // SAFETY: the callback only hides the windows it is given and does not outlive the call.
-    unsafe { EnumThreadWindows(GetCurrentThreadId(), Some(hide), 0) };
 }

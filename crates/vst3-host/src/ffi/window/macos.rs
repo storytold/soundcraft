@@ -6,7 +6,7 @@ use objc2_app_kit::{
     NSApplication, NSBackingStoreType, NSFloatingWindowLevel, NSWindow, NSWindowCollectionBehavior, NSWindowDelegate, NSWindowStyleMask,
 };
 use objc2_foundation::{NSNotification, NSObject, NSObjectProtocol, NSPoint, NSRect, NSSize, NSString};
-use std::ffi::{c_char, c_void};
+use std::ffi::{CStr, c_void};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 
@@ -101,7 +101,7 @@ impl ResizeDelegate {
     }
 }
 
-pub const PLATFORM_TYPE: Option<*const c_char> = Some(vst3::Steinberg::kPlatformTypeNSView);
+pub const PLATFORM_TYPE: Option<&CStr> = Some(c"NSView");
 
 pub fn on_main_thread() -> bool {
     MainThreadMarker::new().is_some()

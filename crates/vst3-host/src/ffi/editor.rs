@@ -8,6 +8,7 @@ use super::{
     Ordering, PoisonError, STATE_MAGIC, c_void, ok, param_text_fits, read_c16, sb, sv, window, write_c16,
 };
 use soundcraft_dsp::plugin_activity::{Action, note};
+use std::ffi::CStr;
 
 // ---- editor (IPlugView) --------------------------------------------------------------------
 
@@ -243,20 +244,20 @@ impl IPlugFrameTrait for PlugFrame {
 /// The window types a view supports here (`supports`), most preferred first when `opening` (the
 /// order may ask the compositor); in no particular order, asking nothing, otherwise.
 #[cfg(target_os = "linux")]
-fn platform_types(supports: impl Fn(*const std::ffi::c_char) -> bool, opening: bool) -> Vec<*const std::ffi::c_char> {
+fn platform_types(supports: impl Fn(&CStr) -> bool, opening: bool) -> Vec<&'static CStr> {
     if opening { window::platform_types(supports) } else { window::supported_types(supports) }
 }
 
 /// The window type a view may be attached with here, if it supports it (none where editors
 /// aren't hosted).
 #[cfg(not(target_os = "linux"))]
-fn platform_types(supports: impl Fn(*const std::ffi::c_char) -> bool, _opening: bool) -> Vec<*const std::ffi::c_char> {
+fn platform_types(supports: impl Fn(&CStr) -> bool, _opening: bool) -> Vec<&'static CStr> {
     window::PLATFORM_TYPE.into_iter().filter(|&p| supports(p)).collect()
 }
 
 /// Opens a host window for a view attached with `platform`; `fallback`: another window type
 /// follows (see [`EditorLink::attach`]).
-fn host_window(platform: *const std::ffi::c_char, title: &str, w: f64, h: f64, fallback: bool) -> Result<window::HostWindow, String> {
+fn host_window(platform: &CStr, title: &str, w: f64, h: f64, fallback: bool) -> Result<window::HostWindow, String> {
     #[cfg(target_os = "linux")]
     if window::is_wayland(platform) {
         return window::HostWindow::wayland(title, w, h, fallback);
@@ -429,12 +430,12 @@ impl EditorLink {
     }
 
     /// The window types `view` supports here, most preferred first when `opening`.
-    fn supported_platforms(view: &ComPtr<sb::IPlugView>, opening: bool) -> Result<Vec<*const std::ffi::c_char>, String> {
+    fn supported_platforms(view: &ComPtr<sb::IPlugView>, opening: bool) -> Result<Vec<&'static CStr>, String> {
         if window::PLATFORM_TYPE.is_none() {
             return Err("VST3 editors are not hosted on this platform yet".into());
         }
         // SAFETY: valid view; each type is a static NUL-terminated string.
-        let ok = platform_types(|p| unsafe { view.isPlatformTypeSupported(p) } == sb::kResultTrue, opening);
+        let ok = platform_types(|p| unsafe { view.isPlatformTypeSupported(p.as_ptr()) } == sb::kResultTrue, opening);
         if ok.is_empty() {
             return Err("the editor does not support this platform's windows".into());
         }
@@ -557,7 +558,7 @@ impl EditorLink {
             |p| {
                 let v = EditorLink::create_view(controller)?;
                 // SAFETY: valid view; `p` is a static NUL-terminated string.
-                if unsafe { v.isPlatformTypeSupported(p) } != sb::kResultTrue {
+                if unsafe { v.isPlatformTypeSupported(p.as_ptr()) } != sb::kResultTrue {
                     return Err("the editor does not support this platform's windows".into());
                 }
                 Ok(v)
@@ -581,7 +582,7 @@ impl EditorLink {
     fn attach(
         &self,
         view: ComPtr<sb::IPlugView>,
-        platform: *const std::ffi::c_char,
+        platform: &'static CStr,
         title: &str,
         fallback: bool,
         built: &mut Option<BuiltEditor>,
@@ -610,7 +611,7 @@ impl EditorLink {
         }
         sizer.expect_view(&view);
         // SAFETY: valid view; the parent is the live content view of `win`, of the type named.
-        if !ok(unsafe { view.attached(win.parent(), platform) }) {
+        if !ok(unsafe { view.attached(win.parent(), platform.as_ptr()) }) {
             // No resize reaches a view that never attached, not even one it asks for while its
             // frame is taken away.
             sizer.revoke();
