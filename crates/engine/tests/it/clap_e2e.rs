@@ -933,6 +933,30 @@ fn a_mono_in_clap_plugin_makes_a_mono_aux_stereo_and_hears_both_sides() {
     assert_eq!(e.session().track(aux).unwrap().format, ChannelFormat::Mono);
 }
 
+/// A trim of a hosted parameter starts from what the plugin plays, or is refused: never from a default nobody chose.
+#[test]
+fn trimming_an_unstored_hosted_param_does_not_start_from_the_reported_default() {
+    install_fixture();
+    let mut e = Engine::default();
+    let s = e.session_mut();
+    let t = s.add_track(TrackKind::Audio, ChannelFormat::Mono, None);
+    s.pool.insert(SourceId(81), Arc::new(SourceAudio::new(AudioBuffer { sample_rate: 48_000, channels: vec![vec![0.25; 4800]] })));
+    let id = s.new_clip_id();
+    s.track_mut(t).unwrap().playlist_mut().unwrap().clips.push(Clip::audio(id, "dc", SourceId(81), 0, 0, 4800));
+    let at = |s: &soundcraft_model::Session| soundcraft_mix::render_range(s, Range::new(0, 4800), 512)[0][2000];
+    let dry = at(e.session());
+    e.execute("mix.insert", &json!({"track": t.0, "slot": 0, "plugin": "clap:org.soundcraft.test.gain"})).unwrap();
+    // Its own window set the gain to 0.5, which only its state holds.
+    let state: Vec<u8> = [0.5f64, 0.0].iter().flat_map(|v| v.to_le_bytes()).collect();
+    e.execute("mix.insert_state", &json!({"track": t.0, "slot": 0, "state": soundcraft_model::b64::encode(&state)})).unwrap();
+    let own = at(e.session());
+    assert!((own - 0.5 * dry).abs() < 1e-3, "own {own} dry {dry}");
+    let done = e.execute("automation.trim", &json!({"track": t.0, "param": "plugin:a:7", "delta": -0.1}));
+    let trimmed = at(e.session());
+    let still = done.is_err() && (trimmed - own).abs() < 1e-3;
+    assert!(still || (trimmed - 0.4 * dry).abs() < 1e-3, "a trim by -0.1 took the gain from {} to {}", own / dry, trimmed / dry);
+}
+
 /// Two tracks with a clip each, the first through a hosted gain and the second through a hosted plugin
 /// that only finds its latency while it runs.
 fn two_hosted_tracks(len: usize) -> (Engine, [u64; 2]) {

@@ -1,18 +1,29 @@
 //! Dynamics: Compressor/Limiter, Expander/Gate, De-Esser and Maximizer.
 //!
 //! All detectors are stereo-linked (the loudest channel drives a shared gain) so the image does
-//! not wander. Gain computers work in the log domain with smoothed gain reduction.
+//! not wander. Gain computers work in the log domain. The Compressor's attack and release move the level it hears; the
+//! others smooth the gain reduction.
 
 use crate::biquad::{Biquad, Coeffs, FilterType};
 use crate::params::{Params, choice, lin, log, param_plumbing, toggle};
-use crate::util::{DelayLine, Smoother, Switch, frames_in, is_silent, ms_to_samples, sane_channels, sane_sr, time_coef};
+use crate::util::{DelayLine, GONE, Smoother, Switch, frames_in, is_silent, ms_to_samples, sane_channels, sane_sr, time_coef};
 use crate::{Category, ParamInfo, Plugin, PluginInfo, Unit, db_to_gain, gain_to_db};
 
 /// Static soft-knee gain computer: returns the gain reduction amount in dB (≥ 0).
 #[inline]
 pub(crate) fn compress_gr(level_db: f32, threshold: f32, ratio: f32, knee: f32) -> f32 {
-    let slope = 1.0 - 1.0 / ratio.max(1.0);
-    let over = level_db - threshold;
+    knee_gr(level_db - threshold, ratio_slope(ratio), knee)
+}
+
+/// How many dB of reduction each dB over the threshold asks for.
+#[inline]
+fn ratio_slope(ratio: f32) -> f32 {
+    1.0 - 1.0 / ratio.max(1.0)
+}
+
+/// The gain reduction, dB, for a level `over` dB above the threshold.
+#[inline]
+fn knee_gr(over: f32, slope: f32, knee: f32) -> f32 {
     if knee > 1e-3 && 2.0 * over.abs() <= knee {
         let t = over + knee / 2.0;
         slope * t * t / (2.0 * knee)
@@ -42,6 +53,22 @@ fn ballistic(state: f32, target: f32, att: f32, rel: f32) -> f32 {
 // ---------------------------------------------------------------------------------------------
 
 static COMP_PARAMS: [ParamInfo; 11] = [
+    lin("threshold", "Threshold", -60.0, 0.0, -24.0, Unit::Db),
+    log("ratio", "Ratio", 1.0, 100.0, 3.0, Unit::Ratio),
+    log("attack", "Attack", 0.01, 300.0, 10.0, Unit::Ms),
+    log("release", "Release", 5.0, 4000.0, 80.0, Unit::Ms),
+    lin("knee", "Knee", 0.0, 30.0, 0.0, Unit::Db),
+    lin("makeup", "Makeup", 0.0, 40.0, 0.0, Unit::Db),
+    toggle("sc_hpf_on", "SC HPF", false),
+    log("sc_hpf_freq", "SC HPF Freq", 20.0, 500.0, 100.0, Unit::Hz),
+    toggle("limiter", "Limit", false),
+    lin("lookahead", "Lookahead", 0.0, 10.0, 0.0, Unit::Ms),
+    lin("mix", "Mix", 0.0, 100.0, 100.0, Unit::Percent),
+];
+
+/// The compressor of the clip effects. A clip stores only the settings that were changed, so what the others
+/// start at has to stay as it was.
+static CLIP_COMP_PARAMS: [ParamInfo; 11] = [
     lin("threshold", "Threshold", -60.0, 0.0, -20.0, Unit::Db),
     log("ratio", "Ratio", 1.0, 100.0, 4.0, Unit::Ratio),
     log("attack", "Attack", 0.01, 300.0, 10.0, Unit::Ms),
@@ -55,7 +82,12 @@ static COMP_PARAMS: [ParamInfo; 11] = [
     lin("mix", "Mix", 0.0, 100.0, 100.0, Unit::Percent),
 ];
 
-pub static COMP_INFO: PluginInfo = PluginInfo {
+/// What the clip effects' compressor is set by.
+pub static CLIP_COMP_INFO: PluginInfo = PluginInfo { params: &CLIP_COMP_PARAMS, ..COMP_INFO_BASE };
+
+pub static COMP_INFO: PluginInfo = COMP_INFO_BASE;
+
+const COMP_INFO_BASE: PluginInfo = PluginInfo {
     id: "compressor",
     name: "Compressor/Limiter",
     short_name: "Comp",
@@ -65,15 +97,25 @@ pub static COMP_INFO: PluginInfo = PluginInfo {
     audiosuite: true,
 };
 
+/// How long a changed threshold, ratio or knee takes: nothing else smooths them as attack and release move the level.
+const CURVE_GLIDE_MS: f32 = 10.0;
+
 /// Feed-forward compressor / limiter with optional lookahead and sidechain high-pass.
+///
+/// Attack and release move the level it hears, and the gain reduction is what the curve says for that level.
 pub struct Compressor {
+    info: &'static PluginInfo,
     p: Params,
     sr: f32,
     sc: Vec<Biquad>,
     delay: Vec<DelayLine>,
-    gr: f32,
-    att: f32,
-    rel: f32,
+    /// The level it hears, linear, the share of the way to a louder sound it goes each frame, and what it falls by each
+    /// frame.
+    level: f32,
+    rise: f32,
+    fall: f32,
+    /// The curve for that level: the threshold, [`ratio_slope`] and the knee.
+    curve: [Smoother; 3],
     makeup: Smoother,
     mix: Smoother,
     lookahead: usize,
@@ -90,14 +132,25 @@ impl Default for Compressor {
 
 impl Compressor {
     pub fn new() -> Self {
+        Self::with(&COMP_INFO)
+    }
+
+    /// The compressor of the clip effects: [`CLIP_COMP_INFO`].
+    pub fn for_clips() -> Self {
+        Self::with(&CLIP_COMP_INFO)
+    }
+
+    fn with(info: &'static PluginInfo) -> Self {
         let mut c = Self {
-            p: Params::new(&COMP_PARAMS),
+            info,
+            p: Params::new(info.params),
             sr: 48_000.0,
             sc: Vec::new(),
             delay: Vec::new(),
-            gr: 0.0,
-            att: 0.0,
-            rel: 0.0,
+            level: 0.0,
+            rise: 1.0,
+            fall: 0.0,
+            curve: [Smoother::new(0.0); 3],
             makeup: Smoother::new(1.0),
             mix: Smoother::new(1.0),
             lookahead: 0,
@@ -114,8 +167,18 @@ impl Compressor {
 
     fn update(&mut self) {
         let sr = self.sr;
-        self.att = time_coef(self.p.v(2), sr);
-        self.rel = time_coef(self.p.v(3), sr);
+        // The level covers 90 % of the way to a louder sound in the attack time, and falls 20 dB in the release time.
+        self.rise = 1.0 / (1.0 + ms_to_samples(self.p.v(2), sr) / std::f32::consts::LN_10);
+        self.fall = (-std::f32::consts::LN_10 / ms_to_samples(self.p.v(3), sr).max(1.0)).exp();
+        let ratio = if self.limiting() { LIMIT_RATIO } else { self.p.v(1) };
+        let curve = [self.p.v(0), ratio_slope(ratio), self.p.v(4)];
+        for (s, v) in self.curve.iter_mut().zip(curve) {
+            s.set(v);
+            // With no sound there is no step to hide, and the first sound gets the settings as they are.
+            if self.level == 0.0 {
+                s.snap();
+            }
+        }
         self.makeup.set(db_to_gain(self.p.v(5)));
         self.mix.set(self.p.v(10) / 100.0);
         let f = self.p.v(7);
@@ -126,21 +189,21 @@ impl Compressor {
         self.lookahead = (ms_to_samples(self.p.v(9), sr).round() as usize).min(max);
     }
 
-    /// The gain reduction a sidechain level (linear) asks for.
+    /// The gain reduction for the next frame, whose sidechain level is `level` (linear).
     #[inline]
-    fn target_for(&self, level: f32) -> f32 {
-        let ratio = if self.limiting() { LIMIT_RATIO } else { self.p.v(1) };
-        compress_gr(gain_to_db(level), self.p.v(0), ratio, self.p.v(4))
+    fn next_gr(&mut self, level: f32) -> f32 {
+        self.hear(level);
+        let [threshold, slope, knee] = self.curve.each_mut().map(Smoother::next);
+        knee_gr(gain_to_db(self.level) - threshold, slope, knee)
     }
 
-    /// Moves the gain reduction one frame towards `target`.
+    /// Moves the level it hears one frame towards `level`.
     #[inline]
-    fn follow(&mut self, target: f32) -> f32 {
-        self.gr = ballistic(self.gr, target, self.att, self.rel);
-        if !self.gr.is_finite() {
-            self.gr = 0.0;
+    fn hear(&mut self, level: f32) {
+        self.level = if level > self.level { self.level + (level - self.level) * self.rise } else { self.level * self.fall };
+        if !(self.level >= GONE && self.level.is_finite()) {
+            self.level = 0.0;
         }
-        self.gr
     }
 
     /// Whether no sound is left in the filters and delay lines and no setting is on its way: silence
@@ -149,21 +212,20 @@ impl Compressor {
         self.quiet >= self.delay.iter().map(DelayLine::room).max().unwrap_or(0)
             && self.makeup.is_still()
             && self.mix.is_still()
+            && self.curve.iter().all(|s| s.is_still())
             && (!self.p.on(6) || self.sc.iter().all(Biquad::at_rest))
     }
 
     /// The gain reduction over `frames` of silence, as [`Self::render`] moves it.
     fn recover(&mut self, frames: usize) {
-        let target = self.target_for(0.0);
-        let mut max_gr = 0.0f32;
-        for _ in 0..frames {
-            let before = self.gr;
-            max_gr = max_gr.max(self.follow(target));
-            if self.gr == before {
+        // The level only falls, so the first frame has the most reduction.
+        self.gr_meter = if frames > 0 { self.next_gr(0.0) } else { 0.0 };
+        for _ in 1..frames {
+            if self.level == 0.0 {
                 break;
             }
+            self.hear(0.0);
         }
-        self.gr_meter = max_gr;
     }
 
     fn render(&mut self, io: &mut [Vec<f32>], frames: usize) {
@@ -184,7 +246,7 @@ impl Compressor {
                     level = level.max(s.abs());
                 }
             }
-            let gr = self.follow(self.target_for(level));
+            let gr = self.next_gr(level);
             max_gr = max_gr.max(gr);
             let g = db_to_gain(-gr) * self.makeup.next();
             let m = self.mix.next();
@@ -201,7 +263,21 @@ impl Compressor {
 }
 
 impl Plugin for Compressor {
-    param_plumbing!(COMP_INFO);
+    fn info(&self) -> &'static PluginInfo {
+        self.info
+    }
+
+    fn set_param(&mut self, id: &str, value: f32) -> bool {
+        let known = self.p.set(id, value).is_some();
+        if known {
+            self.update();
+        }
+        known
+    }
+
+    fn param(&self, id: &str) -> Option<f32> {
+        self.p.get(id)
+    }
 
     fn prepare(&mut self, sample_rate: f32, _max_block: usize, channels: usize) {
         self.sr = sane_sr(sample_rate);
@@ -215,6 +291,7 @@ impl Plugin for Compressor {
                 d
             })
             .collect();
+        self.curve.iter_mut().for_each(|s| s.set_time(CURVE_GLIDE_MS, self.sr));
         self.makeup.set_time(20.0, self.sr);
         self.mix.set_time(20.0, self.sr);
         self.update();
@@ -224,8 +301,9 @@ impl Plugin for Compressor {
     fn reset(&mut self) {
         self.sc.iter_mut().for_each(Biquad::reset);
         self.delay.iter_mut().for_each(DelayLine::clear);
-        self.gr = 0.0;
+        self.level = 0.0;
         self.gr_meter = 0.0;
+        self.curve.iter_mut().for_each(Smoother::snap);
         self.makeup.snap();
         self.mix.snap();
     }

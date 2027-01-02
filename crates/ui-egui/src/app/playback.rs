@@ -248,6 +248,7 @@ fn ends_preview(r: &TransportRequest) -> bool {
             | R::PlayRange(_)
             | R::PlayFrom(_)
             | R::PlaySelection
+            | R::AuditionRange(_)
             | R::HalfSpeed
             | R::ResetSession
     )
@@ -409,6 +410,7 @@ impl SoundApp {
             self.refuse_start();
             return;
         }
+        self.auditioning = false;
         // A manual value entered while stopped is the static fader level. Once playback starts,
         // Read automation takes control again.
         self.stopped_volume_overrides.clear();
@@ -501,6 +503,14 @@ impl SoundApp {
         }
     }
 
+    fn start_audition(&mut self, range: Range) {
+        if !self.is_playing() && !self.engine.transport.recording {
+            self.start_play(range.start, Some(range.end), None);
+            // A start on a lost output is refused.
+            self.auditioning = self.is_playing();
+        }
+    }
+
     pub(crate) fn stop_play(&mut self) {
         self.stop_play_as(false);
     }
@@ -556,6 +566,7 @@ impl SoundApp {
         self.play_end = None;
         self.post_roll_take = None;
         self.engine.transport.recording = false;
+        let auditioning = std::mem::take(&mut self.auditioning);
         // Snapshot the session flags first: `session_mut` below needs a
         // mutable borrow, so no session borrow may span it.
         let (follow_insertion, after_playback, scroll) = {
@@ -564,7 +575,7 @@ impl SoundApp {
         };
         // A selection moved or made during the record pass is where the transport goes after it.
         let cued = std::mem::take(&mut self.selection_cued);
-        let follows = follow_insertion && !cued;
+        let follows = follow_insertion && !cued && !auditioning;
         if follows {
             let at = self.engine.transport.position;
             let edit = &self.engine.session().edit;
@@ -999,6 +1010,7 @@ impl SoundApp {
             if skipped_audio { p.set_recording_midi_only() } else { p.set_recording(true) }
         }
         self.engine.transport.recording = true;
+        self.auditioning = false;
         // A pass started: an audio device problem said before it no longer holds the status line,
         // so a MIDI device lost during this pass is said.
         self.audio_problem = None;
@@ -2307,7 +2319,8 @@ impl SoundApp {
     /// which the document keeps until the ride gets there. The curve before that point stays, for playback to read from
     /// the moment it comes round a loop.
     pub(crate) fn session_to_play(&mut self) -> std::sync::Arc<soundcraft_model::Session> {
-        let mut session = self.engine.session_arc();
+        // A record-enabled audio track plays at its record level, without its volume lane.
+        let mut session = self.engine.audio_session_arc();
         // Nothing is written yet since the start or a jump.
         if self.last_write_at == i64::MIN {
             return session;
@@ -2522,8 +2535,13 @@ impl SoundApp {
         use soundcraft_model::AutomationMode as M;
         // The gesture state cached from the known UI phase, never hidden-tick stale input.
         let dragging = self.pointer_down && !self.write_pass.held_over_wrap;
-        let fader_track = match &self.gesture {
+        // A group rides with the held fader on either level; only the play level of the lead itself is a touch.
+        let fader_lead = match &self.gesture {
             Some(Gesture::Fader { track, .. }) => Some(*track),
+            _ => None,
+        };
+        let fader_track = match &self.gesture {
+            Some(Gesture::Fader { track, record: false, .. }) => Some(*track),
             _ => None,
         };
         let send_fader = match &self.gesture {
@@ -2534,12 +2552,12 @@ impl SoundApp {
         let members = |t: Option<TrackId>, send| {
             t.map_or_else(Vec::new, |t| crate::mix_window::carried_members(self, t, send).map(|m| m.id).collect::<Vec<_>>())
         };
-        let fader_group = members(fader_track, None);
+        let fader_group = members(fader_lead, None);
         let send_group = members(send_fader.map(|(t, _)| t), send_fader.map(|(_, slot)| slot));
         // One that stopped following (left the group, set to Read) needs a new move to follow again. While the held send
         // or the member's own is removed or replaced, the member isn't written but stays listed: Undo can bring that send
         // back, and it then goes on with the ride.
-        if let Some((lead, send)) = fader_track.map(|t| (t, None)).or(send_fader.map(|(t, slot)| (t, Some(slot)))) {
+        if let Some((lead, send)) = fader_lead.map(|t| (t, None)).or(send_fader.map(|(t, slot)| (t, Some(slot)))) {
             let riding: Vec<TrackId> = crate::mix_window::ridden_members(self, lead, send).map(|m| m.id).collect();
             self.carried.retain(|t, _| riding.contains(t) || send.is_some() && *t == lead);
         }
@@ -2554,7 +2572,8 @@ impl SoundApp {
         for t in &self.engine.session().tracks {
             let m = t.mixer.automation_mode;
             let member = fader_group.contains(&t.id);
-            if writes(m, dragging && (fader_track == Some(t.id) || member), self.touched.contains(&t.id)) {
+            // A fader on its record level sets the monitor level, not the automated play level.
+            if !self.engine.on_record_level(t) && writes(m, dragging && (fader_track == Some(t.id) || member), self.touched.contains(&t.id)) {
                 points.push((t.id, "volume".to_string(), t.mixer.volume_db, m));
                 self.touched.insert(t.id);
                 if member {
@@ -2982,6 +3001,7 @@ impl SoundApp {
         }
         self.play_loop = None;
         self.play_end = None;
+        self.auditioning = false;
         self.last_write_at = i64::MIN;
         self.write_start = at;
         self.engine.transport.position = at;
@@ -3335,6 +3355,7 @@ impl SoundApp {
                     }
                     self.meter_snapshot.loudness = soundcraft_mix::Loudness::default();
                     self.sim = None;
+                    self.auditioning = false;
                     self.play_end = None;
                     // The old capture belongs to the replaced document, never to the new one.
                     self.recorder = None;
@@ -3420,6 +3441,7 @@ impl SoundApp {
                     let end = (!sel.is_empty()).then_some(sel.end);
                     self.start_play(sel.start, end, None);
                 }
+                TransportRequest::AuditionRange(range) => self.start_audition(range),
                 // A pass cannot record at half speed yet: Record Ready stays for Play, and says so (as
                 // `transport.half_speed` does once Record Ready is on; this one was queued after a
                 // Record button in the same batch).
@@ -3502,21 +3524,8 @@ impl SoundApp {
                 self.pass_ended |= self.engine.transport.recording;
                 self.stop_play_unasked();
             }
-        } else if let Some((pos, end, looped)) = &mut self.sim {
-            let sr = self.engine.session().sample_rate.as_f64();
-            *pos += (f64::from(dt) * sr) as i64;
-            if let Some(l) = looped
-                && *pos >= l.end
-            {
-                *pos = l.start;
-            }
-            let stop = end.is_some_and(|e| *pos >= e);
-            self.engine.transport.position = *pos;
-            self.note_pass_at(self.engine.transport.position);
-            if stop {
-                self.pass_ended |= self.engine.transport.recording;
-                self.stop_play();
-            }
+        } else {
+            self.advance_simulated_playback(dt);
         }
         self.check_post_roll();
         if !self.meters_live() {
@@ -3526,6 +3535,25 @@ impl SoundApp {
             }
             feed_meter(&mut self.main_meter, [0.0, 0.0], &[], 0.0, dt);
             feed_meter(&mut self.listen_meter, [0.0, 0.0], &[], 0.0, dt);
+        }
+    }
+
+    fn advance_simulated_playback(&mut self, dt: f32) {
+        if let Some((pos, end, looped)) = &mut self.sim {
+            let sr = self.engine.session().sample_rate.as_f64();
+            *pos = pos.saturating_add((f64::from(dt) * sr) as i64);
+            if let Some(l) = looped
+                && *pos >= l.end
+            {
+                *pos = l.start;
+            }
+            let finished = end.filter(|&end| *pos >= end);
+            self.engine.transport.position = if self.auditioning { finished.unwrap_or(*pos) } else { *pos };
+            self.note_pass_at(self.engine.transport.position);
+            if finished.is_some() {
+                self.pass_ended |= self.engine.transport.recording;
+                self.stop_play();
+            }
         }
     }
 }
@@ -5974,6 +6002,47 @@ mod tests {
     }
 
     #[test]
+    fn audition_plays_the_captured_range_once_and_stop_keeps_the_current_selection() {
+        let mut session = soundcraft_model::Session::default();
+        let unit = i64::from(session.sample_rate.hz());
+        session.edit.selection = Range::new(4 * unit, 6 * unit);
+        session.edit.pre_roll = unit;
+        session.edit.post_roll = 2 * unit;
+        session.edit.pre_post_roll = true;
+        session.edit.loop_playback = true;
+        session.edit.insertion_follows_playback = true;
+        let mut app = SoundApp::new(soundcraft_engine::Engine::new(session), None, crate::Services::default());
+        app.run("transport.audition", json!({"part": "start_with_pre_roll"})).unwrap();
+        app.run("edit.select", json!({"start": 10 * unit, "end": 12 * unit})).unwrap();
+        app.engine.session_mut().edit.post_roll = 0;
+        let later_selection = app.engine.session().edit.selection;
+
+        app.handle_transport(0.0);
+        assert_eq!(app.sim, Some((3 * unit, Some(6 * unit), None)));
+        assert!(app.is_playing());
+        app.handle_transport(2.5);
+        assert!(app.is_playing());
+        app.handle_transport(1.0);
+        assert!(!app.is_playing());
+        assert_eq!(app.engine.transport.position, 6 * unit);
+        assert_eq!(app.engine.session().edit.selection, later_selection);
+
+        app.run("transport.audition", json!({"part": "pre_roll"})).unwrap();
+        app.handle_transport(0.0);
+        assert!(app.is_playing());
+        app.run("transport.stop", json!({})).unwrap();
+        app.handle_transport(0.0);
+        assert_eq!(app.engine.session().edit.selection, later_selection);
+
+        app.run("transport.play", json!({"from": 7 * unit})).unwrap();
+        app.handle_transport(0.0);
+        app.run("transport.stop", json!({})).unwrap();
+        app.handle_transport(0.0);
+        assert!(!app.is_playing());
+        assert_eq!(app.engine.session().edit.selection, Range::point(7 * unit));
+    }
+
+    #[test]
     fn the_fallback_take_folder_is_made_once_under_the_temporary_folder() {
         let mut app = SoundApp::new(soundcraft_engine::Engine::default(), None, crate::Services::default());
         let a = app.fallback_take_dir().unwrap();
@@ -7258,7 +7327,7 @@ mod tests {
             app.start_play(0, None, None);
             app.engine.transport.recording = true;
             app.pointer_down = true;
-            app.gesture = Some(crate::Gesture::Fader { track: ride, start_db: 0.0 });
+            app.gesture = Some(crate::Gesture::Fader { track: ride, start_db: 0.0, record: false });
             for frame in 0..10 {
                 app.handle_transport(0.1);
                 let db = -10.0 + frame as f32;

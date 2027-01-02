@@ -153,6 +153,7 @@ pub const UI_COMMANDS: &[(&str, &str, &str, Option<&str>)] = &[
     ("ui.insert_slots", "Insert Slots Layout", "", None),
     ("ui.undo_levels", "Levels of Undo", "", None),
     ("ui.sends_default", "Sends Default to", "", None),
+    ("ui.link_record_play_faders", "Link Record and Play Faders", "", None),
     ("ui.src_quality", "Sample Rate Conversion Quality", "", None),
     ("ui.loop_record_new_playlists", "Create New Playlists when Loop Recording", "", None),
     ("ui.agent_settings", "Agent Settings", "", None),
@@ -238,6 +239,7 @@ const DIALOG_COMMANDS: &[&str] = &[
     "track.playlist_delete_unused",
     "markers.add",
     "track.new",
+    "track.duplicate",
     "track.batch_rename",
     "file.bounce_mix",
     "session.new",
@@ -1224,6 +1226,19 @@ fn reset_playback_engine_section(app: &mut SoundApp, toggled: bool) {
     }
 }
 
+/// `ui.link_record_play_faders`: no `value` reads the setting back; a `value` that is not a boolean is an error.
+fn link_record_play_faders(app: &mut SoundApp, p: &Value) -> Result<Value, String> {
+    match p.get("value") {
+        None => {}
+        Some(Value::Bool(on)) => {
+            app.ui.link_record_play_faders = *on;
+            app.engine.set_link_record_play_faders(*on);
+        }
+        Some(other) => return Err(format!("`value` must be true or false, not {other}")),
+    }
+    Ok(json!({"value": app.ui.link_record_play_faders}))
+}
+
 fn run_delegated_ui_command(app: &mut SoundApp, id: &str, p: &Value) -> Option<Result<Value, String>> {
     if let Some(r) = window_command(app, id, p) {
         return Some(r);
@@ -1592,6 +1607,7 @@ pub fn run_ui_command(app: &mut SoundApp, id: &str, p: &Value) -> Option<Result<
             app.ui.sends_default = level;
             json!({"level": level.id()})
         }
+        "ui.link_record_play_faders" => return Some(link_record_play_faders(app, p)),
         "ui.loop_record_new_playlists" => {
             // No `value` reads the setting back; a `value` that is not a boolean is an error.
             match p.get("value") {
@@ -1654,6 +1670,7 @@ pub fn run_ui_command(app: &mut SoundApp, id: &str, p: &Value) -> Option<Result<
                         reset_playback_engine_section(app, toggled_playback_engine);
                         app.ui.undo_levels = app.ui.undo_levels.clamp(1, 64);
                         app.engine.set_history_limit(app.ui.undo_levels);
+                        app.engine.set_link_record_play_faders(app.ui.link_record_play_faders);
                         // At once, so a sampler load later in the same batch converts at it.
                         app.sync_src_quality();
                         // The list is newest first, so this keeps the newest, as `recent::note` does.
@@ -1906,6 +1923,20 @@ mod tests {
             assert!(app.run("ui.sends_default", json!({"level": bad})).is_err(), "{bad} accepted");
             assert_eq!(app.ui.sends_default, SendsDefault::NegativeInfinity, "{bad} changed the setting");
         }
+    }
+
+    #[test]
+    fn link_record_play_faders_sets_reads_and_rejects_non_booleans() {
+        let mut app = crate::SoundApp::new(soundcraft_engine::Engine::default(), None, crate::Services::default());
+        assert_eq!(app.run("ui.link_record_play_faders", json!({})).unwrap(), json!({"value": false}));
+        assert_eq!(app.run("ui.link_record_play_faders", json!({"value": true})).unwrap(), json!({"value": true}));
+        assert!(app.engine.link_record_play_faders());
+        for bad in [json!("yes"), json!(1)] {
+            assert!(app.run("ui.link_record_play_faders", json!({"value": bad})).is_err(), "{bad} accepted");
+            assert!(app.ui.link_record_play_faders, "{bad} changed the setting");
+        }
+        app.run("ui.set", json!({"link_record_play_faders": false})).unwrap();
+        assert!(!app.engine.link_record_play_faders(), "ui.set reaches the engine too");
     }
 
     /// `ui.set` takes the same `-inf` and `0` as `ui.sends_default`, and a bad value changes nothing.
