@@ -4,7 +4,8 @@ SoundCraft plays MIDI keyboards and pads through its instruments and records wha
 MIDI clips.
 
 **Where it works.** Linux (ALSA sequencer), macOS (CoreMIDI) and Windows (WinMM).
-See [MIDI input verification](#midi-input-verification) for which paths were tested.
+See [MIDI input verification](#midi-input-verification) for which paths were tested;
+MIDI Learn has also been tried with devices on Windows.
 There is no MIDI input on FreeBSD or in the web version. To play external synths from MIDI
 and instrument tracks, or live from a keyboard (MIDI Thru), see [midi-output.md](midi-output.md).
 MIDI clock and loop or merge recording are not there yet (see [gaps.md](gaps.md), G-02).
@@ -83,7 +84,7 @@ transport stopped or running. **Options › MIDI Thru** (on by default) switches
 track; recording goes on regardless.
 
 - Notes, the sustain pedal, the other controllers, pitch bend, aftertouch and program changes
-  reach the instrument.
+  reach the instrument, except a CC assigned with MIDI Learn, which moves its mixer control instead.
 - Several devices or channels can play one track. A note held on two of them sounds until both
   let go, and each has its own sustain pedal.
 - Taking the track out of record, or switching its monitor off, ends the notes that are held.
@@ -111,6 +112,44 @@ pass; Record again or Stop disarms. Play Edit and Play Timeline turn Record Read
 play. Half-Speed is refused in Record Ready, since a pass cannot record at half speed yet: Record
 Ready stays on and the status line says so. F12 or Cmd+Space (Ctrl+Space on Windows and Linux)
 record at once. No audio input is needed for a pass that records MIDI only.
+
+**Wait for Note** (the first button of the Transport window's MIDI controls, View › Transport ›
+MIDI Controls, and the note key after Click and Tap in the toolbar) makes the pass wait for you:
+with it on, Record (or F12, Cmd+Space / Ctrl+Space) arms the transport and Record, Play and Wait
+for Note flash; the first MIDI event you play starts the pass, and that event is recorded at
+the start point (the insertion point, or the start of the punch or loop range; the timeline
+selection's when it is not linked to the edit selection). Don't press Play: Play still starts
+the pass at once.
+
+- What starts it: a note, a controller, pitch bend, aftertouch or a program change from a
+  device and channel that a record-enabled MIDI or instrument track listens to, of a kind the
+  MIDI Input Filter records. A key release (left over from before Record) does not start it.
+- A key or chord that starts the pass goes on sounding until you let it go, and so do a pitch
+  bend, mod wheel or expression value held at that moment.
+- The pre-roll is not played: the pass starts with the note. A loop pass waits for its first
+  round only.
+- Audio tracks recorded in the same pass keep their timing with the note: their takes start
+  where the audio input began, a moment after the note. In a loop pass each round's audio sits
+  where it was played in the loop, and the first round opens with that moment as silence;
+  nothing from before the note is kept. A bus recorded in the pass lines up the same way.
+- Waiting is not playback: what you play while the transport waits is not kept for
+  [Retrospective Record](#retrospective-record), and the event that starts the pass is the
+  take's. The last playback stays for Retrospective Record while the transport waits, also
+  when Stop or Record cancels the wait; the pass that a note starts empties it, as every record
+  pass does.
+- It cannot be on with Count Off: switching one on switches the other off.
+- Stop or Record again cancels the wait; nothing is recorded. A dialog that opens (New Session,
+  Open, a question about unsaved changes, any other window that needs an answer) end Record Ready
+  too, and so does a session being opened while it waits for a note, so no note starts a pass
+  behind them.
+- With only audio tracks record-enabled there is nothing to wait for: Record arms as usual and
+  the status line says so. With no connected device that a record-enabled track listens to,
+  Record says so instead of waiting, and a wait whose device is unplugged is cancelled with a
+  message. The same goes for a MIDI Input Filter that leaves no kind of message to wait for:
+  Record says to change the filter, and a wait is cancelled when the filter is changed to that.
+- With **Setup › Preferences › MIDI › Use F11 for Wait for Note** on, F11 switches it (on a
+  Mac, free F11 from Show Desktop in System Settings first). Scripts use
+  `options.wait_for_note`; while waiting, `transport.status` reports `waiting_for_note` and the start point as its `position`.
 
 When the pass stops, each track that was record-enabled and active when it started gets a MIDI
 clip with what its input received: notes with their velocities, controllers, pitch bend, aftertouch and
@@ -247,7 +286,8 @@ while it plays leaves the loop in the same way; from a place past the loop end, 
 back round the loop, and the clip is still the loop.
 
 Only the last playback is kept: a new Play starts over, whether or not you play anything in it.
-Nothing is kept while the transport stands still. A key still down at Stop gets the shortest note
+Nothing is kept while the transport stands still, also while it waits for a note (Wait for
+Note). A key still down at Stop gets the shortest note
 (a key let go after Stop is not seen). It holds up to 16,384 messages, dropping the oldest
 (Retrospective Record then says that some of what was played was lost, also when it makes no clip). A record pass empties it,
 and so does Retrospective Record once it made a clip, so a second Retrospective Record adds nothing.
@@ -301,6 +341,16 @@ confined session (plain `mcp` using the agent folders, or `--automation-write-ro
 cannot be written, `problems` says so. A record-enabled audio track records the default audio input
 instead ([cli.md](cli.md#play-and-record-without-the-window)); audio and MIDI tracks together need
 the window.
+
+## Learn a mixer control
+
+In the Mix window, right-click a track's Volume, Pan, Mute or Solo. For a bus send, right-click its fader or pan knob in the Send window, or right-click the send slot in Mix and open **Send level** or **Send pan**. Choose **MIDI Learn**, then move the hardware control. A continuous control accepts an absolute 7-bit CC by default. For an encoder that sends 64 at rest and signed increments around 64, choose **MIDI Learn (relative, center 64)**. Relative mixer moves start from the nearest position on the 128-step CC scale. For Mute and Solo, a momentary button must send both a press and a release to toggle once per press. Choose **MIDI Learn (hold button)** for a controller that alternates on and off values on successive presses, or to engage a momentary switch only while held. Configure a press-only pad to send a release to use Toggle.
+
+The menu shows the input port, MIDI channel and CC number. Choose **Forget MIDI Assignment** to release the control, or **Escape** to cancel learning. Saving the project preserves the assignments and control modes. A pad that sends CC can control the mixer. Pads that send notes still play the instrument.
+
+The assigned CC goes to the mixer. Notes, other channels and unassigned controls still reach monitored instruments and MIDI takes. During Learn, the first eligible unassigned knob is reserved immediately. Switch pedals (64–69), bank select (0/32), data entry (6/38), RPN/NRPN (98–101), increment/decrement (96/97) and channel-mode messages (120–127) stay on the performance path. An instrument keeps the last value it received from a newly assigned CC. Before learning a modulation wheel or expression pedal, return it to the value you want the instrument to keep.
+
+A knob turn ends after 300 ms after its last value change. A repeated absolute value leaves the timeout unchanged. The 300 ms are counted from when the values arrived, so a stalled window neither joins turns across a pause nor splits a turn that had none. Overlapping turns share one undo step. Volume reaches unity at 95 and pan centers at 64. During playback, track Volume, track Pan and Send Level write automation on tracks in Touch, Latch, Touch/Latch or Write mode; in Off, Read or Trim mode they change the live mix only. Touch ends at release. Latch and Touch/Latch continue a ride until Stop. Write records throughout the pass. MIDI moves of Send Pan, Mute and Solo change the live mix without writing automation points.
 
 ## If something is lost
 

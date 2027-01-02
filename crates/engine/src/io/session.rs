@@ -145,6 +145,7 @@ fn save_with_confirmation(e: &mut Engine, path: &str, sync: super::ConfirmDirect
             }
         }
         e.saved = Arc::new(saved);
+        e.recovered_over = None;
         e.file_replaced = false;
         // The file holds this document's tracks now, as after any save.
         e.id_floor = u64::MAX;
@@ -707,6 +708,12 @@ pub(super) fn install_session(e: &mut Engine, loaded: LoadedSession) -> Vec<Stri
         e.message(format!("missing media: {m}"));
     }
     missing
+}
+
+/// The sources the session file `file` names, in its folder and without their audio: what opening it would play.
+pub(crate) fn sources_of(file: &Path) -> Result<Session> {
+    let Session { sources, .. } = Session::from_json(&read_session_text(file)?).map_err(|err| EngineError::Io(err.to_string()))?;
+    Ok(Session { sources, folder: file.parent().map(Path::to_path_buf), ..Session::default() })
 }
 
 /// A fingerprint of what `file` holds, if it can be read.

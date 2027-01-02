@@ -571,7 +571,8 @@ fn a_dialog_in_a_window_of_its_own_gets_the_keyboard_from_a_plugin_window() {
     EVENTS.set(key(true));
     w.frames(3);
     assert!(w.app.ui.show_preferences);
-    (MAIN_FOCUSED.set(false), DIALOG_FOCUSED.set(false));
+    MAIN_FOCUSED.set(false);
+    DIALOG_FOCUSED.set(false);
     w.frames(2);
     assert!(!DIALOG_FOCUSED.get(), "not while the key is down");
     EVENTS.set(key(false));

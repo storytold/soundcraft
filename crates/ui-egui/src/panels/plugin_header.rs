@@ -646,6 +646,12 @@ pub(super) fn tool_row(app: &mut SoundApp, ui: &mut Ui, head: &Header<'_>, popup
         if changed { crate::localized_format!("{preset}, edited, Presets", preset = preset) } else { format!("{preset}, {}", text("Presets")) };
     let resp = preset_button(ui, r, &preset, changed, &said);
     menu(at, popups, &resp, true, |ui| {
+        // A folder that can't be read in full is named, not shown as having no presets.
+        if let Some(dir) = preset_dir(app, &ins.plugin)
+            && let Err(e) = crate::listed_presets(ui, &dir)
+        {
+            ui.label(&*e);
+        }
         // The menu can't leave its window, and a native one can be small: a long list scrolls, so what is under it stays
         // in reach.
         let room = (ui.ctx().content_rect().height() - 110.0).max(40.0);

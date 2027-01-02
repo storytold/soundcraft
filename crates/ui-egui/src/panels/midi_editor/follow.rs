@@ -9,6 +9,13 @@ pub(super) struct State {
     behind: bool,
 }
 
+/// Capture the view before this frame's wheel and zoom input.
+pub(super) fn begin_frame(state: &mut State, view: &MidiView) {
+    if state.last_view.is_none() {
+        state.last_view = Some((view.left_tick, view.x_zoom, view.row_h));
+    }
+}
+
 /// The Edit window's follow policy works in integer positions. Here those positions are
 /// clip-relative ticks, so the same policy also follows correctly across tempo changes.
 pub(super) fn update(state: &mut State, view: &mut MidiView, mode: &str, playing: bool, play_tick: Option<f64>, interacting: bool) {
@@ -67,6 +74,22 @@ mod tests {
 
     fn view() -> MidiView {
         MidiView { x_zoom: 4.0, left_tick: 0.0, span_ticks: 1000.0, len_ticks: 1000, roll: egui::vec2(400.0, 200.0), ..Default::default() }
+    }
+
+    #[test]
+    fn first_playback_frame_keeps_the_zoom_anchor() {
+        let (mut state, mut view) = (State::default(), view());
+        view.span_ticks = 100_000.0;
+        view.len_ticks = 100_000;
+        begin_frame(&mut state, &view);
+        view.zoom_x(2.0, 400.0);
+        let anchored = view.left_tick;
+        assert!(10_000.0 < anchored);
+        update(&mut state, &mut view, "page", true, Some(10_000.0), false);
+        assert_eq!(view.left_tick, anchored);
+        update(&mut state, &mut view, "page", true, Some(15_000.0), false);
+        update(&mut state, &mut view, "page", true, Some(26_000.0), false);
+        assert!(view.left_tick > anchored, "follow resumes after the playhead returns");
     }
 
     #[test]
