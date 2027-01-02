@@ -187,10 +187,11 @@ impl EngineError {
 
 pub type Result<T> = std::result::Result<T, EngineError>;
 
-/// Whether `track` keeps its input while a record pass runs: a record-enabled audio track, whose
+/// Whether `track` keeps its input while a record pass runs: a record-enabled audio track, or one
+/// Record Safe took out of record during the pass (in `safe_takes`, [`Engine::safe_takes`]), whose
 /// take file holds that input. (A MIDI or instrument track may change: its take ends there.)
-pub(crate) fn keeps_input_in_pass(track: &soundcraft_model::Track) -> bool {
-    track.mixer.record_arm && track.kind.has_playlist() && !track.kind.is_midi()
+pub(crate) fn keeps_input_in_pass(track: &soundcraft_model::Track, safe_takes: &[TrackId]) -> bool {
+    track.kind.has_playlist() && !track.kind.is_midi() && (track.mixer.record_arm || safe_takes.contains(&track.id))
 }
 
 /// Why `transport.half_speed` is refused in Record Ready: the pass would record at half speed,
@@ -927,6 +928,9 @@ pub struct Engine {
     steps_made: u64,
     redo: Vec<HistoryEntry>,
     held_inputs: HeldInputs,
+    /// The tracks Record Safe took out of record during the pass under way, whose takes go on to
+    /// its end. See [`Engine::safe_takes`].
+    safe_takes: Vec<TrackId>,
     /// See [`Engine::state_generations`].
     state_gens: Arc<StateGenerations>,
     /// The generation the next intentional state change gets; never reused, even after Undo.
@@ -1294,6 +1298,7 @@ impl Engine {
             steps_made: 0,
             redo: Vec::new(),
             held_inputs: HeldInputs::default(),
+            safe_takes: Vec::new(),
             state_gens: Arc::default(),
             next_state_gen: 1,
             parted_gens: Default::default(),
@@ -1695,6 +1700,7 @@ impl Engine {
         self.undo.clear();
         self.redo.clear();
         self.held_inputs = HeldInputs::default();
+        self.safe_takes.clear();
         self.renew_state_generations();
         self.merge_key = None;
         self.merge_start = None;
@@ -2580,7 +2586,8 @@ impl Engine {
 
     /// Undo and Redo must not restore live input states captured in document snapshots. A track
     /// absent from the current document comes back safe rather than inheriting a historical arm, and
-    /// one the restored document has in Record Safe leaves record.
+    /// one the restored document has in Record Safe leaves record (during a pass, its take goes on,
+    /// as after `mix.record_safe`: [`Self::safe_takes`]).
     fn keep_runtime_track_states(&mut self, from: &Session) {
         let states: std::collections::HashMap<_, _> = from
             .tracks
@@ -2589,6 +2596,9 @@ impl Engine {
             .map(|track| (track.id, (track.mixer.record_arm, track.mixer.input_monitor)))
             .collect();
         let safe: std::collections::HashSet<_> = states.keys().copied().filter(|id| record_safe::is_on(&self.doc, *id)).collect();
+        // A take such a track is recording goes on to the end of the pass, as `mix.record_safe` leaves it.
+        let disarmed: Vec<TrackId> = safe.iter().copied().filter(|id| states.get(id).is_some_and(|s| s.0) && self.doc.track(*id).is_some()).collect();
+        self.note_safe_takes(disarmed);
         let state = |id| {
             let (armed, monitored) = states.get(&id).copied().unwrap_or((false, false));
             (armed && !safe.contains(&id), monitored)
@@ -2602,15 +2612,17 @@ impl Engine {
         }
     }
 
-    /// Undo and Redo during a record pass leave the input of a record-enabled audio track as it
-    /// is, as `track.input` does: its take file holds that input. A bus it listens to stays too,
-    /// also when the restored document is from before that bus was made. What the restored
-    /// document had is noted, so that the history does not change ([`Self::history_doc`]).
+    /// Undo and Redo during a record pass leave the input of a record-enabled audio track, or one
+    /// Record Safe took out of record during the pass, as it is, as `track.input` does: its take
+    /// file holds that input. A bus it listens to stays too, also when the restored document is
+    /// from before that bus was made. What the restored document had is noted, so that the history
+    /// does not change ([`Self::history_doc`]).
     fn keep_recording_inputs(&mut self, from: &Session) {
         if !self.transport.recording {
             return;
         }
-        for kept in from.tracks.iter().filter(|t| keeps_input_in_pass(t)) {
+        let safe_takes = self.safe_takes().to_vec();
+        for kept in from.tracks.iter().filter(|t| keeps_input_in_pass(t, &safe_takes)) {
             let input = &kept.mixer.input;
             if let Some(past) = self.doc.track(kept.id).map(|t| t.mixer.input.clone())
                 && past != *input
@@ -2935,6 +2947,39 @@ impl Engine {
     /// it, [`Self::blocked_while_recording`] still refuses commands.
     pub fn take_is_ending(&self) -> bool {
         self.transport.recording && !self.records_on()
+    }
+
+    /// A record pass starts: the host calls it as the transport starts recording. The tracks the
+    /// previous pass kept recording after Record Safe took them out of record no longer record.
+    pub fn begin_record_pass(&mut self) {
+        self.transport.recording = true;
+        self.safe_takes.clear();
+    }
+
+    /// The tracks Record Safe took out of record during the pass under way (`mix.record_safe`, or
+    /// Undo and Redo bringing it back): what a pass records is settled when it starts, so each
+    /// goes on recording to its end. A MIDI or instrument track armed again and then taken out
+    /// of record is no longer one; nor, outside a pass, is any.
+    pub fn safe_takes(&self) -> &[TrackId] {
+        if self.transport.recording { &self.safe_takes } else { &[] }
+    }
+
+    /// Note that Record Safe took `tracks` out of record during the pass under way.
+    pub(crate) fn note_safe_takes(&mut self, tracks: impl IntoIterator<Item = TrackId>) {
+        if !self.transport.recording {
+            return;
+        }
+        for t in tracks {
+            if !self.safe_takes.contains(&t) {
+                self.safe_takes.push(t);
+            }
+        }
+    }
+
+    /// `mix.record_arm` changed the record enable of `tracks`: from here on that decides whether
+    /// they record.
+    pub(crate) fn forget_safe_takes(&mut self, tracks: &[TrackId]) {
+        self.safe_takes.retain(|t| !tracks.contains(t));
     }
 
     /// Whether going to the document `to` would take away a track or change its active playlist.

@@ -407,9 +407,12 @@ impl SoundApp {
     /// During a record pass, follow the MIDI and instrument tracks put in or taken out of record,
     /// or given another MIDI input, since the last look: a track put in record records from now;
     /// one taken out ends its take now; one given another input ends its take now and records
-    /// again once it is taken out of record and put back. (No audio track's record enable, nor
-    /// a record-enabled one's input, changes during a pass: the commands refuse it and Undo and
-    /// Redo keep them.) Runs after every command during a pass, so a change counts
+    /// again once it is taken out of record and put back. One put in Record Safe leaves record but
+    /// goes on recording to the end of the pass, also once it is released, unless it is given
+    /// another input, or armed again and then taken out of record
+    /// ([`soundcraft_engine::Engine::safe_takes`]).
+    /// (No audio track's record enable, nor the input of one being recorded, changes during a
+    /// pass: the commands refuse it and Undo and Redo keep them.) Runs after every command during a pass, so a change counts
     /// from when it was made, and every frame, before the transport requests.
     ///
     /// The moment of a change is where the player hears the playhead now, as the entries of the
@@ -453,13 +456,19 @@ impl SoundApp {
         changes.playhead = Some(pos);
         let (heard, wraps) = heard_at(pos, lag, looped, changes.rounds, changes.floor);
         let live = soundcraft_engine::io::midi_record_inputs(&self.engine);
+        // Tracks Record Safe took out of record during the pass: their takes go on, but start none.
+        let kept = soundcraft_engine::io::midi_safe_take_inputs(&self.engine);
         let now = MidiTakePoint { at: heard, time, entry: self.midi_take.len(), wraps: wraps.saturating_add(changes.marked) };
         if to_player {
             track_sounding(&mut changes.sounding, self.engine.session(), now);
         }
         changes.input_ended.retain(|t| live.iter().any(|input| input.track() == *t));
         // Whether `track`, recording from `input`, goes on: false ends its take here.
-        let goes_on = |track: TrackId, input: &soundcraft_model::Route, ended: &mut Vec<TrackId>| match live.iter().find(|now| now.track() == track) {
+        let goes_on = |track: TrackId, input: &soundcraft_model::Route, ended: &mut Vec<TrackId>| match live
+            .iter()
+            .chain(&kept)
+            .find(|now| now.track() == track)
+        {
             Some(now) if now.route() == input => true,
             Some(_) => {
                 ended.push(track);
@@ -3332,6 +3341,38 @@ mod tests {
         assert_eq!(a.len(), 2, "{a:?}");
         assert!(a[0].1 <= changed + 1_000 && a[0].2 == [24_000], "the take ends at the change: {a:?}");
         assert!(a[1].0 >= again && a[1].2 == [144_000], "back in record, the new input: {a:?}");
+    }
+
+    /// A MIDI track put in Record Safe during a pass leaves record but keeps its take, also once
+    /// it is released: what a pass records is settled when it starts. Armed again and then taken
+    /// out of record, its take ends there.
+    #[test]
+    fn a_midi_track_put_in_record_safe_during_a_pass_keeps_its_take() {
+        let mut app = recording(&["A"]);
+        let id = app.engine.session().tracks[0].id.0;
+        arm(&mut app, 0, true);
+        app.run("transport.record", serde_json::json!({})).unwrap();
+        app.handle_transport(0.0);
+        note(&mut app, 24_000, 0);
+        play_to(&mut app, 48_000);
+        app.run("mix.record_safe", serde_json::json!({"tracks": [id], "value": true})).unwrap();
+        assert!(!app.engine.session().tracks[0].mixer.record_arm, "it left record");
+        note(&mut app, 72_000, 0);
+        play_to(&mut app, 84_000);
+        app.run("mix.record_safe", serde_json::json!({"tracks": [id], "value": false})).unwrap();
+        note(&mut app, 90_000, 0);
+        play_to(&mut app, 100_000);
+        arm(&mut app, 0, true);
+        app.handle_transport(0.0);
+        arm(&mut app, 0, false);
+        let out = app.engine.transport.position;
+        note(&mut app, 110_000, 0);
+        play_to(&mut app, 120_000);
+        stop_pass(&mut app);
+        let a = clips(&app, 0);
+        assert_eq!(a.len(), 1, "{a:?}");
+        assert_eq!(a[0].2, [24_000, 72_000, 90_000], "what was played up to the end of its take: {a:?}");
+        assert!(a[0].1 <= out + 1_000, "it ends where it was taken out of record: {a:?}");
     }
 
     /// In a loop pass a MIDI track put in record keeps what was played from then on, round the
