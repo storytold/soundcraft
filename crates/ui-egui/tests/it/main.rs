@@ -87,6 +87,7 @@ mod midi_header_menus;
 mod midi_humanize;
 mod midi_inputs;
 mod midi_key_names;
+mod midi_keyboard_keys;
 mod midi_note_keys;
 mod midi_note_ops;
 mod midi_output;

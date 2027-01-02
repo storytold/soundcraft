@@ -87,6 +87,7 @@ pub const UI_COMMANDS: &[(&str, &str, &str, Option<&str>)] = &[
     ("window.metadata", "Metadata Inspector", "Window > Metadata Inspector", None),
     ("window.event_list", "MIDI Event List", "Window > MIDI Event List", Some("Alt+=")),
     ("window.midi_keyboard", "MIDI Keyboard", "Window > MIDI Keyboard", Some("Shift+K")),
+    ("midi.keyboard_computer_keys", "MIDI Keyboard Computer Keys", "", None),
     ("window.step_grid", "Step Sequencer", "", None),
     ("window.workspace", "Workspace", "Window > New Workspace > Default", Some("Alt+I")),
     ("window.workspace_presets", "Workspace", "Window > New Workspace > Track Presets", None),
@@ -1307,6 +1308,7 @@ fn run_delegated_ui_command(app: &mut SoundApp, id: &str, p: &Value) -> Option<R
     }
     match id {
         "ui.plugin_slot" => return Some(plugin_slot_command(app, p)),
+        "midi.keyboard_computer_keys" => return Some(crate::panels::midi_keyboard_keys::command(app, p)),
         "midi.keyboard_send" => return Some(crate::windows::midi_keyboard_command(app, p)),
         "ui.audio_device" => return Some(crate::windows::audio_device_command(app, p)),
         "ui.tuner" => return Some(crate::panels::tuner::command(app, p)),

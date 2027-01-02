@@ -59,6 +59,7 @@ pub mod impulse_window;
 pub(crate) mod look_window;
 pub(crate) mod loopback;
 pub mod midi_editor;
+pub(crate) mod midi_keyboard_keys;
 pub(crate) mod more_outputs;
 pub mod sampler_window;
 pub mod score_editor;
