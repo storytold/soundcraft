@@ -32,6 +32,9 @@ pub(crate) struct Values {
     selected: ClipColors,
     unselected: ClipColors,
     timeline_mix: u8,
+    #[serde(default)]
+    timeline_tint: Option<f32>,
+    timeline_hue: i16,
     folder_timeline_tint: bool,
     timeline_base: Option<[u8; 3]>,
     timeline_hex: String,
@@ -109,6 +112,8 @@ impl Default for Values {
                 ..ClipColors::default()
             },
             timeline_mix: 50,
+            timeline_tint: Some(0.0),
+            timeline_hue: 0,
             folder_timeline_tint: false,
             timeline_base: None,
             timeline_hex: String::new(),
@@ -218,6 +223,16 @@ impl WaveformAppearance {
         Some(rgb(color))
     }
 
+    pub(crate) fn migrate_timeline_tint(&mut self, track_tint: f32) {
+        let folder_only = self.appearance().is_some_and(Values::folder_tint_only);
+        let legacy = if folder_only { f32::from(self.values.timeline_mix.min(100)) / 100.0 } else { track_tint.clamp(0.0, 1.0) };
+        self.values.timeline_tint.get_or_insert(legacy);
+    }
+
+    pub(crate) fn timeline_tint(&self) -> f32 {
+        self.values.timeline_tint.unwrap_or_default().clamp(0.0, 1.0)
+    }
+
     pub(crate) fn appearance(&self) -> Option<&Values> {
         self.custom_appearance.unwrap_or(!self.original).then_some(&self.values)
     }
@@ -262,6 +277,14 @@ impl WaveformAppearance {
         }
         let v = &mut self.values;
         match setting {
+            "timeline_tint" => {
+                let mut percent = (v.timeline_tint.unwrap_or_default().clamp(0.0, 1.0) * 100.0).round() as u8;
+                let result = adjust_percent(&mut percent, 0, 0..=100, value)?;
+                if value.is_some() {
+                    v.timeline_tint = Some(f32::from(percent) / 100.0);
+                }
+                Ok(result)
+            }
             "grid_opacity" => v.grid_opacity.adjust(GRID_OPACITY, preset_grid, value),
             "bar_opacity" => v.bar_opacity.adjust(BAR_OPACITY, preset_grid, value),
             "pixel_coverage" => adjust_toggle(&mut v.pixel_coverage, defaults.pixel_coverage, value),
@@ -311,6 +334,7 @@ impl WaveformAppearance {
                 }
                 Ok(serde_json::json!({"value": v.folder_timeline_tint, "custom": v.folder_timeline_tint != defaults.folder_timeline_tint}))
             }
+            "timeline_hue" => adjust_percent(&mut v.timeline_hue, defaults.timeline_hue, -180..=180, value),
             "timeline_saturation" => adjust_percent(&mut v.timeline_saturation, defaults.timeline_saturation, -100..=100, value),
             "timeline_brightness" => adjust_percent(&mut v.timeline_brightness, defaults.timeline_brightness, -100..=100, value),
             "clip_tint" => adjust_percent(&mut v.unselected.background_tint, defaults.unselected.background_tint, 0..=100, value),
@@ -489,8 +513,8 @@ impl Values {
                 if color(ui, "Timeline tint color", &mut picked, &mut self.timeline_hex) {
                     self.timeline_base = Some(picked);
                 }
+                percent(ui, "Timeline overlay strength", &mut self.timeline_mix, 0..=100);
             }
-            percent(ui, "Timeline tint strength", &mut self.timeline_mix, 0..=100);
             percent(ui, "Timeline saturation", &mut self.timeline_saturation, -100..=100);
             percent(ui, "Timeline Background Brightness", &mut self.timeline_brightness, -100..=100);
         });
@@ -519,9 +543,27 @@ impl Values {
     }
 
     pub(crate) fn track_timeline_background(&self, original: Color32, folder_color: Option<[u8; 3]>, mode: craft_theme::Mode) -> Color32 {
-        let tint = if self.folder_timeline_tint { folder_color } else { Some(self.timeline_base.unwrap_or_else(|| timeline_default(mode))) };
-        let tint = tint.map(|tint| (rgb(tint), f32::from(self.timeline_mix.min(100)) / 100.0));
+        let tint = if self.folder_timeline_tint {
+            folder_color.map(|color| (self.rotate_timeline_hue(rgb(color)), self.timeline_tint.unwrap_or_default()))
+        } else {
+            let color = self.timeline_base.unwrap_or_else(|| timeline_default(mode));
+            Some((self.rotate_timeline_hue(rgb(color)), f32::from(self.timeline_mix.min(100)) / 100.0))
+        };
         crate::theme::surface_color(original, tint, self.timeline_saturation, self.timeline_brightness)
+    }
+
+    fn rotate_timeline_hue(&self, color: Color32) -> Color32 {
+        if self.timeline_hue == 0 {
+            return color;
+        }
+        let mut hsv = egui::ecolor::Hsva::from(color);
+        hsv.h = (hsv.h + f32::from(self.timeline_hue) / 360.0).rem_euclid(1.0);
+        Color32::from(hsv)
+    }
+
+    pub(crate) fn timeline_track_color(&self, color: Color32) -> Color32 {
+        let color = self.rotate_timeline_hue(color);
+        crate::theme::surface_color(color, Some((color, 1.0)), self.timeline_saturation, 0)
     }
 
     fn export(&self, original: bool, custom_appearance: bool, preset_grid: bool, mode: craft_theme::Mode, grid_color: Color32) -> String {
@@ -530,6 +572,8 @@ impl Values {
             "unselected_clips": self.unselected.export(),
             "timeline_background_color": hex(self.timeline_base.unwrap_or_else(|| timeline_default(mode))),
             "timeline_background_mix_percent": self.timeline_mix,
+            "timeline_tint_percent": self.timeline_tint.unwrap_or_default() * 100.0,
+            "timeline_hue_degrees": self.timeline_hue,
             "folder_timeline_tint": self.folder_timeline_tint,
             "timeline_background_brightness_percent": self.timeline_brightness,
             "timeline_saturation_percent": self.timeline_saturation,
@@ -830,15 +874,28 @@ mod tests {
     }
 
     #[test]
+    fn legacy_timeline_tint_migrates_once() {
+        let mut old: WaveformAppearance = serde_json::from_value(json!({"values": {}})).unwrap();
+        old.migrate_timeline_tint(0.4);
+        assert_eq!(old.timeline_tint(), 0.4);
+        old.migrate_timeline_tint(0.8);
+        assert_eq!(old.timeline_tint(), 0.4);
+
+        let mut fresh = WaveformAppearance::default();
+        fresh.migrate_timeline_tint(0.8);
+        assert_eq!(fresh.timeline_tint(), 0.0);
+    }
+
+    #[test]
     fn folder_tint_changes_only_lanes_with_a_folder_color() {
         let base = Color32::from_gray(64);
         let folder = [120, 60, 210];
-        let mut values = Values { folder_timeline_tint: true, ..Values::default() };
+        let mut values = Values { folder_timeline_tint: true, timeline_tint: Some(0.5), ..Values::default() };
         assert_eq!(values.track_timeline_background(base, None, craft_theme::Mode::Dark), base);
         assert_ne!(values.track_timeline_background(base, Some(folder), craft_theme::Mode::Dark), base);
         values.timeline_brightness = -20;
         assert!(relative_luminance(values.track_timeline_background(base, None, craft_theme::Mode::Dark)) < relative_luminance(base));
-        values.timeline_mix = 0;
+        values.timeline_tint = Some(0.0);
         assert_eq!(
             values.track_timeline_background(base, Some(folder), craft_theme::Mode::Dark),
             values.track_timeline_background(base, None, craft_theme::Mode::Dark)

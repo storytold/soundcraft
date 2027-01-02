@@ -691,7 +691,7 @@ pub(crate) fn params_doc(id: &str) -> Option<&'static str> {
             "\"light_clip_inversion\"|\"selection_strength\"|\"insert_tint\"|\"toolbar_hue\"|\"toolbar_saturation\"|\"toolbar_lightness\"|",
             "\"toolbar_contrast\"|\"tcp_hue\"|\"tcp_saturation\"|\"tcp_lightness\"|\"tcp_contrast\"|",
             "\"inserts_brightness\"|\"active_slot_brightness\"|\"ruler_brightness\"|\"tcp_background_brightness\"|\"toolbar_background_brightness\", ",
-            "Additional settings: empty_slot_brightness, apply_active_brightness_to_tcp, custom_appearance, timeline_saturation, grid_color, grid_layer (above_clips, behind_waveforms, behind_clips), ",
+            "Additional settings: empty_slot_brightness, apply_active_brightness_to_tcp, custom_appearance, timeline_tint, timeline_hue, timeline_saturation, grid_color, grid_layer (above_clips, behind_waveforms, behind_clips), ",
             "hide_grid_over_waveform (legacy), original_rendering, waveform_thickness. ",
             "Renderer and navigation: pixel_coverage, gpu_pixel_coverage, smooth_envelope (bool), peak_window (1..6 px), ",
             "zoom_granularity and scroll_granularity (smooth or stepped). ",
@@ -950,6 +950,7 @@ impl SkinFile {
         ui.waveform_appearance = self.waveform;
         migrate_grid_color(ui);
         ui.track_tint = self.track_tint.clamp(0.0, 1.0);
+        ui.waveform_appearance.migrate_timeline_tint(ui.track_tint);
         ui.ui_scale = self.interface_scale.clamp(0.75, 1.5);
         ui.pin_appearance = self.pin_appearance;
         ui.insert_slots = self.insert_slots;

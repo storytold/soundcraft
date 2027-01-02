@@ -365,13 +365,20 @@ pub(super) fn track_row(app: &mut SoundApp, ui: &mut Ui, id: TrackId, row: Rect,
     let selected = s.edit.selected_tracks.contains(&id);
     let head_w = tl.min.x - row.min.x - cols.iter().map(|c| c.3).sum::<f32>();
     let head = Rect::from_min_max(row.min, pos2(row.min.x + head_w, row.max.y));
-    let (head_bg, lane_bg) = crate::theme::track_backgrounds(track.color, selected, app.ui.track_tint);
+    let head_bg = crate::theme::track_header_background(track.color, selected, app.ui.track_tint);
     let head_bg = crate::look::shade_surface(head_bg, app.surface_brightness().tcp);
     let values = app.ui.waveform_appearance.appearance();
-    let lane_bg = values.map_or(lane_bg, |values| {
-        let base = if values.folder_tint_only() { if selected { t.playlist_alt } else { t.playlist_bg } } else { lane_bg };
-        values.track_timeline_background(base, timeline_folder_color(&s, track), crate::look::chosen(app))
-    });
+    let tint = app.ui.waveform_appearance.timeline_tint();
+    let lane_bg = if values.is_some_and(|values| values.folder_tint_only()) {
+        if selected { t.playlist_alt } else { t.playlist_bg }
+    } else {
+        let color = rgb(track.color);
+        let color = values.map_or(color, |values| values.timeline_track_color(color));
+        let base = if selected { t.playlist_bg.lerp_to_gamma(t.playlist_alt, (tint * 5.0).min(1.0)) } else { t.playlist_bg };
+        base.lerp_to_gamma(color, tint * 0.2)
+    };
+    let lane_bg =
+        values.map_or(lane_bg, |values| values.track_timeline_background(lane_bg, timeline_folder_color(&s, track), crate::look::chosen(app)));
     let grid_style = values.map(|values| values.grid(crate::look::uses_preset_grid(app)));
     let mut x = head.max.x;
     let list = app.ui.insert_slots == crate::mix_window::InsertLayout::List;

@@ -181,6 +181,7 @@ fn basic_settings(app: &mut SoundApp, ui: &mut egui::Ui) {
     egui::Grid::new("basic_track_tint").num_columns(3).max_col_width(184.0).spacing(vec2(12.0, 6.0)).show(ui, |ui| {
         adjustment_row(app, ui, "custom_appearance", "Customize timeline and clips");
         adjustment_row(app, ui, "track_tint", "Track tint in the Edit window");
+        adjustment_row(app, ui, "timeline_tint", "Timeline tint");
     });
     let customize = app.ui.waveform_appearance.appearance().is_some();
     ui.add_enabled_ui(customize, |ui| {
@@ -190,8 +191,9 @@ fn basic_settings(app: &mut SoundApp, ui: &mut egui::Ui) {
             adjustment_row(app, ui, "grid_layer", "Grid layering");
             if !app.ui.waveform_appearance.appearance().is_some_and(|values| values.folder_tint_only()) {
                 adjustment_row(app, ui, "timeline_color", "Timeline tint color");
+                adjustment_row(app, ui, "timeline_mix", "Timeline overlay strength");
             }
-            adjustment_row(app, ui, "timeline_mix", "Timeline tint strength");
+            adjustment_row(app, ui, "timeline_hue", "Timeline hue");
             adjustment_row(app, ui, "timeline_saturation", "Timeline saturation");
             adjustment_row(app, ui, "folder_timeline_tint", "Use folder colors only");
             adjustment_row(app, ui, "timeline_brightness", "Timeline background brightness");

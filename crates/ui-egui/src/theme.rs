@@ -1722,18 +1722,12 @@ pub fn wants_light(mode: ThemeMode, os: Option<egui::Theme>) -> bool {
 
 pub(crate) const DEFAULT_TRACK_TINT: f32 = 0.0;
 
-/// A track's header and lane backgrounds in the Edit window, tinted with its colour by `tint` (0..1).
-pub fn track_backgrounds(color: [u8; 3], selected: bool, tint: f32) -> (Color32, Color32) {
+/// A track's header background, tinted with its colour by `tint` (0..1).
+pub(crate) fn track_header_background(color: [u8; 3], selected: bool, tint: f32) -> Color32 {
     let t = Tokens::current();
-    let k = tint.clamp(0.0, 1.0);
-    if k <= 0.0 {
-        return (t.track_head, t.playlist_bg);
-    }
-    let c = rgb(color);
-    let header = t.panel_bg2.lerp_to_gamma(c, k * 0.55);
-    let header = if selected { crate::widgets::shade(header, 0.1) } else { header };
-    let lane = if selected { t.playlist_alt } else { t.playlist_bg }.lerp_to_gamma(c, k * 0.2);
-    (header, lane)
+    let colored = t.panel_bg2.lerp_to_gamma(rgb(color), 0.55);
+    let colored = if selected { crate::widgets::shade(colored, 0.1) } else { colored };
+    t.track_head.lerp_to_gamma(colored, tint.clamp(0.0, 1.0))
 }
 
 /// Track colours tinted for clip bodies: (body, bar, waveform).
@@ -1798,7 +1792,7 @@ pub(crate) fn relative_luminance(c: Color32) -> f32 {
 
 /// Mixes the source and tint's chroma in linear sRGB and adjusts CIE L* independently.
 pub(crate) fn surface_color(base: Color32, tint: Option<(Color32, f32)>, saturation: i8, brightness: i8) -> Color32 {
-    if (tint.is_none_or(|(_, mix)| mix == 0.0) && saturation == 0 && brightness == 0) || base.a() == 0 {
+    if (tint.is_none_or(|(_, mix)| mix == 0.0) && brightness == 0) || base.a() == 0 {
         return base;
     }
     let [r, g, b, alpha] = base.to_srgba_unmultiplied();
@@ -1809,11 +1803,11 @@ pub(crate) fn surface_color(base: Color32, tint: Option<(Color32, f32)>, saturat
         let tint = [color.r(), color.g(), color.b()].map(linear_srgb);
         let tint_luminance = linear_luminance(tint);
         let mix = mix.clamp(0.0, 1.0);
+        let saturation = 1.0 + f32::from(saturation.clamp(-100, 100)) / 100.0;
         for (channel, tint) in chroma.iter_mut().zip(tint) {
-            *channel = *channel * (1.0 - mix) + (tint - tint_luminance) * mix;
+            *channel = *channel * (1.0 - mix) + (tint - tint_luminance) * mix * saturation;
         }
     }
-    chroma = chroma.map(|channel| channel * (1.0 + f32::from(saturation.clamp(-100, 100)) / 100.0));
 
     const EPSILON: f32 = 216.0 / 24_389.0;
     const KAPPA: f32 = 24_389.0 / 27.0;
