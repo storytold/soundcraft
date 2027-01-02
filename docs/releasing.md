@@ -237,6 +237,27 @@ the hosting guide. `apps/soundcraft-web` runs the same `SoundApp` as the desktop
 synthesised demo session, rendering with wgpu (WebGPU, or WebGL2 with `?webgl`) and playing
 through WebAudio.
 
+## Shared workflow trust
+
+Third-party actions in SoundCraft's workflows are pinned to full commit SHAs. The reviewed
+exception is `storytold/craft-common-actions` at `@main`: the Craft org intentionally tracks it
+there so shared CI fixes reach every app without one pin-bump PR per repository
+(`storytold/craft-common-actions#6`). Pinning only SoundCraft's caller would not freeze a release
+either, because the shared release workflow itself calls shared composite actions at `@main`.
+
+That exception therefore depends on controls outside this repository: `craft-common-actions`'s
+`main` must remain protected from deletion and force-pushes and require a reviewed pull request
+with independent approval, and the `release` environment should require maintainer approval before
+a job can expose signing secrets. The environment reviewer setting is a GitHub repository setting,
+not a workflow change, and remains part of `soundcraft#881`.
+
+`cargo xtask workflows` runs in `cargo xtask ci`. It parses each workflow as YAML and inspects
+job and step `uses` entries, including quoted, flow-style, aliased and multiline YAML spellings.
+It accepts full commit SHAs, immutable Docker digests, local `./` actions and the explicit
+`craft-common-actions@main` exception; any other branch or tag fails the gate. The check does not
+make the shared workflow immutable; it keeps SoundCraft's side of the trust boundary explicit and
+prevents new undocumented mutable references.
+
 ## Secrets
 
 All secrets live in the repository's **`release` environment** (*Settings → Environments →

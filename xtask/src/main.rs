@@ -5,6 +5,7 @@ mod ico;
 mod plugins;
 mod unsafe_locations;
 mod version;
+mod workflows;
 
 use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
@@ -269,6 +270,7 @@ fn ci() -> Result<(), String> {
         ("assets", Box::new(assets)),
         ("layers", Box::new(layers)),
         ("unsafe-locations", Box::new(unsafe_locations::check)),
+        ("workflows", Box::new(workflows::check)),
         ("wasm", Box::new(wasm)),
     ];
     let mut summary = Vec::new();
@@ -293,6 +295,7 @@ fn main() -> ExitCode {
         Some("test") => test(),
         Some("layers") => layers(),
         Some("unsafe-locations") => unsafe_locations::check(),
+        Some("workflows") => workflows::check(),
         Some("assets") => assets(),
         Some("parity") => parity(),
         Some("wasm") => wasm(),
@@ -301,7 +304,7 @@ fn main() -> ExitCode {
         Some("plugins") => plugins::run(args.get(1..).unwrap_or(&[])),
         Some("exchange") => exchange::run(args.get(1..).unwrap_or(&[])),
         Some("ico") => ico::run(args.get(1..).unwrap_or(&[])),
-        _ => Err("usage: cargo xtask <ci|test|layers|assets|parity|wasm|bench|version|plugins|exchange>".into()),
+        _ => Err("usage: cargo xtask <ci|test|layers|assets|parity|wasm|bench|version|plugins|exchange|workflows>".into()),
     };
     match r {
         Ok(()) => ExitCode::SUCCESS,
