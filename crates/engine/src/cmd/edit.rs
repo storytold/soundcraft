@@ -965,6 +965,9 @@ pub(super) fn select(e: &mut Engine, p: &Value) -> Result<Value> {
         ids_param(p, "edit.select", "clips", "clip ids (numbers)")?.map(|ids| ids.into_iter().map(soundcraft_model::ClipId).collect::<Vec<_>>());
     let sources = ids_param(p, "edit.select", "sources", "audio file ids (numbers)")?
         .map(|ids| ids.into_iter().map(soundcraft_model::SourceId).collect::<Vec<_>>());
+    // A click or drag that sets the selection ends a pause (Play then starts from the selection),
+    // also when it lands on the selection that is already there.
+    let sets_selection = st.is_some() || clips.is_some();
     let exact = bool_or(p, "exact", false);
     let add = bool_or(p, "add", false);
     let s = e.session();
@@ -1061,6 +1064,10 @@ pub(super) fn select(e: &mut Engine, p: &Value) -> Result<Value> {
     });
     if ed != s.edit {
         e.session_mut().edit = ed;
+    }
+    if sets_selection {
+        e.transport.paused = false;
+        e.transport.paused_selection = None;
     }
     Ok(out)
 }

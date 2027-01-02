@@ -2354,6 +2354,13 @@ fn delete_unused_playlists(e: &mut Engine, p: &Value) -> Result<Value> {
     doomed.sort_unstable_by_key(|(t, i)| (t.0, std::cmp::Reverse(*i)));
     doomed.dedup();
     if !doomed.is_empty() {
+        // A take held off the timeline follows its playlist to its new place, or is left out.
+        for of_track in doomed.chunk_by(|a, b| a.0 == b.0) {
+            if let Some(&(t, _)) = of_track.first() {
+                let gone: Vec<usize> = of_track.iter().map(|(_, i)| *i).collect();
+                e.locked_takes.playlists_deleted(t, &gone);
+            }
+        }
         let s = e.session_mut();
         let mut clips: Vec<ClipId> = Vec::new();
         for (t, i) in &doomed {

@@ -901,6 +901,10 @@ pub fn invoke_menu(app: &mut SoundApp, id: &str, path: &str) {
         let _ = app.run(id, json!({"value": true}));
         return;
     }
+    if id == "transport.record" {
+        let _ = app.record_from_window();
+        return;
+    }
     // Setup › MIDI › MIDI Studio opens the system's MIDI setup, as Pro Tools does (p.196).
     if id == "setup.midi_studio" {
         let _ = app.run(id, json!({"open": true}));
@@ -1062,6 +1066,11 @@ pub fn invoke_shortcut_dialog(app: &mut SoundApp, id: &str) -> bool {
     // Keys saved for one of these before it was refused (or typed into the state): the menu item says it is not available.
     if let Some(why) = not_implemented(id) {
         app.ui.say(crate::localized_format!("`{item}` isn't available yet: {why}", item = id, why = crate::localization::text(why)));
+        return true;
+    }
+    // Record from the window asks about takes over edit-locked clips, by whichever key.
+    if id == "transport.record" {
+        let _ = app.record_from_window();
         return true;
     }
     // The command of an item that opens a window does so from the window command, as the menu item does.

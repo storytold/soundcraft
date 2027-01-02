@@ -211,7 +211,7 @@ pub fn step(app: &mut SoundApp, ctx: &egui::Context) {
             .engine
             .transport_requests
             .iter()
-            .any(|r| matches!(r, soundcraft_engine::TransportRequest::Record | soundcraft_engine::TransportRequest::RecordInto(_)))
+            .any(|r| matches!(r, soundcraft_engine::TransportRequest::Record(_) | soundcraft_engine::TransportRequest::RecordInto(..)))
     {
         stop(app, "Finish or cancel the bounce before recording");
         return;

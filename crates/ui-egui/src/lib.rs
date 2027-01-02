@@ -877,6 +877,8 @@ struct TakeEnd {
     /// No Stop the user asked for ended the pass (the device went, the disk failed, the session
     /// closes): every loop pass it reached is kept.
     unasked: bool,
+    /// What the pass does with a take that would change an edit-locked clip.
+    over_edit_locked: soundcraft_engine::io::OverEditLocked,
     /// Stop moved the selection along before the take was placed: the edit and timeline selections of the pass, and where
     /// they went.
     followed: Option<((Range, Range), Range)>,
@@ -1072,6 +1074,11 @@ pub struct SoundApp {
     pub(crate) retro: app::RetroBuffer,
     /// The loop the transport is playing round, when it was started with one.
     play_loop: Option<Range>,
+    /// The edit selection as it stood when Pause was pressed, before Insertion Follows Playback
+    /// could turn it into a point. A resume plays this range (its loop or end), not the point.
+    /// A locate that keeps the pause on the current selection sets it to that selection.
+    /// It matters only while the engine reports the transport as paused.
+    paused_play_range: Option<Range>,
     /// This pass must leave the edit selection alone when it stops.
     auditioning: bool,
     /// Input this take lost to a slow disk, as last reported (ms).

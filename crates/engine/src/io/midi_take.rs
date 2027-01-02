@@ -85,7 +85,7 @@ pub enum MidiPass {
 /// What a record pass made of the MIDI that was played.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct MidiTake {
-    /// The clips made, one per track that received something.
+    /// The clips made, or the edit-locked clips recorded into, for each track that received something.
     pub clips: Vec<ClipId>,
     /// Places within the pass where input was dropped ([`MidiTakeEvent::LOST`]): the take is
     /// incomplete when this is not zero.
@@ -484,7 +484,9 @@ pub const MAX_MIDI_TAKE_EVENTS: usize = 1 << 20;
 /// MIDI and instrument track that is record-enabled now, each taking the events of its MIDI input
 /// (device and channel). `devices` names the devices by [`MidiTakeEvent::device`]. A track that
 /// received nothing gets no clip. One undo step ("Record"); with `same_pass` the clips join the
-/// step the audio takes of this pass already made. The result says where input was dropped
+/// step the audio takes of this pass already made. A take cuts a time-locked clip around itself and
+/// is recorded into an edit-locked MIDI clip ([`crate::edit::record_midi_take`]); it is never held.
+/// The result says where input was dropped
 /// during the pass.
 pub fn add_midi_recording(e: &mut Engine, range: Range, events: &[MidiTakeEvent], devices: &[String], same_pass: bool) -> MidiTake {
     let inputs = midi_record_inputs(e);
@@ -712,15 +714,21 @@ pub fn add_midi_recording_parts(e: &mut Engine, range: Range, parts: &[MidiTakeP
             .filter(|(_, _, seq, _)| !seq.notes.is_empty() || !seq.ctrls.is_empty() || !seq.sysex.is_empty())
             .collect()
     };
+    let mut report = std::mem::take(&mut e.locked_takes);
+    let mut locks = super::TakesOverLocked { over: e.over_edit_locked, report: &mut report };
     for (tid, name, seq, played) in takes {
         let s = e.session_mut();
         let cid = s.new_clip_id();
-        crate::edit::place_midi_take(s, tid, Clip::midi(cid, name, range.start, range.len(), seq));
+        // A note still held where the take begins ends there, rather than ringing over what was just played.
+        crate::edit::end_held_notes(s, tid, range.start, true);
+        // Restore Performance keeps the notes as played by the clip's id; a take recorded into an edit-locked
+        // clip hands them on to that clip ([`crate::edit::record_midi_take`]).
         if let Some(played) = played {
             s.midi_originals.insert(cid.0, played);
         }
-        out.clips.push(cid);
+        out.clips.extend(super::place_take_clips(s, tid, vec![Clip::midi(cid, name, range.start, range.len(), seq)], &mut locks));
     }
+    e.locked_takes = report;
     if !out.clips.is_empty() && !same_pass {
         e.push_undo("Record", before);
     }
@@ -788,9 +796,11 @@ fn set_edit_locked(e: &mut Engine, clips: &[ClipId], on: bool) {
 
 /// Put into the new clip `cid` what the clips of `made` on its track held within its range in
 /// `before`, the session without it: placing it cleared that. The first of them also gives it its
-/// name and colour. Muted and locked clips were not cleared.
+/// name and colour. Muted and locked clips were not cleared. An edit-locked `cid` is no new clip but one
+/// the take was recorded into, which keeps its own name and material.
 fn keep_made(s: &mut Session, before: &Session, cid: ClipId, made: &[ClipId]) {
-    let Some((track, range, ClipContent::Midi { sequence })) = s.find_clip(cid).map(|(t, c)| (t, c.range(), c.content.clone())) else { return };
+    let new = s.find_clip(cid).filter(|(_, c)| !c.edit_locked);
+    let Some((track, range, ClipContent::Midi { sequence })) = new.map(|(t, c)| (t, c.range(), c.content.clone())) else { return };
     let earlier: Vec<&Clip> = before
         .track(track)
         .into_iter()
