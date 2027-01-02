@@ -4,25 +4,28 @@ members = ["crates/*", "apps/*", "xtask"]
 default-members = ["crates/*", "apps/*", "xtask"]
 
 [workspace.package]
-version = "0.20.1"
+version = "0.21.0"
 edition = "2024"
 license = "MIT OR Apache-2.0"
 rust-version = "1.95"
 repository = "https://github.com/storytold/soundcraft"
 
 [workspace.dependencies]
-craft-score = { git = "https://github.com/storytold/craft-libs", rev = "a3fca1707941bce4768586661ccbb94c44ee46eb" }
-craft-xml = { version = "0.1.0", git = "https://github.com/storytold/craft-libs", rev = "a3fca1707941bce4768586661ccbb94c44ee46eb" }
-craft-mime = { version = "0.1.0", git = "https://github.com/storytold/craft-libs", rev = "a3fca1707941bce4768586661ccbb94c44ee46eb" }
+craft-score = { git = "https://github.com/storytold/craft-libs", rev = "2583574b78016f3be7f54336f52cf62546833370" }
+craft-xml = { version = "0.1.0", git = "https://github.com/storytold/craft-libs", rev = "2583574b78016f3be7f54336f52cf62546833370" }
+craft-mime = { version = "0.1.0", git = "https://github.com/storytold/craft-libs", rev = "2583574b78016f3be7f54336f52cf62546833370" }
+craft-i18n = { version = "0.1.0", git = "https://github.com/storytold/craft-libs", rev = "2583574b78016f3be7f54336f52cf62546833370" }
 # internal
 soundcraft-interchange = { path = "crates/interchange" }
 soundcraft-time = { path = "crates/time" }
+soundcraft-ltc = { path = "crates/ltc" }
 soundcraft-midi = { path = "crates/midi" }
 soundcraft-video = { path = "crates/video" }
 soundcraft-dsp = { path = "crates/dsp" }
 soundcraft-clap-host = { path = "crates/clap-host" }
 soundcraft-vst3-host = { path = "crates/vst3-host" }
 soundcraft-au-host = { path = "crates/au-host" }
+soundcraft-winmm-midi = { path = "crates/winmm-midi" }
 soundcraft-model = { path = "crates/model" }
 soundcraft-mix = { path = "crates/mix" }
 soundcraft-engine = { path = "crates/engine" }
@@ -41,47 +44,78 @@ log = "0.4"
 # All date/time conversion goes through chrono (no hand-rolled calendar code beyond the 400-year range extension; AGENTS.md).
 chrono = { version = "0.4.45", default-features = false, features = ["std"] }
 rayon = "1"
+# Realtime priority for the audio threads on Linux.
+thread-priority = "3.1.1"
 # Whether an output path is one of the inputs (the CLI refuses to replace an input unless asked).
 same-file = "1"
 proptest = "1"
 
 # audio
 rustfft = "6"
+# Plays .nam amp captures. MIT, pure Rust, no build script.
+nam-rs = "0.5.1"
 # AAF interchange: Compound File Binary (structured storage) container reader.
-cfb = "0.15"
+cfb = "0.17"
 # Session bundles (one file holding a session and its audio, for the browser): stored entries only.
 zip = { version = "9", default-features = false }
-cpal = "0.18"
+cpal = { git = "https://github.com/storytold/cpal", rev = "46a1628163deed5c3304e042897cf061df6e6ab1" }
+# The installed ASIO drivers by name, without loading them (soundcraft-playback's `asio` feature,
+# Windows only). Taken from the same storytold/cpal rev as `cpal` above; both `rev` values must move together.
+asio-sys = { git = "https://github.com/storytold/cpal", rev = "46a1628163deed5c3304e042897cf061df6e6ab1" }
 # MIDI input devices. Pinned: it talks to the system's MIDI service and runs on its threads.
-# Only soundcraft-playback depends on it, and only on Linux, macOS and Windows; there it builds
-# alsa (already used by cpal), coremidi + coremidi-sys, or the `windows` crate (already in the
-# tree). Its Android and web dependencies (jni, android-build, java-locator, dlopen2,
-# process_path, wasm-bindgen) are in Cargo.lock because the lock file covers every target, and
-# are never compiled for SoundCraft.
-midir = "=0.11.1"
+# Only soundcraft-playback depends on it, and only on Linux and macOS; there it builds alsa
+# (already used by cpal) or coremidi + coremidi-sys. MIDI input on macOS uses coremidi itself. On Windows, MIDI input goes through
+# soundcraft-winmm-midi (#1890). Its Android and web dependencies (jni, android-build,
+# java-locator, dlopen2, process_path, wasm-bindgen) are in Cargo.lock because the lock file
+# covers every target, and are never compiled for SoundCraft; its Windows one (`windows`) is
+# built only for the other crates that use it (cpal among them).
+midir = "=0.11.2"
+# MIDI input on macOS (#2255). The version midir uses, so there is one of it in the tree.
+coremidi = "0.9.2"
 
 # Which file paths stored in a session may be opened.
-craft-docpath = { version = "0.1.0", git = "https://github.com/storytold/craft-libs", rev = "a3fca1707941bce4768586661ccbb94c44ee46eb" }
+craft-docpath = { version = "0.1.0", git = "https://github.com/storytold/craft-libs", rev = "2583574b78016f3be7f54336f52cf62546833370" }
 
 # Video containers and bitstreams, shared with the other craft apps.
-craft-media = { version = "0.1.0", git = "https://github.com/storytold/craft-libs", rev = "a3fca1707941bce4768586661ccbb94c44ee46eb" }
+craft-media-catalog = { version = "0.1.0", git = "https://github.com/storytold/craft-libs", rev = "2583574b78016f3be7f54336f52cf62546833370" }
+craft-media = { version = "0.1.0", git = "https://github.com/storytold/craft-libs", rev = "2583574b78016f3be7f54336f52cf62546833370" }
 # H.264 and ProRes codecs shared with the other Craft apps.
-craft-video = { version = "0.1.0", git = "https://github.com/storytold/craft-libs", rev = "a3fca1707941bce4768586661ccbb94c44ee46eb", default-features = false, features = ["h264-decode", "prores", "mjpeg"] }
+craft-video = { version = "0.1.0", git = "https://github.com/storytold/craft-libs", rev = "2583574b78016f3be7f54336f52cf62546833370", default-features = false, features = ["h264-decode", "prores", "mjpeg"] }
 # Audio file formats, codecs and waveform overviews, shared with the other craft apps. It shares
 # types with craft-media, so both stay on one rev.
 # Standard MIDI Files and the note/controller model, shared with the other craft apps.
-craft-midi = { version = "0.1.0", git = "https://github.com/storytold/craft-libs", rev = "a3fca1707941bce4768586661ccbb94c44ee46eb", features = ["serde"] }
-craft-audio = { version = "0.1.0", git = "https://github.com/storytold/craft-libs", rev = "a3fca1707941bce4768586661ccbb94c44ee46eb", features = ["decode", "lossless-encode", "peaks", "serde"] }
-craft-time = { version = "0.1.0", git = "https://github.com/storytold/craft-libs", rev = "a3fca1707941bce4768586661ccbb94c44ee46eb" }
+craft-midi = { version = "0.1.0", git = "https://github.com/storytold/craft-libs", rev = "2583574b78016f3be7f54336f52cf62546833370", features = ["serde"] }
+craft-audio = { version = "0.1.0", git = "https://github.com/storytold/craft-libs", rev = "2583574b78016f3be7f54336f52cf62546833370", features = ["decode", "lossless-encode", "peaks", "serde"] }
+# Pan laws and the surround panner, shared with the other craft apps.
+craft-audio-dsp = { version = "0.1.0", git = "https://github.com/storytold/craft-libs", rev = "2583574b78016f3be7f54336f52cf62546833370" }
+# Crash-safe file replacement, shared with the other craft apps.
+craft-atomic = { version = "0.1.0", git = "https://github.com/storytold/craft-libs", rev = "2583574b78016f3be7f54336f52cf62546833370" }
+craft-time = { version = "0.1.0", git = "https://github.com/storytold/craft-libs", rev = "2583574b78016f3be7f54336f52cf62546833370" }
 # AAF property-stream framing, shared with the other craft apps.
-craft-aaf = { version = "0.1.0", git = "https://github.com/storytold/craft-libs", rev = "a3fca1707941bce4768586661ccbb94c44ee46eb" }
-craft-scraft-format = { version = "0.1.0", git = "https://github.com/storytold/craft-libs", rev = "a3fca1707941bce4768586661ccbb94c44ee46eb" }
+craft-aaf = { version = "0.1.0", git = "https://github.com/storytold/craft-libs", rev = "2583574b78016f3be7f54336f52cf62546833370" }
+craft-scraft-format = { version = "0.1.0", git = "https://github.com/storytold/craft-libs", rev = "2583574b78016f3be7f54336f52cf62546833370" }
 # craft-update: app-specific pretend versions apply to startup and manual checks.
-craft-update = { version = "=0.1.0", git = "https://github.com/storytold/craft-libs", rev = "a3fca1707941bce4768586661ccbb94c44ee46eb", features = ["egui"] }
-craft-mcp-server = { version = "=0.1.0", git = "https://github.com/storytold/craft-libs", rev = "a3fca1707941bce4768586661ccbb94c44ee46eb" }
+craft-update = { version = "=0.1.0", git = "https://github.com/storytold/craft-libs", rev = "2583574b78016f3be7f54336f52cf62546833370", features = ["ui"] }
+craft-mcp-server = { version = "=0.1.0", git = "https://github.com/storytold/craft-libs", rev = "2583574b78016f3be7f54336f52cf62546833370" }
+craft-nightly = { git = "https://github.com/storytold/craft-libs", rev = "2583574b78016f3be7f54336f52cf62546833370" }
+# Agents in the open window through the ArtCraft Launcher's switch: the link host and the Agents
+# page (`craft-automation`), and the CLI's live client and agent settings (`craft-control`).
+craft-automation = { version = "0.1.0", git = "https://github.com/storytold/craft-libs", rev = "2583574b78016f3be7f54336f52cf62546833370" }
+craft-control = { version = "0.1.0", git = "https://github.com/storytold/craft-libs", rev = "2583574b78016f3be7f54336f52cf62546833370" }
 
 # ui
-craft-ui = { version = "0.1.0", git = "https://github.com/storytold/craft-libs", rev = "a3fca1707941bce4768586661ccbb94c44ee46eb", features = ["serde"] }
+craft-ui = { version = "0.1.0", git = "https://github.com/storytold/craft-libs", rev = "2583574b78016f3be7f54336f52cf62546833370" }
+craft-browse = { version = "0.1.0", git = "https://github.com/storytold/craft-libs", rev = "2583574b78016f3be7f54336f52cf62546833370" }
+# Reads the manifests of the optional craft-fonts checkout (CRAFT_FONTS_DIR) in soundcraft-ui-egui's build.rs.
+craft-fonts-build = { version = "0.1.0", git = "https://github.com/storytold/craft-libs", rev = "2583574b78016f3be7f54336f52cf62546833370" }
+craft-behavior = { version = "0.1.0", git = "https://github.com/storytold/craft-libs", rev = "2583574b78016f3be7f54336f52cf62546833370" }
+# The framework runtime's host: the app's identity, its window services, its key overrides and the theme mode
+# the framework's components draw in (craft-libs).
+craft-host = { version = "0.1.0", git = "https://github.com/storytold/craft-libs", rev = "2583574b78016f3be7f54336f52cf62546833370" }
+craft-keymap = { version = "0.1.0", git = "https://github.com/storytold/craft-libs", rev = "2583574b78016f3be7f54336f52cf62546833370" }
+craft-menu = { version = "0.1.0", git = "https://github.com/storytold/craft-libs", rev = "2583574b78016f3be7f54336f52cf62546833370" }
+craft-theme = { version = "0.1.0", git = "https://github.com/storytold/craft-libs", rev = "2583574b78016f3be7f54336f52cf62546833370" }
+craft-window = { version = "0.1.0", git = "https://github.com/storytold/craft-libs", rev = "2583574b78016f3be7f54336f52cf62546833370" }
 egui = { version = "0.37" }
 # Resizable table columns (About ▸ Contributors / Models); no image loaders.
 egui_extras = { version = "0.37", default-features = false }
@@ -89,8 +123,8 @@ eframe = { version = "0.37", default-features = false }
 # Monotonic clock on native and the browser (the `web_time::Instant` panics-free equivalent).
 web-time = "1.1"
 egui_kittest = "0.37"
-rfd = "0.17"
-image = { version = "0.25", default-features = false, features = ["png"] }
+rfd = "0.18"
+image = { version = "0.25", default-features = false, features = ["png", "jpeg"] }
 
 [workspace.lints.rust]
 unsafe_code = "forbid"
@@ -108,8 +142,15 @@ opt-level = 2
 debug = false
 
 [profile.dev]
-opt-level = 1
+opt-level = 0
 debug = "line-tables-only"
+
+# Keep hot DSP and realtime mix code at opt-level = 1 so audio processing tests stay fast.
+[profile.dev.package.soundcraft-dsp]
+opt-level = 1
+
+[profile.dev.package.soundcraft-mix]
+opt-level = 1
 
 # symphonia's FLAC decoder overflows an i32 add on 32-bit LPC FLAC; the wrapped value is correct
 # (craft-audio README, "symphonia").
@@ -124,18 +165,18 @@ debug = 0
 
 # Keep the complete egui family and native event bridge on reviewed fork commits.
 [patch.crates-io]
-ecolor = { git = "https://github.com/storytold/egui.git", rev = "6d518fc799681571963842f95b55a6b68431b15a" }
-emath = { git = "https://github.com/storytold/egui.git", rev = "6d518fc799681571963842f95b55a6b68431b15a" }
-epaint = { git = "https://github.com/storytold/egui.git", rev = "6d518fc799681571963842f95b55a6b68431b15a" }
-epaint_default_fonts = { git = "https://github.com/storytold/egui.git", rev = "6d518fc799681571963842f95b55a6b68431b15a" }
-egui = { git = "https://github.com/storytold/egui.git", rev = "6d518fc799681571963842f95b55a6b68431b15a" }
-egui-winit = { git = "https://github.com/storytold/egui.git", rev = "6d518fc799681571963842f95b55a6b68431b15a" }
-egui-wgpu = { git = "https://github.com/storytold/egui.git", rev = "6d518fc799681571963842f95b55a6b68431b15a" }
-egui_glow = { git = "https://github.com/storytold/egui.git", rev = "6d518fc799681571963842f95b55a6b68431b15a" }
-egui_extras = { git = "https://github.com/storytold/egui.git", rev = "6d518fc799681571963842f95b55a6b68431b15a" }
-egui_kittest = { git = "https://github.com/storytold/egui.git", rev = "6d518fc799681571963842f95b55a6b68431b15a" }
-egui_system_font_provider = { git = "https://github.com/storytold/egui.git", rev = "6d518fc799681571963842f95b55a6b68431b15a" }
-eframe = { git = "https://github.com/storytold/egui.git", rev = "6d518fc799681571963842f95b55a6b68431b15a" }
-egui_demo_lib = { git = "https://github.com/storytold/egui.git", rev = "6d518fc799681571963842f95b55a6b68431b15a" }
-egui_inspection = { git = "https://github.com/storytold/egui.git", rev = "6d518fc799681571963842f95b55a6b68431b15a" }
-winit = { git = "https://github.com/storytold/winit.git", rev = "a517b3846ee8457d84ee4975110bfda6797c44dc" }
+ecolor = { git = "https://github.com/storytold/egui.git", rev = "3825167ffcd80f99c1c72993f084d7cd86c50ba9" }
+emath = { git = "https://github.com/storytold/egui.git", rev = "3825167ffcd80f99c1c72993f084d7cd86c50ba9" }
+epaint = { git = "https://github.com/storytold/egui.git", rev = "3825167ffcd80f99c1c72993f084d7cd86c50ba9" }
+epaint_default_fonts = { git = "https://github.com/storytold/egui.git", rev = "3825167ffcd80f99c1c72993f084d7cd86c50ba9" }
+egui = { git = "https://github.com/storytold/egui.git", rev = "3825167ffcd80f99c1c72993f084d7cd86c50ba9" }
+egui-winit = { git = "https://github.com/storytold/egui.git", rev = "3825167ffcd80f99c1c72993f084d7cd86c50ba9" }
+egui-wgpu = { git = "https://github.com/storytold/egui.git", rev = "3825167ffcd80f99c1c72993f084d7cd86c50ba9" }
+egui_glow = { git = "https://github.com/storytold/egui.git", rev = "3825167ffcd80f99c1c72993f084d7cd86c50ba9" }
+egui_extras = { git = "https://github.com/storytold/egui.git", rev = "3825167ffcd80f99c1c72993f084d7cd86c50ba9" }
+egui_kittest = { git = "https://github.com/storytold/egui.git", rev = "3825167ffcd80f99c1c72993f084d7cd86c50ba9" }
+egui_system_font_provider = { git = "https://github.com/storytold/egui.git", rev = "3825167ffcd80f99c1c72993f084d7cd86c50ba9" }
+eframe = { git = "https://github.com/storytold/egui.git", rev = "3825167ffcd80f99c1c72993f084d7cd86c50ba9" }
+egui_demo_lib = { git = "https://github.com/storytold/egui.git", rev = "3825167ffcd80f99c1c72993f084d7cd86c50ba9" }
+egui_inspection = { git = "https://github.com/storytold/egui.git", rev = "3825167ffcd80f99c1c72993f084d7cd86c50ba9" }
+winit = { git = "https://github.com/storytold/winit.git", rev = "60d49bec0ab21a0f085dd0f89587771d42fdeda4" }

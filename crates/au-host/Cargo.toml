@@ -13,6 +13,21 @@ serde.workspace = true
 thiserror.workspace = true
 log.workspace = true
 
+# The editor host window (an NSWindow holding the unit's Cocoa view), as in soundcraft-vst3-host.
+[target.'cfg(target_os = "macos")'.dependencies]
+objc2 = "0.6"
+objc2-foundation = { version = "0.3", default-features = false, features = ["std", "NSGeometry", "NSNotification", "NSObject", "NSString"] }
+objc2-app-kit = { version = "0.3", default-features = false, features = ["std", "NSApplication", "NSResponder", "NSView", "NSWindow", "NSGraphics"] }
+
+# The editor test finds its window in NSApp's window list.
+[target.'cfg(target_os = "macos")'.dev-dependencies]
+objc2-foundation = { version = "0.3", default-features = false, features = ["std", "NSArray", "NSEnumerator"] }
+objc2-app-kit = { version = "0.3", default-features = false, features = ["std", "NSScreen"] }
+
+[[test]]
+name = "editor_main_thread"
+harness = false
+
 # An isolated unsafe helper crate, like soundcraft-vst3-host: this crate
 # opts out of the workspace `unsafe_code = "forbid"` for itself only. It denies unsafe everywhere
 # and allows it solely on the FFI module (`src/ffi.rs`). The rest mirrors `[workspace.lints]`.
@@ -21,6 +36,7 @@ unsafe_code = "deny"
 
 [lints.clippy]
 cognitive_complexity = "deny"
+undocumented_unsafe_blocks = "deny"
 wildcard_imports = "deny"
 dbg_macro = "warn"
 todo = "warn"

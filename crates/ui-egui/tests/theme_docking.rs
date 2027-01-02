@@ -14,13 +14,18 @@ fn shared_panels_and_controls_follow_manual_and_live_system_appearance() {
             app.run(id, json!({})).unwrap();
         }
         let session = app.engine.session().clone();
-        let mut h = Harness::builder().with_size(vec2(1400.0, 1000.0)).with_pixels_per_point(scale).wgpu().build_ui_state(
-            |ui, app: &mut SoundApp| {
-                app.logic(&ui.ctx().clone());
-                app.ui(ui);
-            },
-            app,
-        );
+        let mut h = Harness::builder()
+            .with_context_setup(soundcraft_ui_egui::framework::install_headless)
+            .with_size(vec2(1400.0, 1000.0))
+            .with_pixels_per_point(scale)
+            .wgpu()
+            .build_ui_state(
+                |ui, app: &mut SoundApp| {
+                    app.logic(&ui.ctx().clone());
+                    app.ui(ui);
+                },
+                app,
+            );
         h.input_mut().max_texture_side = Some(8192);
         for (name, mode, system, light) in [
             ("dark", theme::ThemeMode::Dark, egui::Theme::Light, false),
@@ -37,6 +42,32 @@ fn shared_panels_and_controls_follow_manual_and_live_system_appearance() {
                 assert_eq!(h.state().ui.theme, mode);
                 assert_eq!(*h.state().engine.session(), session);
                 soundcraft_ui_egui::docking::validate(&h.state().ui.docking).unwrap();
+                // The MIDI Editor's piano roll paints the active theme's rows, not fixed dark ones.
+                let body = h.ctx.data(|d| d.get_temp::<egui::Rect>(egui::Id::unique("soundcraft-midi-body"))).expect("the MIDI Editor is drawn");
+                let roll = theme::Tokens::current().midi;
+                let rows: Vec<Color32> = h
+                    .output()
+                    .shapes
+                    .iter()
+                    .filter_map(|shape| match &shape.shape {
+                        // A row spans the roll's width at one pitch's height. The time scroll bar under the roll is as wide.
+                        egui::Shape::Rect(r)
+                            if body.contains_rect(r.rect)
+                                && r.rect.width() > body.width() / 2.0
+                                && r.rect.height() < 20.0
+                                && r.rect.bottom() < body.bottom() - 20.0 =>
+                        {
+                            Some(r.fill)
+                        }
+                        _ => None,
+                    })
+                    .collect();
+                assert!(!rows.is_empty(), "{name}: no piano-roll rows painted");
+                assert!(
+                    rows.iter().all(|c| [roll.row_white, roll.row_black].contains(c)),
+                    "{name}: piano-roll rows {:?} aren't the theme's",
+                    rows[0]
+                );
                 if let Some(directory) = std::env::var_os("CRAFT_UI_THEME_SHOTS").map(std::path::PathBuf::from) {
                     std::fs::create_dir_all(&directory).unwrap();
                     h.render().unwrap().save(directory.join(format!("sound-{name}-{width_name}-{scale}x.png"))).unwrap();

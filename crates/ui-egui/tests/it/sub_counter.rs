@@ -1,4 +1,5 @@
-//! Clicking the toolbar's Sub counter offers the time formats, as the Main counter does (#1374).
+//! The toolbar's second counter stands where the pointer's position is: a click there offers the time formats, as the
+//! Main counter does (#1374).
 
 use egui::{Event, Modifiers, PointerButton, Pos2, RawInput, Rect, Shape, epaint::ClippedShape, vec2};
 use soundcraft_time::TimeFormat;
@@ -17,6 +18,7 @@ impl Rig {
             app: SoundApp::new(soundcraft_engine::Engine::default(), None, Services::default()),
             shapes: Vec::new(),
         };
+        soundcraft_ui_egui::framework::install_headless(&r.ctx);
         r.frames(4);
         r
     }
@@ -65,12 +67,18 @@ fn the_sub_counter_menu_changes_its_format() {
     let mut r = Rig::new();
     let main = r.app.engine.session().edit.main_counter;
     assert_eq!(r.app.engine.session().edit.sub_counter, Some(TimeFormat::Samples));
-    let sub = r.text("Sub").expect("the Sub counter is in the toolbar");
+    assert!(r.text("Sub").is_none(), "the pointer's position is there until the Sub counter is asked for");
+    let place = r.text("Cursor").expect("the pointer's position is in the toolbar");
     let shown = r.count(TimeFormat::MinSecs.label());
-    r.click(sub);
-    assert_eq!(r.count(TimeFormat::MinSecs.label()), shown + 1, "clicking the Sub counter opens its format menu");
-    let item = r.text(TimeFormat::MinSecs.label()).expect("clicking the Sub counter lists the formats");
+    r.click(place);
+    assert_eq!(r.count(TimeFormat::MinSecs.label()), shown + 1, "clicking it opens the format menu");
+    let item = r.text(TimeFormat::MinSecs.label()).expect("the menu lists the formats");
     r.click(item);
     assert_eq!(r.app.engine.session().edit.sub_counter, Some(TimeFormat::MinSecs));
     assert_eq!(r.app.engine.session().edit.main_counter, main, "the Main counter keeps its format");
+    let sub = r.text("Sub").expect("the Sub counter took the place of the pointer's position");
+    r.click(sub);
+    let item = r.text("Cursor").expect("the menu leads back");
+    r.click(item);
+    assert!(r.text("Sub").is_none() && r.text("Cursor").is_some());
 }
