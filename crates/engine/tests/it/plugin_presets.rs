@@ -76,10 +76,12 @@ fn a_vst3_preset_is_found_and_changes_the_sound_until_undone() {
     e.execute("edit.undo", &json!({})).unwrap();
     assert!((peak(&e) - before).abs() < 1e-6);
 
-    // A value the session stores is sent after the state, so it has to become the preset's.
+    // A value the session stores has to become the preset's.
     run(&mut e, "mix.insert_params", json!({"params": {"7": 1.0}})).unwrap();
     run(&mut e, "mix.load_plugin_preset", json!({"path": found["presets"][0]["path"]})).unwrap();
     assert_eq!(stored(&e)["7"], 0.25, "the values shown are the preset's");
+    let track = e.session().tracks[0].id;
+    assert_eq!(soundcraft_mix::settled_values(e.session(), track, 0), [("7".to_string(), 0.25)], "and aren't sent on top of it");
     assert!(peak(&e) < before * 0.75, "before {before}, with the preset over a stored value {}", peak(&e));
 }
 
@@ -106,6 +108,8 @@ fn a_plugin_without_preset_files_says_so() {
     assert!(run(&mut e, "mix.plugin_presets", json!({})).unwrap_err().contains("built in"));
     let load = json!({"track": e.session().tracks[0].id.0, "slot": 0, "path": "a.vstpreset"});
     assert!(e.plugin_slots_moved("mix.load_plugin_preset", &load).is_empty(), "a refused load names no slot");
+    let mut e = engine_with(&format!("vst3:{}", class_of("Fixture Gain")), 200.0);
+    assert!(run(&mut e, "mix.plugin_presets", json!({"factory": true})).unwrap_err().contains("only for Audio Units"));
 }
 
 #[cfg(target_os = "macos")]
@@ -134,6 +138,41 @@ fn an_audio_unit_preset_changes_the_sound() {
     assert!(run(&mut e, "mix.load_plugin_preset", json!({"path": dir.path().join("Bright.aupreset")})).is_err());
 }
 
+/// The system's reverb: its own presets differ in how long it rings, and the one loaded is what the session keeps.
+#[cfg(target_os = "macos")]
+#[test]
+fn an_audio_units_own_presets_are_listed_and_loaded() {
+    let mut e = engine_with("au:aufx:rvb2:appl", 200.0);
+    let all = run(&mut e, "mix.plugin_presets", json!({"factory": true})).unwrap();
+    let number =
+        |part: &str| all["presets"].as_array().unwrap().iter().find(|p| p["name"].as_str().unwrap().contains(part)).unwrap()["factory"].clone();
+    let filtered = run(&mut e, "mix.plugin_presets", json!({"factory": true, "filter": "cathedral"})).unwrap();
+    assert_eq!(filtered["presets"][0]["factory"], number("Cathedral"), "{filtered}");
+    // A value set by hand before must not be sent over the preset.
+    let decay = soundcraft_au_host::plugin_info("au:aufx:rvb2:appl").unwrap().params.iter().find(|p| p.name.contains("Decay")).unwrap().id;
+    run(&mut e, "mix.insert_param", json!({"param": decay, "value": 0.01})).unwrap();
+    let mut heard = |name: &str| {
+        let loaded = run(&mut e, "mix.load_plugin_preset", json!({"factory": number(name)})).unwrap();
+        assert!(loaded["preset"].as_str().unwrap().contains(name), "{loaded}");
+        let ins = e.session().tracks[0].mixer.inserts[0].clone().unwrap();
+        let reopened = soundcraft_mix::create_instance(&ins.plugin, ins.state_bytes().as_deref(), 48_000.0, 512, 2).unwrap().plugin;
+        assert_eq!(reopened.param(decay), ins.params.get(decay).copied().or(reopened.param(decay)), "the stored values are the preset's");
+        reopened.param(decay).unwrap()
+    };
+    let (small, large) = (heard("Small Room"), heard("Cathedral"));
+    assert!(large > 2.0 * small && small > 0.01, "{small} s in the small room, {large} s in the cathedral");
+    for wrong in [json!({"factory": 9_999}), json!({"factory": "Cathedral"}), json!({"factory": number("Cathedral"), "path": "a.aupreset"})] {
+        assert!(run(&mut e, "mix.load_plugin_preset", wrong.clone()).is_err(), "{wrong}");
+    }
+    let moved = |mut p: Value| {
+        p["track"] = json!(e.session().tracks[0].id.0);
+        p["slot"] = json!(0);
+        e.plugin_slots_moved("mix.load_plugin_preset", &p).len()
+    };
+    assert_eq!(moved(json!({"factory": 1})), 1);
+    assert_eq!([moved(json!({"factory": "1"})), moved(json!({"path": 42}))], [0, 0], "a refused load names no slot");
+}
+
 #[test]
 fn an_insert_linked_to_it_takes_the_preset_too() {
     let class = class_of("Fixture Gain");
@@ -157,6 +196,73 @@ fn an_insert_linked_to_it_takes_the_preset_too() {
     assert_eq!((insert(0).state, insert(0).params), (insert(1).state, insert(1).params));
 }
 
+/// What the CLAP test plugin saves of itself: its gain, and a mode.
+fn clap_state(gain: f64) -> String {
+    let bytes: Vec<u8> = [gain, 0.0].into_iter().flat_map(f64::to_le_bytes).collect();
+    soundcraft_model::b64::encode(&bytes)
+}
+
+#[test]
+fn settings_kept_elsewhere_replace_all_of_a_hosted_plugins_in_one_undo_step() {
+    const SET: &str = "mix.set_plugin_settings";
+    let gain = "clap:org.soundcraft.test.gain";
+    crate::clap_e2e::install_fixture();
+    let mut e = engine_with(gain, 200.0);
+    let start = peak(&e);
+    run(&mut e, "mix.insert_params", json!({"params": {"7": 2.0}})).unwrap();
+    let loud = peak(&e);
+    run(&mut e, SET, json!({"plugin": gain, "state": clap_state(0.25), "params": {}, "preset": "Quiet"})).unwrap();
+    assert!(peak(&e) < start * 0.75, "the old value isn't sent over the state: {} of {start}", peak(&e));
+    assert_eq!(e.session().tracks[0].mixer.inserts[0].as_ref().unwrap().preset, "Quiet");
+    e.execute("edit.undo", &json!({})).unwrap();
+    assert!((peak(&e) - loud).abs() < 1e-6);
+    run(&mut e, SET, json!({"plugin": gain, "state": null, "params": {}})).unwrap();
+    assert!((peak(&e) - start).abs() < 1e-6, "no state is what the plugin starts with");
+
+    let revision = e.revision;
+    for bad in [
+        json!({"plugin": "clap:another", "state": null, "params": {}}),
+        json!({"plugin": gain, "params": {}}),
+        json!({"plugin": gain, "state": "not base64!", "params": {}}),
+        json!({"plugin": gain, "state": null, "params": {"no such": 1.0}}),
+        json!({"plugin": gain, "state": null, "params": {"7": "loud"}}),
+    ] {
+        assert!(run(&mut e, SET, bad.clone()).is_err(), "{bad}");
+        assert!(e.plugin_slots_moved(SET, &bad).is_empty(), "{bad}");
+    }
+    assert_eq!(e.revision, revision, "a refused one changes nothing");
+}
+
+/// A plugin that saves a setting another way than it takes it (the test plugin's mode B halves its gain) plays settings
+/// kept elsewhere as it did: a value its state already holds isn't sent on top, and one changed since is.
+#[test]
+fn a_value_the_kept_state_holds_is_not_sent_on_top_of_it() {
+    const SET: &str = "mix.set_plugin_settings";
+    let gain = "clap:org.soundcraft.test.gain";
+    crate::clap_e2e::install_fixture();
+    let mut e = engine_with(gain, 200.0);
+    let start = peak(&e);
+    run(&mut e, "mix.insert_params", json!({"params": {"7": 0.5, "3": 1.0}})).unwrap();
+    let (mut mix, _, mut reader) = live(&e);
+    play(&mut mix, &e);
+    let state = soundcraft_model::b64::encode(&reader.save_state().unwrap());
+    let was = peak(&e);
+    assert!(was < start * 0.75, "{was} of {start}");
+
+    let mut kept = json!({"plugin": gain, "state": state, "params": {"7": 0.5, "3": 1.0}, "held": ["7", "3"]});
+    run(&mut e, "mix.insert_params", json!({"params": {"7": 2.0, "3": 0.0}})).unwrap();
+    run(&mut e, SET, kept.clone()).unwrap();
+    assert!((peak(&e) - was).abs() < 1e-3, "{} as kept, {was} before", peak(&e));
+    assert_eq!(e.session().tracks[0].mixer.inserts[0].as_ref().unwrap().params["7"], 0.5, "the window still shows it");
+    run(&mut e, "mix.insert_params", json!({"params": {"7": 0.75}})).unwrap();
+    assert!(peak(&e) > was * 1.1, "a knob turned since is heard");
+
+    let revision = e.revision;
+    kept["held"] = json!([7]);
+    assert!(run(&mut e, SET, kept).is_err());
+    assert_eq!(e.revision, revision);
+}
+
 #[cfg(unix)]
 #[test]
 fn a_linked_folder_is_named_among_the_skipped() {
@@ -175,7 +281,7 @@ fn live(e: &Engine) -> (soundcraft_mix::MixEngine, Box<dyn soundcraft_dsp::Plugi
     let (editor, state) = (plugin.editor().unwrap(), plugin.state_reader().unwrap());
     let mut mix = soundcraft_mix::MixEngine::new(48_000.0, 512);
     mix.set_external_instances(true);
-    mix.adopt(vec![soundcraft_mix::PreparedInstance { track: spec.track, slot: spec.slot, id: spec.id, ch: spec.ch, plugin }]);
+    mix.adopt(vec![soundcraft_mix::PreparedInstance { track: spec.track, slot: spec.slot, id: spec.id, ch: spec.ch, plugin, values: None }]);
     (mix, editor, state)
 }
 

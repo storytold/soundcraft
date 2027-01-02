@@ -65,8 +65,10 @@ then), opened as two separate cpal streams. A mix block is as long as the device
 samples at most (a longer callback takes several), and the mix resamples to the device rate when they
 differ. ASIO is an opt-in build feature (see [`hardware-parity.md`](hardware-parity.md)).
 Long PCM WAV and AIFF sources at the session's
-rate play from disk, a few blocks at a time in memory; other sources are decoded whole into the
-`SourcePool`. Recordings are written to disk as they record, a long take going on in a new file.
+rate play from disk, a few blocks at a time in memory, and other long files are converted to one
+as they are imported; other sources (short ones, movie soundtracks, links to files that can't
+play as they are) are decoded whole into the `SourcePool`. Recordings are
+written to disk as they record, a long take going on in a new file.
 
 Files played from disk (`crates/mix/src/stream.rs`) share one memory limit for the whole app:
 about an eighth of the computer's memory (2 GB with 16 GB) unless `setup.disk_cache` or

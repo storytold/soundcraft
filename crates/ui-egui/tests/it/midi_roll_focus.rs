@@ -83,6 +83,19 @@ fn tab_to_roll(h: &mut Harness<'_, SoundApp>) {
     panic!("Tab never reached a note");
 }
 
+/// Reach the roll of a clip without notes, which is the Tab stop itself: only its focus makes Enter write.
+fn tab_to_empty_roll(h: &mut Harness<'_, SoundApp>) {
+    for _ in 0..400 {
+        press(h, Key::Tab);
+        if h.query_all_by_role(Role::Canvas)
+            .any(|n| n.accesskit_node().is_focused() && n.accesskit_node().label().is_some_and(|l| l.contains("MIDI Editor")))
+        {
+            return;
+        }
+    }
+    panic!("Tab never reached the empty roll");
+}
+
 /// Give the current note the focus as assistive technology would.
 fn focus_roll(h: &mut Harness<'_, SoundApp>) {
     let first = published(h).first().expect("a published note").0.clone();
@@ -421,6 +434,60 @@ fn an_edit_by_key_is_announced() {
     assert!(said(&h).contains(&name), "the moved note was not announced: {:?}", said(&h));
 }
 
+/// Snap to Scale holds for the keys of a focused note too, wherever the pointer is, and the new pitch is what is read.
+#[test]
+fn with_snap_to_scale_up_moves_a_focused_note_or_chord_by_a_scale_step() {
+    let (mut h, clip) = harness(&[60, 64, 67]);
+    h.state_mut().run("midi.scale", json!({"scale": "major", "root": "C"})).unwrap();
+    h.state_mut().run("midi.scale_snap", json!({"on": true})).unwrap();
+    focus_roll(&mut h);
+    let pitches = |h: &Harness<'_, SoundApp>| -> Vec<u8> { notes(h, clip).iter().map(|n| n.pitch).collect() };
+    press(&mut h, Key::ArrowUp);
+    assert_eq!(pitches(&h), [62, 64, 67], "C goes to D, past C sharp");
+    let read = focused(&h).unwrap();
+    assert!(read.starts_with(&format!("{},", soundcraft_midi::note_name(62))), "the focus is on {read}");
+    press(&mut h, Key::ArrowDown);
+    press_with(&mut h, Key::A, Modifiers::COMMAND);
+    press(&mut h, Key::ArrowUp);
+    assert_eq!(pitches(&h), [62, 65, 69], "C-E-G goes to D-F-A");
+    press_with(&mut h, Key::ArrowUp, Modifiers::SHIFT);
+    assert_eq!(pitches(&h), [74, 77, 81], "Shift still goes by an octave");
+}
+
+/// Snap to Scale holds for the notes Enter writes: the first one of an empty clip, and one after a note outside the scale,
+/// which goes past a note already at the pitch it snaps to.
+#[test]
+fn with_snap_to_scale_enter_writes_notes_of_the_scale() {
+    let d = soundcraft_midi::KeyScale::parse("D major").unwrap();
+    assert!(!d.contains(60));
+    for on in [true, false] {
+        let expected = if on { d.clamp_midi(60) } else { 60 };
+        for empty in [true, false] {
+            let (mut h, clip) = harness(if empty { &[] } else { &[60] });
+            h.state_mut().run("midi.scale", json!({"scale": "major", "root": "D"})).unwrap();
+            h.state_mut().run("midi.scale_snap", json!({"on": on})).unwrap();
+            if empty {
+                tab_to_empty_roll(&mut h);
+            } else {
+                // Where the new note would start.
+                let taken = json!({"clip": clip, "pitch": expected, "start_ticks": STEP / 2, "length_ticks": STEP / 2});
+                h.state_mut().run("midi.note_add", taken).unwrap();
+                h.run_steps(2);
+                focus_roll(&mut h);
+            }
+            let before = notes(&h, clip);
+            press(&mut h, Key::Enter);
+            let now = notes(&h, clip);
+            assert_eq!(now.len(), before.len() + 1, "Enter wrote a note");
+            let written = now.last().unwrap();
+            assert_eq!(written.pitch, expected, "snapping: {on}, empty clip: {empty}");
+            assert!(before.iter().all(|n| n.start + n.length <= written.start), "{written:?} is not after {before:?}");
+            let read = focused(&h).unwrap();
+            assert!(read.starts_with(&format!("{},", soundcraft_midi::note_name(written.pitch))), "the focus is on {read}");
+        }
+    }
+}
+
 /// Space plays and Undo works from a focused note, as from a fret or a step.
 #[test]
 fn space_and_undo_reach_the_session_from_a_focused_note() {
@@ -588,15 +655,7 @@ fn said(h: &Harness<'_, SoundApp>) -> Vec<String> {
 #[test]
 fn enter_adds_a_note_after_the_focused_one_and_the_next_keys_edit_it() {
     let (mut h, clip) = harness(&[]);
-    // The empty roll is the Tab stop: only its focus makes Enter write.
-    for _ in 0..400 {
-        press(&mut h, Key::Tab);
-        if h.query_all_by_role(Role::Canvas)
-            .any(|n| n.accesskit_node().is_focused() && n.accesskit_node().label().is_some_and(|l| l.contains("MIDI Editor")))
-        {
-            break;
-        }
-    }
+    tab_to_empty_roll(&mut h);
     press(&mut h, Key::Enter);
     assert_eq!(notes(&h, clip).len(), 1, "Enter wrote the first note");
     press(&mut h, Key::Enter);

@@ -104,6 +104,29 @@ fn alt_dragging_an_insert_copies_it() {
 }
 
 #[test]
+fn alt_on_the_press_copies_even_after_it_is_released() {
+    let mut h = mix();
+    let original = insert(&h, "Vox", 0);
+    let (from, to) = (slot(&h, 'A', "Vox"), slot(&h, 'B', "Gtr"));
+    h.hover_at(from.center());
+    h.step();
+    h.event(Event::PointerButton { pos: from.center(), button: egui::PointerButton::Primary, pressed: true, modifiers: Modifiers::ALT });
+    h.step();
+    h.hover_at(to.center());
+    h.step();
+    assert!(DragAndDrop::has_payload_of_type::<InsertDrag>(&h.ctx));
+    drop(&mut h, to);
+    assert_eq!(insert(&h, "Vox", 0), original, "the original stays");
+    assert_eq!(insert(&h, "Gtr", 1), original);
+
+    let next = slot(&h, 'D', "Vox");
+    drag(&mut h, from, next);
+    drop(&mut h, next);
+    assert_eq!(insert(&h, "Vox", 0), None, "a later plain drag still moves the insert");
+    assert_eq!(insert(&h, "Vox", 3), original);
+}
+
+#[test]
 fn escape_cancels_a_drag() {
     let mut h = mix();
     let (a, b) = (insert(&h, "Vox", 0), insert(&h, "Gtr", 1));

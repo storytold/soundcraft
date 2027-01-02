@@ -136,3 +136,66 @@ fn clip_looping_fit_to_grid_says_which_clips_were_not_looped() {
     assert!(status.contains("1 clip(s) were not looped"), "status was {status:?}");
     assert!(status.contains("locked"), "the reason is shown: {status:?}");
 }
+
+/// One Escape closes Clip Looping whether focus is in Number of Loops or in Loop Length.
+#[test]
+fn escape_closes_clip_looping_from_its_fields() {
+    for (role, field) in [(Role::SpinButton, "Number of Loops"), (Role::TextInput, "Loop Length")] {
+        let mut h = loop_editor(role, field);
+        h.key_press(egui::Key::Escape);
+        h.run_steps(3);
+        assert_eq!(h.state().dialogs.open_name(), None, "Escape closes Clip Looping from {field}");
+    }
+}
+
+fn loop_editor(role: Role, field: &str) -> Harness<'static, SoundApp> {
+    let mut app = SoundApp::new(soundcraft_engine::demo::demo_engine(), None, Services::default());
+    let clip = app.engine.session().track_by_name("Kick").unwrap().clips()[0].id;
+    app.run("edit.select", json!({"clips": [clip.0]})).unwrap();
+    menus::invoke_menu(&mut app, "clip.loop", "Clip > Loop...");
+    assert_eq!(app.dialogs.open_name(), Some("clip_looping"));
+    let mut h =
+        Harness::builder().with_context_setup(soundcraft_ui_egui::framework::install_headless).with_size(vec2(1600.0, 1000.0)).build_ui_state(
+            |ui, app: &mut SoundApp| {
+                let ctx = ui.ctx().clone();
+                app.logic(&ctx);
+                app.ui(ui);
+            },
+            app,
+        );
+    h.run_steps(4);
+    h.get_by_role_and_label(Role::RadioButton, field).click();
+    h.run_steps(2);
+    h.get_by_role_and_label(role, field).focus();
+    h.run_steps(3);
+    h
+}
+
+fn assert_loop_count(h: &Harness<'_, SoundApp>, count: usize) {
+    assert_eq!(h.state().dialogs.open_name(), None);
+    let clips = h.state().engine.session().track_by_name("Kick").unwrap().clips();
+    let repeated = clips.iter().find_map(|clip| clip.loop_id).expect("loop executed");
+    assert_eq!(clips.iter().filter(|clip| clip.loop_id == Some(repeated)).count(), count);
+}
+
+#[test]
+fn enter_in_both_loop_fields_submits_clip_looping() {
+    for (role, field) in [(Role::SpinButton, "Number of Loops"), (Role::TextInput, "Loop Length")] {
+        let mut h = loop_editor(role, field);
+        h.key_press(egui::Key::Enter);
+        h.run_steps(3);
+        assert_loop_count(&h, 4);
+    }
+}
+
+#[test]
+fn clearing_the_count_and_clicking_ok_uses_the_last_valid_loop_count() {
+    let mut h = loop_editor(Role::SpinButton, "Number of Loops");
+    h.event(egui::Event::Text("8".into()));
+    h.run_steps(2);
+    h.key_press(egui::Key::Backspace);
+    h.run_steps(2);
+    h.get_by_role_and_label(Role::Button, "OK").click();
+    h.run_steps(3);
+    assert_loop_count(&h, 8);
+}

@@ -37,6 +37,12 @@ pub(crate) fn hardware_input_start(name: &str) -> Option<usize> {
     parse_input_number(name.trim_start_matches("In "))
 }
 
+/// The zero-based input channel recording starts at for the hardware input route `name`: the one
+/// it names ([`hardware_input_start`]), else the first.
+pub fn recorded_input_start(name: &str) -> usize {
+    hardware_input_start(name).unwrap_or(0)
+}
+
 fn parse_input_number(input: &str) -> Option<usize> {
     input.split(['-', ' ']).next()?.parse::<usize>().ok().map(|n| n.saturating_sub(1))
 }

@@ -607,6 +607,67 @@ impl PreparedPathPdc {
         e.ring.prepend(&self.scratch[..channels], frames);
     }
 
+    /// Only for the isolated Commit render. Prefer Main when the track can be
+    /// heard there. With a separate cue, a return on Main may have a longer
+    /// wait than any route that actually plays the committed clip.
+    pub(crate) fn commit_wait(&mut self, s: &Session, track: &soundcraft_model::Track) -> (usize, usize) {
+        let main = self.main;
+        let mut waits = vec![None; self.arrivals.len()];
+        waits[0] = Some(main);
+        self.trace_returns(&mut waits);
+        let muted = track.mixer.mute || super::active_vca(s, track).is_some_and(|vca| vca.mixer.mute);
+        // Reuse the measured latencies to solve named paths and overlaps, as if
+        // all configured outputs fit. No device or second plugin render is needed.
+        let channels = super::MAX_HARDWARE_CHANNELS;
+        if s.outputs.len() > 1
+            && !super::audible_routes(s, track, muted).any(|(r, _)| self.commit_deadline(s, r, &waits).is_some())
+            && self.propagate(None)
+            && self.solve(s, channels, channels, 0)
+        {
+            // An output fed only by the omitted track still shares the track clock.
+            let floor = self.nodes.iter().filter(|n| !n.aux).map(Node::reach).max().unwrap_or(0);
+            for &(_, _, dest) in &self.output_spans {
+                if dest != 0 {
+                    waits[dest] = Some(self.arrivals[dest].max(floor));
+                }
+            }
+            self.trace_returns(&mut waits);
+        }
+        let deadline = |route| self.commit_deadline(s, route, &waits);
+        // Every connected path sets the clock, even one muted now. If only
+        // sends play, use the least delayed return as the reference, regardless
+        // of slot order. This is the dry output when one goes straight to Main.
+        let output = deadline(&track.mixer.output);
+        let first = track.mixer.sends.iter().flatten().filter_map(|send| deadline(&send.target)).chain(output).min().unwrap_or(main);
+        let sends = || super::audible_routes(s, track, muted).filter_map(|(r, _)| deadline(r)).max();
+        let primary = output.filter(|_| !muted).or_else(sends).or(output).unwrap_or(first);
+        (primary, primary - first)
+    }
+
+    /// Trace only paths that lead to an output. An unused bus cannot set a wait.
+    fn trace_returns(&self, waits: &mut [Option<usize>]) {
+        for n in self.nodes.iter().rev() {
+            let Some(i) = n.input else { continue };
+            let downstream = self.edges[n.first..n.end].iter().filter_map(|e| waits.get(e.dest).copied().flatten()).min();
+            if let Some(wait) = downstream {
+                let by = wait.saturating_sub(n.intrinsic);
+                waits[i] = Some(waits[i].map_or(by, |old| old.min(by)));
+            }
+        }
+    }
+
+    fn commit_deadline(&self, s: &Session, route: &Route, waits: &[Option<usize>]) -> Option<usize> {
+        match route {
+            Route::Main => waits[0],
+            Route::Hardware(name) => {
+                let i = super::output_index(s, name)?;
+                waits[if i == 0 { 0 } else { self.buses.len() + i }]
+            }
+            Route::Bus(id) => waits[*self.buses.get(id)?],
+            _ => None,
+        }
+    }
+
     pub(crate) fn bus(&self, id: BusId) -> Option<usize> {
         self.buses.get(&id).map(|&i| self.arrivals[i])
     }

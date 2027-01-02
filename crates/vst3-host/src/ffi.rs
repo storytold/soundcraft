@@ -58,6 +58,8 @@ use process::QUEUE_POINTS;
 pub(crate) use process::{BusBuffers, NoteEvent};
 #[cfg(test)]
 pub(crate) use process::{EventList, MemoryStream, ParamChanges};
+#[cfg(windows)]
+pub(crate) use window::{hide_thread_windows, install_key_hook};
 
 /// Most classes one factory may report (hostile-input cap).
 const MAX_CLASSES: i32 = 1024;
@@ -71,7 +73,7 @@ const MAX_BUS_CHANNELS: u32 = 64;
 /// Capacity of the per-block event lists (preallocated: `process` never allocates).
 pub(crate) const EVENT_CAP: usize = 4096;
 /// Most parameter queues per block (preallocated; the host's side is sized to the plugin, see
-/// `Instance::size_param_queues`). Matches [`MAX_PARAMS`] so `requeue_all_values`
+/// `Instance::size_param_queues`). Matches [`MAX_PARAMS`] so `requeue_host_values`
 /// (used by `prepare` and `reactivate`) can never drop an exposed parameter.
 pub(crate) const PARAM_QUEUE_CAP: usize = MAX_PARAMS as usize;
 const _: () = assert!(PARAM_QUEUE_CAP >= MAX_PARAMS as usize);
@@ -179,7 +181,7 @@ pub(crate) const MIDI_CHANNELS: usize = 16;
 /// The platform host window for plugin views.
 #[cfg(target_os = "macos")]
 #[path = "ffi/window/macos.rs"]
-mod window;
+pub(crate) mod window;
 
 /// The Windows host window: a top-level window owned by the app's active window (so it stays
 /// above it and has no taskbar button) whose client area is the plugin view's `HWND` parent.
@@ -539,7 +541,7 @@ mod tests {
             assert_ne!(q.getPoint(0, std::ptr::null_mut(), &mut v), sb::kResultOk);
         }
         let el = EventList::new(1);
-        let mut e = NoteEvent::On { channel: 9, time: 5, key: 60, velocity: 1.0 }.to_raw(2);
+        let mut e = NoteEvent::On { channel: 9, time: 5, key: 60, velocity: 1.0 }.to_raw(&soundcraft_dsp::SysExQueue::default(), 2);
         // SAFETY: as above.
         unsafe {
             assert_eq!(el.addEvent(&mut e), sb::kResultOk);

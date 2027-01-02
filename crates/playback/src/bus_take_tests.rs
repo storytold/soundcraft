@@ -209,6 +209,65 @@ fn a_pass_that_ends_by_itself_holds_the_bus_up_to_the_end() {
     assert_bus(&s, bus, &take, 1_000, "up to the end");
 }
 
+/// The last punched frame reaches the bus after punch-out. Post-roll may be shorter
+/// than that delay, or the app may see the next block well after the bus caught up.
+#[test]
+fn a_punched_bus_stops_exactly_at_the_selection_during_post_roll() {
+    for post_roll in [120, 2_400] {
+        let (s, bus) = session();
+        let mut pass = Pass::new(&format!("bus-post-roll-{post_roll}"), &s, bus, ChannelFormat::Stereo);
+        let start = 1_000;
+        let frames = 4 * CALLBACK;
+        let punch = Range::new(start + 400, start + frames as i64);
+        let end = punch.end + post_roll;
+        pass.record(None);
+        pass.tx.send(Cmd::Punch(Some(punch), false)).unwrap();
+        pass.play(start, Some(end), None);
+        pass.callbacks(4);
+        assert_eq!(pass.position(), punch.end);
+        assert_eq!(pass.recorder.taken(), (frames - LATE) as u64, "the last frames are still on their way");
+        pass.callbacks(1);
+        assert_eq!(pass.recorder.taken(), frames as u64);
+        assert_eq!(pass.position(), end.min(punch.end + CALLBACK as i64));
+        pass.callbacks(5);
+        assert!(!pass.playing());
+        let take = pass.take();
+        assert_eq!(take[0].len(), frames, "the bus records no post-roll");
+        assert_bus(&s, bus, &take, start, "pre-roll and the complete punch");
+    }
+}
+
+#[test]
+fn short_post_roll_finishes_a_late_bus_while_midi_waits_for_the_heard_punch() {
+    let (s, bus) = session();
+    let mut pass = Pass::new("bus-midi-post-roll", &s, bus, ChannelFormat::Stereo);
+    let feed = Arc::new(midi::MidiFeed::default());
+    feed.set_connected(1);
+    feed.set_clock(1_000);
+    pass.shared.output_latency.observe(Some(std::time::Duration::from_millis(10)), 480, 48_000);
+    pass.tx.send(Cmd::Midi(Arc::clone(&feed))).unwrap();
+    pass.record(None);
+    let punch = Range::new(0, 2_800);
+    let end = punch.end + 120;
+    pass.tx.send(Cmd::Punch(Some(punch), true)).unwrap();
+    pass.play(0, Some(end), None);
+    pass.callbacks(5);
+    assert_eq!((pass.position(), pass.playing()), (end, true));
+    // At the next callback the event is 7 ms old. It belongs to the selection even
+    // though the app has already reached the end of the post-roll.
+    feed.set_clock(67_000);
+    feed.receive(0, &[0x90, 60, 100]);
+    feed.set_clock(74_000);
+    pass.callbacks(1);
+    let mut events = Vec::new();
+    feed.take_recorded(&mut events);
+    assert_eq!(events.iter().map(|e| e.at).collect::<Vec<_>>(), [3_500 - 480 - 336]);
+    assert_eq!((pass.position(), pass.playing()), (end, false));
+    let take = pass.take();
+    assert_eq!(take[0].len(), punch.end as usize);
+    assert_bus(&s, bus, &take, 0, "short post-roll with MIDI");
+}
+
 /// For MIDI the pass is over at its end, also when Stop comes while it waits for the bus: a key held that long doesn't
 /// make the take longer, and one pressed meanwhile isn't in it.
 #[test]
@@ -423,7 +482,7 @@ fn monitored_bus(name: &str, round: Range, punch: Option<Range>) -> Pass {
     s.edit.set_flag(soundcraft_mix::MONITOR_ARMED_INPUT, true);
     let pass = Pass::new(name, &s, bus, ChannelFormat::Stereo);
     pass.record(None);
-    pass.tx.send(Cmd::Punch(punch)).unwrap();
+    pass.tx.send(Cmd::Punch(punch, false)).unwrap();
     pass.play(round.start, None, Some(round));
     pass
 }
