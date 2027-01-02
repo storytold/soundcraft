@@ -1,6 +1,7 @@
 //! Integration tests, built as one test binary: each file is a module.
 
 mod aaf_export;
+mod aaf_import;
 mod armed_input_monitoring;
 mod automation_follows_slip;
 mod autosave_kill;
@@ -81,4 +82,5 @@ mod width_pan;
 
 #[cfg(any(unix, windows))]
 mod media_relink;
+mod send_automation;
 mod track_bounce;
