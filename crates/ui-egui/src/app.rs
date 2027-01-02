@@ -18,6 +18,7 @@ pub(crate) use midi::RetroBuffer;
 pub(crate) mod playback;
 pub(crate) mod plugin_watch;
 mod plugins;
+mod wait_note;
 
 #[cfg(test)]
 pub(crate) use audio::InputDriver;
@@ -289,6 +290,10 @@ impl SoundApp {
             sim: None,
             record_hint: None,
             record_ready_lost: None,
+            note_wait: false,
+            note_start: None,
+            record_ready_asked: None,
+            note_lead: None,
             quit_requested: false,
             take_at_quit: false,
             quit_keeps_work: false,
@@ -672,6 +677,7 @@ impl SoundApp {
         self.write_automation();
         self.autosave();
         self.service_midi(self.uptime);
+        self.service_wait_for_note(ctx);
         self.service_midi_output(self.uptime);
         self.update_midi_preview();
         // Not while the output device's answer is outstanding: the input opens on this thread,

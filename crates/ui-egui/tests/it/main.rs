@@ -205,6 +205,7 @@ mod value_forms;
 mod vca_menu;
 mod video_separate;
 mod video_window;
+mod wait_for_note;
 mod waveform;
 mod whole_labels;
 mod window_configurations;

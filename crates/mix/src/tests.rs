@@ -8697,6 +8697,31 @@ fn a_lost_ports_controllers_are_reset_and_the_other_ports_kept() {
     assert!(heard.lock().unwrap().is_empty());
 }
 
+/// A start that keeps what is played live ([`MixEngine::start_at`]) resets the instrument's
+/// controllers to the clips' values, then sends the live ones again: a bend held while the
+/// transport starts is not undone.
+#[test]
+fn a_start_that_keeps_live_input_sends_its_controllers_again() {
+    let (s, _, mut eng, heard) = ears_session();
+    let ev = |status, data1, data2| LiveMidi { offset: 0, port: 0, status, data1, data2, echo: false };
+    // Stopped: a bend, then the mod wheel.
+    eng.monitor_only = true;
+    eng.midi.extend([ev(0xE0, 0, 0x7F), ev(0xB0, 1, 90)]);
+    render_block(&mut eng, &s, 0);
+    eng.midi.clear();
+    heard.lock().unwrap().clear();
+    // The transport starts at the same place.
+    eng.monitor_only = false;
+    eng.start_at(0);
+    render_block(&mut eng, &s, 0);
+    let resets = (0..16u8).map(|channel| (0, [0xB0 | channel, 121, 0]));
+    let expected: Vec<_> = resets.chain([(0, [0xE0, 0, 0x7F]), (0, [0xB0, 1, 90])]).collect();
+    assert_eq!(std::mem::take(&mut *heard.lock().unwrap()), expected);
+    // Only the first block of the pass sends them.
+    render_block(&mut eng, &s, 512);
+    assert!(heard.lock().unwrap().is_empty());
+}
+
 #[test]
 fn a_clip_controller_at_the_start_of_the_block_a_port_is_lost_in_keeps_its_new_value() {
     use soundcraft_midi::{CtrlEvent, CtrlKind, Sequence};

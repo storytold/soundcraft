@@ -50,7 +50,7 @@ pub(super) fn transport_window(app: &mut SoundApp, ctx: &egui::Context) {
                     }
                     let record = cmd == "transport.record_ready";
                     let resp = if record {
-                        let name = crate::toolbar::record_tip(mac);
+                        let name = crate::toolbar::record_tip(mac, app.pass_waits_for_note());
                         let resp = crate::widgets::icon_button(ui, size, icon, crate::toolbar::record_lit(app, ui.ctx()), &name);
                         // Its state for assistive technology holds while the button flashes.
                         let on = app.engine.transport.recording || app.record_ready();
@@ -115,7 +115,18 @@ pub(super) fn transport_window(app: &mut SoundApp, ctx: &egui::Context) {
                     let e = &app.engine.session().edit;
                     (e.click, e.countoff, e.midi_merge, e.loop_record, e.pre_post_roll)
                 };
+                // Wait for Note: lit while on, flashing while the transport waits for a MIDI event.
+                let wait_for_note = app.wait_for_note();
+                let wait_lit = crate::toolbar::note_wait_lit(app, ui.ctx()).unwrap_or(wait_for_note);
                 bar("Transport options").show(ui, |ui, _| {
+                    let resp = ui.selectable_label(wait_lit, crate::localization::text("Wait for Note"));
+                    // Its state for assistive technology holds while it flashes.
+                    resp.widget_info(|| {
+                        egui::WidgetInfo::selected(egui::Role::Button, true, wait_for_note, crate::localization::text("Wait for Note"))
+                    });
+                    if resp.on_hover_text(crate::toolbar::wait_for_note_tip()).clicked() {
+                        let _ = app.run("options.wait_for_note", json!({}));
+                    }
                     for (label, on, cmd) in [
                         ("Click", click, "options.click"),
                         ("Count Off", countoff, "options.countoff"),
@@ -513,6 +524,8 @@ mod tests {
             let name = crate::localization::text(name);
             assert!(controls.query_by_role_and_label(Role::Button, name).is_some(), "{name} is a button of the bar");
         }
+        // Record is named as the toolbar's Record button: it arms the transport (Record Ready).
+        assert!(controls.query_by_label_contains("Record Ready").is_some(), "Record is a button of the bar");
         // The last option is inside its bar, not cut off at the window's edge.
         let options = h.get_by_role_and_label(Role::Toolbar, "Transport options");
         assert!(options.rect().contains_rect(options.get_by_label("Pre/Post").rect()), "Pre/Post is cut off");
