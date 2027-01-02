@@ -489,6 +489,9 @@ pub(crate) struct AudioState {
     /// Ports ([`midi_port_bit`]) that lost events and still have to let go of their notes in
     /// the engine: it is told with the next block it renders.
     midi_lost: u64,
+    /// Events this callback could not keep for playing. They count as unplayed once it is known
+    /// that a track hears live MIDI ([`midi::MidiFeed::unplayed`]).
+    midi_unplayed: usize,
     /// The audition queue's place of `mix.audition[0]`: the auditions taken for the next block
     /// are the ones from there on, in order ([`AudioState::take_auditions`]).
     audition_from: usize,
@@ -746,6 +749,7 @@ impl AudioState {
             midi_pending: Vec::with_capacity(MIDI_WAITING),
             midi_delay: 0,
             midi_lost: 0,
+            midi_unplayed: 0,
             audition_from: 0,
             audition_cut: 0,
             preview: crate::preview::PreviewOut::default(),
@@ -1516,6 +1520,7 @@ impl AudioState {
         // The lost ports whose mark is not in the take yet. Each goes in where its loss was.
         let mut marks = input_lost;
         let mut unplayed = 0u64;
+        let mut rejected = 0;
         while let Some((stamp, e)) = feed.next() {
             // The event that starts the pass arrived after the callback began to read the queue
             // (it is noted before it is in the queue): what follows it in the queue, a mark of a
@@ -1606,10 +1611,13 @@ impl AudioState {
             // counted no more often than there are ports.
             if unplayed & midi_port_bit(e.port) == 0 && self.midi_pending.len() >= self.midi_pending.capacity() {
                 let most = busiest_port(&self.midi_pending);
+                let pending = self.midi_pending.len();
                 self.midi_pending.retain(|(_, p)| most & midi_port_bit(p.port) == 0);
+                rejected += pending - self.midi_pending.len();
                 unplayed |= most;
             }
             if unplayed & midi_port_bit(e.port) != 0 {
+                rejected += 1;
                 continue;
             }
             // Due a callback after it arrived, and not before what arrived ahead of it: the
@@ -1644,6 +1652,7 @@ impl AudioState {
             flag_seen(&mut self.midi_flag_seen, 1u64 << bit, lost_time.get(usize::from(bit)).copied().unwrap_or(i64::MIN));
         }
         self.midi_lost(unplayed);
+        self.midi_unplayed += rejected;
         heard
     }
 
@@ -1652,6 +1661,7 @@ impl AudioState {
     /// (A take already has them: `capture_midi` wrote them down.)
     fn drop_midi(&mut self) {
         self.midi_pending.clear();
+        self.midi_unplayed = 0;
         self.midi_lost = u64::MAX;
     }
 
@@ -2291,6 +2301,12 @@ impl AudioState {
         let first = main_first_channel(&self.session, main);
         if !midi_live {
             self.drop_midi();
+        }
+        let unplayed = std::mem::take(&mut self.midi_unplayed);
+        if unplayed != 0
+            && let Some(feed) = &self.midi
+        {
+            feed.count_unplayed(unplayed);
         }
         // The compensation of the block this fill's first frame comes from.
         let mut first_latency = None;

@@ -385,7 +385,9 @@ If that happens during a record pass, the status line says the take is incomplet
 that were held end at that point in the clip. The status line also says so when the audio engine
 did not answer at the end of the pass (an audio device that stopped): the last notes played may
 then be missing, and a new pass that records MIDI does not start until the audio engine answers. The MIDI inputs section of Setup › Playback Engine
-shows how many messages were dropped.
+shows input queue drops and live playback queue drops separately. Live playback overflow
+does not remove events from the recorded take, and it is only counted while a track plays the
+keyboard (record-enabled or input-monitored).
 
 A SysEx message that cannot be recorded whole is left out of the take, and the status line says
 so: one that is broken (cut off by another message from the device; clock and other real-time
@@ -399,7 +401,8 @@ Notes are not affected.
 
 `ui.inspect` reports `midi_inputs` (name, enabled, open), `midi_events` (messages received so
 far; each delivery of a SysEx message counts, so the number keeps moving during a long dump) and
-`midi_events_dropped`. See [control-protocol.md](control-protocol.md).
+`midi_events_dropped` for input queue drops. `midi_events_unplayed` counts live playback overflow
+losses, including pending events discarded on an affected port. See [control-protocol.md](control-protocol.md).
 
 `setup.midi_input_devices {"enable": [names], "disable": [names]}` switches devices as the
 checkboxes do; the reply lists each device's `name`, `enabled` and `open`. Without the window it

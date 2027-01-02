@@ -5233,6 +5233,7 @@ fn a_midi_keyboard_plays_and_records_through_a_record_enabled_instrument() {
     // had heard the frame before it.
     assert_eq!((rec[0].at, rec[1].at), (48_000 + 1023, 48_000 + 2047));
     assert_eq!(feed.take_recorded_lost(), 0);
+    assert_eq!((feed.dropped(), feed.unplayed()), (0, 0), "ordinary playing and recording report no loss");
 }
 
 /// Port 0 sends controllers for some callbacks, each time as many as the queue from the devices
@@ -5846,6 +5847,56 @@ fn a_full_midi_queue_releases_the_held_note_and_the_pedal_of_its_port_only() {
 }
 
 #[test]
+fn live_midi_queue_overflow_counts_unplayed_events_without_losing_the_take() {
+    let (mut st, tx, feed, ..) = keyboard_session();
+    feed.set_connected(2);
+    tx.send(Cmd::Recording(true, 0)).unwrap();
+    tx.send(Cmd::Play { id: 0, from: 0, end: None, looped: None }).unwrap();
+    heard(&mut st, 1);
+
+    // As much as can wait is not a loss yet.
+    let sent = fill_waiting_midi(&mut st, &feed);
+    assert_eq!((feed.dropped(), feed.unplayed()), (0, 0));
+    // The callback that takes in the rest has more waiting than it can hold.
+    feed.receive(1, &[0x90, 72, 100]);
+    heard(&mut st, 1);
+
+    assert_eq!(feed.dropped(), 0, "all events reached the audio callback");
+    let unplayed = feed.unplayed();
+    assert!(unplayed > 0 && unplayed < sent as u64, "what did not play is counted, not what did: {unplayed} of {sent}");
+    let mut recorded = Vec::new();
+    feed.take_recorded(&mut recorded);
+    assert_eq!(recorded.len(), sent + 1, "the take keeps all events and has no loss mark");
+    // Later callbacks find nothing new to count.
+    heard(&mut st, 4);
+    assert_eq!(feed.unplayed(), unplayed);
+}
+
+/// Events that find the waiting list full while no track hears live MIDI any more are not a loss:
+/// nothing would have played them. The take they belong to keeps them.
+#[test]
+fn live_midi_that_no_track_was_going_to_play_is_not_counted_as_unplayed() {
+    for monitored in [false, true] {
+        let (mut st, tx, feed, mut s, t) = keyboard_session();
+        tx.send(Cmd::Recording(true, 0)).unwrap();
+        tx.send(Cmd::Play { id: 0, from: 0, end: None, looped: None }).unwrap();
+        heard(&mut st, 1);
+        let sent = fill_waiting_midi(&mut st, &feed);
+        feed.receive(0, &[0xB0, 1, 0]);
+        // The track is taken out of record in the callback whose events no longer fit.
+        let track = s.track_mut(t).unwrap();
+        track.mixer.record_arm = false;
+        track.mixer.input_monitor = monitored;
+        tx.send(Cmd::Session(Arc::new(s), Vec::new(), None)).unwrap();
+        heard(&mut st, 1);
+        assert_eq!(feed.unplayed() > 0, monitored, "counted only while a track plays the keyboard");
+        let mut recorded = Vec::new();
+        feed.take_recorded(&mut recorded);
+        assert_eq!(recorded.len(), sent + 1, "the take keeps every event either way");
+    }
+}
+
+#[test]
 fn a_note_on_queued_before_lost_events_is_not_played_after_the_release() {
     let (mut st, _tx, feed, ..) = keyboard_session();
     // One callback's worth: a key goes down, the flood drops its note-off.
@@ -5947,6 +5998,7 @@ fn lost_midi_input_is_written_into_the_take() {
     assert!(lost[0].at >= rec[0].at, "the held note ends at or after its start");
     assert!(!rec.iter().any(|e| e.status == 0x80), "its note-off was among the dropped events");
     assert!(feed.dropped() > 0);
+    assert_eq!(feed.unplayed(), 0, "device-queue losses are reported separately");
 }
 
 /// The MIDI Keyboard window closing during a pass is written into the take as the close; a drop

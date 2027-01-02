@@ -613,6 +613,8 @@ pub struct MidiFeed {
     lost_at: Vec<AtomicI64>,
     /// Events dropped on the way to the audio thread so far.
     dropped: AtomicU64,
+    /// Events dropped from live playback by an overflowing audio-thread queue.
+    unplayed: AtomicU64,
     /// Recorded events the UI thread never got, until it asks.
     recorded_lost: AtomicU32,
     /// The last recorded event was dropped: the next one is preceded by a [`RecordedMidi::LOST`].
@@ -702,6 +704,7 @@ impl Default for MidiFeed {
             keys_down: (0..64 * KEY_WORDS).map(|_| AtomicU64::new(0)).collect(),
             pedal_down: (0..64).map(|_| AtomicU16::new(0)).collect(),
             dropped: AtomicU64::new(0),
+            unplayed: AtomicU64::new(0),
             recorded_lost: AtomicU32::new(0),
             record_gap: AtomicBool::new(false),
             captures_done: AtomicU64::new(0),
@@ -1528,6 +1531,15 @@ impl MidiFeed {
     /// Events dropped on the way to the audio thread so far (a full queue).
     pub fn dropped(&self) -> u64 {
         self.dropped.load(Ordering::Relaxed)
+    }
+
+    /// Events lost to a full live playback queue, including pending events cleared for its ports.
+    pub fn unplayed(&self) -> u64 {
+        self.unplayed.load(Ordering::Relaxed)
+    }
+
+    pub(crate) fn count_unplayed(&self, count: usize) {
+        self.unplayed.fetch_add(count as u64, Ordering::Relaxed);
     }
 
     /// How many events arrived so far, and the last one.
