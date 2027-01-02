@@ -63,6 +63,50 @@ fn a_config_that_fails_to_build_falls_through_to_the_next() {
     assert_eq!(won.map(|(n, _)| n), Some(2));
 }
 
+/// On JACK a build can fail because a system port went away while cpal was connecting to it;
+/// tried once, that moment left the player on the silent clock.
+#[test]
+fn a_jack_output_is_tried_again_before_it_is_given_up() {
+    use stream::{after_open_error, built, first_output_started};
+    let config = |buffer_size| cpal::StreamConfig { channels: 2, sample_rate: 48_000, buffer_size };
+    let (fixed, default) = (config(cpal::BufferSize::Fixed(256)), config(cpal::BufferSize::Default));
+    let picked = (fixed, cpal::SampleFormat::F32, None);
+    // The configurations built, in order, when the first `failing` builds fail, and the one that opened.
+    let open = |jack: bool, failing: usize, kind: cpal::ErrorKind| {
+        let mut tried = Vec::new();
+        let won = first_output_started(
+            output_attempts(Some(picked), None, None),
+            |attempt| {
+                built(jack, || {
+                    tried.push(attempt.config);
+                    if tried.len() <= failing { Err(cpal::Error::new(kind)) } else { Ok(Fake { starts: true }) }
+                })
+            },
+            start_stream,
+            after_open_error,
+        );
+        (tried, won.map(|(attempt, _)| attempt.config))
+    };
+    // A passing failure: the second try has the same configuration, also after an error that ends
+    // the tries elsewhere.
+    for kind in [cpal::ErrorKind::BackendError, cpal::ErrorKind::DeviceNotAvailable] {
+        assert_eq!(open(true, 1, kind), (vec![fixed, fixed], Some(fixed)), "{kind:?}");
+    }
+    assert_eq!(open(true, 9, cpal::ErrorKind::BackendError), (vec![fixed, fixed, default, default], None));
+    // Other hosts: each configuration once, as before.
+    assert_eq!(open(false, 9, cpal::ErrorKind::BackendError), (vec![fixed, default], None));
+}
+
+/// A remembered JACK interface that is unplugged leaves the stream on the default output, as an
+/// unavailable device does on other hosts: wiring it to the missing ports would fail and end on
+/// the silent clock.
+#[test]
+fn an_output_that_was_already_gone_is_not_wired() {
+    assert_eq!(stream::wire_target(Some("jack-ports:Scarlett"), None), None);
+    assert_eq!(stream::wire_target(Some("jack-ports:Scarlett"), Some(2)), Some("jack-ports:Scarlett"));
+    assert_eq!(stream::wire_target(None, None), None);
+}
+
 /// Build a cpal configuration range for tests with a 64..1024-frame buffer.
 fn range(channels: u16, min: u32, max: u32, format: cpal::SampleFormat) -> cpal::SupportedStreamConfigRange {
     cpal::SupportedStreamConfigRange::new(channels, min, max, cpal::SupportedBufferSize::Range { min: 64, max: 1024 }, format)

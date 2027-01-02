@@ -1,7 +1,7 @@
 //! Further output devices in Setup › Playback Engine, for an interface that the system shows as one
 //! device per pair of outputs (WASAPI).
 use soundcraft_playback::AudioConfig;
-use soundcraft_playback::devices::{AudioSystem, DeviceInfo, saved_device};
+use soundcraft_playback::devices::{AudioSystem, DeviceInfo, listed_as, saved_name, telling_name};
 use soundcraft_playback::extra::{self, ExtraOutput, ExtraState, ExtraStatus};
 
 use crate::SoundApp;
@@ -16,28 +16,28 @@ fn outputs(o: &ExtraOutput) -> String {
 
 /// The main output device that `draft` chooses.
 fn main_device<'a>(draft: &AudioConfig, sys: &'a AudioSystem) -> Option<&'a DeviceInfo> {
-    draft.output.as_deref().and_then(|name| saved_device(&sys.outputs, name)).or_else(|| sys.outputs.iter().find(|d| d.is_default))
+    draft.output.as_deref().and_then(|name| listed_as(&sys.outputs, name)).or_else(|| sys.outputs.iter().find(|d| d.is_default))
 }
 
 /// The devices of `sys` that play nothing yet in `draft`.
 fn free<'a>(draft: &AudioConfig, sys: &'a AudioSystem) -> Vec<&'a DeviceInfo> {
     let main = main_device(draft, sys);
     let used = |d: &DeviceInfo| {
-        main.is_some_and(|m| m.name == d.name)
-            || draft.extra_outputs.iter().any(|o| saved_device(&sys.outputs, &o.device).is_some_and(|u| u.name == d.name))
+        main.is_some_and(|m| m.id == d.id) || draft.extra_outputs.iter().any(|o| listed_as(&sys.outputs, &o.device).is_some_and(|u| u.id == d.id))
     };
-    sys.outputs.iter().filter(|d| d.max_channels > 0 && !used(d)).collect()
+    sys.outputs.iter().filter(|d| d.offered && d.max_channels > 0 && !used(d)).collect()
 }
 
 /// `device` with the outputs after all those in use: `main` on the main device, and the further ones.
-fn next(draft: &AudioConfig, main: u16, device: &DeviceInfo) -> Option<ExtraOutput> {
+/// It is kept by the name that means it among `devices`.
+fn next(draft: &AudioConfig, main: u16, devices: &[DeviceInfo], device: &DeviceInfo) -> Option<ExtraOutput> {
     let first = draft.extra_outputs.iter().map(ExtraOutput::end).fold(usize::from(main.max(2)), usize::max).next_multiple_of(2);
-    let next = ExtraOutput { device: device.name.clone(), first: u16::try_from(first).ok()?, channels: device.max_channels };
+    let next = ExtraOutput { device: saved_name(devices, device), first: u16::try_from(first).ok()?, channels: device.max_channels };
     (next.end() <= soundcraft_mix::MAX_HARDWARE_CHANNELS && draft.extra_outputs.len() < extra::MAX_EXTRA_OUTPUTS).then_some(next)
 }
 
 /// The rows below Output device: a row for each further device, and one to add another.
-pub(super) fn choice(app: &SoundApp, ui: &mut egui::Ui, draft: &mut AudioConfig, sys: &AudioSystem) {
+pub(super) fn choice(app: &SoundApp, ui: &mut egui::Ui, draft: &mut AudioConfig, saved: &AudioConfig, sys: &AudioSystem) {
     if !extra::supported(&sys.name) {
         return;
     }
@@ -73,7 +73,7 @@ pub(super) fn choice(app: &SoundApp, ui: &mut egui::Ui, draft: &mut AudioConfig,
         return;
     }
     // The open device's outputs; those that the system lists for one that is not open yet.
-    let same = draft.output == app.ui.audio.output && draft.system == app.ui.audio.system;
+    let same = draft.output == saved.output && draft.system == saved.system;
     let open = app.player().filter(|p| !p.silent && same).map(|p| p.main_device_channels);
     let mix = u16::try_from(soundcraft_mix::main_channels(app.engine.session())).unwrap_or(2);
     let main = open.or_else(|| main_device(draft, sys).map(|d| d.opened_outputs(mix))).unwrap_or(2);
@@ -82,8 +82,8 @@ pub(super) fn choice(app: &SoundApp, ui: &mut egui::Ui, draft: &mut AudioConfig,
         egui::ComboBox::from_id_salt("pe-more").width(300.0).selected_text(crate::localization::text("Add an output device…")).show_ui(ui, |ui| {
             let mut add = None;
             for d in free {
-                if ui.selectable_label(false, format!("{} ({} ch)", d.name, d.max_channels)).clicked() {
-                    add = next(draft, main, d);
+                if ui.selectable_label(false, format!("{} ({} ch)", telling_name(&sys.outputs, d), d.max_channels)).clicked() {
+                    add = next(draft, main, &sys.outputs, d);
                 }
             }
             draft.extra_outputs.extend(add);

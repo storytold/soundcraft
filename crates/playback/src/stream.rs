@@ -638,6 +638,73 @@ pub(crate) fn probe_config(
     Some((config, format, want))
 }
 
+/// The audio system the output opens on, and on JACK what its stream is wired to once it is open
+/// (see [`crate::host::wire_stream`]).
+pub(crate) struct OutputRoute {
+    pub(crate) host: cpal::Host,
+    /// The chosen device, as streams open it ([`crate::host::interface_id`]).
+    pub(crate) device: Option<String>,
+    /// The JACK interface to wire the stream to ([`wire_target`]).
+    pub(crate) wired: Option<String>,
+    /// How many ports that interface has.
+    group_ports: Option<u16>,
+    /// How many ports JACK's default output has, when the stream stays there.
+    default_ports: Option<u16>,
+}
+
+impl OutputRoute {
+    /// The route `cfg` chooses, else the defaults (see [`crate::host`]).
+    pub(crate) fn new(cfg: &AudioConfig) -> OutputRoute {
+        use crate::host::{self, Direction::Output};
+        let host = devices::host(cfg, true);
+        let device = host::interface_id(Output, &host, cfg.output.as_deref());
+        let group_ports = host::group_ports(Output, &host, device.as_deref());
+        let wired = wire_target(device.as_deref(), group_ports).map(str::to_string);
+        let default_ports = if wired.is_none() { host::default_ports(Output, &host) } else { None };
+        OutputRoute { host, device, wired, group_ports, default_ports }
+    }
+
+    /// The channels the stream is to have where the ports decide: as many as the chosen interface
+    /// has ports, so a one-port interface gets a mono stream the mix folds into. On JACK's default
+    /// output, one port gets a mono stream too: a stereo one would lose its right side.
+    fn ports(&self) -> Option<u16> {
+        self.group_ports.or(self.default_ports.filter(|n| *n == 1))
+    }
+
+    /// What to call a stream opened on the device `name`.
+    fn name(&self, name: String) -> String {
+        crate::host::stream_name(name, self.wired.as_deref(), self.default_ports)
+    }
+
+    /// Builds an output stream, on JACK again when that fails: cpal connects a new stream to the
+    /// server's system ports while it builds it, and fails the build when one of them went away
+    /// since it listed them. A second try lists them afresh, so that passing moment does not cost
+    /// the output (a chosen interface is wired after the build, and never reached if it fails).
+    pub(crate) fn built<S, E: std::fmt::Display>(&self, build: impl FnMut() -> Result<S, E>) -> Result<S, E> {
+        built(self.host.id().name() == "JACK", build)
+    }
+}
+
+/// [`OutputRoute::built`] on JACK (`jack`) or elsewhere.
+pub(crate) fn built<S, E: std::fmt::Display>(jack: bool, mut build: impl FnMut() -> Result<S, E>) -> Result<S, E> {
+    build().or_else(|e| {
+        if !jack {
+            return Err(e);
+        }
+        log::debug!("JACK output: {e}; trying again");
+        build()
+    })
+}
+
+/// The output a stream is wired to once it is open (see [`crate::host::wire_stream`]): the chosen
+/// one while it has `ports`. One that was already gone when the device was picked is not wired:
+/// the stream opened on the default output instead (see [`devices::candidates`]), and wiring it to
+/// ports that are not there would fail and cost that output too. An interface that goes away
+/// after this still fails the wiring.
+pub(crate) fn wire_target(chosen: Option<&str>, ports: Option<u16>) -> Option<&str> {
+    chosen.filter(|_| ports.is_some())
+}
+
 /// Configure `device` for output: the configurations picked for the chosen rate, the device's
 /// default configuration, and the device's name; [`output_attempts`] turns them into the list to
 /// try. The picked list uses the chosen rate (else the session rate) if the device offers it, in
@@ -651,31 +718,41 @@ pub(crate) fn probe_config(
 /// A direct ALSA device ([`devices::is_direct`]) is the second exception to [`output_width`]: it
 /// asks for up to `MAX_HARDWARE_CHANNELS` and returns narrower widths after it via
 /// [`full_width_configs`].
+///
+/// A JACK stream has one channel per port of the interface `route` wires it to, whatever the rate
+/// asked for: the server runs at one.
 pub(crate) fn output_config(
     device: &cpal::Device,
     want_rate: u32,
     want_ch: u16,
     cfg: &AudioConfig,
+    route: &OutputRoute,
 ) -> Result<(Vec<OutputConfig>, Option<OutputConfig>, String), String> {
     use cpal::traits::DeviceTrait;
     let name = devices::device_name(device).unwrap_or_else(|| "Audio device".into());
     // Prefer a config at the chosen (else session) rate: up to the width to open, else wider; then
     // the device default (we resample).
-    let want_ch = output_width(devices::host(cfg).id().name(), want_ch.max(2));
+    let want_ch = output_width(route.host.id().name(), want_ch.max(2));
     let rates = requested_rates(cfg.sample_rate, want_rate);
     let configs: Vec<cpal::SupportedStreamConfigRange> = device.supported_output_configs().map(|configs| configs.collect()).unwrap_or_default();
+    let buffered = |(mut c, buffers, format): (cpal::StreamConfig, cpal::SupportedBufferSize, cpal::SampleFormat)| {
+        c.buffer_size = devices::buffer_size(devices::runnable_buffer(device, cfg.buffer_size, c.sample_rate), &buffers);
+        (c, format, devices::buffer_range(&buffers))
+    };
+    // On JACK as wide as what it is wired to, and no wider one to fall back to.
+    let grouped = route.ports().and_then(|ports| {
+        let rates: Vec<u32> = rates.iter().copied().chain(device.default_output_config().ok().map(|d| d.sample_rate())).collect();
+        devices::port_group_config(&configs, &rates, ports.min(want_ch))
+    });
+    if let Some(c) = grouped {
+        return Ok((vec![buffered((c.config(), *c.buffer_size(), c.sample_format()))], None, route.name(name)));
+    }
     let direct = device.id().is_ok_and(|id| devices::is_direct(id.host().name(), id.id(), &name));
     let mut picked = if direct { full_width_configs(&configs, &rates) } else { Vec::new() };
     if picked.is_empty() {
         picked.extend(pick_output_config(&configs, &rates, want_ch).or_else(|| pick_wider_output_config(&configs, &rates)));
     }
-    let picked: Vec<OutputConfig> = picked
-        .into_iter()
-        .map(|(mut c, buffers, format)| {
-            c.buffer_size = devices::buffer_size(devices::runnable_buffer(device, cfg.buffer_size, c.sample_rate), &buffers);
-            (c, format, devices::buffer_range(&buffers))
-        })
-        .collect();
+    let picked: Vec<OutputConfig> = picked.into_iter().map(buffered).collect();
     let default = match default_output_config(device, &configs, want_rate, want_ch, cfg) {
         Ok(d) => Some(d),
         // Without a picked config the default is all there is, so its error is the device's.
@@ -685,7 +762,7 @@ pub(crate) fn output_config(
             None
         }
     };
-    Ok((picked, default, name))
+    Ok((picked, default, route.name(name)))
 }
 
 /// The configurations to try on an interface whose outputs one device holds, the widest first, at the first of `rates`
@@ -741,13 +818,13 @@ fn default_output_config(
     Ok((stream_config, c.sample_format(), devices::buffer_range(c.buffer_size())))
 }
 
-/// The rate the output device `cfg` chooses runs at now (its default output configuration), or
+/// The rate the output device of `route` runs at now (its default output configuration), or
 /// `None` when the device or its configuration cannot be read. After a reset another application
 /// may have set this rate: a reopen at it leaves the device alone, where opening at the session
 /// rate would set it back on a system that changes the hardware rate with the stream (Core Audio).
-pub(crate) fn present_output_rate(cfg: &AudioConfig) -> Option<u32> {
+pub(crate) fn present_output_rate(route: &OutputRoute) -> Option<u32> {
     use cpal::traits::DeviceTrait;
-    let (mut candidates, ..) = devices::candidates(cfg, true);
+    let (mut candidates, ..) = devices::candidates(&route.host, route.device.as_deref(), true);
     let device = candidates.next()?;
     device.default_output_config().ok().map(|c| c.sample_rate())
 }

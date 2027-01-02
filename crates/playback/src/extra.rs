@@ -336,7 +336,7 @@ impl Extras {
             let (output, opens, running) = (output.clone(), Arc::clone(feed), Arc::clone(&OPENING));
             let opening = std::thread::Builder::new().name("soundcraft-extra-out".into()).spawn(move || {
                 let _running = running;
-                match open_one(&devices::host(&cfg), &cfg, rate, &output, &opens, &used) {
+                match open_one(&devices::host(&cfg, true), &cfg, rate, &output, &opens, &used) {
                     // Without a player to hold it, the stream closes here.
                     Ok(stream) => {
                         if let Some(streams) = streams.upgrade() {
@@ -386,7 +386,7 @@ fn open_one(
         log::warn!("audio device `{}` is not available; outputs {}-{} are silent", output.device, output.first + 1, output.end());
         return Err(ExtraState::Unavailable);
     };
-    let id = devices::device_id(&device);
+    let id = devices::device_id(&device).unwrap_or_default();
     {
         let mut used = used.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
         if !id.is_empty() && used.contains(&id) {

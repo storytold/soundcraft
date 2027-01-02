@@ -160,8 +160,9 @@ fn hearing(app: &SoundApp) -> Hearing {
 /// Says that the input listened to is a fallback, not the one expected: its notes would be taken for that one's.
 fn fallback_notice(app: &SoundApp) -> Option<String> {
     let r = app.recorder.as_ref().filter(|r| r.fell_back)?;
-    Some(match &app.ui.audio.input {
-        Some(chosen) => crate::localized_format!("Listening to “{name}”: “{chosen}” is not connected.", name = r.device_name, chosen = chosen),
+    Some(match app.ui.audio.input.as_deref().map(soundcraft_playback::devices::saved_by_name) {
+        Some(Some(chosen)) => crate::localized_format!("Listening to “{name}”: “{chosen}” is not connected.", name = r.device_name, chosen = chosen),
+        Some(None) => crate::localized_format!("Listening to “{name}”: the chosen audio input is not connected.", name = r.device_name),
         None => crate::localized_format!("Listening to “{name}”: the default audio input did not open.", name = r.device_name),
     })
 }

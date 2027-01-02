@@ -444,6 +444,9 @@ fn four_pairs(system: &str, main: u16) -> std::sync::Arc<Vec<soundcraft_playback
     let pair = |name: &str| soundcraft_playback::devices::DeviceInfo {
         name: name.into(),
         id: name.into(),
+        detail: String::new(),
+        known_as: vec![],
+        offered: true,
         is_default: name == "Line 1-2",
         max_channels: if name == "Line 1-2" { main } else { 2 },
         channel_counts: if name == "Line 1-2" { vec![2, main] } else { vec![2] },
@@ -455,7 +458,18 @@ fn four_pairs(system: &str, main: u16) -> std::sync::Arc<Vec<soundcraft_playback
         name_only: false,
     };
     let outputs = ["Line 1-2", "Line 3-4", "Line 5-6", "Line 7-8"].map(pair).to_vec();
-    std::sync::Arc::new(vec![soundcraft_playback::devices::AudioSystem { name: system.into(), is_default: true, outputs, inputs: vec![] }])
+    std::sync::Arc::new(vec![soundcraft_playback::devices::AudioSystem {
+        id: system.to_lowercase(),
+        name: system.into(),
+        is_default: true,
+        is_default_input: true,
+        has_output: true,
+        output_route: true,
+        has_input: false,
+        input_route: false,
+        outputs,
+        inputs: vec![],
+    }])
 }
 
 /// The outputs each further device plays in the window's unapplied edits, from 0.

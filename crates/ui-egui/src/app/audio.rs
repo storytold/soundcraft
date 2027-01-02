@@ -241,17 +241,35 @@ impl SoundApp {
         }
     }
 
-    /// Reopens the audio devices with `cfg` (Setup › Playback Engine › Apply), keeping the
-    /// transport position, and keeps it as `ui.audio`. Plugin instances and their editors are
-    /// recreated with the new player. Refused while recording, which would lose the take; `ui.audio`
-    /// then stays the configuration of the open device. Like Reconnect, a user's open ends the
-    /// guard against a device that keeps resetting (`reopen_after_reset`).
+    /// Reopens the audio devices with `cfg`, keeping the transport position, and keeps it as
+    /// `ui.audio`. Plugin instances and their editors are recreated with the new player. Refused
+    /// while recording, which would lose the take; `ui.audio` then stays the configuration of the
+    /// open device. Like Reconnect, a user's open ends the guard against a device that keeps
+    /// resetting (`reopen_after_reset`).
     pub fn apply_audio_config(&mut self, cfg: soundcraft_playback::AudioConfig) -> Result<(), String> {
+        let before = self.ui.audio.clone();
+        self.apply_audio_edit(cfg, &before)
+    }
+
+    /// [`Self::apply_audio_config`] for a `cfg` that was edited from `before` (Setup › Playback
+    /// Engine › Apply). That is the saved choice as the window read it: a device saved by name has
+    /// its id there, which is no choice of a device.
+    pub(crate) fn apply_audio_edit(
+        &mut self,
+        cfg: soundcraft_playback::AudioConfig,
+        before: &soundcraft_playback::AudioConfig,
+    ) -> Result<(), String> {
         if self.engine.transport.recording {
             return Err(crate::localization::text("stop recording before changing the audio device").into());
         }
         // The take still taking in its tail needs the input it records from.
         self.settle_take_tail();
+        // What an earlier Apply chose whose output has not answered yet is still to be kept too.
+        let before = match self.unsettled_choice.take() {
+            Some((earlier, applied)) if applied == self.ui.audio => replaced_by_both(earlier, &applied, before),
+            _ => before.clone(),
+        };
+        self.unsettled_choice = Some((before, cfg.clone()));
         self.ui.audio = cfg;
         // A user's open ends the guard against a device that keeps resetting (`reopen_after_reset`).
         self.auto_reopened = None;
@@ -269,6 +287,7 @@ impl SoundApp {
         self.record_ready_lost = None;
         self.signal_measured_anew();
         let player = self.reopen_player(false);
+        self.settle_choice(&player);
         player.locate(at);
         self.set_player(Some(player));
         self.output_wait_said = false;
@@ -277,6 +296,25 @@ impl SoundApp {
         // A stall of the device chosen now is a first one.
         self.stall = None;
         Ok(())
+    }
+
+    /// Keep the choice of the last Apply with its audio system, now that `player` was opened with
+    /// it. Not while its output has not answered: the audio system may be stuck, and this asks it.
+    fn settle_choice(&mut self, player: &Player) {
+        if !player.output_pending() {
+            self.keep_choice(player.audio_system.as_deref().unwrap_or_default(), &player.device_id);
+        }
+    }
+
+    /// [`Self::settle_choice`] for an output opened on `system` as `device_id`, both empty for none.
+    /// A choice that was changed since (`ui.set`) is not the one the output opened with: it stays.
+    fn keep_choice(&mut self, system: &str, device_id: &str) {
+        if let Some((before, applied)) = self.unsettled_choice.take()
+            && applied == self.ui.audio
+        {
+            self.ui.audio = applied.clone().kept_with_its_system(&before, system, device_id);
+            self.kept_choice = Some((applied, self.ui.audio.clone()));
+        }
     }
 
     /// Open the input device once (for recording, input monitoring and the tuner) and feed the player. When a
@@ -543,8 +581,12 @@ impl SoundApp {
     /// from another microphone is only noticed afterwards.
     pub(super) fn say_fallback_input(&mut self) {
         let Some(r) = self.recorder.as_ref().filter(|r| r.fell_back) else { return };
-        self.ui.say(match &self.ui.audio.input {
-            Some(chosen) => crate::localized_format!("Recording from “{name}”: “{chosen}” is not connected.", name = r.device_name, chosen = chosen),
+        let chosen = self.ui.audio.input.as_deref();
+        self.ui.say(match chosen.map(soundcraft_playback::devices::saved_by_name) {
+            Some(Some(chosen)) => {
+                crate::localized_format!("Recording from “{name}”: “{chosen}” is not connected.", name = r.device_name, chosen = chosen)
+            }
+            Some(None) => crate::localized_format!("Recording from “{name}”: the chosen audio input is not connected.", name = r.device_name),
             None => crate::localized_format!("Recording from “{name}”: the default audio input did not open.", name = r.device_name),
         });
     }
@@ -1029,6 +1071,7 @@ impl SoundApp {
         self.record_ready_lost = None;
         self.signal_measured_anew();
         let player = self.reopen_player(after_reset);
+        self.settle_choice(&player);
         self.set_player(Some(player));
         self.output_wait_said = false;
         self.sync_live_audio();
@@ -1039,10 +1082,10 @@ impl SoundApp {
     }
 
     /// A player on the device of `ui.audio`, for [`Self::set_player`]. The old one is retired first:
-    /// [`reopen`] may drop it before the new device opens (ASIO), and `set_player` then has no old
-    /// player left to close the editors of. `after_reset`: see `reopen_devices`. The input opens
-    /// first where it is the output's own device (see `Player::with_input`), also on the automatic
-    /// reopen after a reset, so every reopen keeps the order of launch.
+    /// [`reopen`] may drop it before the new device opens (see [`closes_first`]), and `set_player`
+    /// then has no old player left to close the editors of. `after_reset`: see `reopen_devices`. The
+    /// input opens first where it is the output's own device (see `Player::with_input`), also on the
+    /// automatic reopen after a reset, so every reopen keeps the order of launch.
     fn reopen_player(&mut self, after_reset: bool) -> Player {
         self.reopen_player_with(reopening(after_reset))
     }
@@ -1069,18 +1112,19 @@ impl SoundApp {
         self.reopen_pending = None;
         self.clock_stop = None;
         // A player that holds an ASIO driver closes before the new one opens, whatever the new
-        // system is: the driver is loaded once per process (`reopen` does the same when the new
-        // system is ASIO).
-        if self.player.as_ref().is_some_and(Player::uses_asio) {
-            drop(self.player.take());
-        }
+        // system is: the driver is loaded once per process, also while it is being recovered.
+        let old = self.player.as_ref();
+        let open_on = old.and_then(|p| p.audio_system.as_deref()).unwrap_or_default();
+        // So does one whose output has answered late and is not taken up yet (a recording goes on):
+        // it holds a stream, and does not say of which system.
+        let close_first = closes_first(&self.ui.audio, open_on) || old.is_some_and(|p| p.uses_asio() || p.output_pending());
         // As playback hears it: a record-enabled audio track at its record level.
         let session = self.engine.audio_session_arc();
         #[cfg(test)]
         {
             self.opened_player_session = Some(std::sync::Arc::clone(&session));
         }
-        let player = reopen(&mut self.player, &self.ui.audio, || {
+        let player = reopen(&mut self.player, close_first, || {
             Player::in_place_of(own, session, self.engine.state_generations(), &self.ui.audio, how.after_reset(), how.input_first())
         });
         self.restore_refused_plugin_states(&player, &before, &polled, &captured);
@@ -1135,9 +1179,11 @@ impl SoundApp {
         let Some(player) = p.late_output(session, self.engine.state_generations()) else {
             if !p.output_pending() {
                 self.ui.say(output_cannot_open().into());
+                self.keep_choice("", "");
             }
             return;
         };
+        self.settle_choice(&player);
         self.restore_refused_plugin_states(&player, &before, &polled, &captured);
         let at = self.position();
         if self.is_playing() {
@@ -1891,6 +1937,24 @@ pub(super) fn age_meters(snap: &mut soundcraft_playback::MeterSnapshot, fresh: b
     }
 }
 
+/// What two Applies in a row replace, when the output has not answered the first one (which made
+/// `applied` of `earlier`) and the second was edited from `before`: what the first one chose
+/// replaces `earlier`'s, which is still to be kept. The rest is as in `before`, where a device
+/// saved by name has its id: that is no choice of a device.
+fn replaced_by_both(
+    earlier: soundcraft_playback::AudioConfig,
+    applied: &soundcraft_playback::AudioConfig,
+    before: &soundcraft_playback::AudioConfig,
+) -> soundcraft_playback::AudioConfig {
+    let was = |earlier: Option<String>, applied: &Option<String>, before: &Option<String>| if earlier == *applied { before.clone() } else { earlier };
+    soundcraft_playback::AudioConfig {
+        system: was(earlier.system, &applied.system, &before.system),
+        output: was(earlier.output, &applied.output, &before.output),
+        input: was(earlier.input, &applied.input, &before.input),
+        ..before.clone()
+    }
+}
+
 /// Whether an audio input that went away is closed without a word: it writes no take (`taking`)
 /// and finishes none (`tail`), no track needs it (`wanted`), and the input the configuration
 /// chooses is still `listed` (asked last: it lists the devices).
@@ -1898,20 +1962,34 @@ fn quiet(taking: bool, tail: bool, wanted: bool, listed: impl FnOnce() -> bool) 
     !taking && !tail && !wanted && listed()
 }
 
-/// Open the new device of `cfg` with `open` in place of the one in `slot`, and return it; the caller
-/// stores it, which closes the old one if it is still there.
-///
-/// On ASIO the old device closes first: in cpal 0.18.2 a process holds one ASIO driver, and while
-/// the old stream keeps it loaded the device list stops at the first other driver, so the new device
-/// (even the same driver again) is often not found and the player falls back to the silent clock
-/// (#1864). Elsewhere (Core Audio, WASAPI, ALSA, JACK) a device opens whatever else is open, and the
-/// old one stays open until the new one is there, as before: closing first there would only make the
-/// new device start cold, which on Core Audio holds Apply on the UI thread for about half a second.
-fn reopen<T>(slot: &mut Option<T>, cfg: &soundcraft_playback::AudioConfig, open: impl FnOnce() -> T) -> T {
-    if one_driver_per_process(cfg) {
+/// Open the new device with `open` in place of the one in `slot`, and return it; the caller stores
+/// it, which closes the old one if it is still there. With `close_first` (see [`closes_first`]) the
+/// old one closes before the new one opens. Otherwise it stays open until the new one is there:
+/// closing first would only make the new device start cold, which on Core Audio holds Apply on the
+/// UI thread for about half a second.
+fn reopen<T>(slot: &mut Option<T>, close_first: bool, open: impl FnOnce() -> T) -> T {
+    if close_first {
         drop(slot.take());
     }
     open()
+}
+
+/// Whether the device in use, open on the audio system `open_on` (empty for none), must close
+/// before the one of `cfg` opens.
+///
+/// - ASIO: in cpal 0.18.2 a process holds one driver, and while the old stream keeps it loaded the
+///   device list stops at the first other driver, so the new device (even the same driver again) is
+///   often not found and the player falls back to the silent clock (#1864).
+/// - JACK: cpal names every output client of the process alike. While the old one is there the
+///   server renames the new one, and wiring it to the chosen interface, which finds the stream's
+///   ports by that name, would move the old stream instead.
+/// - PipeWire: with two streams of the process open, the old one is reported as a lost device.
+///
+/// The open stream's own system counts, not only the chosen one: `--audio-host` and the automatic
+/// order open systems `cfg` does not name. Elsewhere (Core Audio, WASAPI, ALSA) a device opens
+/// whatever else is open.
+fn closes_first(cfg: &soundcraft_playback::AudioConfig, open_on: &str) -> bool {
+    one_driver_per_process(cfg) || ["ASIO", "JACK", "PipeWire"].contains(&open_on)
 }
 
 /// Whether `cfg`'s audio system opens one driver per process (ASIO in cpal 0.18.2), so the device in
@@ -2373,7 +2451,7 @@ mod stall_tests {
 
 #[cfg(test)]
 mod reopen_tests {
-    use super::reopen;
+    use super::{closes_first, reopen};
     use soundcraft_playback::AudioConfig;
     use std::cell::Cell;
     use std::rc::Rc;
@@ -2418,14 +2496,15 @@ mod reopen_tests {
         AudioConfig { system: Some(system.into()), output: Some("ASIO4ALL v2".into()), ..AudioConfig::default() }
     }
 
-    /// Apply, Apply, Reconnect: each step opens the device of `cfg` in place of the open one, as
-    /// `apply_audio_config` and `reconnect_audio` do. Returns whether each step found the device.
-    fn apply_apply_reconnect(host: &FakeHost, cfg: &AudioConfig) -> Vec<bool> {
+    /// Apply, Apply, Reconnect: each step opens the device of `cfg` in place of the open one, which
+    /// runs on `open_on`, as `apply_audio_config` and `reconnect_audio` do. Returns whether each
+    /// step found the device.
+    fn apply_apply_reconnect(host: &FakeHost, cfg: &AudioConfig, open_on: &str) -> Vec<bool> {
         let mut player = Some(host.open());
         assert!(player.as_ref().is_some_and(|p| p.stream.is_some()), "the first open finds the device");
         let mut found = Vec::new();
         for _ in ["first Apply", "second Apply", "Reconnect"] {
-            let new = reopen(&mut player, cfg, || host.open());
+            let new = reopen(&mut player, closes_first(cfg, open_on), || host.open());
             found.push(new.stream.is_some());
             player = Some(new);
         }
@@ -2435,15 +2514,27 @@ mod reopen_tests {
     #[test]
     fn on_asio_every_apply_and_reconnect_finds_the_device() {
         let host = FakeHost { one_driver: true, ..FakeHost::default() };
-        assert_eq!(apply_apply_reconnect(&host, &config("ASIO")), [true, true, true], "no step falls back to the silent clock");
+        assert_eq!(apply_apply_reconnect(&host, &config("ASIO"), "ASIO"), [true, true, true], "no step falls back to the silent clock");
         assert_eq!(host.opened_while_another_was_open.get(), 0, "the old stream released the driver before each lookup");
+    }
+
+    /// On JACK two streams of the process open at once made the server rename the new one, and the
+    /// wiring then moved the old one. The system counts when the choice does not name it: nothing
+    /// chosen (the automatic order), or another one chosen and `--audio-host jack` given.
+    #[test]
+    fn a_jack_or_pipewire_stream_closes_before_the_next_one_opens() {
+        for (cfg, open_on) in [(AudioConfig::default(), "JACK"), (config("alsa"), "JACK"), (config("pipewire"), "PipeWire")] {
+            let host = FakeHost::default();
+            assert_eq!(apply_apply_reconnect(&host, &cfg, open_on), [true, true, true]);
+            assert_eq!(host.opened_while_another_was_open.get(), 0, "{open_on}: the old stream was closed first");
+        }
     }
 
     #[test]
     fn elsewhere_the_old_device_stays_open_until_the_new_one_is_there() {
         for system in ["CoreAudio", "WASAPI"] {
             let host = FakeHost::default();
-            assert_eq!(apply_apply_reconnect(&host, &config(system)), [true, true, true]);
+            assert_eq!(apply_apply_reconnect(&host, &config(system), system), [true, true, true]);
             assert_eq!(host.opened_while_another_was_open.get(), 3, "{system}: each new device opened before the old one closed, as before");
         }
     }
@@ -3198,6 +3289,67 @@ mod audio_input_tests {
             std::thread::sleep(std::time::Duration::from_millis(5));
         }
         assert!(!app.player.as_ref().unwrap().output_pending(), "the output has answered");
+    }
+
+    /// A device chosen with an Apply whose output took longer than the time limit to open was saved
+    /// as it was given, without its audio system: the next run could open another one.
+    #[test]
+    fn a_choice_whose_output_answers_late_is_kept_like_one_that_opens_at_once() {
+        use soundcraft_playback::AudioConfig;
+        let output = |device: &str| AudioConfig { output: Some(device.into()), ..AudioConfig::default() };
+        let applied = || Some((AudioConfig::default(), output("Scarlett")));
+        for opens in [true, false] {
+            let engine = soundcraft_engine::Engine::default();
+            let (answer, answered) = std::sync::mpsc::channel();
+            let player = soundcraft_playback::Player::waiting_for_output(engine.session_arc(), answered);
+            let mut app = crate::SoundApp::new(engine, None, crate::Services::default());
+            (app.ui.audio, app.unsettled_choice) = (output("Scarlett"), applied());
+            app.settle_choice(&player);
+            assert!(app.unsettled_choice.is_some(), "not before the output has answered");
+            app.player = Some(player);
+            answer.send(opens).unwrap();
+            wait_for_output(&mut app);
+            assert!(app.unsettled_choice.is_none(), "settled once it has, whether it opens ({opens}) or not");
+        }
+        let wired = "jack-ports:Scarlett 2i2 USB";
+        let mut app = crate::SoundApp::new(soundcraft_engine::Engine::default(), None, crate::Services::default());
+        (app.ui.audio, app.unsettled_choice) = (output("Scarlett"), applied());
+        app.keep_choice("JACK", wired);
+        assert_eq!(app.ui.audio, output(wired));
+        // Another choice made meanwhile is not the one that opened.
+        (app.ui.audio, app.unsettled_choice) = (output("Babyface"), applied());
+        app.keep_choice("JACK", wired);
+        assert_eq!(app.ui.audio, output("Babyface"));
+    }
+
+    /// The stream of an output that answered late is held until it is taken up, which waits for the
+    /// end of a recording. On JACK, Reconnect then opened another one next to it, could not tell the
+    /// two apart and was left without an output.
+    #[test]
+    fn a_player_whose_output_is_not_taken_up_closes_before_the_next_one_opens() {
+        let engine = soundcraft_engine::Engine::default();
+        let (answer, answered) = std::sync::mpsc::channel();
+        let player = soundcraft_playback::Player::waiting_for_output(engine.session_arc(), answered);
+        let mut app = crate::SoundApp::new(engine, Some(player), crate::Services::default());
+        answer.send(true).unwrap();
+        let _next = app.reopen_player(false);
+        assert!(app.player.is_none(), "closed before the next one opened");
+    }
+
+    /// With an output saved by name, a second Apply that changed only the buffer, made in the window
+    /// before the output had answered the first, counted as the choice of a device: under
+    /// `--audio-host` that saves the audio system along with it, which nobody chose.
+    #[test]
+    fn a_second_apply_before_the_output_answers_chooses_only_what_was_changed() {
+        use soundcraft_playback::AudioConfig;
+        let config = |output: &str, buffer| AudioConfig { output: Some(output.into()), buffer_size: Some(buffer), ..AudioConfig::default() };
+        // The window reads the name as the id of the device.
+        let (by_id, edited) = (config("jack-ports:Scarlett", 256), config("jack-ports:Scarlett", 512));
+        let replaced = super::replaced_by_both(config("Scarlett", 128), &config("Scarlett", 256), &by_id);
+        assert_eq!(replaced.output, edited.output, "only buffers were changed");
+        // A device the first Apply chose is still to be kept.
+        let replaced = super::replaced_by_both(config("Babyface", 128), &config("Scarlett", 256), &by_id);
+        assert_eq!(replaced.output.as_deref(), Some("Babyface"));
     }
 
     /// The output a failed shared ASIO capture took down can take longer than the time limit to

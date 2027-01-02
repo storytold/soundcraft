@@ -43,22 +43,28 @@ pub fn loops(range: Range) -> bool {
 /// This asks the audio driver, which may never answer: call it off the UI thread. Names are read
 /// only where [`names_channels`] says so.
 pub fn input_layout(cfg: &AudioConfig) -> (usize, Vec<String>) {
-    let Some((device, config)) = configured_input(cfg) else { return (0, Vec::new()) };
+    let host = devices::host(cfg, false);
+    let Some((device, config)) = configured_input(cfg, &host) else { return (0, Vec::new()) };
     let channels = usize::from(config.channels());
-    let names =
-        devices::names_where_given(std::env::consts::OS, || devices::host(cfg).id().name(), || devices::channel_names(&device, true, channels));
+    let names = devices::names_where_given(std::env::consts::OS, || host.id().name(), || devices::channel_names(&device, true, channels));
     (channels, names)
 }
 
-/// Whether the audio system `cfg` chooses names the channels of its devices (only Core Audio on
-/// macOS does). No device is asked.
+/// Whether the audio system the input of `cfg` is tried on first names the channels of its devices
+/// (only Core Audio on macOS does). No device is asked.
 pub fn names_channels(cfg: &AudioConfig) -> bool {
-    devices::gives_names(std::env::consts::OS, || devices::host(cfg).id().name())
+    devices::gives_names(std::env::consts::OS, || host::first_tried(cfg, host::Direction::Input).unwrap_or_default())
 }
 
-/// The first input candidate with a usable configuration, without opening a stream.
-fn configured_input(cfg: &AudioConfig) -> Option<(cpal::Device, cpal::SupportedStreamConfig)> {
-    devices::candidates(cfg, false).0.find_map(|device| record::input_config(&device, cfg).ok().map(|config| (device, config)))
+/// The first input candidate on `host` with a usable configuration, without opening a stream.
+fn configured_input(cfg: &AudioConfig, host: &cpal::Host) -> Option<(cpal::Device, cpal::SupportedStreamConfig)> {
+    let input = host::interface_id(host::Direction::Input, host, cfg.input.as_deref());
+    // The recorder opens no other input in its place.
+    if host::input_elsewhere(&host.id().to_string(), input.as_deref()).is_some() {
+        return None;
+    }
+    let (mut candidates, ..) = devices::candidates(host, input.as_deref(), false);
+    candidates.find_map(|device| record::input_config(&device, cfg, host, input.as_deref()).ok().map(|config| (device, config)))
 }
 
 mod asked;
@@ -121,6 +127,7 @@ impl MidiOutputScanner {
 pub mod devices;
 pub mod drift;
 pub mod extra;
+pub mod host;
 pub mod latency;
 mod load;
 pub mod loopback;
@@ -553,6 +560,11 @@ fn shared_asio_capture_requires_the_opened_output_or_default_input() {
     assert!(reuses_output_device(Some("USB Mixer"), "USB Mixer", "usb"));
     assert!(reuses_output_device(Some("USB Mixer (usb)"), "USB Mixer", "usb"), "a choice saved with the device's id");
     assert!(!reuses_output_device(Some("Other Input"), "USB Mixer", "usb"));
+    // A listed id has its audio system in front, and is what the settings window saves.
+    for saved in ["asio:USB Mixer", "USB Mixer (USB Mixer)"] {
+        assert!(reuses_output_device(Some(saved), "USB Mixer", "asio:USB Mixer"), "{saved}");
+    }
+    assert!(!reuses_output_device(Some("asio:Other Input"), "USB Mixer", "asio:USB Mixer"));
 }
 
 /// How long opening the output device may hold the calling thread (the UI thread: at startup the
@@ -1037,10 +1049,12 @@ impl Player {
     /// An open that is still running when its player is replaced keeps running, and closes what it
     /// opened when it ends. On ASIO, where a process holds one driver, an open of another driver
     /// started meanwhile can therefore fail to find its device and leave the silent clock, until
-    /// Reconnect is used again. Opens do not wait for one another, or a stuck one (the case this is
-    /// for) would hold up every later one, until [`MAX_STUCK_OPENS`] are in `stuck`. The player then
-    /// runs the silent clock without having started `open`: [`Player::output_answered`] starts it
-    /// when one of those ends, and drops it with the player if that is replaced first.
+    /// Reconnect is used again. So can one on JACK that is wired to an interface: with the earlier
+    /// stream still there, the two cannot be told apart. Opens do not wait for one another, or a
+    /// stuck one (the case this is for) would hold up every later one, until [`MAX_STUCK_OPENS`] are
+    /// in `stuck`. The player then runs the silent clock without having started `open`:
+    /// [`Player::output_answered`] starts it when one of those ends, and drops it with the player if
+    /// that is replaced first.
     #[cfg(not(target_arch = "wasm32"))]
     fn open_within(session: Arc<Session>, limit: std::time::Duration, stuck: &StuckOpens, open: impl FnOnce() -> Tried + Send + 'static) -> Player {
         if !stuck.has_room() {
@@ -2430,21 +2444,26 @@ fn open_first_input<I>(at: u32, offers: impl Fn(u32) -> bool, settle: impl FnOnc
     open(rate)
 }
 
-/// Look up the output and input `cfg` chooses on `host` and, where they are one device the input
-/// opens first on (see [`devices::open_in_order`]), open the input at the rate the output is about
-/// to open at (`want`: the session's, `want_ch`: the main mix's width), after the device has been
-/// switched to that rate ([`settle_output_rate`]). An input left at Default under ASIO is the
-/// output's device ([`devices::input_follows_output`]). `clock`: the callback clock of the ASIO
-/// output about to open, which the input shares (see [`record::Recorder::open_first`]). `Some` when
-/// the two are one device, else `None`.
+/// Look up the output and input `cfg` chooses on the audio system of `route` and, where they are one
+/// device the input opens first on (see [`devices::open_in_order`]), open the input at the rate the
+/// output is about to open at (`want`: the session's, `want_ch`: the main mix's width), after the
+/// device has been switched to that rate ([`settle_output_rate`]). An input left at Default under
+/// ASIO is the output's device ([`devices::input_follows_output`]). `clock`: the callback clock of
+/// the ASIO output about to open, which the input shares (see [`record::Recorder::open_first`]).
+/// `Some` when the two are one device, else `None`, also when the input opens on another audio
+/// system than the output ([`devices::input_on_output_system`]).
 fn open_input_first(
-    host: &cpal::Host,
+    route: &stream::OutputRoute,
     cfg: &AudioConfig,
     want: u32,
     want_ch: u16,
     clock: Option<Arc<record_clock::OutputClock>>,
 ) -> Option<InputFirst> {
+    let host = &route.host;
     let name = host.id().name();
+    if !devices::in_open_order(name) || !devices::input_on_output_system(name, || devices::host(cfg, false).id().name(), cfg.input.is_some()) {
+        return None;
+    }
     let find = |output| devices::chosen_or_default(host, cfg, output);
     // The rates the output tries: the chosen one, then the session's.
     let rates: Vec<u32> = cfg.sample_rate.into_iter().chain(Some(want)).collect();
@@ -2453,7 +2472,7 @@ fn open_input_first(
     let open = |output: &cpal::Device, input: &cpal::Device| {
         // The rate the output opens at first: the first configuration picked for the chosen
         // rate, else the device's default (see `output_attempts`).
-        let (picked, default, device_name) = output_config(output, want, want_ch, cfg).ok()?;
+        let (picked, default, device_name) = output_config(output, want, want_ch, cfg, route).ok()?;
         let at = first_output_rate(&picked, default.as_ref())?;
         let read = std::cell::Cell::new(None);
         let opened = open_first_input(
@@ -2461,7 +2480,7 @@ fn open_input_first(
             |rate| record::offers_input_rate(input, rate),
             || settle_output_rate(output, &picked, &device_name, &read),
             |rate| {
-                record::Recorder::open_first(cfg, input, rate, clock)
+                record::Recorder::open_first(cfg, host, input, rate, clock)
                     .inspect(|r| log::info!("audio input opened first with the output: {} @ {rate} Hz", r.device_name))
                     .inspect_err(|e| log::info!("audio input not opened with the output: {e}"))
                     .ok()
@@ -2553,12 +2572,12 @@ fn input_first_dropped(host: &str, retried: bool, input_rate: u32, output_rate: 
 /// reopen after a reset.
 fn try_output(session: &Arc<Session>, cfg: &AudioConfig, keep_device_rate: bool, input_first: bool) -> Tried {
     let want = session.sample_rate.hz();
-    let present = keep_device_rate.then(|| stream::present_output_rate(cfg)).flatten();
+    let route = stream::OutputRoute::new(cfg);
+    let present = keep_device_rate.then(|| stream::present_output_rate(&route)).flatten();
     let want_ch = u16::try_from(main_channels(session)).unwrap_or(2);
     let shared = Shared::new();
     // The audio system every candidate is found on. It does not depend on the device's own id.
-    let host = devices::host(cfg);
-    let host_name = host.id().name();
+    let host_name = route.host.id().name();
     // What the output asks for; the input opened first asks for the same, so that it opens at the
     // rate the output opens at, also on a reopen after a reset.
     let (asked, rate, opens_first) = open_requests(cfg, want, present, input_first);
@@ -2569,7 +2588,7 @@ fn try_output(session: &Arc<Session>, cfg: &AudioConfig, keep_device_rate: bool,
     let first_clock: Option<Arc<record_clock::OutputClock>> = (host_name == "ASIO").then(Arc::default);
     #[cfg(not(all(windows, feature = "asio")))]
     let first_clock: Option<Arc<record_clock::OutputClock>> = None;
-    let first = if opens_first { open_input_first(&host, &asked, rate, want_ch, first_clock.clone()) } else { None };
+    let first = if opens_first { open_input_first(&route, &asked, rate, want_ch, first_clock.clone()) } else { None };
     let (first_device, mut input, mut configured) = match first {
         Some(InputFirst { device, input, configured }) => (Some(device), input, configured),
         None => (None, None, None),
@@ -2583,7 +2602,7 @@ fn try_output(session: &Arc<Session>, cfg: &AudioConfig, keep_device_rate: bool,
     let (candidates, is_default, expected): (Box<dyn Iterator<Item = cpal::Device>>, bool, usize) = match first_device {
         Some(device) => (Box::new(std::iter::once(device)), cfg.output.is_none(), 1),
         None => {
-            let (candidates, is_default, expected) = devices::candidates(cfg, true);
+            let (candidates, is_default, expected) = devices::candidates(&route.host, route.device.as_deref(), true);
             (Box::new(candidates), is_default, expected)
         }
     };
@@ -2595,7 +2614,7 @@ fn try_output(session: &Arc<Session>, cfg: &AudioConfig, keep_device_rate: bool,
             if let Some(carried) = configured.take() {
                 return Ok(carried);
             }
-            output_config(device, rate, want_ch, &asked).map(|(picked, default, name)| (picked, default, name, None)).inspect_err(|e| {
+            output_config(device, rate, want_ch, &asked, &route).map(|(picked, default, name)| (picked, default, name, None)).inspect_err(|e| {
                 log::warn!("cannot open audio output {}: {e}", devices::device_name(device).unwrap_or_default());
             })
         },
@@ -2630,55 +2649,57 @@ fn try_output(session: &Arc<Session>, cfg: &AudioConfig, keep_device_rate: bool,
                 |attempt: &OutputAttempt| -> Result<(Opened, extra::Extras), cpal::Error> {
                     builds.set(builds.get() + 1);
                     let config = attempt.config;
-                    let rate = config.sample_rate;
-                    let channels = usize::from(config.channels);
-                    // The further devices take the outputs past this attempt's own.
-                    let extras = extra::Extras::new(host_name, cfg, channels);
-                    let (tx, rx) = channel();
-                    let (gtx, grx) = channel();
-                    let (back, returned) = mpsc::channel();
-                    let state = ReturnedOnDrop::new(AudioState::new(rx, Arc::clone(&shared), Arc::clone(session), f64::from(rate), gtx), back);
-                    #[cfg(all(windows, feature = "asio"))]
-                    let fault = Arc::new(match &first_clock {
-                        Some(clock) if builds.get() == 1 => Fault::with_record_clock(Arc::clone(clock)),
-                        _ => Fault::default(),
-                    });
-                    #[cfg(not(all(windows, feature = "asio")))]
-                    let fault = Arc::new(Fault::default());
-                    let load = Arc::new(load::LoadMeter::new(Some(host_name)));
-                    let out = Output {
-                        channels,
-                        rate: f64::from(rate),
-                        fault: &fault,
-                        shared: &shared,
-                        load: &load,
-                        width: extras.width(channels),
-                        feeds: extras.feeds(),
-                    };
-                    // An ASIO output keeps its audio state apart from the stream, so that the idle
-                    // recovery can open a new stream on it.
-                    #[cfg(all(windows, feature = "asio"))]
-                    let (stream, recovery) = if let Some(id) = asio_recovery::native::asio_id(device) {
-                        let recovery = asio_recovery::native::Recovery::new(id, config, attempt.format, state, &out);
-                        (recovery.build(device, &out)?, Some(recovery))
-                    } else {
-                        (build_format(device, config, attempt.format, Source::Own(state), &out, |_| {})?, None)
-                    };
-                    #[cfg(not(all(windows, feature = "asio")))]
-                    let stream = build_format(device, config, attempt.format, Source::Own(state), &out, |_| {})?;
-                    Ok((
-                        Opened {
-                            stream,
-                            tx,
-                            grx,
-                            fault,
-                            load,
-                            returned,
-                            #[cfg(all(windows, feature = "asio"))]
-                            recovery,
-                        },
-                        extras,
-                    ))
+                    route.built(|| {
+                        let rate = config.sample_rate;
+                        let channels = usize::from(config.channels);
+                        // The further devices take the outputs past this attempt's own.
+                        let extras = extra::Extras::new(host_name, cfg, channels);
+                        let (tx, rx) = channel();
+                        let (gtx, grx) = channel();
+                        let (back, returned) = mpsc::channel();
+                        let state = ReturnedOnDrop::new(AudioState::new(rx, Arc::clone(&shared), Arc::clone(session), f64::from(rate), gtx), back);
+                        #[cfg(all(windows, feature = "asio"))]
+                        let fault = Arc::new(match &first_clock {
+                            Some(clock) if builds.get() == 1 => Fault::with_record_clock(Arc::clone(clock)),
+                            _ => Fault::default(),
+                        });
+                        #[cfg(not(all(windows, feature = "asio")))]
+                        let fault = Arc::new(Fault::default());
+                        let load = Arc::new(load::LoadMeter::new(Some(host_name)));
+                        let out = Output {
+                            channels,
+                            rate: f64::from(rate),
+                            fault: &fault,
+                            shared: &shared,
+                            load: &load,
+                            width: extras.width(channels),
+                            feeds: extras.feeds(),
+                        };
+                        // An ASIO output keeps its audio state apart from the stream, so that the idle
+                        // recovery can open a new stream on it.
+                        #[cfg(all(windows, feature = "asio"))]
+                        let (stream, recovery) = if let Some(id) = asio_recovery::native::asio_id(device) {
+                            let recovery = asio_recovery::native::Recovery::new(id, config, attempt.format, state, &out);
+                            (recovery.build(device, &out)?, Some(recovery))
+                        } else {
+                            (build_format(device, config, attempt.format, Source::Own(state), &out, |_| {})?, None)
+                        };
+                        #[cfg(not(all(windows, feature = "asio")))]
+                        let stream = build_format(device, config, attempt.format, Source::Own(state), &out, |_| {})?;
+                        Ok((
+                            Opened {
+                                stream,
+                                tx,
+                                grx,
+                                fault,
+                                load,
+                                returned,
+                                #[cfg(all(windows, feature = "asio"))]
+                                recovery,
+                            },
+                            extras,
+                        ))
+                    })
                 },
                 |(opened, _)| start_stream(&opened.stream),
                 after_open_error,
@@ -2699,10 +2720,17 @@ fn try_output(session: &Arc<Session>, cfg: &AudioConfig, keep_device_rate: bool,
             return Tried::NoDevice;
         }
     };
+    // On JACK the stream opened on the system ports: wire it to the chosen interface. One that is
+    // not on it is not the output that was chosen: it is given up. An interface that was already
+    // gone is not wired: the default output plays.
+    if let Err(e) = host::wire_stream(host::Direction::Output, &route.host, route.wired.as_deref()) {
+        log::warn!("audio output: {e}; using a silent clock");
+        return Tried::NoStream;
+    }
     if i >= expected && is_default {
         log::warn!("the default audio output did not open; playing through {name} instead");
     }
-    if record::fell_back(is_default, cfg.output.is_some(), i, expected) {
+    if record::fell_back(route.wired.is_some(), is_default, cfg.output.is_some(), i, expected) {
         // Playback may continue on a substitute. Never send a test pulse to it.
         shared.probe.interrupt(true);
     }
@@ -2717,7 +2745,7 @@ fn try_output(session: &Arc<Session>, cfg: &AudioConfig, keep_device_rate: bool,
     }
     let running = running_buffer(&opened.stream);
     log::info!(
-        "audio device: {name} @ {} Hz, {} ch, {format}, buffer {}{} ({} config)",
+        "audio device: {name} ({host_name}) @ {} Hz, {} ch, {format}, buffer {}{} ({} config)",
         config.sample_rate,
         config.channels,
         match config.buffer_size {
@@ -2741,8 +2769,8 @@ fn try_output(session: &Arc<Session>, cfg: &AudioConfig, keep_device_rate: bool,
     let stream: Held = Box::new(stream);
     devices::keep_opened(&device, true, is_default && i < expected);
     let audio_system = devices::system_of(&device);
-    let id = devices::device_id(&device);
-    if !devices::one_device(&device) {
+    let id = host::stream_id(&device, route.wired.as_deref());
+    if route.wired.is_none() && !devices::one_device(&device) {
         shared.one_device.store(false, Ordering::Relaxed);
     }
     extras.open(cfg, config.sample_rate, id.clone());

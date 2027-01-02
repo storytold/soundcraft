@@ -81,7 +81,7 @@ pub fn route(player: &Player, recorder: &Recorder, input: usize, output: usize) 
     let pair = Route {
         input: Endpoint {
             system: recorder.audio_system.clone().unwrap_or_default(),
-            id: recorder.device_id.clone(),
+            id: crate::devices::own_id(&recorder.device_id),
             rate: recorder.sample_rate,
             channels: recorder.channels,
             channel: input,
@@ -91,7 +91,7 @@ pub fn route(player: &Player, recorder: &Recorder, input: usize, output: usize) 
         },
         output: Endpoint {
             system: player.audio_system.clone().unwrap_or_default(),
-            id: player.device_id.clone(),
+            id: crate::devices::own_id(&player.device_id),
             rate: player.device_rate,
             channels: usize::from(player.main_device_channels),
             channel: output,

@@ -1043,6 +1043,12 @@ pub struct SoundApp {
     loss_said: Option<String>,
     /// The status line has said that the open player's output device has not answered yet.
     output_wait_said: bool,
+    /// The device choice an Apply replaced and the one it made, until the output has answered and
+    /// the new one is kept with its audio system (see `SoundApp::settle_choice`).
+    unsettled_choice: Option<(soundcraft_playback::AudioConfig, soundcraft_playback::AudioConfig)>,
+    /// The choice the last Apply made, and as it was kept then: the change is the app's own, so
+    /// edits made in the Playback Engine window since go on. The window takes it when it is drawn.
+    kept_choice: Option<(soundcraft_playback::AudioConfig, soundcraft_playback::AudioConfig)>,
     /// What the status line was told when the audio output or input device stopped or did not
     /// open, and whether it says that a recording stopped, until the user acts on it: the devices
     /// are opened again (Apply, Reconnect), Play, or a record pass starts. MIDI news leaves the line

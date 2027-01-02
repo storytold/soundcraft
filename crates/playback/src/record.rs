@@ -762,6 +762,26 @@ fn pick_input_config(configs: &[cpal::SupportedStreamConfigRange], rate: u32) ->
         .map(|(_, _, config)| config)
 }
 
+/// The input configuration at the chosen rate, if one is chosen and the device offers it (see
+/// [`pick_input_config`]). Not on JACK: it offers every channel count at its one rate, so "the
+/// most channels" would be all 64 of them; without an interface chosen its default (two, on the
+/// system ports) is kept.
+fn configured_rate_config(configs: &[cpal::SupportedStreamConfigRange], rate: Option<u32>, host: &str) -> Option<cpal::SupportedStreamConfig> {
+    rate.filter(|_| host != "jack").and_then(|rate| pick_input_config(configs, rate))
+}
+
+/// The configuration for an input stream wired to a JACK interface with `ports` inputs: one
+/// channel each. An interface with more inputs than a stream can have channels is refused, since
+/// the inputs beyond would be left out of every take without a word.
+fn port_group_input_config(configs: &[cpal::SupportedStreamConfigRange], rates: &[u32], ports: u16) -> Result<cpal::SupportedStreamConfig, String> {
+    let config = crate::devices::port_group_config(configs, rates, ports)
+        .ok_or_else(|| format!("no input configuration for an interface with {ports} inputs"))?;
+    if config.channels() < ports {
+        return Err(format!("the interface has {ports} inputs and an input stream here has at most {} channels", config.channels()));
+    }
+    Ok(config)
+}
+
 #[cfg(any(test, not(target_os = "freebsd")))]
 fn input_config_at_rate(
     configs: &[cpal::SupportedStreamConfigRange],
@@ -842,10 +862,25 @@ impl TestInput {
 /// at the chosen rate when the device offers it, so input and output run together (the best
 /// format first, then the most channels); else the device default in a format these callbacks
 /// decode.
-pub(crate) fn input_config(device: &cpal::Device, audio: &crate::AudioConfig) -> Result<cpal::SupportedStreamConfig, String> {
+///
+/// On JACK, with the interface `input` chosen on `host`: one channel per port of it, so every input of
+/// the interface is recorded from its own port and none of another's. Its default input with one port
+/// gets a mono stream: the second channel of a stereo one would record silence.
+pub(crate) fn input_config(
+    device: &cpal::Device,
+    audio: &crate::AudioConfig,
+    host: &cpal::Host,
+    input: Option<&str>,
+) -> Result<cpal::SupportedStreamConfig, String> {
     use cpal::traits::DeviceTrait;
     let configs: Vec<cpal::SupportedStreamConfigRange> = device.supported_input_configs().map(|configs| configs.collect()).unwrap_or_default();
-    if let Some(config) = audio.sample_rate.and_then(|rate| pick_input_config(&configs, rate)) {
+    use crate::host::Direction::Input;
+    let one_default = || crate::host::default_ports(Input, host).filter(|n| *n == 1 && input.is_none());
+    if let Some(ports) = crate::host::group_ports(Input, host, input).or_else(one_default) {
+        let rates: Vec<u32> = audio.sample_rate.into_iter().chain(device.default_input_config().ok().map(|d| d.sample_rate())).collect();
+        return port_group_input_config(&configs, &rates, ports);
+    }
+    if let Some(config) = configured_rate_config(&configs, audio.sample_rate, &host.id().to_string()) {
         return Ok(config);
     }
     let default = device.default_input_config().map_err(|e| e.to_string())?;
@@ -863,10 +898,17 @@ pub(crate) fn input_config(device: &cpal::Device, audio: &crate::AudioConfig) ->
 /// known, then cpal's default (`devices::buffer_attempts`). `clock`: the callback clock of the
 /// ASIO output this input runs before in each device cycle (an input opened first, see
 /// [`Recorder::open_first`]), which places its takes like one that opens after the output.
+///
+/// On JACK the stream opens on the system ports and is wired to the interface `input` chosen on
+/// `host` before it starts (its ports are there once it is built), so the monitor never hears the
+/// system ports first. A stream that is not on it would record another input, and one on nothing
+/// silence: no input, rather than that.
 fn open_input(
     device: &cpal::Device,
     audio: &crate::AudioConfig,
     cfg: &cpal::SupportedStreamConfig,
+    host: &cpal::Host,
+    input: Option<&str>,
     clock: Option<Arc<crate::record_clock::OutputClock>>,
 ) -> Result<(cpal::Stream, Arc<Shared>, Arc<InputRing>, cpal::StreamConfig), String> {
     use cpal::traits::StreamTrait;
@@ -907,7 +949,11 @@ fn open_input(
         monitor = monitor_for(buffer_size);
         // An attempt ends the loop once its stream has started, as for the output: a size that
         // builds but will not start leaves the next size to try.
-        match build(config, &monitor).map_err(|e| e.to_string()).and_then(|s| s.play().map(|()| s).map_err(|e| e.to_string())) {
+        let started = build(config, &monitor).map_err(|e| e.to_string()).and_then(|s| {
+            crate::host::wire_stream(crate::host::Direction::Input, host, input)?;
+            s.play().map(|()| s).map_err(|e| e.to_string())
+        });
+        match started {
             Ok(s) => {
                 stream = Ok(s);
                 break;
@@ -929,8 +975,10 @@ fn open_input(
 /// Whether candidate `i` from [`crate::devices::candidates`] substitutes for the
 /// chosen device. A missing named device can fall back to the system default.
 /// A host with no default has `expected` 0, so even its first device is a fallback.
-pub(super) fn fell_back(is_default: bool, chosen: bool, i: usize, expected: usize) -> bool {
-    is_default && (chosen || i >= expected)
+/// A stream that is `wired` to the chosen JACK interface is on that one, also when the interface
+/// came back only after the candidates were looked up.
+pub(super) fn fell_back(wired: bool, is_default: bool, chosen: bool, i: usize, expected: usize) -> bool {
+    !wired && is_default && (chosen || i >= expected)
 }
 
 impl Recorder {
@@ -947,14 +995,23 @@ impl Recorder {
     /// as it is when the chosen device isn't there and the default opens instead; a chosen device
     /// that is there has no fallback. The error is the first device's.
     pub fn open_with(audio: &crate::AudioConfig) -> Result<Recorder, String> {
-        let (candidates, is_default, expected) = crate::devices::candidates(audio, false);
-        Recorder::open_from(audio, candidates, is_default, expected, None)
+        let host = crate::devices::host(audio, false);
+        let input = crate::host::interface_id(crate::host::Direction::Input, &host, audio.input.as_deref());
+        let input = input.as_deref();
+        if let Some(chosen) = crate::host::input_elsewhere(&host.id().to_string(), input) {
+            return Err(format!(
+                "the chosen input ({chosen}) is not on {}, the audio system in use. Choose an input in Setup › Playback Engine",
+                host.id().name()
+            ));
+        }
+        let (candidates, is_default, expected) = crate::devices::candidates(&host, input, false);
+        Recorder::open_from(audio, (&host, input), candidates, is_default, expected, None)
     }
 
-    /// Open the input on `device` alone at `rate`, for the input that opens before the output on
-    /// the output's device (see `Player::with_input`): at the rate the output is about to open at,
-    /// so that the output's open does not change the device's rate under it (on Core Audio that
-    /// invalidates the input as soon as it opened). An input that does not offer `rate` is not
+    /// Open the input on `device` of `host` alone at `rate`, for the input that opens before the
+    /// output on the output's device (see `Player::with_input`): at the rate the output is about to
+    /// open at, so that the output's open does not change the device's rate under it (on Core Audio
+    /// that invalidates the input as soon as it opened). An input that does not offer `rate` is not
     /// opened first (see `input_first_rate`): it opens on the first record or monitor, as on two
     /// devices. `clock`: the callback clock of the ASIO output about to open on `device`, which
     /// the input shares as [`Recorder::open_synced`]'s does. The input's callback runs before the
@@ -962,28 +1019,34 @@ impl Recorder {
     /// about to start ([`crate::record_clock::cycle_of_input`]).
     pub(crate) fn open_first(
         audio: &crate::AudioConfig,
+        host: &cpal::Host,
         device: &cpal::Device,
         rate: u32,
         clock: Option<Arc<crate::record_clock::OutputClock>>,
     ) -> Result<Recorder, String> {
         let audio = crate::AudioConfig { sample_rate: Some(rate), ..audio.clone() };
-        let mut r = Recorder::open_from(&audio, std::iter::once(device.clone()), false, 1, clock)?;
+        let chosen = (host, audio.input.as_deref());
+        let mut r = Recorder::open_from(&audio, chosen, std::iter::once(device.clone()), false, 1, clock)?;
         r.opened_first = true;
         Ok(r)
     }
 
     /// Open the first of `candidates` that configures and starts (see [`Recorder::open_with`]).
+    /// They are devices of the audio system given with the chosen input
+    /// ([`crate::host::interface_id`]).
     fn open_from(
         audio: &crate::AudioConfig,
+        (host, input): (&cpal::Host, Option<&str>),
         candidates: impl Iterator<Item = cpal::Device>,
         is_default: bool,
         expected: usize,
         clock: Option<Arc<crate::record_clock::OutputClock>>,
     ) -> Result<Recorder, String> {
-        let (i, device, ((stream, shared, monitor, config), buffer_range, channel_names)) = crate::stream::first_open(
+        let host_name = host.id().name();
+        let (i, device, ((stream, shared, monitor, config), buffer_range, format, channel_names)) = crate::stream::first_open(
             candidates,
             |device| {
-                input_config(device, audio).inspect_err(|e| {
+                input_config(device, audio, host, input).inspect_err(|e| {
                     log::warn!("cannot open audio input {}: {e}", crate::devices::device_name(device).unwrap_or_default());
                 })
             },
@@ -991,31 +1054,37 @@ impl Recorder {
                 // Read Core Audio names before starting capture, so the monitor ring does not
                 // build up a backlog while Core Audio reads each channel's name.
                 let names = crate::devices::channel_names(device, true, usize::from(cfg.channels()).max(1));
-                let opened = open_input(device, audio, cfg, clock.clone());
-                opened.map(|opened| (opened, crate::devices::buffer_range(cfg.buffer_size()), names)).inspect_err(|e| {
+                let opened = open_input(device, audio, cfg, host, input, clock.clone());
+                opened.map(|opened| (opened, crate::devices::buffer_range(cfg.buffer_size()), cfg.sample_format(), names)).inspect_err(|e| {
                     log::warn!("cannot start audio input {}: {e}", crate::devices::device_name(device).unwrap_or_default());
                 })
             },
             "no audio input device",
         )?;
         let name = crate::devices::device_name(&device).unwrap_or_else(|| "Input".into());
-        let fell_back = fell_back(is_default, audio.input.is_some(), i, expected);
+        // Named only now: an interface that was plugged in meanwhile is wired too.
+        let name = crate::host::stream_name(name, input, None);
+        let device_id = crate::host::stream_id(&device, input);
+        let wired = device_id.starts_with(crate::host::JACK_PORTS);
+        let fell_back = fell_back(wired, is_default, input.is_some(), i, expected);
         if fell_back {
-            let expected = audio.input.as_deref().unwrap_or("the default audio input");
+            let expected = if input.is_some() { "the chosen audio input" } else { "the default audio input" };
             log::warn!("{expected} did not open; recording from {name} instead");
         }
         let channels = usize::from(config.channels).max(1);
+        log::info!("audio input: {name} ({host_name}) @ {} Hz, {channels} ch, {format}", config.sample_rate);
         let buffer = match config.buffer_size {
             cpal::BufferSize::Fixed(n) => Some(n),
             cpal::BufferSize::Default => None,
         };
         crate::devices::keep_opened(&device, false, is_default && i < expected);
-        if !crate::devices::one_device(&device) {
+        // A JACK stream that is wired to an interface is on that one only.
+        if !wired && !crate::devices::one_device(&device) {
             // The same ID may denote a different physical input on the next open.
             shared.probe.interrupt(true);
         }
         let audio_system = crate::devices::system_of(&device);
-        let (device_id, seen) = (crate::devices::device_id(&device), (0, Instant::now()));
+        let seen = (0, Instant::now());
         Ok(Recorder {
             monitor,
             shared,
@@ -1136,7 +1205,7 @@ impl Recorder {
         let stream = start_capture(config, true, build, StreamTrait::play)?;
         crate::devices::keep_opened(device, false, false);
         let audio_system = crate::devices::system_of(device);
-        let (device_id, seen) = (crate::devices::device_id(device), (0, Instant::now()));
+        let (device_id, seen) = (crate::devices::device_id(device).unwrap_or_default(), (0, Instant::now()));
         Ok(Recorder {
             monitor,
             shared,
@@ -1555,11 +1624,11 @@ impl Recorder {
     /// unknown: the open input then stays.
     pub fn default_input_moved(&self, audio: &crate::AudioConfig) -> bool {
         use cpal::traits::HostTrait;
-        let host = crate::devices::host(audio);
+        let host = crate::devices::host(audio, false);
         if !crate::devices::checks_default_input(host.id().name(), audio.input.is_some()) {
             return false;
         }
-        let now = host.default_input_device().map(|d| crate::devices::device_id(&d));
+        let now = host.default_input_device().and_then(|d| crate::devices::device_id(&d));
         crate::devices::moved(Some(self.device_id.as_str()), now.as_deref())
     }
 
@@ -1647,8 +1716,12 @@ pub(crate) fn offers_input_rate(device: &cpal::Device, rate: u32) -> bool {
 /// The output's own device counts as there because while an ASIO output holds its driver, cpal's
 /// ASIO host may list no device up to it.
 pub fn input_listed(audio: &crate::AudioConfig, on_output: bool) -> bool {
-    let Some(want) = audio.input.as_deref() else { return true };
-    on_output || crate::devices::chosen_device(&crate::devices::host(audio), Some(want), false).is_some()
+    if audio.input.is_none() || on_output {
+        return true;
+    }
+    let host = crate::devices::host(audio, false);
+    let want = crate::host::interface_id(crate::host::Direction::Input, &host, audio.input.as_deref());
+    crate::devices::chosen_device(&host, want.as_deref(), false).is_some()
 }
 
 impl Drop for Recorder {
@@ -2246,6 +2319,37 @@ mod tests {
         assert!(pick_input_config(&configs, 192_001).is_none(), "an unsupported rate falls back to the device default");
     }
 
+    /// What cpal's JACK host offers: every channel count from 1 to 64 at the server's rate.
+    fn jack_configs() -> Vec<cpal::SupportedStreamConfigRange> {
+        (1..=64).map(|channels| range(channels, 48_000, 48_000, cpal::SampleFormat::F32)).collect()
+    }
+
+    /// On JACK with a rate chosen and no interface, "the most channels at that rate" opened a
+    /// 64-channel input for the two system ports.
+    #[test]
+    fn a_chosen_rate_does_not_widen_a_jack_input_to_every_channel_it_could_have() {
+        let jack = jack_configs();
+        assert!(configured_rate_config(&jack, Some(48_000), "jack").is_none(), "the host's default configuration is used");
+        assert!(configured_rate_config(&jack, None, "jack").is_none());
+        // Other hosts: the widest configuration at the chosen rate, as before.
+        let alsa = [range(2, 44_100, 48_000, cpal::SampleFormat::F32), range(8, 44_100, 48_000, cpal::SampleFormat::F32)];
+        assert_eq!(configured_rate_config(&alsa, Some(48_000), "alsa").map(|c| c.channels()), Some(8));
+        assert!(configured_rate_config(&alsa, Some(96_000), "alsa").is_none() && configured_rate_config(&alsa, None, "alsa").is_none());
+    }
+
+    /// An interface with more inputs than a stream has channels opened 64 wide and recorded
+    /// nothing from the rest.
+    #[test]
+    fn a_jack_input_wider_than_a_stream_can_be_is_refused() {
+        let jack = jack_configs();
+        let four = port_group_input_config(&jack, &[44_100, 48_000], 4).unwrap();
+        assert_eq!((four.channels(), four.sample_rate()), (4, 48_000));
+        assert_eq!(port_group_input_config(&jack, &[48_000], 64).unwrap().channels(), 64);
+        let e = port_group_input_config(&jack, &[48_000], 65).unwrap_err();
+        assert_eq!(e, "the interface has 65 inputs and an input stream here has at most 64 channels");
+        assert!(port_group_input_config(&jack, &[44_100], 2).is_err(), "no configuration at a rate the server does not run at");
+    }
+
     /// An interface that sends packed 24-bit samples (the TASCAM Model 12 under ASIO): the
     /// callback hears them at full scale on the monitor and in the take, across more samples than
     /// its scratch buffer holds.
@@ -2325,14 +2429,16 @@ mod tests {
     #[test]
     fn an_input_is_a_fallback_unless_it_is_the_one_expected() {
         // The default opens first: nothing to say. A fallback opened after it: say it.
-        assert!(!fell_back(true, false, 0, 1));
-        assert!(fell_back(true, false, 1, 1));
+        assert!(!fell_back(false, true, false, 0, 1));
+        assert!(fell_back(false, true, false, 1, 1));
         // No default on the host: the first fallback is at place 0 and still not the default.
-        assert!(fell_back(true, false, 0, 0));
+        assert!(fell_back(false, true, false, 0, 0));
         // A chosen input that is there is the only candidate; one that isn't means the default opens.
-        assert!(!fell_back(false, true, 0, 1));
-        assert!(fell_back(true, true, 0, 1));
-        assert!(fell_back(true, true, 0, 0));
+        assert!(!fell_back(false, false, true, 0, 1));
+        assert!(fell_back(false, true, true, 0, 1));
+        assert!(fell_back(false, true, true, 0, 0));
+        // A JACK interface that was not there at the lookup, and was when the stream was wired.
+        assert!(!fell_back(true, true, true, 0, 1));
     }
 
     fn recorder(shared: &Arc<Shared>) -> Recorder {
