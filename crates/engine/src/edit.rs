@@ -1439,6 +1439,12 @@ pub fn paste(s: &mut Session, track: TrackId, at: Samples, clips: &[Clip], lengt
     } else if let (Some(first), Some(last)) = (clips.iter().map(|c| c.start).min(), clips.iter().map(Clip::end).max()) {
         clear_range(s, track, Range::new(at + first, at + last), false);
     }
+    Ok(paste_each(s, track, at, clips))
+}
+
+/// Insert `clips` (positions relative to 0) at `at`, overwriting only what each of them covers.
+/// Returns the ids of the new clips, in the order of `clips`.
+pub fn paste_each(s: &mut Session, track: TrackId, at: Samples, clips: &[Clip]) -> Vec<ClipId> {
     let mut ids = Vec::new();
     let mut placed = Vec::new();
     for c in clips {
@@ -1450,7 +1456,7 @@ pub fn paste(s: &mut Session, track: TrackId, at: Samples, clips: &[Clip], lengt
     }
     // Clear every destination first, so pasted clips that overlap (crossfades) keep each other.
     put_clips(s, placed);
-    Ok(ids)
+    ids
 }
 
 /// Place one clip, overwriting whatever it covers except time- and edit-locked clips, which it

@@ -526,6 +526,7 @@ fn cut_copy(e: &mut Engine, p: &Value, cut: bool, id: &str) -> Result<Value> {
         retain_existing_clip_selection(s);
         s.edit.selection = soundcraft_time::Range::point(range.start);
         cb.cut_from = Some(range.start);
+        cb.named_clips = named.is_some();
     }
     let n: usize = cb.tracks.iter().map(Vec::len).sum();
     e.clipboard = cb;
@@ -644,7 +645,11 @@ fn paste(e: &mut Engine, p: &Value) -> Result<Value> {
             };
             lengths.push(length.max(now));
         }
-        let ids = ops::paste(s, *t, at, clips, room, sh).map_err(|why| bad("edit.paste", why))?;
+        let ids = if cb.named_clips && !sh {
+            ops::paste_each(s, *t, at, clips)
+        } else {
+            ops::paste(s, *t, at, clips, room, sh).map_err(|why| bad("edit.paste", why))?
+        };
         cb.give_effects(s, clips, &ids);
         pasted += ids.len();
         let placed: std::collections::HashSet<_> = ids.into_iter().collect();
@@ -858,6 +863,11 @@ fn repeat_to_fill(e: &mut Engine, p: &Value) -> Result<Value> {
                         c
                     })
                     .collect();
+                if cb.named_clips {
+                    let ids = ops::paste_each(s, *t, at, &trimmed);
+                    cb.give_effects(s, &trimmed, &ids);
+                    continue;
+                }
                 if let Some(first) = trimmed.iter().map(|c| at + c.start).min() {
                     if let Some(end) = ends[i].filter(|end| *end < first) {
                         ops::clear_range(s, *t, soundcraft_time::Range::new(end, first), false);

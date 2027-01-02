@@ -610,3 +610,26 @@ fn merge_midi_over_an_edit_locked_clip_at_a_slower_tempo_is_heard() {
     e.execute("edit.paste_merge_midi", &json!({"tracks": [onto.0], "at": 96_000})).unwrap();
     assert_eq!(heard(&e, onto).len(), 4, "every copied note is heard at half the tempo");
 }
+
+/// Clips cut by id leave the ones between them: pasted back, they clear only what each of them covers.
+#[test]
+fn a_paste_of_clips_cut_by_id_keeps_the_clip_between_them() {
+    let mut s = Session::default();
+    let a = s.add_track(TrackKind::Audio, ChannelFormat::Mono, Some("A"));
+    let mut ids = Vec::new();
+    for start in [1_000, 4_000, 7_000] {
+        let id = s.new_clip_id();
+        ops::place_clip(&mut s, a, Clip::audio(id, "c", SourceId(1), 0, start, 1_000));
+        ids.push(id);
+    }
+    let mut e = Engine::new(s);
+    let spans = |e: &Engine| e.session().track(a).unwrap().clips().iter().map(|c| (c.start, c.end())).collect::<Vec<_>>();
+    let whole = spans(&e);
+    e.execute("edit.cut", &json!({"clips": [ids[0].0, ids[2].0]})).unwrap();
+    assert_eq!(spans(&e), [(4_000, 5_000)]);
+    e.execute("edit.paste", &json!({"tracks": [a.0], "at": 1_000})).unwrap();
+    assert_eq!(spans(&e), whole);
+    assert!(e.undo());
+    e.execute("edit.paste_repeat_to_fill", &json!({"tracks": [a.0], "start": 1_000, "end": 8_000})).unwrap();
+    assert_eq!(spans(&e), whole);
+}
