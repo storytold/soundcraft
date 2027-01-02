@@ -675,3 +675,25 @@ fn midi_marker_import_limits_leave_the_session_unchanged() {
         assert_eq!(e.session().tempo.tempos(), tempos.as_slice());
     }
 }
+
+#[test]
+fn imported_midi_markers_do_not_reuse_the_maximum_location_number() {
+    let mut e = Engine::default();
+    e.execute("markers.add", &json!({"name": "Existing", "number": u32::MAX, "at": 5000})).unwrap();
+    let existing = e.session().markers[0].clone();
+    assert_eq!(existing.number, u32::MAX);
+    let smf = soundcraft_midi::Smf { format: 1, markers: vec![(0, "First".into()), (960, "Second".into())], ..Default::default() };
+    let bytes = soundcraft_midi::write_smf(&smf).unwrap();
+    soundcraft_engine::io::import_midi_bytes(&mut e, &bytes, 24_000, false).unwrap();
+    let s = e.session();
+    assert_eq!(s.markers.iter().find(|m| m.id == existing.id).unwrap(), &existing);
+    let first = s.markers.iter().find(|m| m.name == "First").unwrap();
+    let second = s.markers.iter().find(|m| m.name == "Second").unwrap();
+    assert_ne!(first.number, existing.number, "an imported marker reused an existing location number");
+    assert_ne!(second.number, existing.number);
+    assert_ne!(first.number, second.number);
+    assert_eq!(first.start, 24_000);
+    assert!(second.start > first.start);
+    assert_eq!(first.end, first.start);
+    assert_eq!(second.end, second.start);
+}

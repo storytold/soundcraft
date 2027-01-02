@@ -137,7 +137,12 @@ pub fn import_midi_bytes(e: &mut Engine, bytes: &[u8], at: Samples, tempo_map: b
         out.push(id);
     }
     for (position, name) in markers {
-        s.add_marker(&name, soundcraft_model::MarkerKind::Marker, position, position);
+        // Unlike the model's saturating successor, the engine allocator keeps location numbers unique.
+        let number = crate::free_marker_number(s);
+        let id = s.add_marker(&name, soundcraft_model::MarkerKind::Marker, position, position);
+        if let Some(marker) = s.markers.iter_mut().find(|marker| marker.id == id) {
+            marker.number = number;
+        }
     }
     e.new_plugin_instances(&out);
     Ok(out)
