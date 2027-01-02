@@ -140,6 +140,20 @@ fn alt_right_lengthens_and_plus_nudges_the_selected_notes_only() {
     assert!(notes(&nudged)[first].start > notes(&before)[0].start);
 }
 
+/// Alt+Right lengthens the selected notes and nothing else: it must not also audition the selection's end.
+#[test]
+fn alt_right_with_notes_selected_lengthens_them_and_starts_no_audition() {
+    let auditions = |h: &Harness<'_, SoundApp>| h.state().engine.journal.iter().filter(|(id, _)| id == "transport.audition").count();
+    let mut h = harness();
+    h.state_mut().run("options.pre_roll", json!({"length": 30})).unwrap();
+    h.state_mut().run("edit.select", json!({"start": 400, "end": 600})).unwrap();
+    h.state_mut().midi.selected = vec![0, 1];
+    let (before, _) = clip(&h);
+    press(&mut h, Key::ArrowRight, Modifiers::ALT);
+    assert!(notes(&clip(&h).0)[0].length > notes(&before)[0].length, "the notes get longer");
+    assert_eq!(auditions(&h), 0, "and no audition starts");
+}
+
 #[test]
 fn alt_shift_arrows_move_a_notes_start_and_keep_its_end() {
     let mut h = harness();

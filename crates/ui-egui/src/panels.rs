@@ -10,6 +10,7 @@ mod about;
 mod cleanq_editor;
 mod clips;
 mod color_palette;
+mod delay_panel;
 mod dynamics_panel;
 mod eq_graph;
 mod eq_panel;
@@ -23,9 +24,15 @@ mod list_search;
 pub(crate) mod lost_output;
 mod memory;
 mod plugin_controls;
+pub(crate) mod plugin_dock;
+pub(crate) mod plugin_header;
+pub(crate) mod plugin_native;
 mod plugin_view;
 mod plugins;
-pub(crate) use plugins::{preset_dir, preset_file, preset_name, preset_names, recallable, rename_preset, save_preset_as, typed_preset_name};
+mod reverb_panel;
+pub(crate) use plugins::{
+    preset_dir, preset_file, preset_folder_ok, preset_name, preset_names, recallable, rename_preset, save_preset_as, typed_preset_name,
+};
 mod step_grid;
 pub(crate) use step_grid::{VELOCITY_GESTURE, has_keyboard as step_grid_has_keyboard};
 mod tracks;

@@ -6,6 +6,8 @@ use soundcraft_model::TrackId;
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) enum Control {
     Volume,
+    /// The record level of a record-enabled audio track, apart from its play level.
+    RecordVolume,
     Pan(usize),
     SendLevel(usize),
     SendPan(usize),

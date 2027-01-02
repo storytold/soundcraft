@@ -343,6 +343,10 @@ where
     let (mut priority, give_back) = super::priority::AskOnce::new();
     #[cfg(all(windows, feature = "asio"))]
     let asio = device.id().is_ok_and(|id| id.host() == cpal::HostId::Asio);
+    #[cfg(all(windows, feature = "asio"))]
+    let record_clock = asio.then(|| Arc::clone(&out.fault.record_clock));
+    #[cfg(not(all(windows, feature = "asio")))]
+    let record_clock: Option<Arc<crate::record_clock::OutputClock>> = None;
     device.build_output_stream(
         config,
         move |data: &mut [T], info: &cpal::OutputCallbackInfo| {
@@ -351,6 +355,7 @@ where
             if asio {
                 failed.asio_frames.fetch_add((data.len() / frame) as u64, Ordering::Relaxed);
             }
+            let cycle = record_clock.as_ref().map(|clock| clock.cycle.fetch_add(1, std::sync::atomic::Ordering::Relaxed).wrapping_add(1));
             begin(data.len() / frame);
             #[cfg(not(target_arch = "wasm32"))]
             priority.ask(data.len() / frame, hz);
@@ -390,6 +395,13 @@ where
                 state.chunk_offset = index * (chunk / frame);
                 let Some(s) = scratch.get_mut(..out.len() / frame * width) else { return };
                 guarded_block(&failed, &guard, s, |d| state.fill_part(d, width, frames));
+                if state.started_now
+                    && let (Some(clock), Some(cycle)) = (&record_clock, cycle)
+                    && clock.first_play.read().is_none()
+                {
+                    let time = info.timestamp();
+                    clock.first_play.write(cycle, time.playback.duration_since(time.callback), frames);
+                }
                 share(s, width, out, frame, &feeds);
             }
             #[cfg(not(target_arch = "wasm32"))]
@@ -468,10 +480,12 @@ pub(crate) fn share<T: cpal::SizedSample + cpal::FromSample<f32>>(mix: &[f32], w
     }
 }
 
-/// The output went on with another device: it is no longer known to be the one the input is on.
+/// The output went on with another device: it is no longer known to be the one the input is on,
+/// nor the one whose channel names were read. Only stores flags: this may run on the audio thread.
 pub(crate) fn note_reroute(shared: &Shared, e: &cpal::Error) {
     if e.kind() == cpal::ErrorKind::DeviceChanged {
         shared.one_device.store(false, std::sync::atomic::Ordering::Relaxed);
+        shared.moved.store(true, std::sync::atomic::Ordering::Relaxed);
     }
 }
 
@@ -736,6 +750,31 @@ pub(crate) fn present_output_rate(cfg: &AudioConfig) -> Option<u32> {
     let (mut candidates, ..) = devices::candidates(cfg, true);
     let device = candidates.next()?;
     device.default_output_config().ok().map(|c| c.sample_rate())
+}
+
+/// Bring the driver of `device` to the first of `rates` it offers when the device was listed at
+/// another rate, and say whether it tried (the caller then lists the devices again). Used on ASIO
+/// only, before an input opens first (see [`devices::open_in_order`]): cpal's ASIO host keeps the
+/// channel counts and buffer range a driver reported when it was listed, and sets a new rate only
+/// when a stream is built. An output of up to two channels at the driver's default buffer is built
+/// for that and dropped at once, never started; the driver keeps the rate.
+pub(crate) fn set_driver_rate(device: &cpal::Device, rates: &[u32]) -> bool {
+    use cpal::traits::DeviceTrait;
+    let Ok(listed) = device.default_output_config() else { return false };
+    let configs: Vec<cpal::SupportedStreamConfigRange> = device.supported_output_configs().map(|configs| configs.collect()).unwrap_or_default();
+    let Some(rate) = rates.iter().copied().find(|r| configs.iter().any(|c| c.contains_rate(*r))) else { return false };
+    if listed.sample_rate() == rate {
+        return false;
+    }
+    let config = cpal::StreamConfig { channels: listed.channels().min(2), sample_rate: rate, buffer_size: cpal::BufferSize::Default };
+    // Never started, so the callback never runs; dropped, it hands the driver back.
+    let built = device.build_output_stream_raw(config, listed.sample_format(), |_: &mut cpal::Data, _: &cpal::OutputCallbackInfo| {}, |_| {}, None);
+    match built {
+        Ok(_) => log::info!("audio driver set from {} Hz to {rate} Hz before the input opens", listed.sample_rate()),
+        // The rate is set before the buffers are made, so it may have taken even so.
+        Err(e) => log::info!("audio driver: setting {rate} Hz before the input opens: {e}"),
+    }
+    true
 }
 
 /// Pick the output configuration for the first requested rate the device offers (the configured

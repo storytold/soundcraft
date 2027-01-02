@@ -34,7 +34,7 @@ const MAX_OMF_BYTES: u64 = 1 << 30;
 /// out of the document without a warning (storytold/craft-libs#7189), so the import names it.
 const MAX_OMF_SOURCE_BYTES: u64 = 16 << 20;
 
-/// A WAV or MXF recording outside the AAF, or why it can't be used.
+/// A WAV, AIFF or MXF recording outside the AAF, or why it can't be used.
 type Linked = std::result::Result<soundcraft_interchange::Media, String>;
 
 /// Where the embedded audio comes from: an AAF read by seeking, or an OMF read whole.
@@ -175,7 +175,7 @@ impl Media {
     fn cost(&self, source: usize, frames: u64, sr: u32) -> Option<u64> {
         match self.linked(source) {
             Some(file) if file.missing || self.takes_nothing(source) => Some(0),
-            Some(file) => super::held_cost(frames, file.channels, file.sample_rate != sr),
+            Some(file) => super::held_cost(file, frames, file.sample_rate != sr),
             None => frames.checked_mul(self.document().sources[source].channels.into()),
         }
     }
@@ -530,7 +530,8 @@ fn link<'a>(
         }
         if file.file_reference.is_none() {
             file.path = crate::io::media_file_path(&file.path, &folder)?;
-            if !file.missing {
+            // The AIFF decoder already limits the reported length to the frames present.
+            if !file.missing && !file.aiff {
                 crate::io::check_whole_wav(Path::new(&file.path))?;
             }
         } else if file.sample_rate != rate {
@@ -591,8 +592,9 @@ fn link<'a>(
 struct Storage {
     embedded: usize,
     wav: usize,
+    aiff: usize,
     mxf: usize,
-    /// How many of the WAV and MXF clips have a file that isn't there.
+    /// How many of the linked clips have a file that isn't there.
     offline: usize,
 }
 
@@ -604,6 +606,8 @@ impl Storage {
             match reader.linked(i) {
                 None => out.embedded += 1,
                 Some(file) if file.file_reference.is_some() => out.mxf += 1,
+                Some(file) if file.aiff => out.aiff += 1,
+                Some(file) if file.missing => {}
                 Some(_) => out.wav += 1,
             }
             out.offline += usize::from(offline.contains(&i));
@@ -612,11 +616,21 @@ impl Storage {
     }
 
     fn json(&self) -> Value {
-        json!({"embedded": self.embedded, "wav": self.wav, "mxf": self.mxf, "offline": self.offline})
+        let mut storage = json!({"embedded": self.embedded, "wav": self.wav, "mxf": self.mxf, "offline": self.offline});
+        if self.aiff > 0 {
+            storage["aiff"] = json!(self.aiff);
+        }
+        storage
     }
 
     fn note(&self, track: &str) -> String {
-        let kinds = [(self.embedded, "inside the AAF"), (self.wav, "in WAV files"), (self.mxf, "in MXF recordings"), (self.offline, "offline")];
+        let kinds = [
+            (self.embedded, "inside the AAF"),
+            (self.wav, "in WAV files"),
+            (self.aiff, "in AIFF files"),
+            (self.mxf, "in MXF recordings"),
+            (self.offline, "offline"),
+        ];
         let parts: Vec<_> = kinds.iter().filter(|(n, _)| *n > 0).map(|(n, place)| format!("{n} {place}")).collect();
         format!("Clips of {track}: {}", parts.join(", "))
     }
@@ -687,6 +701,7 @@ pub(super) fn analyze(engine: &Engine, path: &str, dir: &str, id: Option<&str>) 
     let mut stored = Vec::new();
     let mut imported = Vec::new();
     let mut lines = LineNotes::default();
+    let mut levels = Levels::default();
     let tracks: Vec<_> = c
         .tracks
         .iter()
@@ -700,7 +715,7 @@ pub(super) fn analyze(engine: &Engine, path: &str, dir: &str, id: Option<&str>) 
             // The checks the import makes, from the file's metadata: no audio is read here.
             let mut name = track_name(t);
             let long_name = shorten_name(&mut name);
-            match check_track(&opened.preview, s.sample_rate.hz(), t) {
+            match check_track(&opened.preview, s.sample_rate.hz(), t, &mut levels) {
                 Ok(checked) => {
                     imported.extend(checked.edits.iter().map(|e| e.leaf.index));
                     lines.add(&checked);
@@ -719,6 +734,10 @@ pub(super) fn analyze(engine: &Engine, path: &str, dir: &str, id: Option<&str>) 
                 }
                 Err(e) => {
                     let problem = e.to_string();
+                    if levels.preview_incomplete {
+                        refused.push(format!("Track {} ({name}) was not fully checked: {problem}", index + 1));
+                        return json!({"index":index,"name":name,"channels":channels,"clips":clips.count(),"importable":false,"preview_incomplete":true,"problem":problem});
+                    }
                     refused.push(format!("Track {} ({name}) cannot be imported: {problem}", index + 1));
                     json!({"index":index,"name":name,"channels":channels,"clips":clips.count(),"importable":false,"problem":problem})
                 }
@@ -726,6 +745,9 @@ pub(super) fn analyze(engine: &Engine, path: &str, dir: &str, id: Option<&str>) 
         })
         .collect();
     unnamed(c.tracks.iter().filter(|t| t.kind == CKind::Sound), &mut opened.warnings);
+    if tracks.iter().any(|track| track["preview_incomplete"] == true) {
+        opened.warnings.push("Separate imports can copy shared audio again. Import composition markers only once.".to_owned());
+    }
     opened.warnings.extend(refused);
     opened.warnings.append(&mut stored);
     // With no rate tag and sound slots clocked at the picture rate, the reader assumes 48 kHz for
@@ -747,8 +769,16 @@ pub(super) fn analyze(engine: &Engine, path: &str, dir: &str, id: Option<&str>) 
     omissions(c, true, &mut opened.warnings);
     let linked = used.iter().filter(|&&i| opened.preview.linked(i).is_some_and(|f| f.file_reference.is_some())).count();
     let format = if matches!(opened.preview, Media::Omf { .. }) { "omf" } else { "aaf" };
+    let mut plan = json!({"embedded_aaf":opened.token});
+    // A mixed import resolves only the selected files again. Remember which headers we
+    // actually saw, so a replacement with the same dimensions cannot change containers.
+    for &i in &used {
+        if let Some(file) = opened.preview.linked(i).filter(|f| !f.missing && f.file_reference.is_none()) {
+            plan["pcm_aiff"][i.to_string()] = json!(file.aiff);
+        }
+    }
     Ok(Analysis::Embedded(
-        json!({"plan":{"embedded_aaf":opened.token},"format":format,"name":s.name,"sample_rate":c.sample_rate,"frame_rate":s.frame_rate.label(),"timecode_start":s.timecode_start,
+        json!({"plan":plan,"format":format,"name":s.name,"sample_rate":c.sample_rate,"frame_rate":s.frame_rate.label(),"timecode_start":s.timecode_start,
         "linked":linked,"separate_files":mixed,"start_timecode":s.format_position(0,TimeFormat::Timecode),"tracks":tracks,"sources":used.len(),"markers":c.markers.len(),"warnings":opened.warnings}),
     ))
 }
@@ -965,6 +995,16 @@ pub(super) fn import(engine: &Engine, token: &Value, params: &Value) -> Result<(
     let selected = selection(params, c.tracks.iter().filter(|t| t.kind == CKind::Sound).count())?;
     let mut found = Vec::new();
     let files = link(engine, &opened, c.sample_rate, c.tracks.iter().filter(|t| t.kind == CKind::Sound), |t| selected.contains(&t), dir, &mut found)?;
+    for (&i, found) in &files {
+        if let Ok(file) = found
+            && !file.missing
+            && file.file_reference.is_none()
+            && let Some(aiff) = params["plan"]["pcm_aiff"].get(i.to_string())
+            && aiff.as_bool() != Some(file.aiff)
+        {
+            return Err(bad(format!("media changed since analysis: {}", file.path)));
+        }
+    }
     let mixed = !files.is_empty();
     set_files(&mut opened, files);
     // Whether an MXF recording is there shows when it is read, which counts it then.
@@ -995,8 +1035,9 @@ pub(super) fn import(engine: &Engine, token: &Value, params: &Value) -> Result<(
         lines: LineNotes::default(),
         stored: mixed.then(Vec::new),
     };
+    let mut levels = Levels::default();
     for (i, t) in tracks.into_iter().enumerate().filter(|(i, _)| selected.contains(i)) {
-        builder.track(t).map_err(|e| bad(format!("track {} ({}): {e}", i + 1, track_name(t))))?;
+        builder.track(t, &mut levels).map_err(|e| bad(format!("track {} ({}): {e}", i + 1, track_name(t))))?;
     }
     builder.lines.warn(&mut opened.warnings);
     if builder.limited > 0 {
@@ -1026,7 +1067,7 @@ pub(super) fn import(engine: &Engine, token: &Value, params: &Value) -> Result<(
                     continue;
                 };
                 if file.missing || preview.takes_nothing(index) {
-                    let cost = super::held_cost(src.frames, file.channels, file.sample_rate != rate);
+                    let cost = super::held_cost(file, src.frames, file.sample_rate != rate);
                     held = add_held(held, cost)?;
                 }
                 incoming.pool.insert(id, audio);
@@ -1076,13 +1117,13 @@ impl CheckedTrack<'_> {
 /// channel layout, embedded PCM, the source window and rate, gain and transitions. The preview flags
 /// a track this refuses, and the import checks each selected track with it before reading audio, so
 /// the two agree.
-fn check_track<'a>(reader: &'a Media, sr: u32, t: &'a CTrack) -> Result<CheckedTrack<'a>> {
+fn check_track<'a>(reader: &'a Media, sr: u32, t: &'a CTrack, levels: &mut Levels) -> Result<CheckedTrack<'a>> {
     let doc = reader.document();
     let mut edits = Vec::new();
     let mut layout = None;
     // The layout of a clip left out, for a track that has no other.
     let mut left_out = None;
-    let mut levels = Levels::default();
+    levels.begin_track();
     // What each source keeps in memory, counted once however many of the track's edits use it.
     let mut full_sources: HashMap<usize, u64> = HashMap::new();
     let places = arrange(&t.items, sr);
@@ -1205,8 +1246,8 @@ fn add_held(held: u64, cost: Option<u64>) -> Result<u64> {
         .ok_or_else(|| bad("selected full sources exceed the decoded import limit; select fewer tracks"))
 }
 impl Builder<'_> {
-    fn track(&mut self, t: &CTrack) -> Result<()> {
-        let checked = check_track(self.reader, self.session.sample_rate.hz(), t)?;
+    fn track(&mut self, t: &CTrack, levels: &mut Levels) -> Result<()> {
+        let checked = check_track(self.reader, self.session.sample_rate.hz(), t, levels)?;
         self.lines.add(&checked);
         if let Some(stored) = &mut self.stored {
             stored.push((track_name(t), checked.edits.iter().map(|e| e.leaf.index).collect()));
@@ -1251,7 +1292,11 @@ impl Builder<'_> {
             channels,
             frames,
             sample_rate: self.session.sample_rate.hz(),
-            format: if file.is_some_and(|f| f.file_reference.is_some()) { FileFormat::Mxf } else { FileFormat::Wav },
+            format: match file {
+                Some(f) if f.file_reference.is_some() => FileFormat::Mxf,
+                Some(f) if f.aiff => FileFormat::Aiff,
+                _ => FileFormat::Wav,
+            },
             media_identity: file.and_then(|f| f.file_reference.clone()),
             original_media_identity: None,
             reference: Default::default(),

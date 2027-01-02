@@ -205,6 +205,21 @@ fn escape_anywhere_in_the_panel_goes_back_to_the_search() {
         press(&mut h, egui::Key::Backspace);
         assert_eq!((back, clips(&h)), (search, before), "Escape on {name}, then Backspace");
     }
+    // An entry of the open Category list too: the list closes with it.
+    h.get_by_role_and_label(Role::ComboBox, "Category").focus();
+    h.run_steps(2);
+    let button = h.ctx.memory(egui::Memory::focused);
+    press(&mut h, egui::Key::Space);
+    h.run_steps(3);
+    press(&mut h, egui::Key::ArrowDown);
+    h.run_steps(3);
+    let entry = h.ctx.memory(egui::Memory::focused);
+    assert!(entry.is_some() && entry != button && entry != search, "an entry has the keyboard: {entry:?}");
+    press(&mut h, egui::Key::Escape);
+    h.run_steps(2);
+    let back = h.ctx.memory(egui::Memory::focused);
+    press(&mut h, egui::Key::Backspace);
+    assert_eq!((back, clips(&h)), (search, before), "Escape on an entry of the Category list, then Backspace");
 }
 
 #[test]

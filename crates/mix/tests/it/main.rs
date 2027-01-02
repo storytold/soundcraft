@@ -18,6 +18,8 @@ mod folder_solo;
 #[allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 mod freeze;
 #[allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
+mod gate_look_ahead;
+#[allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 mod hosted_plugin_automation;
 #[allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 mod master_insert_latency;
@@ -33,5 +35,6 @@ mod plugin_start;
 mod prefader_sends;
 #[allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 mod send_level_automation;
+mod send_routing_coefficients;
 #[allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 mod strip_mute_automation;

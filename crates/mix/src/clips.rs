@@ -140,7 +140,7 @@ impl ClipFx {
     pub(crate) fn with_modules(sr: f32, ch: usize, (eq, comp): (bool, bool)) -> ClipFx {
         let mut fx = ClipFx::new(sr, ch);
         if eq {
-            fx.eq = fx.make("eq_7band");
+            fx.eq = Some(fx.make_eq());
         }
         if comp {
             fx.comp = fx.make("compressor");
@@ -188,10 +188,20 @@ impl ClipFx {
         }
     }
     fn make(&self, id: &str) -> Option<Box<dyn Plugin>> {
-        soundcraft_dsp::create(id).map(|mut p| {
-            p.prepare(self.sr, 16_384, self.ch.max(1));
-            p
-        })
+        let plugin: Option<Box<dyn Plugin>> = match id {
+            // A clip stores only what was changed, so its compressor starts with what it did when the song was made.
+            "compressor" => Some(Box::new(soundcraft_dsp::Compressor::for_clips())),
+            _ => soundcraft_dsp::create(id),
+        };
+        plugin.map(|p| self.prepared(p))
+    }
+    /// The settings of EQ 7-Band with the filters clips have always had.
+    fn make_eq(&self) -> Box<dyn Plugin> {
+        self.prepared(Box::new(soundcraft_dsp::PlainEq7::new()))
+    }
+    fn prepared(&self, mut p: Box<dyn Plugin>) -> Box<dyn Plugin> {
+        p.prepare(self.sr, 16_384, self.ch.max(1));
+        p
     }
     /// Modules exist only when one of their parameters is set. Returns how many it had to make or drop.
     pub(crate) fn configure<'a>(&mut self, params: impl Iterator<Item = (&'a str, f32)> + Clone) -> usize {
@@ -201,7 +211,7 @@ impl ClipFx {
         let has_eq = params.clone().any(|(k, _)| k.starts_with("eq."));
         let has_comp = params.clone().any(|(k, _)| k.starts_with("comp."));
         if has_eq && self.eq.is_none() {
-            self.eq = self.make("eq_7band");
+            self.eq = Some(self.make_eq());
         } else if !has_eq {
             self.eq = None;
         }

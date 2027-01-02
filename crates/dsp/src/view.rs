@@ -51,6 +51,8 @@ pub struct EqBand {
     pub kind: Option<&'static str>,
     /// The choice of how steep a cut is.
     pub slope: Option<&'static str>,
+    /// The band has its slope, and no width, while all of these hold (none of them: a band whose kinds say so themselves).
+    pub slope_for_q: &'static [ChoiceIs],
 }
 
 /// A choice parameter holding one of some values.
@@ -71,8 +73,19 @@ impl ChoiceIs {
 
 impl EqBand {
     /// A band with nothing but a place for its frequency, for the tables to fill in.
-    pub(crate) const NONE: Self =
-        Self { label: "", freq: "", gain: None, q: None, q_when: None, q_most: None, on: None, gain_when: None, kind: None, slope: None };
+    pub(crate) const NONE: Self = Self {
+        label: "",
+        freq: "",
+        gain: None,
+        q: None,
+        q_when: None,
+        q_most: None,
+        on: None,
+        gain_when: None,
+        kind: None,
+        slope: None,
+        slope_for_q: &[],
+    };
 
     /// The value of `id` in `params`, else its default in `info`.
     fn value(info: &PluginInfo, params: &[(&str, f32)], id: &str) -> Option<f32> {
@@ -87,7 +100,7 @@ impl EqBand {
     /// The band's width parameter as it applies with these values: `None` while the band has no width, and with a lower
     /// maximum while a higher width counts as that.
     pub fn width(&self, info: &PluginInfo, params: &[(&str, f32)]) -> Option<ParamInfo> {
-        if self.q_when.as_ref().is_some_and(|when| !when.holds(info, params)) {
+        if self.has_slope_for_q(info, params) || self.q_when.as_ref().is_some_and(|when| !when.holds(info, params)) {
             return None;
         }
         let mut p = self.q.and_then(|q| info.param(q)).cloned()?;
@@ -97,6 +110,11 @@ impl EqBand {
             p.max = p.max.min(*most);
         }
         Some(p)
+    }
+
+    /// Whether the band has a slope in place of its width with these values.
+    pub fn has_slope_for_q(&self, info: &PluginInfo, params: &[(&str, f32)]) -> bool {
+        !self.slope_for_q.is_empty() && self.slope_for_q.iter().all(|when| when.holds(info, params))
     }
 
     /// Whether the band is on: its switch is on, or it has none.

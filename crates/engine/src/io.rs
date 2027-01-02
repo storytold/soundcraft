@@ -473,6 +473,7 @@ pub(crate) use aaf_export::export_aaf;
 mod bundle;
 mod import;
 mod in_memory;
+mod locked_take;
 #[cfg(any(unix, windows))]
 pub(crate) fn relink_path(path: &Path) -> Result<&str> {
     import::Link::storable(path)
@@ -515,19 +516,24 @@ pub(crate) use import::{ImportLimit, SessionAudioLimit, WHOLE_READS};
 #[cfg(any(unix, windows))]
 pub use import::{decode_into, decode_link};
 pub(crate) use in_memory::{InMemory, is_short, noted};
+pub(crate) use locked_take::edit_locked_names_per_clip;
+pub use locked_take::{
+    HeldTake, LockedTakes, OverEditLocked, PlacedHeldTakes, edit_locked_names_under_held, edit_locked_under_held, place_held_takes,
+};
+pub(crate) use locked_take::{TakesOverLocked, place_take_clips};
 pub use midi::{export_midi, import_midi_bytes};
 pub use midi_take::{
     MAX_MIDI_TAKE_EVENTS, MAX_RETRO_EVENTS, MidiPass, MidiRecordInput, MidiTake, MidiTakeBuilder, MidiTakeData, MidiTakeEvent, MidiTakePart,
     add_midi_recording, add_midi_recording_from, add_midi_recording_parts, add_midi_take, add_retro_recording, midi_inputs_of, midi_record_inputs,
-    records_midi,
+    midi_safe_take_inputs, records_midi,
 };
 pub use open::{LoadedSession, OpenProgress, OpenRequest};
 #[cfg(test)]
 pub(crate) use record::{FAIL_TAKE_READ_OF, FAIL_TAKE_READS, REFUSE_PUBLICATION, take_names};
 pub use record::{
-    PlacedRecording, PublishedTakes, Recording, Take, TakePlan, add_loop_playlists, add_recording, bytes_to_publish, delete_takes, finish_recording,
-    finish_recording_cut_off, finish_recording_keeping, finish_recording_published, live_span, place_recording, publish_takes, record_folder,
-    refused_takes, take_file_samples, take_header, take_inputs, take_into, take_part,
+    PlacedFile, PlacedRecording, PublishedTakes, Recording, Take, TakePlan, add_loop_playlists, add_recording, bytes_to_publish, delete_takes,
+    finish_recording, finish_recording_cut_off, finish_recording_keeping, finish_recording_published, live_span, live_span_placed, place_recording,
+    publish_takes, record_folder, refused_takes, take_file_samples, take_header, take_inputs, take_into, take_part,
 };
 pub(crate) use record::{deleted_from_connected_folder, is_take, place_recording_reporting, take_file};
 pub use render::{
@@ -1565,6 +1571,8 @@ pub const LOUDNESS_TOLERANCE_LU: f32 = 0.5;
 #[derive(Debug, Clone, PartialEq)]
 pub struct Bounced {
     pub bytes: u64,
+    /// Its length, which is more than [`Bounce::frames`] when a plugin's latency went up on the way.
+    pub frames: usize,
     pub peak_db: f32,
     pub lufs: f32,
     pub true_peak_db: f32,
@@ -1807,7 +1815,10 @@ impl Bounce {
                     if let Some(conversion) = &mut self.conversion {
                         self.block = conversion.finish();
                         self.consume_delivery()?;
-                        if self.done != self.source_frames || self.delivered_at != self.frames {
+                        let source_frames = self.source_frames.saturating_add(self.render.grown());
+                        let frames =
+                            soundcraft_dsp::offline::converted_len(source_frames as u64, self.session.sample_rate.hz(), self.sample_rate.hz());
+                        if self.done != source_frames || usize::try_from(frames).ok() != Some(self.delivered_at) {
                             return Err(bounce_error("resampler did not deliver the planned frame count"));
                         }
                     }
@@ -2005,6 +2016,7 @@ impl Bounce {
         }
         let mut done = Bounced {
             bytes: 0,
+            frames: if self.conversion.is_some() { self.delivered_at } else { self.done },
             peak_db: soundcraft_dsp::gain_to_db(self.peak),
             lufs,
             true_peak_db: true_peak,
@@ -2459,6 +2471,7 @@ mod bounce_publication_tests {
             copy_new_bounce(&mut &b"completed mix"[..], &output, 13).map_err(|err| EngineError::Io(err.to_string()))?;
             Ok(Bounced {
                 bytes: 13,
+                frames: 0,
                 peak_db: 0.0,
                 lufs: 0.0,
                 true_peak_db: 0.0,
@@ -4018,7 +4031,8 @@ pub fn replaces(e: &Engine, command: &str, file: &Path) -> bool {
         | "file.print_score"
         | "file.export_clip_groups"
         | "file.export_aaf"
-        | "track.save_preset" => file.is_file(),
+        | "track.save_preset"
+        | "ui.shortcut_set" => file.is_file(),
         _ => false,
     }
 }
@@ -6074,7 +6088,7 @@ pub fn records_audio(e: &Engine) -> bool {
 /// The zero-based input channel the take of `t` starts at: the one its hardware input route names, else 0.
 fn input_start(t: &soundcraft_model::Track) -> usize {
     match &t.mixer.input {
-        soundcraft_model::Route::Hardware(h) => crate::no_input::hardware_input_start(h).unwrap_or(0),
+        soundcraft_model::Route::Hardware(h) => crate::no_input::recorded_input_start(h),
         _ => 0,
     }
 }
@@ -6313,7 +6327,7 @@ fn aaf_audio_folder(dir: &Path, name: &OsStr) -> Option<PathBuf> {
     std::fs::canonicalize(&folder).ok().filter(|folder| is_aaf_audio_folder(folder, dir))
 }
 
-/// Checks that `path` is a file directly inside the media folder `media_dir`, or, with `audio_folders` (a WAV),
+/// Checks that `path` is a file directly inside the media folder `media_dir`, or, with `audio_folders` (WAV or AIFF),
 /// inside an AAF's audio folder in it, once both are canonical (symlinks resolved), so a plan handed to an import
 /// cannot name media elsewhere. A link to another computer is refused from its text, before it is followed.
 pub(crate) fn check_in_media_dir(path: &Path, media_dir: &Path, audio_folders: bool) -> Result<()> {
@@ -6332,7 +6346,7 @@ pub(crate) fn check_in_media_dir(path: &Path, media_dir: &Path, audio_folders: b
     Ok(())
 }
 
-/// Whether the WAV at `path` in the media folder is there. A name that can't be a file, or a link that
+/// Whether the linked PCM file at `path` in the media folder is there. A name that can't be a file, or a link that
 /// leads off this computer, isn't looked up.
 pub(crate) fn is_there(path: &Path) -> bool {
     let (Some(folder), Some(name)) = (path.parent(), path.file_name()) else { return false };
@@ -6396,14 +6410,11 @@ pub(crate) fn media_file_path(path: &str, media_dir: &MediaFolder) -> Result<Str
 /// whole length.
 #[cfg(not(target_arch = "wasm32"))]
 pub(crate) fn check_whole_wav(path: &Path) -> Result<()> {
-    use std::io::{Read, Seek, SeekFrom};
+    use std::io::Seek;
     let named = |e: &dyn std::fmt::Display| EngineError::Io(format!("{}: {e}", path.display()));
     let mut file = std::io::BufReader::new(std::fs::File::open(path).map_err(|e| named(&e))?);
-    // It stops where the audio begins, right after the audio's size.
-    soundcraft_interchange::aaf::wav_info(&mut file).map_err(|e| named(&e))?;
-    let mut size = [0; 4];
-    file.seek(SeekFrom::Current(-4)).and_then(|_| file.read_exact(&mut size)).map_err(|e| named(&e))?;
-    let size = u64::from(u32::from_le_bytes(size));
+    // It stops where the audio begins.
+    let size = soundcraft_interchange::aaf::wav_info(&mut file).map_err(|e| named(&e))?.bytes;
     let begins = file.stream_position().map_err(|e| named(&e))?;
     let there = file.get_ref().metadata().map_err(|e| named(&e))?.len().saturating_sub(begins);
     if there < size {
@@ -6484,7 +6495,7 @@ impl AafStamp {
 }
 
 /// Reads an AAF with the pure-Rust interchange reader. Only the user-chosen AAF and media folder
-/// are opened; every referenced WAV must be named in that folder (exact name, no search), or, when it
+/// are opened; every referenced PCM file must be named in that folder (exact name, no search), or, when it
 /// is the AAF's own folder, in the AAF's audio folder there ([`BesideAaf`]). MXF recordings are only
 /// named, not looked for.
 #[cfg(not(target_arch = "wasm32"))]
@@ -6573,11 +6584,24 @@ impl soundcraft_interchange::aaf::MediaResolver for BesideAaf {
     }
 }
 
-/// Resolves AAF locators to local WAV files, optionally relinking by exact file name.
+/// Resolves AAF locators to local WAV and AIFF files, optionally relinking by exact file name.
 #[cfg(not(target_arch = "wasm32"))]
 pub struct LocalMedia {
     /// Canonical relink folder. `None` keeps the locator's own path.
     pub media_dir: Option<PathBuf>,
+}
+
+/// Check the container after resolving the locator and checking access. Also used for a file
+/// that was missing at Analyze and has returned before Import.
+pub(crate) fn open_aaf_pcm(path: &Path) -> Result<(std::fs::File, bool)> {
+    use std::io::{Read as _, Seek as _};
+    let mut file = open_regular(path)?;
+    let mut header = [0; 12];
+    file.read_exact(&mut header).and_then(|()| file.rewind()).map_err(|e| EngineError::Io(format!("{}: {e}", path.display())))?;
+    if header.starts_with(b"FORM") && &header[8..] == b"AIFC" {
+        return Err(EngineError::Io(format!("{}: AAF import does not support AIFF-C. Convert this file to PCM AIFF or WAV.", path.display())));
+    }
+    Ok((file, crate::aaf::is_pcm_aiff(&header)))
 }
 
 #[cfg(not(target_arch = "wasm32"))]
@@ -6641,9 +6665,17 @@ impl soundcraft_interchange::aaf::MediaResolver for LocalMedia {
         }
         // Its real path (on a mapped drive, the share).
         crate::file_access::check_read_canonical(&path).map_err(MediaError::Invalid)?;
-        let file = std::fs::File::open(&path).map_err(|e| MediaError::Invalid(format!("{}: {e}", path.display())))?;
-        let info = wav_info(std::io::BufReader::new(file)).map_err(|e| MediaError::Invalid(format!("{}: {e}", path.display())))?;
-        Ok(MediaInfo { path: path.display().to_string(), relinked_from, channels: info.channels, frames: info.frames, sample_rate: info.sample_rate })
+        let (file, aiff) = open_aaf_pcm(&path).map_err(|e| MediaError::Invalid(e.to_string()))?;
+        let invalid = |why: String| MediaError::Invalid(format!("{}: {why}", path.display()));
+        let (channels, frames, sample_rate) = if aiff {
+            let decoder = craft_audio::Decoder::open(file, None, &Default::default()).map_err(|e| invalid(e.to_string()))?;
+            let info = decoder.info();
+            (info.channels, info.frames, info.sample_rate)
+        } else {
+            let info = wav_info(std::io::BufReader::new(file)).map_err(invalid)?;
+            (info.channels, info.frames, info.sample_rate)
+        };
+        Ok(MediaInfo { path: path.display().to_string(), relinked_from, channels, frames, sample_rate, aiff })
     }
 }
 

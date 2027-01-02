@@ -33,7 +33,7 @@ pub(super) fn lit_fill(t: &Tokens) -> Color32 {
 
 /// White, or black where that reads better on the lit face. A see-through accent shows what is behind the key: the
 /// toolbar's backdrop, or the panel where a key is shown on one. The ink is the one that reads worse least over both.
-fn lit_ink(t: &Tokens) -> Color32 {
+pub(super) fn lit_ink(t: &Tokens) -> Color32 {
     let fill = lit_fill(t);
     let worst = |ink: Color32| {
         [t.panel_bg, t.toolbar_bg].map(|behind| contrast_ratio(ink, composite(fill, behind))).into_iter().fold(f32::INFINITY, f32::min)

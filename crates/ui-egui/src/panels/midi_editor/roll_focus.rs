@@ -380,9 +380,16 @@ fn grid_line_after(tick: i64, grid: i64) -> i64 {
     if over == 0 { tick } else { tick.saturating_add(grid - over) }
 }
 
+/// The pitch Enter writes for `pitch`: with Snap to Scale, the nearest one in the scale.
+fn new_pitch(g: &Roll<'_>, pitch: u8) -> u8 {
+    g.scale_snap.map_or(pitch, |k| k.clamp_midi(pitch.into()))
+}
+
 /// The note Enter adds: like the current one, on the first grid line after it where no note of its pitch sounds.
 /// `None` when that is past the clip's end.
 fn note_after(g: &Roll<'_>, current: &Note) -> Option<Note> {
+    // Before the search for a gap, which is among the notes of the pitch that is written.
+    let current = &Note { pitch: new_pitch(g, current.pitch), ..*current };
     let end = |n: &Note| n.start.saturating_add(n.length);
     let mut start = grid_line_after(end(current), g.grid_ticks);
     let mut same: Vec<&Note> = g.sequence.notes.iter().filter(|n| (n.pitch, n.channel) == (current.pitch, current.channel)).collect();
@@ -405,7 +412,8 @@ fn first_note(app: &SoundApp, g: &Roll<'_>, base_tick: i64) -> Note {
     let at = s.tempo.samples_to_ticks(s.edit.selection.start, s.sample_rate).saturating_sub(base_tick);
     let grid = g.grid_ticks.max(1);
     let start = if (0..g.len_ticks).contains(&at) { at - at % grid } else { 0 };
-    Note { pitch: app.midi.key.unwrap_or(60), velocity: 100, release_velocity: 64, channel: 0, start, length: grid.min(g.len_ticks - start) }
+    let pitch = new_pitch(g, app.midi.key.unwrap_or(60));
+    Note { pitch, velocity: 100, release_velocity: 64, channel: 0, start, length: grid.min(g.len_ticks - start) }
 }
 
 /// Add `note`, go to it and select it.
@@ -490,9 +498,9 @@ pub(super) fn keys(app: &mut SoundApp, ui: &Ui, g: &Roll<'_>, clip: ClipId, base
     if app.midi.drag.is_some() {
         return;
     }
-    if let Some((ticks, semitones)) = super::nudge_pressed(ui, g.grid_ticks) {
+    if let Some((ticks, by)) = super::nudge_pressed(ui, g) {
         let edited = app.midi.edited_notes(notes.len());
-        let reply = match super::move_notes(app, clip, &edited, ticks, semitones) {
+        let reply = match super::move_notes(app, clip, &edited, ticks, by) {
             Ok(reply) => reply,
             Err(e) => {
                 announce(app, e);

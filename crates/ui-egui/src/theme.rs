@@ -141,6 +141,9 @@ pub struct Tokens {
     pub counter_bg: Color32,
     pub counter_text: Color32,
     pub counter_label: Color32,
+    /// A value and its label straight on a toolbar box (`toolbar_group`): Grid, Nudge, count-off and tempo.
+    pub group_text: Color32,
+    pub group_label: Color32,
     pub accent: Color32,
     pub accent_dark: Color32,
     /// Text and marks on a selected item filled with `accent`: a picked row, chip, tile or list line.
@@ -245,14 +248,14 @@ pub struct Tokens {
     pub visible_dot: Color32,
     /// Big Counter background.
     pub big_counter_bg: Color32,
-    /// Edit-window track header, selected.
-    pub header_selected: Color32,
     /// Mix-window strip, selected.
     pub strip_selected: Color32,
     /// Marker names on the marker ruler.
     pub marker_text: Color32,
     /// Alternate-playlist lanes.
     pub playlist_lane: Color32,
+    /// The ground of the waveforms in the sampler, impulse and Workspace displays.
+    pub waveform_ground: Color32,
     /// Universe overview background.
     pub universe_bg: Color32,
     /// Universe visible-area outline.
@@ -269,6 +272,24 @@ pub struct Tokens {
     pub knob_pointer: Color32,
     /// Mix-window section captions (INSERTS A-E, I/O…).
     pub section_label: Color32,
+    /// An Edit window track header, and in Light the bar its name sits on with the name's ink. Dark has no bar: it is
+    /// the header's own colour.
+    pub track_head: Color32,
+    pub name_bar: Color32,
+    pub name_bar_text: Color32,
+    /// The name on the selected plate.
+    pub name_sel_text: Color32,
+    /// The Edit window's track columns: their ground, the lines around them, an empty slot, the marks and letters on it,
+    /// and the row of titles.
+    pub column_bg: Color32,
+    pub column_line: Color32,
+    pub column_slot: Color32,
+    pub column_mark: Color32,
+    pub column_text: Color32,
+    pub column_title_bg: Color32,
+    pub column_title_text: Color32,
+    /// The comments column's field while it is not edited.
+    pub comment_bg: Color32,
     /// Plugin slots, as Pro Tools draws them: the well they sit in, an empty slot, a used slot's
     /// face (top, bottom), a bypassed one's, and the dots, letters and arrows on them.
     pub slot_well: Color32,
@@ -676,9 +697,16 @@ impl CleanQColours {
 }
 
 impl Tokens {
+    /// An inactive track's name while it is selected: dimmed, but still readable on its plate.
+    pub fn name_sel_inactive(&self) -> Color32 {
+        self.name_sel_text.lerp_to_gamma(self.name_field_sel, 0.15)
+    }
+
     /// The fill and the text of the main timebase ruler: its row is lit, and its text stands out more than the others'.
     pub fn main_ruler(&self) -> (Color32, Color32) {
-        (self.ruler_bg.lerp_to_gamma(self.text, 0.12), self.ruler_text.lerp_to_gamma(self.text, 0.45))
+        let fill = self.ruler_bg.lerp_to_gamma(self.text, 0.12);
+        // Custom colours can have dark numbers beside light text, and the mix of the two reads on neither.
+        (fill, legible(self.ruler_text.lerp_to_gamma(self.text, 0.45), &[fill], 4.5))
     }
 
     /// Text drawn on a coloured fill (the accent, a category colour): of the theme's text colours, the one that
@@ -691,6 +719,19 @@ impl Tokens {
             }
         }
         best
+    }
+
+    /// `ink` for something drawn on a selected list row, or the text colour, black or white where the row colour hides `ink`:
+    /// below `least` to 1 on the row, over a panel or in a window.
+    pub fn on_row(&self, ink: Color32, least: f32) -> Color32 {
+        let rows = [self.panel_bg, self.panel_bg2].map(|under| composite(self.row_selected, under));
+        // A translucent colour counts as it looks on the row.
+        let worst = |c: Color32| rows.map(|row| contrast_ratio(composite(c, row), row)).into_iter().fold(f32::INFINITY, f32::min);
+        // The text colour comes first: dim text must not stand out more than normal text.
+        let inks = [ink, self.text, Color32::BLACK, Color32::WHITE];
+        // On a translucent row over panels far apart none may reach `least` on both: then the one that reads best.
+        let best = || inks.into_iter().max_by(|a, b| worst(*a).total_cmp(&worst(*b)));
+        inks.into_iter().find(|c| worst(*c) >= least).or_else(best).unwrap_or(ink)
     }
 
     /// The thumb of a scroll bar drawn on `bg`: `bg` mixed toward the text colour just far enough to read as a
@@ -752,6 +793,8 @@ impl Tokens {
         counter_bg: Color32::from_rgb(4, 4, 4),
         counter_text: Color32::from_rgb(104, 220, 120),
         counter_label: Color32::from_rgb(200, 200, 200),
+        group_text: Color32::from_rgb(104, 220, 120),
+        group_label: Color32::from_rgb(200, 200, 200),
         accent: Color32::from_rgb(64, 132, 196),
         accent_dark: Color32::from_rgb(40, 92, 146),
         on_selection: Color32::from_rgb(16, 16, 16),
@@ -782,16 +825,16 @@ impl Tokens {
         score: ScoreColours::DARK,
         video: VideoColours::DARK,
         rulers: RulerColours::DARK,
-        playlist_bg: Color32::from_rgb(36, 36, 37),
-        playlist_alt: Color32::from_rgb(40, 40, 41),
-        grid_line: Color32::from_rgb(52, 52, 54),
-        bar_line: Color32::from_rgb(66, 66, 70),
+        playlist_bg: Color32::from_rgb(84, 84, 85),
+        playlist_alt: Color32::from_rgb(91, 91, 92),
+        grid_line: Color32::from_rgb(101, 101, 112),
+        bar_line: Color32::from_rgb(128, 128, 154),
         selection_veil: Color32::from_rgba_premultiplied(20, 20, 20, 20),
         selection_edge: Color32::from_rgb(236, 236, 238),
         selection_edge_inner: Color32::from_rgb(16, 16, 18),
         playhead: Color32::from_rgb(232, 60, 50),
-        insertion: Color32::from_rgb(230, 230, 230),
-        playback: Color32::from_rgb(140, 140, 142),
+        insertion: Color32::from_rgb(255, 255, 255),
+        playback: Color32::from_rgb(163, 163, 164),
         solo: Color32::from_rgb(222, 196, 52),
         mute: Color32::from_rgb(232, 148, 40),
         muted_send: Color32::from_rgb(232, 148, 40),
@@ -835,10 +878,10 @@ impl Tokens {
         row_selected: Color32::from_rgb(52, 70, 96),
         visible_dot: Color32::from_rgb(200, 200, 200),
         big_counter_bg: Color32::from_rgb(0, 0, 0),
-        header_selected: Color32::from_rgb(52, 58, 66),
         strip_selected: Color32::from_rgb(54, 58, 64),
         marker_text: Color32::from_rgb(236, 236, 236),
         playlist_lane: Color32::from_rgb(30, 30, 31),
+        waveform_ground: Color32::from_rgb(30, 30, 31),
         universe_bg: Color32::from_rgb(18, 18, 19),
         universe_view: Color32::from_rgb(255, 255, 255),
         meter_bg: Color32::from_rgb(8, 8, 8),
@@ -847,6 +890,18 @@ impl Tokens {
         knob_ring: Color32::from_rgb(150, 150, 154),
         knob_pointer: Color32::from_rgb(230, 230, 230),
         section_label: Color32::from_rgb(200, 200, 200),
+        track_head: Color32::from_rgb(44, 44, 45),
+        name_bar: Color32::from_rgb(44, 44, 45),
+        name_bar_text: Color32::from_rgb(214, 214, 214),
+        name_sel_text: Color32::from_rgb(8, 8, 8),
+        column_bg: Color32::from_rgb(43, 43, 43),
+        column_line: Color32::from_rgb(14, 14, 14),
+        column_slot: Color32::from_rgb(39, 39, 39),
+        column_mark: Color32::from_rgb(159, 159, 159),
+        column_text: Color32::from_rgb(189, 189, 189),
+        column_title_bg: Color32::from_rgb(44, 44, 45),
+        column_title_text: Color32::from_rgb(200, 200, 200),
+        comment_bg: Color32::from_rgb(43, 43, 43),
         slot_well: Color32::from_rgb(43, 43, 43),
         slot_empty: Color32::from_rgb(39, 39, 39),
         slot_face: [Color32::from_rgb(74, 74, 74), Color32::from_rgb(58, 58, 58)],
@@ -909,6 +964,8 @@ impl Tokens {
         counter_bg: Color32::from_rgb(224, 226, 228),
         counter_text: Color32::from_rgb(14, 100, 36),
         counter_label: Color32::from_rgb(54, 57, 63),
+        group_text: Color32::from_rgb(14, 100, 36),
+        group_label: Color32::from_rgb(54, 57, 63),
         accent: Color32::from_rgb(62, 116, 180),
         accent_dark: Color32::from_rgb(43, 88, 145),
         on_selection: Color32::from_rgb(255, 255, 255),
@@ -922,7 +979,7 @@ impl Tokens {
         button_hi: Color32::from_rgb(200, 203, 208),
         button_border: Color32::from_rgb(108, 111, 117),
         name_field: Color32::from_rgb(236, 237, 239),
-        name_field_sel: Color32::from_rgb(224, 232, 244),
+        name_field_sel: Color32::from_rgb(255, 255, 255),
         ruler_bg: Color32::from_rgb(198, 200, 204),
         ruler_label_bg: Color32::from_rgb(198, 200, 204),
         ruler_text: Color32::from_rgb(48, 50, 56),
@@ -939,16 +996,16 @@ impl Tokens {
         score: ScoreColours::LIGHT,
         video: VideoColours::LIGHT,
         rulers: RulerColours::LIGHT,
-        playlist_bg: Color32::from_rgb(210, 212, 216),
-        playlist_alt: Color32::from_rgb(202, 204, 208),
-        grid_line: Color32::from_rgb(188, 191, 196),
-        bar_line: Color32::from_rgb(162, 166, 172),
+        playlist_bg: Color32::from_rgb(190, 190, 190),
+        playlist_alt: Color32::from_rgb(181, 181, 181),
+        grid_line: Color32::from_rgb(172, 179, 190),
+        bar_line: Color32::from_rgb(116, 137, 168),
         selection_veil: Color32::from_rgba_premultiplied(110, 110, 110, 110),
         selection_edge: Color32::from_rgb(28, 29, 33),
         selection_edge_inner: Color32::from_rgb(250, 250, 252),
         playhead: Color32::from_rgb(210, 48, 42),
         insertion: Color32::from_rgb(35, 36, 40),
-        playback: Color32::from_rgb(110, 113, 119),
+        playback: Color32::from_rgb(98, 101, 107),
         solo: Color32::from_rgb(178, 145, 20),
         mute: Color32::from_rgb(194, 106, 22),
         muted_send: Color32::from_rgb(194, 106, 22),
@@ -992,10 +1049,10 @@ impl Tokens {
         row_selected: Color32::from_rgb(174, 196, 226),
         visible_dot: Color32::from_rgb(86, 89, 96),
         big_counter_bg: Color32::from_rgb(224, 226, 228),
-        header_selected: Color32::from_rgb(184, 200, 224),
         strip_selected: Color32::from_rgb(184, 200, 224),
         marker_text: Color32::from_rgb(24, 25, 28),
-        playlist_lane: Color32::from_rgb(200, 202, 206),
+        playlist_lane: Color32::from_rgb(181, 181, 181),
+        waveform_ground: Color32::from_rgb(210, 212, 216),
         universe_bg: Color32::from_rgb(198, 200, 204),
         universe_view: Color32::from_rgb(40, 42, 48),
         meter_bg: Color32::from_rgb(52, 54, 58),
@@ -1004,9 +1061,21 @@ impl Tokens {
         knob_ring: Color32::from_rgb(116, 120, 128),
         knob_pointer: Color32::from_rgb(30, 32, 38),
         section_label: Color32::from_rgb(56, 58, 64),
+        track_head: Color32::from_rgb(150, 150, 150),
+        name_bar: Color32::from_rgb(46, 46, 46),
+        name_bar_text: Color32::from_rgb(236, 236, 236),
+        name_sel_text: Color32::from_rgb(43, 88, 145),
+        column_bg: Color32::from_rgb(44, 44, 44),
+        column_line: Color32::from_rgb(26, 26, 26),
+        column_slot: Color32::from_rgb(66, 66, 66),
+        column_mark: Color32::from_rgb(160, 160, 160),
+        column_text: Color32::from_rgb(206, 206, 206),
+        column_title_bg: Color32::from_rgb(72, 72, 72),
+        column_title_text: Color32::from_rgb(232, 232, 232),
+        comment_bg: Color32::from_rgb(148, 148, 148),
         slot_well: Color32::from_rgb(212, 214, 218),
         slot_empty: Color32::from_rgb(198, 200, 205),
-        slot_face: [Color32::from_rgb(244, 245, 247), Color32::from_rgb(214, 216, 220)],
+        slot_face: [Color32::from_rgb(230, 230, 230), Color32::from_rgb(200, 200, 200)],
         slot_pre_fader: Color32::from_rgb(151, 200, 237),
         slot_bypassed: [Color32::from_rgb(190, 210, 240), Color32::from_rgb(160, 186, 228)],
         slot_mark: Color32::from_rgb(92, 95, 102),
@@ -1281,18 +1350,52 @@ fn beside(picked: Color32, base: Color32, ours: Color32) -> Color32 {
     Color32::from_rgb(step(picked.r(), base.r(), ours.r()), step(picked.g(), base.g(), ours.g()), step(picked.b(), base.b(), ours.b()))
 }
 
+/// The largest difference in one colour channel between a strip's body and its selected body.
+fn selected_step([plain, selected, _]: [Color32; 3]) -> u32 {
+    (0..3).map(|i| u32::from(plain[i].abs_diff(selected[i]))).max().unwrap_or(0)
+}
+
 /// The body, the selected body and the sections of a strip, `ours`, each [`beside`] a picked panel. Close to white or
-/// black there is no room for their steps: where the selected body would lose its own, all three move back together.
+/// black there is no room for their steps: where the selected body would lose its own, each channel moves back by as
+/// much as it went over.
 fn strips_beside(picked: Color32, base: Color32, ours: [Color32; 3]) -> [Color32; 3] {
-    let step = |[plain, selected, _]: [Color32; 3]| (0..3).map(|i| u32::from(plain[i].abs_diff(selected[i]))).max().unwrap_or(0);
     let strips = ours.map(|c| beside(picked, base, c));
-    if 4 * step(strips) >= 3 * step(ours) {
+    if 4 * selected_step(strips) >= 3 * selected_step(ours) {
         return strips;
     }
     let steps = ours.map(|c| [0, 1, 2].map(|i| i16::from(picked[i]) + i16::from(c[i]) - i16::from(base[i])));
-    let (least, most) = steps.iter().flatten().fold((0, 255), |(lo, hi), v| (lo.min(*v), hi.max(*v)));
-    let back = most - 255 + least;
-    steps.map(|c| rgb(c.map(|v| (v - back).clamp(0, 255) as u8)))
+    let back = [0, 1, 2].map(|i| {
+        let (least, most) = steps.iter().fold((0, 255), |(lo, hi), c| (lo.min(c[i]), hi.max(c[i])));
+        most - 255 + least
+    });
+    steps.map(|c| rgb([0, 1, 2].map(|i| (c[i] - back[i]).clamp(0, 255) as u8)))
+}
+
+/// `strips` moved until `ink` reads on them ([`readable`]). Where that would leave the selected strip looking like the
+/// others, as on a panel with a colour channel at its end, they move only as far as it still stands out, to where `ink`
+/// reads best.
+fn readable_strips(strips: [Color32; 3], ink: Color32, panel: Color32) -> [Color32; 3] {
+    let top = crate::mix_window::BODY_SHADE;
+    let read = readable(strips, &[ink], panel, top);
+    let stands_out = |moved: &[Color32; 3]| 3 * selected_step(*moved) >= selected_step(strips);
+    if stands_out(&read) {
+        return read;
+    }
+    let away = if is_light_under(ink, panel) { Color32::WHITE } else { Color32::BLACK };
+    let reads = |moved: &[Color32; 3]| {
+        let faces = moved.iter().flat_map(|c| [*c, crate::widgets::shade(*c, top)]);
+        faces.map(|bg| contrast_ratio(ink, bg)).fold(f32::MAX, f32::min)
+    };
+    let mut best = strips;
+    for moved in (0..=60u8).map(|i| strips.map(|c| c.lerp_to_gamma(away, f32::from(i) / 100.0))).take_while(stands_out) {
+        if moved.iter().all(|c| reads_as_on(panel, &[ink], *c, top)) {
+            return moved;
+        }
+        if reads(&moved) > reads(&best) {
+            best = moved;
+        }
+    }
+    best
 }
 
 /// `surfaces` moved together, away from the first of `inks`, until each ink reads on all of them, their tops lightened
@@ -1322,6 +1425,27 @@ pub(crate) fn legible(ink: Color32, surfaces: &[Color32], goal: f32) -> Color32 
     let worst = |c: Color32| surfaces.iter().map(|bg| contrast_ratio(c, *bg)).fold(f32::MAX, f32::min);
     let end = if worst(Color32::BLACK) > worst(Color32::WHITE) { Color32::BLACK } else { Color32::WHITE };
     (0..=100u8).map(|i| ink.lerp_to_gamma(end, f32::from(i) / 100.0)).find(|c| worst(*c) >= goal).unwrap_or(end)
+}
+
+/// The mute colour of a letter on a black field. Where the control can't be used it is dimmed like the rest of it, as far
+/// as it still reads there.
+pub(crate) fn mute_on_black(t: &Tokens, enabled: bool) -> Color32 {
+    if enabled { t.mute } else { legible(crate::mix_window::dimmed(t.mute, t.text_dim, false), &[Color32::BLACK], 4.5) }
+}
+
+/// The Video window's status text on `behind`: in SoundCraft's own Dark a shade quieter than dim text, elsewhere dim text.
+/// A dim colour the user picked is used as it is.
+pub(crate) fn quiet_caption(t: &Tokens, behind: Color32) -> Color32 {
+    const QUIET: Color32 = Color32::from_gray(150);
+    let dim = caption(t.text_dim, t.text, &[behind]);
+    if t.text_dim == Tokens::DARK.text_dim { caption(QUIET, dim, &[behind]) } else { dim }
+}
+
+/// The fill of a field in a toolbar box while a value is typed there: a text field's own, or the box's where the value
+/// doesn't read on that, as with a colour picked for only the panels or only the toolbars.
+pub(crate) fn group_field(t: &Tokens) -> Color32 {
+    let own = [Tokens::DARK, Tokens::LIGHT].iter().any(|o| (o.group_text, o.slot_bg) == (t.group_text, t.slot_bg));
+    if own || contrast_ratio(t.group_text, t.slot_bg) >= 4.5 { t.slot_bg } else { t.toolbar_group }
 }
 
 /// Whether `surface` is a light one under `text`, whichever mode it was picked in.
@@ -1407,6 +1531,9 @@ fn surfaces_follow_panel(t: &mut Tokens) {
         readable([top, bottom, base.slot_empty, base.slot_well].map(step), &[dim, text], panel, 0.0);
     t.slot_bypassed = readable(base.slot_bypassed, &[text], panel, 0.0);
     t.slot_mark = legible(base.slot_mark, &[t.slot_face[0], t.slot_face[1], t.slot_empty], 3.0);
+    // The Edit window's track columns have grounds of their own only beside SoundCraft's own panels.
+    (t.column_bg, t.comment_bg, t.column_line) = (t.slot_well, t.slot_well, t.border);
+    (t.column_slot, t.column_mark, t.column_text) = (t.slot_empty, t.slot_mark, dim);
     t.muted_send = legible(base.mute, &t.slot_face, 4.5);
     // The automation mode is written on the button that picks it.
     let picker = [t.slot_face[0], t.slot_face[1], t.button];
@@ -1458,8 +1585,14 @@ fn resolve_palette(theme: &ThemeDef, mode: Mode) -> (Tokens, Vec<craft_theme::Co
         let [r, g, b, a] = colors.get(token).0;
         *field(&mut t) = Color32::from_rgba_unmultiplied(r, g, b, a);
     }
+    // SoundCraft's own header and title colours go with its own raised panel; a custom one takes their place.
+    if t.panel_bg2 != table.panel_bg2 {
+        (t.track_head, t.name_bar, t.name_bar_text) = (t.panel_bg2, t.panel_bg2, t.text);
+        (t.column_title_bg, t.column_title_text) = (t.panel_bg2, t.text);
+    }
     if t.playlist_bg != table.playlist_bg {
         t.playlist_alt = selected_lane(t.playlist_bg, t.text, mode);
+        t.waveform_ground = t.playlist_bg;
     }
     // Text on the accent has no token the look sets, so on a custom accent it is black or white where SoundCraft's own
     // colour stops reading. A see-through accent shows what is behind it: the panel, or the window's own fill, so the
@@ -1478,19 +1611,25 @@ fn resolve_palette(theme: &ThemeDef, mode: Mode) -> (Tokens, Vec<craft_theme::Co
     if t.panel_bg != table.panel_bg {
         let base = steps_for(t.text, t.panel_bg);
         let strips = strips_beside(t.panel_bg, base.panel_bg, [base.strip_bg, base.strip_selected, base.strip_section]);
-        [t.strip_bg, t.strip_selected, t.strip_section] = readable(strips, &[t.text_dim], t.panel_bg, crate::mix_window::BODY_SHADE);
+        [t.strip_bg, t.strip_selected, t.strip_section] = readable_strips(strips, t.text_dim, t.panel_bg);
         surfaces_follow_panel(&mut t);
+    }
+    if t.text != table.text {
+        [t.comment_bg] = readable([t.comment_bg], &[t.text], t.panel_bg, 0.0);
     }
     if t.toolbar_bg != table.toolbar_bg {
         let base = steps_for(t.text, t.toolbar_bg);
         let step = |ours| beside(t.toolbar_bg, base.toolbar_bg, ours);
         [t.toolbar_group, t.group_border, t.tool_bracket_off] = [base.toolbar_group, base.group_border, base.tool_bracket_off].map(step);
+        [t.group_text, t.group_label] = [base.group_text, base.group_label].map(|ink| legible(ink, &[t.toolbar_group], 4.5));
     }
     t.menu_bar = beside(t.toolbar_bg, table.toolbar_bg, table.menu_bar);
     // The captions have no token the look sets either: they take the text's colour where a picked surface hides them.
     if [t.panel_bg, t.panel_bg2] != [table.panel_bg, table.panel_bg2] {
         t.header_text = caption(t.header_text, t.text, &[t.panel_bg2]);
-        t.section_label = caption(t.section_label, t.text, &[t.panel_bg2, t.strip_section]);
+        // On a mid-tone panel the strips move away from the dim text, so that one can read where normal text doesn't.
+        let strip = [t.strip_section];
+        t.section_label = caption(caption(t.section_label, t.text, &strip), t.text_dim, &strip);
     }
     let failing = crate::look::failing_pairs(&resolved);
     (t, failing)
@@ -1579,20 +1718,6 @@ pub fn wants_light(mode: ThemeMode, os: Option<egui::Theme>) -> bool {
         ThemeMode::Dark => false,
         ThemeMode::System => os == Some(egui::Theme::Light),
     }
-}
-
-/// A track's header and lane backgrounds in the Edit window, tinted with its colour by `tint` (0..1).
-pub fn track_backgrounds(color: [u8; 3], selected: bool, tint: f32) -> (Color32, Color32) {
-    let t = Tokens::current();
-    let k = tint.clamp(0.0, 1.0);
-    if k <= 0.0 {
-        return if selected { (t.header_selected, t.playlist_alt) } else { (t.panel_bg2, t.playlist_bg) };
-    }
-    let c = rgb(color);
-    let header = t.panel_bg2.lerp_to_gamma(c, k * 0.55);
-    let header = if selected { crate::widgets::shade(header, 0.1) } else { header };
-    let lane = if selected { t.playlist_alt } else { t.playlist_bg }.lerp_to_gamma(c, k * 0.2);
-    (header, lane)
 }
 
 /// Track colours tinted for clip bodies: (body, bar, waveform).
@@ -1720,13 +1845,34 @@ pub fn mono(size: f32) -> FontId {
     FontId::new(size, FontFamily::Monospace)
 }
 
+/// Gives the native windows the appearance of `mode` on macOS, so a Dark SoundCraft has dark title bars on a light Mac.
+/// egui passes its preference on to every window, also to one that opens later. Elsewhere the windows follow the OS:
+/// winit's Windows backend puts the OS's title bar back at the next OS change.
+pub(crate) fn dress_windows(ctx: &egui::Context, mode: ThemeMode) {
+    let want = match mode {
+        ThemeMode::Dark if cfg!(target_os = "macos") => egui::ThemePreference::Dark,
+        ThemeMode::Light if cfg!(target_os = "macos") => egui::ThemePreference::Light,
+        _ => egui::ThemePreference::System,
+    };
+    if ctx.options(|options| options.theme_preference) == want {
+        return;
+    }
+    // A window with an appearance of its own hears of no OS change. As it gives that up, winit reports the OS's theme
+    // only if it differs from the window's: so the window first takes the theme last heard of, and egui lets go of it
+    // at the end of the pass. A change missed in between is then reported.
+    if want == egui::ThemePreference::System
+        && let Some(heard) = ctx.system_theme()
+    {
+        let heard = if heard == egui::Theme::Light { egui::SystemTheme::Light } else { egui::SystemTheme::Dark };
+        ctx.send_viewport_cmd_to(egui::ViewportId::ROOT, egui::ViewportCommand::SetTheme(heard));
+    }
+    ctx.set_theme(want);
+}
+
 /// Make `light` (or dark) the active palette and apply its visuals. Call only when it changes.
 pub fn apply(ctx: &egui::Context, light: bool) {
     LIGHT_THEME.store(light, Ordering::Relaxed);
     let v = visuals(&Tokens::current(), light);
-    // Keep receiving native OS appearance changes even when our palette is manual. On macOS,
-    // pinning egui's theme also pins the window appearance and hides later OS changes.
-    ctx.set_theme(egui::ThemePreference::System);
     // Both egui style branches must use our resolved palette: egui can select either branch
     // as the OS changes, including while SoundCraft's manual Light/Dark choice stays fixed.
     ctx.all_styles_mut(|s| {
@@ -1989,6 +2135,62 @@ mod tests {
         }
     }
 
+    /// Only the Panel colour is picked: a channel at its end, or text that doesn't read there, must not cost the
+    /// selected strip its step or the strips' captions their contrast.
+    #[test]
+    fn a_selected_strip_stands_out_on_any_picked_panel() {
+        let panels = [[0, 255, 255], [255, 0, 0], [255, 255, 0], [0, 0, 255], [255; 3], [0; 3]];
+        for (mode, own) in [(Mode::Dark, Tokens::DARK), (Mode::Light, Tokens::LIGHT)] {
+            for panel in panels.map(rgb) {
+                let t = picked(mode, &[(ColorToken::SurfacePanel, panel)]).0;
+                let apart = |a: Color32, b: Color32| (0..3).map(|i| a[i].abs_diff(b[i])).max().unwrap_or(0);
+                let (step, own) = (apart(t.strip_bg, t.strip_selected), apart(own.strip_bg, own.strip_selected));
+                assert!(3 * step >= own, "{mode:?}, {panel:?}: the selected strip is {step} away, not {own}");
+                let (on_panel, on_strip) = (contrast_ratio(t.section_label, panel), contrast_ratio(t.section_label, t.strip_section));
+                assert!(on_strip >= on_panel.min(4.5) - 0.1, "{mode:?}, {panel:?}: captions fall from {on_panel:.2} to {on_strip:.2}");
+            }
+        }
+    }
+
+    /// Where the dim text can't read fully on strips that also keep the selected one apart, they still move toward the
+    /// readable end as far as they may.
+    #[test]
+    fn strips_that_cant_read_fully_still_get_as_readable_as_they_may() {
+        for [panel, ink, dim] in [["#ffffff", "#000000", "#757575"], ["#330033", "#ffffff", "#818181"]] {
+            let [panel, ink, dim] = [panel, ink, dim].map(|c| crate::look::parse_color(c).unwrap());
+            for mode in [Mode::Dark, Mode::Light] {
+                let t = picked(mode, &[(ColorToken::SurfacePanel, panel), (ColorToken::TextNormal, ink), (ColorToken::TextMuted, dim)]).0;
+                let own = steps_for(ink, panel);
+                let still = strips_beside(panel, own.panel_bg, [own.strip_bg, own.strip_selected, own.strip_section]);
+                let worst = |strips: [Color32; 3]| strips.map(|c| contrast_ratio(dim, c)).into_iter().fold(f32::MAX, f32::min);
+                let (now, before) = (worst([t.strip_bg, t.strip_selected, t.strip_section]), worst(still));
+                assert!(now > before + 0.1, "{mode:?} {panel:?}: {now:.2} to 1, and {before:.2} where they started");
+                assert_ne!(t.strip_bg, t.strip_selected, "{mode:?} {panel:?}: the selected strip still differs");
+            }
+        }
+    }
+
+    /// Panels and Toolbars are picked on their own, so what is written on a toolbar box can't share the counters' ink.
+    #[test]
+    fn toolbar_values_read_when_only_panels_or_only_toolbars_are_picked() {
+        for (mode, far) in [(Mode::Dark, 255), (Mode::Light, 0)] {
+            let (far, ink) = (Color32::from_gray(far), Color32::from_gray(255 - far));
+            let panel = [(ColorToken::SurfacePanel, far), (ColorToken::TextNormal, ink), (ColorToken::TextMuted, ink)];
+            for picks in [&panel[..], &[(ColorToken::SurfaceChrome, far)]] {
+                let t = picked(mode, picks).0;
+                for (what, ink, on) in [
+                    ("value", t.group_text, t.toolbar_group),
+                    ("label", t.group_label, t.toolbar_group),
+                    ("counter", t.counter_text, t.counter_bg),
+                    ("counter's label", t.counter_label, t.counter_bg),
+                ] {
+                    let ratio = contrast_ratio(ink, on);
+                    assert!(ratio >= 4.5, "{mode:?}, {what}: {ink:?} on {on:?} is {ratio:.2}");
+                }
+            }
+        }
+    }
+
     /// The palette the app draws with when `picks` are set in `mode`, and the theme it comes from.
     fn picked(mode: Mode, picks: &[(ColorToken, Color32)]) -> (Tokens, ThemeDef) {
         let mut look = crate::look::CustomLook::default();
@@ -2013,8 +2215,11 @@ mod tests {
             ("muted send's lower half", t.muted_send, t.slot_face[1]),
             ("bypassed insert", t.text, t.slot_bypassed[0]),
             ("empty slot's letter", t.text_dim, t.slot_empty),
+            ("empty slot's letter in a track column", t.column_text, t.column_slot),
+            ("comment", t.text, t.comment_bg),
             ("ruler number", t.ruler_text, t.ruler_bg),
             ("ruler name", t.ruler_text, t.ruler_label_bg),
+            ("main ruler", t.main_ruler().1, t.main_ruler().0),
             ("tempo", t.marker_text, t.tempo_ruler),
             ("meter", t.marker_text, t.meter_ruler),
             ("marker in a track", t.marker_text, t.marker_ruler),
@@ -2040,6 +2245,7 @@ mod tests {
                 ("text field", t.slot_bg, own.slot_bg),
                 ("insert", t.slot_face[0], own.slot_face[0]),
                 ("empty slot", t.slot_empty, own.slot_empty),
+                ("track column", t.column_bg, own.column_bg),
                 ("ruler", t.ruler_bg, own.ruler_bg),
                 ("counter", t.counter_bg, own.counter_bg),
             ] {
@@ -2094,6 +2300,10 @@ mod tests {
                     assert!(ratio >= goal, "{mode:?}, {what}: {ink:?} on {on:?} is {ratio:.2}");
                 }
             }
+            let picks =
+                [(ColorToken::SurfacePanel, rgb([117; 3])), (ColorToken::TextNormal, Color32::WHITE), (ColorToken::TextMuted, Color32::WHITE)];
+            let (fill, ink) = picked(mode, &picks).0.main_ruler();
+            assert!(contrast_ratio(ink, fill) >= 4.5, "{mode:?}, main ruler: {ink:?} on {fill:?}");
         }
     }
 
@@ -2136,6 +2346,35 @@ mod tests {
     }
 
     #[test]
+    fn a_selected_row_reads_in_every_ready_made_look() {
+        for (mode, own) in [(Mode::Dark, Tokens::DARK), (Mode::Light, Tokens::LIGHT)] {
+            for (ink, least) in [(own.text, 4.5), (own.text_dim, 4.5), (own.visible_dot, 3.0)] {
+                assert_eq!(own.on_row(ink, least), ink, "{mode:?}: SoundCraft's own rows keep their colours");
+            }
+            for look in crate::look::PRESETS.iter() {
+                let t = resolve_palette(&theme_in_force(&look.look), mode).0;
+                let row = composite(t.row_selected, t.panel_bg);
+                for (ink, least) in [(t.text, 4.5), (t.text_dim, 4.5), (t.visible_dot, 3.0)] {
+                    let ratio = contrast_ratio(t.on_row(ink, least), row);
+                    assert!(ratio >= least, "{}, {mode:?}: {ink:?} on {row:?} is {ratio:.2}", look.id);
+                }
+                let [dim, text] = [t.text_dim, t.text].map(|ink| contrast_ratio(t.on_row(ink, 4.5), row));
+                assert!(dim <= text, "{}, {mode:?}: dim text stands out more ({dim:.2}) than normal text ({text:.2})", look.id);
+            }
+        }
+    }
+
+    #[test]
+    fn a_translucent_text_or_row_color_still_reads_on_a_selected_row() {
+        let half = Color32::from_black_alpha(128);
+        let faint = Tokens { text: half, ..Tokens::LIGHT };
+        assert_eq!(faint.on_row(faint.text, 4.5), Color32::BLACK, "half black is 3.5:1 on the row");
+        // The row is grey over one panel and black over the other: nothing reads at 4.5:1 on both.
+        let apart = Tokens { panel_bg: Color32::WHITE, panel_bg2: Color32::BLACK, row_selected: half, ..Tokens::LIGHT };
+        assert_eq!(apart.on_row(apart.text, 4.5), Color32::WHITE, "the one that reads best");
+    }
+
+    #[test]
     fn a_selected_row_shows_on_a_panel_of_its_own_color() {
         for (mode, panel, other) in [(Mode::Dark, "#b0c4de", Tokens::LIGHT), (Mode::Light, "#3a4a66", Tokens::DARK)] {
             let panel = crate::look::parse_color(panel).unwrap();
@@ -2168,7 +2407,7 @@ mod tests {
                 let pairs = [
                     ("panel title", t.header_text, t.panel_bg2),
                     ("strip caption", t.section_label, t.strip_section),
-                    ("column title", t.section_label, t.panel_bg2),
+                    ("column title", t.column_title_text, t.column_title_bg),
                     ("strip number", t.text_dim, top(t.strip_bg)),
                     ("selected strip number", t.text_dim, top(t.strip_selected)),
                 ];
@@ -2176,6 +2415,57 @@ mod tests {
                     let ratio = contrast_ratio(ink, on);
                     assert!(ratio >= 4.5, "{mode:?}, {what}: {ink:?} on {on:?} is {ratio:.2}");
                 }
+            }
+        }
+    }
+
+    /// Both windows of the Video window have their own background, and a picked colour can change either.
+    #[test]
+    fn the_quiet_caption_reads_and_steps_back_for_picked_colors() {
+        let read = |t: &Tokens| {
+            for behind in [t.panel_bg, t.panel_bg2] {
+                let ratio = contrast_ratio(quiet_caption(t, behind), behind);
+                assert!(ratio >= 4.5, "{ratio:.2} on {behind:?}");
+            }
+        };
+        let (dark, light) = (Tokens::DARK, Tokens::LIGHT);
+        read(&dark);
+        read(&light);
+        assert!(contrast_ratio(quiet_caption(&dark, dark.panel_bg), dark.panel_bg) < contrast_ratio(dark.text_dim, dark.panel_bg));
+        assert_eq!(quiet_caption(&light, light.panel_bg), light.text_dim);
+        // A panel the quiet shade doesn't read on, and a dim colour of the user's own.
+        read(&Tokens { panel_bg: rgb([80; 3]), panel_bg2: rgb([80; 3]), ..dark });
+        let own = Tokens { text_dim: rgb([200, 220, 255]), ..dark };
+        assert_eq!(quiet_caption(&own, own.panel_bg), own.text_dim);
+    }
+
+    /// Raised panels keep their colour when only the panels are picked, and the column titles keep theirs with them.
+    #[test]
+    fn strip_captions_and_column_titles_read_when_only_the_panels_are_picked() {
+        for (mode, far) in [(Mode::Dark, 255), (Mode::Light, 0)] {
+            let (far, ink) = (Color32::from_gray(far), Color32::from_gray(255 - far));
+            let t = picked(mode, &[(ColorToken::SurfacePanel, far), (ColorToken::TextNormal, ink), (ColorToken::TextMuted, ink)]).0;
+            for (what, ink, on) in [("strip caption", t.section_label, t.strip_section), ("column title", t.column_title_text, t.column_title_bg)] {
+                let ratio = contrast_ratio(ink, on);
+                assert!(ratio >= 4.5, "{mode:?}, {what}: {ink:?} on {on:?} is {ratio:.2}");
+            }
+        }
+    }
+
+    #[test]
+    fn a_strip_caption_reads_where_only_the_dim_text_does() {
+        let gray = rgb([117; 3]);
+        for mode in [Mode::Dark, Mode::Light] {
+            for (text, dim) in [(Color32::BLACK, Color32::WHITE), (Color32::WHITE, Color32::BLACK)] {
+                let picks = [
+                    (ColorToken::SurfacePanel, gray),
+                    (ColorToken::SurfaceRaised, gray),
+                    (ColorToken::TextNormal, text),
+                    (ColorToken::TextMuted, dim),
+                ];
+                let t = picked(mode, &picks).0;
+                let ratio = contrast_ratio(t.section_label, t.strip_section);
+                assert!(ratio >= 4.5, "{mode:?}: {:?} on {:?} is {ratio:.2}", t.section_label, t.strip_section);
             }
         }
     }
@@ -2475,12 +2765,6 @@ mod tests {
     }
 
     #[test]
-    fn prefs_saved_before_track_tint_get_the_default() {
-        let ui: UiState = serde_json::from_value(json!({"theme": "light"})).unwrap();
-        assert!((ui.track_tint - 0.5).abs() < f32::EPSILON);
-    }
-
-    #[test]
     fn modes_round_trip_through_prefs() {
         for mode in ThemeMode::ALL {
             assert_eq!(ThemeMode::parse(mode.id()), Some(mode));
@@ -2537,6 +2821,33 @@ mod tests {
         assert_eq!(app.ui.language, crate::localization::Language::PortugueseBrazil);
     }
 
+    /// The native window's title bar follows a picked mode, and Follow System lets the OS decide again, after the window
+    /// took the theme last heard of: without that a change of the OS missed in Dark or Light would never be reported.
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn the_native_window_takes_the_picked_mode() {
+        use egui::SystemTheme;
+        let _palette = lock_test_palette();
+        let ctx = egui::Context::default();
+        crate::framework::install_headless(&ctx);
+        let mut app = SoundApp::new(soundcraft_engine::Engine::default(), None, Services::default());
+        let mut sent = |mode: ThemeMode| {
+            app.ui.theme = mode;
+            let raw = egui::RawInput { system_theme: Some(egui::Theme::Light), ..Default::default() };
+            let mut output = ctx.run_ui(raw, |ui| app.logic(ui.ctx()));
+            output.textures_delta.clear();
+            let commands = &output.viewport_output[&egui::ViewportId::ROOT].commands;
+            commands
+                .iter()
+                .filter_map(|command| if let egui::ViewportCommand::SetTheme(theme) = command { Some(*theme) } else { None })
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(sent(ThemeMode::Dark), [SystemTheme::Dark]);
+        assert_eq!(sent(ThemeMode::Dark), []);
+        assert_eq!(sent(ThemeMode::System), [SystemTheme::Light, SystemTheme::SystemDefault]);
+        assert_eq!(sent(ThemeMode::Light), [SystemTheme::Light]);
+    }
+
     #[test]
     fn application_frames_follow_system_appearance_and_preserve_manual_palettes() {
         // Mixer rendering tests also change the process-wide custom-painted palette.
@@ -2560,7 +2871,6 @@ mod tests {
                 let tokens = if light { Tokens::LIGHT } else { Tokens::DARK };
                 assert_eq!(is_light(), light, "custom palette for {mode:?} with {system_theme:?}");
                 assert_eq!(Tokens::current().panel_bg, tokens.panel_bg);
-                assert_eq!(ctx.options(|options| options.theme_preference), egui::ThemePreference::System);
                 for theme in [egui::Theme::Light, egui::Theme::Dark] {
                     let style = ctx.style_of(theme);
                     assert_eq!(style.visuals.dark_mode, !light);
@@ -2797,6 +3107,15 @@ mod tests {
                 ("dimmed text on a selector", t.text_dim, slot),
                 ("an active counter key", t.mode_on_text, t.mode_on),
                 ("an idle counter key", t.mode_off_text, t.counter_off),
+                ("the name on an automation lane", t.text, t.playlist_bg),
+                ("a prompt where a waveform goes", t.text_dim, t.waveform_ground),
+                ("a track's name", t.name_bar_text, t.name_bar),
+                ("a selected track's name", t.name_sel_text, t.name_field_sel),
+                ("a selected inactive track's name", t.name_sel_inactive(), t.name_field_sel),
+                ("a folder's or an alternate playlist's name", t.text, t.track_head),
+                ("a comment", t.text, t.comment_bg),
+                ("a track column's title", t.column_title_text, t.column_title_bg),
+                ("an empty send's letter", t.column_text, t.column_slot),
                 ("a track's readout", t.readouts.text, t.readouts.ground),
                 ("a track's readout under the pointer", t.readouts.text, t.readouts.hover),
                 ("the tempo ruler", t.text, t.tempo_ruler),
@@ -2821,7 +3140,7 @@ mod tests {
             for lit in [t.solo, t.mute, t.input, t.accent] {
                 pairs.push(("a lit key", t.text_on(lit), lit));
             }
-            pairs.extend([("a value on a counter", t.counter_text, t.counter_bg), ("a value on a grey panel", t.counter_text, t.toolbar_group)]);
+            pairs.extend([("a value on a counter", t.counter_text, t.counter_bg), ("a value on a grey panel", t.group_text, t.toolbar_group)]);
             let keys = t.panel_keys;
             pairs.extend([keys.off, keys.on, keys.solo, keys.mute, keys.freeze].map(|[fill, ink]| ("a small key in a counter panel", ink, fill)));
             for (what, ink, fill) in pairs {

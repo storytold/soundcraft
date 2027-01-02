@@ -623,7 +623,7 @@ fn bounce_reserves_missing_media_case_variants() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
-const PINNED: [[u32; 3]; 2] = [[0xc195_6706, 0xc093_0031, 0xc093_0031], [0xc162_e790, 0xbdcc_ccbf, 0xbdcc_ccbf]];
+const PINNED: [[u32; 3]; 2] = [[0xc19d_8226, 0xc0af_9080, 0xc0af_9080], [0xc164_d5bd, 0xbdcc_ccc0, 0xbdcc_ccc0]];
 
 #[test]
 fn demo_bounce_levels_are_pinned() {
@@ -1942,4 +1942,42 @@ fn stem_job_checks_the_combined_start_and_length_before_creating_the_folder() {
     let valid = serde_json::json!({"dir": destination,"start": MAX_POSITION - 1,"length":1});
     assert!(soundcraft_engine::cmd::stems_job(&e, &valid).is_ok());
     assert!(destination.is_dir());
+}
+
+/// A delay that goes up on the way makes the file longer by as much, at the session's rate and at another, also when
+/// the bounce is normalized and so renders twice.
+#[test]
+fn a_bounce_goes_on_for_a_delay_that_goes_up_on_the_way() {
+    let mut e = soundcraft_engine::Engine::default();
+    let frames = 9_600usize;
+    let mut click = vec![0.0f32; frames];
+    click[9_500] = 0.5;
+    let audio = craft_audio::AudioBuffer { sample_rate: 48_000, channels: vec![click.clone(), click] };
+    let s = e.session_mut();
+    let track = s.add_track(soundcraft_model::TrackKind::Audio, soundcraft_model::ChannelFormat::Stereo, Some("Click"));
+    s.add_track(soundcraft_model::TrackKind::Audio, soundcraft_model::ChannelFormat::Stereo, Some("Slow"));
+    let source = soundcraft_engine::io::add_source(s, "click", audio, None, FileFormat::Wav);
+    let clip = soundcraft_model::Clip::audio(s.new_clip_id(), "click", source, 0, 0, frames as i64);
+    soundcraft_engine::edit::place_clip(s, track, clip);
+    e.execute("mix.insert", &serde_json::json!({"track": "Slow", "slot": 0, "plugin": "compressor"})).unwrap();
+    for (at, value) in [(4_799, 0.0), (4_800, 5.0)] {
+        let point = serde_json::json!({"track": "Slow", "param": "plugin:a:lookahead", "at": at, "value": value});
+        e.execute("automation.set_point", &point).unwrap();
+    }
+    let dir = scratch("bounce-growing-delay");
+    for (rate, long, at) in [(48_000, 9_840, 9_740), (96_000, 19_680, 19_480)] {
+        for normalize in [false, true] {
+            let path = dir.join(format!("Mix-{rate}-{normalize}.wav"));
+            let params = serde_json::json!({
+                "path": path, "bit_depth": "32f", "dither": false, "normalize": normalize, "sample_rate": rate, "start": 0, "end": frames,
+            });
+            let told = e.execute("file.bounce_mix", &params).unwrap();
+            assert_eq!((&told["frames"], &told["seconds"]), (&serde_json::json!(long), &serde_json::json!(0.205)));
+            let (_, file) = craft_audio::decode(&std::fs::read(&path).unwrap(), None).unwrap();
+            let left = &file.channels[0];
+            let loudest = (0..left.len()).max_by(|a, b| left[*a].abs().total_cmp(&left[*b].abs())).unwrap();
+            assert_eq!((left.len(), loudest), (long, at), "{rate} Hz, normalize={normalize}");
+        }
+    }
+    let _ = std::fs::remove_dir_all(&dir);
 }

@@ -1,9 +1,9 @@
-//! Channel Strip: input trim → gate → compressor → 3-band EQ with HPF → output.
+//! Channel Strip: input trim → 3-band EQ with HPF → gate and compressor → output.
 
-use super::dynamics::{Compressor, ExpanderGate};
-use super::eq::Eq7;
+use super::eq::{StripEq, strip_eq};
+use super::strip_dynamics::{Settings, StripDynamics};
 use crate::params::{Params, lin, log, toggle};
-use crate::util::{Smoother, frames_in, ms_to_samples, sane_channels, sane_sr};
+use crate::util::{Smoother, frames_in, is_silent, ms_to_samples, sane_channels, sane_sr};
 use crate::{Category, ParamInfo, Plugin, PluginInfo, Unit, db_to_gain};
 
 static STRIP_PARAMS: [ParamInfo; 22] = [
@@ -41,32 +41,17 @@ pub static STRIP_INFO: PluginInfo = PluginInfo {
     audiosuite: true,
 };
 
-#[derive(Clone, Copy)]
-enum Target {
-    Gate,
-    Comp,
-    Eq,
-}
-
-/// Parameter forwarding: strip index → (module, module parameter id).
-const ROUTES: &[(usize, Target, &str)] = &[
-    (2, Target::Gate, "threshold"),
-    (3, Target::Gate, "range"),
-    (4, Target::Gate, "release"),
-    (6, Target::Comp, "threshold"),
-    (7, Target::Comp, "ratio"),
-    (8, Target::Comp, "attack"),
-    (9, Target::Comp, "release"),
-    (10, Target::Comp, "makeup"),
-    (12, Target::Eq, "hpf_on"),
-    (13, Target::Eq, "hpf_freq"),
-    (14, Target::Eq, "low_shelf_gain"),
-    (15, Target::Eq, "low_shelf_freq"),
-    (16, Target::Eq, "mid_gain"),
-    (17, Target::Eq, "mid_freq"),
-    (18, Target::Eq, "mid_q"),
-    (19, Target::Eq, "high_shelf_gain"),
-    (20, Target::Eq, "high_shelf_freq"),
+/// The EQ's knobs: strip index → the EQ's parameter id.
+const EQ_ROUTES: &[(usize, &str)] = &[
+    (12, "hpf_on"),
+    (13, "hpf_freq"),
+    (14, "low_shelf_gain"),
+    (15, "low_shelf_freq"),
+    (16, "mid_gain"),
+    (17, "mid_freq"),
+    (18, "mid_q"),
+    (19, "high_shelf_gain"),
+    (20, "high_shelf_freq"),
 ];
 
 /// How long a section takes to fade in or out when it is switched while it plays.
@@ -131,17 +116,15 @@ impl Switch {
     }
 }
 
-/// Gate + compressor + EQ in one insert.
+/// EQ + gate + compressor in one insert.
 pub struct ChannelStrip {
     p: Params,
-    gate: ExpanderGate,
-    comp: Compressor,
-    eq: Eq7,
+    eq: StripEq,
+    dynamics: StripDynamics,
     input: Smoother,
     output: Smoother,
     ch: usize,
-    /// The gate, the compressor and the EQ.
-    switches: [Switch; 3],
+    eq_switch: Switch,
     switch_step: f32,
     dry: Vec<Vec<f32>>,
     /// Nothing has played since the last reset or bypass, so the sections start switched as they are set.
@@ -158,41 +141,39 @@ impl ChannelStrip {
     pub fn new() -> Self {
         let mut s = Self {
             p: Params::new(&STRIP_PARAMS),
-            gate: ExpanderGate::new(),
-            comp: Compressor::new(),
-            eq: Eq7::new(),
+            eq: strip_eq(),
+            dynamics: StripDynamics::new(),
             input: Smoother::new(1.0),
             output: Smoother::new(1.0),
             ch: 0,
-            switches: [Switch::default(); 3],
+            eq_switch: Switch::default(),
             switch_step: 1.0,
             dry: Vec::new(),
             fresh: true,
         };
-        s.comp.set_param("knee", 6.0);
-        for &(idx, _, _) in ROUTES {
-            s.forward(idx);
+        for &(idx, id) in EQ_ROUTES {
+            s.eq.set_param(id, s.p.v(idx));
         }
         s.update();
         s
     }
 
-    fn forward(&mut self, idx: usize) {
-        let v = self.p.v(idx);
-        for &(i, t, id) in ROUTES {
-            if i == idx {
-                match t {
-                    Target::Gate => self.gate.set_param(id, v),
-                    Target::Comp => self.comp.set_param(id, v),
-                    Target::Eq => self.eq.set_param(id, v),
-                };
-            }
-        }
-    }
-
     fn update(&mut self) {
-        self.input.set(db_to_gain(self.p.v(0)));
-        self.output.set(db_to_gain(self.p.v(21)));
+        let p = &self.p;
+        self.input.set(db_to_gain(p.v(0)));
+        self.output.set(db_to_gain(p.v(21)));
+        self.dynamics.set(Settings {
+            gate_on: p.on(1),
+            gate_threshold: p.v(2),
+            gate_range: p.v(3),
+            gate_release: p.v(4),
+            comp_on: p.on(5),
+            comp_threshold: p.v(6),
+            comp_ratio: p.v(7),
+            comp_attack: p.v(8),
+            comp_release: p.v(9),
+            comp_makeup: p.v(10),
+        });
     }
 }
 
@@ -203,7 +184,9 @@ impl Plugin for ChannelStrip {
 
     fn set_param(&mut self, id: &str, value: f32) -> bool {
         let Some(idx) = self.p.set(id, value) else { return false };
-        self.forward(idx);
+        if let Some((_, eq_id)) = EQ_ROUTES.iter().find(|(i, _)| *i == idx) {
+            self.eq.set_param(eq_id, self.p.v(idx));
+        }
         self.update();
         true
     }
@@ -215,8 +198,7 @@ impl Plugin for ChannelStrip {
     fn prepare(&mut self, sample_rate: f32, max_block: usize, channels: usize) {
         let sr = sane_sr(sample_rate);
         self.ch = sane_channels(channels);
-        self.gate.prepare(sr, max_block, channels);
-        self.comp.prepare(sr, max_block, channels);
+        self.dynamics.prepare(sr, self.ch, SWITCH_MS);
         self.eq.prepare(sr, max_block, channels);
         self.switch_step = 1.0 / ms_to_samples(SWITCH_MS, sr).max(1.0);
         self.dry = vec![vec![0.0; max_block.min(MAX_SCRATCH)]; self.ch];
@@ -226,8 +208,7 @@ impl Plugin for ChannelStrip {
     }
 
     fn reset(&mut self) {
-        self.gate.reset();
-        self.comp.reset();
+        self.dynamics.reset();
         self.eq.reset();
         self.input.snap();
         self.output.snap();
@@ -245,23 +226,26 @@ impl Plugin for ChannelStrip {
                 }
             }
         }
-        let on = [self.p.on(1), self.p.on(5), self.p.on(11)];
-        let step = self.switch_step;
+        let on = self.p.on(11);
         let at_once = frames > self.dry.first().map_or(0, Vec::len);
         // A strip that was just prepared holds no sound yet, and gliding to its settings keeps a sound it comes back into whole.
-        let eq_was_off = !self.fresh && self.switches[2].level == 0.0 && !self.switches[2].fading_out();
-        if frames > 0 && (std::mem::take(&mut self.fresh) || at_once) {
-            self.switches = on.map(|on| Switch { level: if on { 1.0 } else { 0.0 }, out_left: None });
+        let eq_was_off = !self.fresh && self.eq_switch.level == 0.0 && !self.eq_switch.fading_out();
+        if frames > 0 {
+            let fresh = std::mem::take(&mut self.fresh);
+            if fresh || at_once {
+                self.eq_switch = Switch { level: if on { 1.0 } else { 0.0 }, out_left: None };
+            }
+            if fresh {
+                self.dynamics.start();
+            }
+            if on && eq_was_off {
+                // The sound it holds is from before it was switched off.
+                self.eq.reset();
+            }
         }
-        if frames > 0 && on[2] && eq_was_off {
-            // The sound it holds is from before it was switched off. The gate and the compressor
-            // hold only a gain, and go on from there.
-            self.eq.reset();
-        }
-        let sections: [&mut dyn Plugin; 3] = [&mut self.gate, &mut self.comp, &mut self.eq];
-        for ((switch, on), section) in self.switches.iter_mut().zip(on).zip(sections) {
-            switch.process(on, step, section, &mut self.dry, io, frames);
-        }
+        self.eq_switch.process(on, self.switch_step, &mut self.eq, &mut self.dry, io, frames);
+        let silent = is_silent(io, frames, ch);
+        self.dynamics.process(io, frames, silent);
         for n in 0..frames {
             let g = self.output.next();
             for b in io.iter_mut().take(ch) {
@@ -273,21 +257,30 @@ impl Plugin for ChannelStrip {
     }
 
     fn gain_reduction_db(&self) -> f32 {
-        let mut gr = 0.0;
-        if self.p.on(1) {
-            gr += self.gate.gain_reduction_db();
-        }
-        if self.p.on(5) {
-            gr += self.comp.gain_reduction_db();
-        }
-        gr
+        self.dynamics.gain_reduction_db()
     }
 
     fn resume(&mut self) {
-        self.gate.resume();
-        self.comp.resume();
+        self.dynamics.forget_sound();
         self.eq.reset();
         // What was switched during the bypass is as it is set from the first sample on.
         self.fresh = true;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::plugins::rest_tests::rests_once_the_tail_has_ended;
+
+    #[test]
+    fn a_resting_gate_and_compressor_sound_as_if_they_never_did() {
+        fn without_rest(strip: &mut ChannelStrip, io: &mut [Vec<f32>], frames: usize) {
+            strip.dynamics.at_rest = false;
+            strip.process(io, frames);
+        }
+        // Short enough to close and to let go within the test's silences.
+        let set = [("gate_on", 1.0), ("comp_on", 1.0), ("gate_release", 100.0), ("comp_release", 100.0)];
+        rests_once_the_tail_has_ended(ChannelStrip::new, without_rest, |strip| strip.dynamics.at_rest, &set);
     }
 }

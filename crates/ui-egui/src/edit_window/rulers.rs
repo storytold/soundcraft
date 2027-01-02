@@ -395,6 +395,49 @@ pub(super) fn selection_markers(x0: f32, x1: f32, row: Rect, fill: Color32, outl
     }
 }
 
+/// Where the "L" and "R" boxes go in the ruler `row` for locators at `l` and `r`: each beside its
+/// own line, in the top part of the row, 5 px clear of the selection arrow's shaft. L sits on the
+/// side away from R and R on the side away from L, so inverted locators (L after R) keep their boxes
+/// apart; meeting locators sit back to back. A box that would leave the row flips to the other side
+/// of its line, and R's box then steps past L's, on the side with room, if the two would overlap.
+/// A locator outside the row has no box, as it has no line there.
+pub(super) fn locator_boxes(l: f32, r: f32, row: Rect) -> [Option<Rect>; 2] {
+    let shown = |x: f32| (row.min.x..=row.max.x).contains(&x);
+    let size = vec2(LOCATOR_FLAG, LOCATOR_FLAG);
+    let place = |x: f32, left: bool| {
+        let fits = |left: bool| if left { x - 5.0 - LOCATOR_FLAG >= row.min.x } else { x + 5.0 + LOCATOR_FLAG <= row.max.x };
+        let left = if fits(left) || !fits(!left) { left } else { !left };
+        Rect::from_min_size(pos2(if left { x - 5.0 - LOCATOR_FLAG } else { x + 5.0 }, row.min.y + 1.0), size)
+    };
+    let inverted = l > r;
+    let lb = shown(l).then(|| place(l, !inverted));
+    let rb = shown(r).then(|| {
+        let rb = place(r, inverted);
+        let Some(lb) = lb.filter(|lb| rb.intersects(*lb)) else { return rb };
+        let after = lb.max.x + 1.0;
+        let x = if after + LOCATOR_FLAG <= row.max.x { after } else { lb.min.x - 1.0 - LOCATOR_FLAG };
+        Rect::from_min_size(pos2(x, rb.min.y), size)
+    });
+    [lb, rb]
+}
+
+/// Draws the left and right locators' boxes ([`locator_boxes`]), each tied to its own line.
+pub(super) fn draw_locator_flags(painter: &egui::Painter, l: f32, r: f32, row: Rect, t: &Tokens) {
+    let flags = [("L", l), ("R", r)].into_iter().zip(locator_boxes(l, r, row)).filter_map(|((label, x), rect)| Some((label, x, rect?)));
+    // A short tie from each box to its locator's own line. Both ties go under both boxes, so neither
+    // crosses a label.
+    for (_, x, rect) in flags.clone() {
+        painter.line_segment([pos2(rect.min.x.min(x), rect.center().y), pos2(rect.max.x.max(x), rect.center().y)], Stroke::new(1.0, t.text));
+    }
+    for (label, _, rect) in flags {
+        painter.rect_filled(rect, 1.0, t.text);
+        painter.text(rect.center(), Align2::CENTER_CENTER, crate::localization::text(label), bold(9.0), t.window_bg);
+    }
+}
+
+/// The side of a locator's box, in px.
+const LOCATOR_FLAG: f32 = 11.0;
+
 /// Pre- and post-roll flags are green while Pre/Post-Roll is on and grey while it is off.
 fn roll_flag_colour(t: &Tokens, on: bool) -> Color32 {
     if on { t.meter_green } else { t.text_dim }
@@ -952,6 +995,8 @@ pub(super) fn draw_rulers(app: &mut SoundApp, ui: &mut Ui, area: Rect, tl: Rect,
             }
         }
         if i == main {
+            let (l, r) = soundcraft_engine::cmd::locators(&s.edit);
+            draw_locator_flags(&painter, x_of(&s, tl, l), x_of(&s, tl, r), row, &t);
             let sel = soundcraft_engine::playback_range(&s);
             let (x0, x1) = (x_of(&s, tl, sel.start), x_of(&s, tl, sel.end));
             // The start's left half reaches out to the left of the timeline when the start is at its
@@ -1623,7 +1668,9 @@ pub(super) fn column_titles(ui: &Ui, s: &Session, rulers: Rect, cols: &[Column],
     let mut x = rulers.min.x + track_header_width(s);
     let end = x + cols.iter().map(|c| c.3).sum::<f32>();
     let row = strip(rulers).with_max_x(end);
+    // The view selector's ink is for a panel; only the titles stand on the columns' ground.
     ui.painter().rect_filled(row, 0.0, t.panel_bg2);
+    ui.painter().rect_filled(row.with_min_x(x), 0.0, t.column_title_bg);
     ui.painter().hline(strip(rulers).x_range(), row.min.y + 0.5, line);
     ui.painter().hline(strip(rulers).x_range(), row.max.y - 0.5, line);
     ui.painter().vline(end - 0.5, row.y_range(), line);
@@ -1631,7 +1678,13 @@ pub(super) fn column_titles(ui: &Ui, s: &Session, rulers: Rect, cols: &[Column],
         // The lists under it scroll per track, so the title can't name their slots.
         let title = if list && is_insert_column(id) { "INSERTS" } else { title };
         ui.painter().vline(x + 0.5, row.y_range(), line);
-        ui.painter().text(pos2(x + w / 2.0, row.center().y), Align2::CENTER_CENTER, crate::localization::text(title), bold(10.0), t.section_label);
+        ui.painter().text(
+            pos2(x + w / 2.0, row.center().y),
+            Align2::CENTER_CENTER,
+            crate::localization::text(title),
+            bold(10.0),
+            t.column_title_text,
+        );
         x += w;
     }
 }

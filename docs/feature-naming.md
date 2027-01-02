@@ -28,8 +28,9 @@ The algorithm labels describe the existing behavior. This change does not add a 
 | 2026-12-24 | Headphone Mix (`mix.headphone_mix`) | Says what it is for in ordinary words: a mix of its own on an output path, for a performer's headphones. No trademark register search was run |
 | 2026-12-27 | Captured Amp (`captured_amp`), with Match Level and Load Amp File… | Says what it is in ordinary words: an amp that was captured in a file. Web search only: no product of that name turned up, and several unrelated makers use "capture" as the common word for such a recording (TONE3000, GuitarML, Neural DSP). The names of others' products are not used in the label. No trademark register search was run |
 | 2026-12-28 | Skin menu in a plug-in's window (`ui.plugin_skin`), with Flat, Stock, Metal and Hardware | "Skin" is the common word for a program's exchangeable look (VLC, Winamp and Kodi each use it for theirs), and the four names say in ordinary words what each look is like. No trademark register search was run |
+| 2026-12-29 | Sets of keyboard shortcuts (`ui.shortcut_set`), with New Set… and the set SoundCraft for the defaults | Ordinary words for what it is: a set of shortcuts with a name. "Set" and "New Set…" are the shared Keyboard Shortcuts dialog's own words. No web or trademark register search was run |
 | 2026-12-29 | Drum Kit (`drum_kit`) | The ordinary words for a set of drums. Web search only: the words turned up as a description, not as the name of one product. The USPTO, EUIPO/TMview and WIPO register searches were not run. |
-| 2026-12-31 | Meter and Graph in the menu of a compressor's display (`ui.plugin_display`) | The ordinary words for a needle on a scale and for a curve over two axes; many audio programs use both. No trademark register search was run. |
+| 2026-12-31 | Meter and Graph in the menu of a compressor's or gate's display (`ui.plugin_display`) | The ordinary words for a needle on a scale and for a curve over two axes; many audio programs use both. No trademark register search was run. |
 
 ## Deferred to RFC-0029
 

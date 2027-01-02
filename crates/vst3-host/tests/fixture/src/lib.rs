@@ -245,6 +245,8 @@ fn is_message(message: *mut IMessage, id: &std::ffi::CStr) -> bool {
 }
 
 struct GainProcessor {
+    /// Reject the first block at the test rate without consuming its parameters.
+    refuse_next: AtomicBool,
     /// Normalized gain (plain = 2 × normalized).
     gain: AtomicU64,
     /// Normalized mode (C = 1.0).
@@ -414,6 +416,7 @@ impl IAudioProcessorTrait for GainProcessor {
         let s = unsafe { &*setup };
         assert_eq!(s.symbolicSampleSize, SymbolicSampleSizes_::kSample32 as i32);
         assert!(s.maxSamplesPerBlock > 0 && s.sampleRate > 0.0);
+        self.refuse_next.store(s.sampleRate == 123_456.0, Ordering::Relaxed);
         kResultOk
     }
     unsafe fn setProcessing(&self, state: TBool) -> tresult {
@@ -423,6 +426,9 @@ impl IAudioProcessorTrait for GainProcessor {
     unsafe fn process(&self, data: *mut ProcessData) -> tresult {
         let d = unsafe { &*data };
         assert!(!d.processContext.is_null());
+        if self.refuse_next.swap(false, Ordering::Relaxed) {
+            return kResultFalse;
+        }
         // The gain at the start of the block, then each of its points, in queue order.
         let mut gains = vec![(0, f64::from_bits(self.gain.load(Ordering::Relaxed)))];
         if let Some(changes) = unsafe { ComRef::from_raw(d.inputParameterChanges) } {
@@ -1075,6 +1081,16 @@ impl IAudioProcessorTrait for Synth {
                     }
                 } else if e.r#type == Event_::EventTypes_::kPolyPressureEvent as u16 {
                     level = unsafe { e.__field0.polyPressure.pressure };
+                } else if e.r#type == Event_::EventTypes_::kDataEvent as u16 {
+                    // The level that the test's own message gives.
+                    // SAFETY: `type` says that the union holds a `DataEvent`.
+                    let data = unsafe { e.__field0.data };
+                    assert_eq!(data.r#type, DataEvent_::DataTypes_::kMidiSysEx as u32);
+                    // SAFETY: the host keeps `size` bytes readable at `bytes` during `process`.
+                    let message = unsafe { std::slice::from_raw_parts(data.bytes, data.size as usize) };
+                    if let [0xF0, 0x7D, value, 0xF7] = message {
+                        level = f32::from(*value) / 127.0;
+                    }
                 }
             }
             while let Some((_, id, value)) = points.next_if(|&(at, _, _)| at == i) {
@@ -1895,6 +1911,7 @@ impl IPluginFactoryTrait for Factory {
             None
         } else if cid == GAIN_CID {
             ComWrapper::new(GainProcessor {
+                refuse_next: AtomicBool::new(false),
                 gain: AtomicU64::new(0.25f64.to_bits()),
                 mode: AtomicU64::new(0f64.to_bits()),
                 arrangement: AtomicU64::new(SpeakerArr::kStereo),
@@ -2071,6 +2088,7 @@ fn os_thread() -> usize {
 }
 
 fn module_entry() -> bool {
+    hang("PLUGIN_FIXTURE_LOAD_HANG");
     if ENTERED.fetch_add(1, Ordering::SeqCst) == 0 {
         ENTRY_THREAD.store(os_thread(), Ordering::SeqCst);
     }
@@ -2080,10 +2098,21 @@ fn module_entry() -> bool {
     true
 }
 
+/// While the variable `named` names a file, takes a minute, and that file grows as long as the process lives.
+fn hang(named: &str) {
+    if let Some(path) = std::env::var_os(named) {
+        let mut beat = std::fs::OpenOptions::new().create(true).append(true).open(path).expect("fixture beat");
+        for _ in 0..1200 {
+            beat.write_all(b".").expect("fixture beat");
+            std::thread::sleep(std::time::Duration::from_millis(50));
+        }
+    }
+}
+
 /// For the tests of plugins tried in a helper process: a process that makes a plugin adds its process id to the
 /// file `PLUGIN_FIXTURE_LOG` names, and the synth crashes the process making it while `PLUGIN_FIXTURE_CRASH` is set.
 /// While `PLUGIN_FIXTURE_GATE` names a file that isn't there, making a plugin waits for it (a helper is ended after a while).
-/// While `PLUGIN_FIXTURE_HANG` names a file, making a plugin takes a minute, and the file grows as long as the process lives.
+/// While `PLUGIN_FIXTURE_HANG` is set, making a plugin hangs (see [`hang`]). Loading the file does with `PLUGIN_FIXTURE_LOAD_HANG`.
 fn note_made(synth: bool) {
     if let Some(path) = std::env::var_os("PLUGIN_FIXTURE_LOG") {
         let mut log = std::fs::OpenOptions::new().create(true).append(true).open(path).expect("fixture log");
@@ -2094,13 +2123,7 @@ fn note_made(synth: bool) {
             std::thread::sleep(std::time::Duration::from_millis(10));
         }
     }
-    if let Some(path) = std::env::var_os("PLUGIN_FIXTURE_HANG") {
-        let mut beat = std::fs::OpenOptions::new().create(true).append(true).open(path).expect("fixture beat");
-        for _ in 0..1200 {
-            beat.write_all(b".").expect("fixture beat");
-            std::thread::sleep(std::time::Duration::from_millis(50));
-        }
-    }
+    hang("PLUGIN_FIXTURE_HANG");
     if synth && std::env::var_os("PLUGIN_FIXTURE_CRASH").is_some() {
         std::process::abort();
     }
