@@ -1,9 +1,9 @@
 #!/usr/bin/env python3
 """Run the synthetic packaging suites together; no app build or signing.
 
-These are the macOS and Windows suites, the flat Linux archive policy and the shared caller
-contracts; the shell suites (the tarball and Arch launchers, `bash -n`) run from
-packaging/nightly-checks.sh.
+These are the macOS and Windows suites, the flat Linux archive policy, the stable-release
+compilation contract and the shared caller contracts; the shell suites (the tarball and Arch
+launchers, `bash -n`) run from packaging/nightly-checks.sh.
 """
 import importlib.util
 from pathlib import Path
@@ -18,6 +18,7 @@ def main() -> int:
         ("sound_mac_sign_suite", "macos/nightly_sign_tests.py"),
         ("sound_archive_suite", "nightly-archive-tests.py"),
         ("sound_release_dispatch_suite", "nightly-release-tests.py"),
+        ("sound_release_build_suite", "release-build-tests.py"),
     ):
         spec = importlib.util.spec_from_file_location(name, here / relative)
         module = importlib.util.module_from_spec(spec)

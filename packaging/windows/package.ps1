@@ -70,14 +70,34 @@ if ($Nightly) {
 }
 
 if (-not $SkipBuild) {
-  $env:SOUNDCRAFT_BUILD_CHANNEL = 'stable'
-  # Static CRT: no VC++ redistributable needed. Scoped to the target so host build scripts and
-  # proc-macros are unaffected.
-  $flagVar = 'CARGO_TARGET_' + ($Target.ToUpper() -replace '-', '_') + '_RUSTFLAGS'
-  [Environment]::SetEnvironmentVariable($flagVar, '-C target-feature=+crt-static')
-  # Fail the build (rather than warn) if the icon/VERSIONINFO can't be embedded.
-  $env:SOUNDCRAFT_REQUIRE_WINRES = '1'
-  Invoke-Native "cargo build ($Target)" { cargo build --release --locked -p soundcraft -p soundcraft-cli --target $Target }
+  $signingEnvNames = @(
+    'APPLE_CERTIFICATE', 'APPLE_CERTIFICATE_PASSWORD', 'KEYCHAIN_PASSWORD',
+    'APPLE_ID', 'APPLE_PASSWORD', 'APPLE_TEAM_ID', 'MACOS_SIGN_IDENTITY', 'MACOS_KEYCHAIN',
+    'WINDOWS_CERTIFICATE', 'WINDOWS_CERTIFICATE_PASSWORD', 'AZURE_TENANT_ID', 'AZURE_CLIENT_ID',
+    'AZURE_CLIENT_SECRET', 'AZURE_SIGNING_ENDPOINT', 'AZURE_SIGNING_ACCOUNT', 'AZURE_CERT_PROFILE',
+    'LINUX_SIGNING_KEY'
+  )
+  $signingEnvValues = @{}
+  foreach ($name in $signingEnvNames) {
+    $value = [Environment]::GetEnvironmentVariable($name)
+    if ($null -ne $value) { $signingEnvValues[$name] = $value }
+    [Environment]::SetEnvironmentVariable($name, $null)
+  }
+  try {
+    $env:SOUNDCRAFT_BUILD_CHANNEL = 'stable'
+    # Static CRT: no VC++ redistributable needed. Scoped to the target so host build scripts and
+    # proc-macros are unaffected.
+    $flagVar = 'CARGO_TARGET_' + ($Target.ToUpper() -replace '-', '_') + '_RUSTFLAGS'
+    [Environment]::SetEnvironmentVariable($flagVar, '-C target-feature=+crt-static')
+    # Fail the build (rather than warn) if the icon/VERSIONINFO can't be embedded.
+    $env:SOUNDCRAFT_REQUIRE_WINRES = '1'
+    Invoke-Native "cargo build ($Target)" { cargo build --release --locked -p soundcraft -p soundcraft-cli --target $Target }
+  } finally {
+    foreach ($name in $signingEnvNames) {
+      $value = if ($signingEnvValues.ContainsKey($name)) { $signingEnvValues[$name] } else { $null }
+      [Environment]::SetEnvironmentVariable($name, $value)
+    }
+  }
 }
 
 $Bin = Join-Path $TargetDir "$Target\release"
