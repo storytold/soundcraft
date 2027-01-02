@@ -53,7 +53,11 @@ fn app(path: &std::path::Path) -> (SoundApp, SourceId) {
 }
 
 fn harness(app: SoundApp) -> Harness<'static, SoundApp> {
-    Harness::builder().with_context_setup(soundcraft_ui_egui::framework::install_headless).with_size(vec2(1600.0, 1000.0)).build_ui_state(
+    harness_sized(app, vec2(1600.0, 1000.0))
+}
+
+fn harness_sized(app: SoundApp, size: egui::Vec2) -> Harness<'static, SoundApp> {
+    Harness::builder().with_context_setup(soundcraft_ui_egui::framework::install_headless).with_size(size).build_ui_state(
         |ui, app: &mut SoundApp| {
             let ctx = ui.ctx().clone();
             app.logic(&ctx);
@@ -211,4 +215,86 @@ fn audio_health_copies_the_clip_problem_and_path_as_one_selection() {
         _ => None,
     });
     assert_eq!(copied, Some("Track 2 / Main / Bass\nOffline audio source\n/Media/Bass.wav"));
+}
+
+#[test]
+fn audio_health_shows_streaming_metrics_and_refreshes_them() {
+    use egui::accesskit::Role;
+
+    let mut app = SoundApp::new(Engine::default(), None, Services::default());
+    app.ui.show_audio_health = true;
+    app.audio_health_report = Some(Ok(json!({
+        "audio_clips": 0, "issue_count": 0, "healthy": true,
+        "streaming": {
+            "streamed_sources": 3, "underrun_samples": 11, "app_underrun_samples": 27,
+            "read_failures": 4, "playback_errors": 2, "cache_bytes": 100,
+            "cache_limit_bytes": 200, "overview_bytes": 50
+        }
+    })));
+    let mut h = harness(app);
+    for visuals in [egui::Visuals::light(), egui::Visuals::dark()] {
+        h.ctx.set_visuals(visuals);
+        steps(&mut h);
+        for label in [
+            "Streamed sources: 3",
+            "Current stream underrun samples: 11",
+            "Samples missed when stream registry was unavailable (app lifetime): 27",
+            "Read failures: 4",
+            "Streams with playback errors: 2",
+            "Stream cache bytes: 100",
+            "Sum of stream cache limits (bytes): 200",
+            "Overview bytes: 50",
+        ] {
+            assert!(h.query_by_role_and_label(Role::Label, label).is_some(), "{label}");
+        }
+    }
+    h.get_by_label("Refresh Report").click();
+    steps(&mut h);
+    assert!(h.query_by_role_and_label(Role::Label, "Current stream underrun samples: 0").is_some());
+    assert_eq!(h.state().audio_health_report.as_ref().unwrap().as_ref().unwrap()["streaming"]["streamed_sources"], 0);
+    assert!(h.query_by_label("All audio clips have loaded media within source bounds.").is_some());
+}
+
+#[test]
+fn audio_health_distinguishes_unavailable_streaming_values_from_zero() {
+    let mut app = SoundApp::new(Engine::default(), None, Services::default());
+    app.ui.show_audio_health = true;
+    app.audio_health_report = Some(Ok(json!({
+        "audio_clips": 0, "issue_count": 0, "healthy": true,
+        "streaming": {"streamed_sources": 0, "underrun_samples": null, "app_underrun_samples": -1, "read_failures": "bad"}
+    })));
+    let mut h = harness(app);
+    steps(&mut h);
+    assert!(h.query_by_label("Streamed sources: 0").is_some());
+    for label in [
+        "Current stream underrun samples: Unavailable",
+        "Samples missed when stream registry was unavailable (app lifetime): Unavailable",
+        "Read failures: Unavailable",
+        "Streams with playback errors: Unavailable",
+    ] {
+        assert!(h.query_by_label(label).is_some(), "{label}");
+    }
+    h.state_mut().audio_health_report = Some(Ok(json!({"audio_clips": 0, "issue_count": 0, "streaming": null})));
+    steps(&mut h);
+    assert!(h.query_by_label("Disk streaming diagnostics unavailable.").is_some());
+}
+
+#[test]
+fn audio_health_streaming_report_can_be_scrolled_on_a_small_screen() {
+    let mut app = SoundApp::new(Engine::default(), None, Services::default());
+    app.ui.show_audio_health = true;
+    let mut h = harness_sized(app, vec2(480.0, 320.0));
+    steps(&mut h);
+    let at = h.get_by_label("Refresh Report").rect().center() + vec2(0.0, 40.0);
+    h.event(Event::PointerMoved(at));
+    h.event(Event::MouseWheel {
+        unit: egui::MouseWheelUnit::Point,
+        delta: vec2(0.0, -450.0),
+        phase: egui::TouchPhase::Move,
+        source: egui::MouseWheelSource::Wheel,
+        modifiers: Modifiers::NONE,
+    });
+    h.run_steps(20);
+    let node = h.get_by_label("Overview bytes: 0");
+    assert!(h.ctx.content_rect().contains(node.rect().center()), "the last streaming value is reachable on a small screen");
 }
