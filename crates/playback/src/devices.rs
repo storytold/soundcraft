@@ -13,7 +13,8 @@ pub const STANDARD_BUFFERS: [u32; 9] = [32, 64, 128, 256, 512, 1024, 2048, 4096,
 
 /// Sample formats the streams convert to and from, best first (ASIO drivers usually run in
 /// 32-bit integers, WASAPI and Core Audio in float).
-pub(crate) const FORMATS: [cpal::SampleFormat; 3] = [cpal::SampleFormat::F32, cpal::SampleFormat::I32, cpal::SampleFormat::I16];
+pub(crate) const FORMATS: [cpal::SampleFormat; 4] =
+    [cpal::SampleFormat::F32, cpal::SampleFormat::I32, cpal::SampleFormat::I24, cpal::SampleFormat::I16];
 
 /// Preference of a sample format (lower is better); `None` when it is not supported.
 pub(crate) fn format_rank(f: cpal::SampleFormat) -> Option<usize> {
@@ -32,6 +33,9 @@ pub struct AudioConfig {
     pub sample_rate: Option<u32>,
     /// Device buffer in frames.
     pub buffer_size: Option<u32>,
+    /// Further output devices, each with the hardware outputs it plays ([`crate::extra`]).
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub extra_outputs: Vec<crate::extra::ExtraOutput>,
 }
 
 /// One device as the settings window lists it.
@@ -43,6 +47,9 @@ pub struct DeviceInfo {
     pub is_default: bool,
     /// Most channels any usable configuration offers.
     pub max_channels: u16,
+    /// The channel counts it offers.
+    #[serde(skip)]
+    pub channel_counts: Vec<u16>,
     /// Standard rates the device accepts (in a format the streams convert).
     pub sample_rates: Vec<u32>,
     /// The rates (lowest, highest) it accepts, standard or not.
@@ -54,9 +61,36 @@ pub struct DeviceInfo {
     /// A sound server may stand behind the device ([`behind_server`]): the shortest sizes of the
     /// range do not run.
     pub server: bool,
+    /// Only the name is known: an installed ASIO driver listed while another one is open, so it
+    /// cannot be loaded to read it (see [`audio_systems`]). Its channels (0 here), rates (none)
+    /// and buffer range (none) are read once it is opened, or listed while no ASIO driver is.
+    pub name_only: bool,
 }
 
 impl DeviceInfo {
+    /// A device known by its name only.
+    fn name_only(name: &str) -> DeviceInfo {
+        DeviceInfo {
+            name: name.to_string(),
+            id: String::new(),
+            is_default: false,
+            max_channels: 0,
+            channel_counts: Vec::new(),
+            sample_rates: Vec::new(),
+            rate_ranges: Vec::new(),
+            buffer_min: None,
+            buffer_max: None,
+            server: false,
+            name_only: true,
+        }
+    }
+
+    /// How many outputs open for a main mix of `width` channels where only that many are asked for
+    /// (all systems except Core Audio and direct ALSA devices, [`is_direct`]): the most up to `width`, else what the device has.
+    pub fn opened_outputs(&self, width: u16) -> u16 {
+        self.channel_counts.iter().copied().filter(|n| (2..=width.max(2)).contains(n)).max().unwrap_or(self.max_channels)
+    }
+
     /// Standard buffer sizes the device runs with at `rate`: those inside its range (all of them
     /// when the range is unknown) that are not too short for a sound server.
     pub fn buffer_sizes(&self, rate: u32) -> Vec<u32> {
@@ -82,6 +116,15 @@ impl DeviceInfo {
 /// device that names no card, such as `default` and `pipewire`.
 fn behind_server(host: &str, id: &str) -> bool {
     host == "ALSA" && !id.contains("CARD=")
+}
+
+/// Whether the device `id` (with display `name`) of `host` (cpal's names) is an interface's own outputs with nothing
+/// in between that mixes or spreads channels: ALSA's `hw:` devices. Its other devices (`default`, `plughw:`, `dmix:`)
+/// take widths the hardware doesn't have and fold or copy the channels. The loopback card isn't one either: it takes
+/// any width, and the program that listens at its other end then has to take the same; checking `name` too catches its
+/// numbered entry (`hw:CARD=2,DEV=0`).
+pub(crate) fn is_direct(host: &str, id: &str, name: &str) -> bool {
+    host == "ALSA" && id.split(':').next() == Some("hw") && !id.contains("Loopback") && !name.contains("Loopback")
 }
 
 /// The shortest buffer a stream runs with behind a sound server at `rate`: 64 frames at 48 kHz.
@@ -124,6 +167,34 @@ pub struct AudioSystem {
 /// formatting error (which `to_string` would turn into a panic), so keep the fallible call here.
 pub(crate) fn device_name(d: &cpal::Device) -> Option<String> {
     d.description().ok().map(|description| description.name().to_owned())
+}
+
+/// The names `device` gives its first `channels` input or output channels ("Analog 1", "ADAT 3"),
+/// an empty string for a channel without one. cpal has no API for them; Core Audio names them
+/// per channel element, so they are read there. Other audio systems give none.
+pub(crate) fn channel_names(device: &cpal::Device, input: bool, channels: usize) -> Vec<String> {
+    #[cfg(target_os = "macos")]
+    if let Ok(id) = device.id()
+        && id.host() == cpal::HostId::CoreAudio
+    {
+        return soundcraft_au_host::device_channel_names(id.id(), input, channels);
+    }
+    let _ = (device, input, channels);
+    Vec::new()
+}
+
+/// `read()` (the names a device of audio system `system()` gives its channels) on Core Audio on
+/// macOS only (`os` is a `std::env::consts::OS` value), else none without calling it; off macOS
+/// `system` is not called either. Only Core Audio names channels (see [`channel_names`]); on
+/// WASAPI, ALSA and the others there is nothing to read: no names, and the selectors' tooltips
+/// fall back to "Input" and "Output".
+pub(crate) fn names_where_given(os: &str, system: impl FnOnce() -> &'static str, read: impl FnOnce() -> Vec<String>) -> Vec<String> {
+    if gives_names(os, system) { read() } else { Vec::new() }
+}
+
+/// Whether audio system `system()` on `os` names channels (see [`names_where_given`]).
+pub(crate) fn gives_names(os: &str, system: impl FnOnce() -> &'static str) -> bool {
+    os == "macos" && system() == "CoreAudio"
 }
 
 /// A device as its audio system knows it: its name, which other devices may have too, and its id
@@ -190,6 +261,12 @@ fn added(id: &str) -> String {
 fn saved_with_id(saved: &str, name: &str, id: &str) -> bool {
     let added = added(id);
     !id.is_empty() && saved.ends_with(&added) && saved.trim_end_matches(&added) == name.trim_end_matches(&added)
+}
+
+/// Whether the saved choice `saved` means the open device of this name and id.
+#[cfg(any(test, all(windows, feature = "asio")))]
+pub(crate) fn saved_as(saved: &str, name: &str, id: &str) -> bool {
+    saved == name || saved_with_id(saved, name, id)
 }
 
 /// The names `devices` are shown, chosen and saved under, so that each means one device. cpal's
@@ -262,7 +339,8 @@ fn describe(d: &cpal::Device, ident: &Ident, is_default: bool, output: bool) -> 
     } else {
         d.supported_input_configs().ok()?.filter(|c| format_rank(c.sample_format()).is_some()).collect()
     };
-    let max_channels = ranges.iter().map(cpal::SupportedStreamConfigRange::channels).max().unwrap_or(0);
+    let channel_counts: Vec<u16> = ranges.iter().map(cpal::SupportedStreamConfigRange::channels).collect();
+    let max_channels = channel_counts.iter().copied().max().unwrap_or(0);
     let sample_rates = STANDARD_RATES.iter().copied().filter(|r| ranges.iter().any(|c| c.contains_rate(*r))).collect();
     let rate_ranges = ranges.iter().map(|c| (c.min_sample_rate(), c.max_sample_rate())).collect();
     let (mut buffer_min, mut buffer_max) = (None::<u32>, None::<u32>);
@@ -274,7 +352,19 @@ fn describe(d: &cpal::Device, ident: &Ident, is_default: bool, output: bool) -> 
     }
     let Ident { name, id } = ident.clone();
     let server = d.id().is_ok_and(|id| behind_server(id.host().name(), id.id()));
-    Some(DeviceInfo { is_default, name, id, max_channels, sample_rates, rate_ranges, buffer_min, buffer_max, server })
+    Some(DeviceInfo {
+        is_default,
+        name,
+        id,
+        max_channels,
+        channel_counts,
+        sample_rates,
+        rate_ranges,
+        buffer_min,
+        buffer_max,
+        server,
+        name_only: false,
+    })
 }
 
 /// The output (or input) devices of `host` as the settings window lists them.
@@ -311,23 +401,201 @@ fn listed(host: &cpal::Host, output: bool) -> Vec<DeviceInfo> {
 
 /// Every audio system on this machine with its devices. Enumerating can take a moment (some
 /// systems probe each device): call it when the settings window opens, not every frame.
-pub fn audio_systems() -> Vec<AudioSystem> {
+///
+/// `in_use` are the audio systems the open output and input run on (the systems the devices were
+/// opened on, not the ones chosen since), none when nothing is open. ASIO cannot list its
+/// drivers while this process holds one: cpal loads each driver in turn to read what it offers,
+/// ASIO allows one loaded driver per process, and cpal ends the list at the first other driver.
+/// So while ASIO is in use, its list is what is known of its drivers (the last list taken while
+/// none was open, and the open one as it was opened), brought up to date with what can still be
+/// listed, and completed by name with the other installed drivers (see [`remember`]).
+pub fn audio_systems(in_use: &[&str]) -> Vec<AudioSystem> {
     let default_id = cpal::default_host().id();
     cpal::available_hosts()
         .into_iter()
         .filter_map(|id| {
             let host = cpal::host_from_id(id).ok()?;
             let (outputs, inputs) = (listed(&host, true), listed(&host, false));
-            Some(AudioSystem { name: id.name().to_string(), is_default: id == default_id, outputs, inputs })
+            let name = id.name();
+            let (outputs, inputs) = if lists_only_when_idle(name) {
+                let held = in_use.iter().any(|u| u.eq_ignore_ascii_case(name));
+                let installed = if held { installed(name) } else { None };
+                remember(name, outputs, inputs, held, installed.as_deref())
+            } else {
+                (outputs, inputs)
+            };
+            Some(AudioSystem { name: name.to_string(), is_default: id == default_id, outputs, inputs })
         })
         .collect()
 }
 
+/// Whether audio system `system` lists its devices only while none of them is open in this
+/// process (see [`audio_systems`]).
+fn lists_only_when_idle(system: &str) -> bool {
+    system.eq_ignore_ascii_case("ASIO")
+}
+
+/// The drivers installed for audio system `system`, by name and in the order its listing takes
+/// them, read without loading any; `None` where they cannot be read that way (only ASIO can, in a
+/// build with the `asio` feature on Windows).
+fn installed(system: &str) -> Option<Vec<String>> {
+    #[cfg(all(target_os = "windows", feature = "asio"))]
+    if system.eq_ignore_ascii_case("ASIO") {
+        // The ASIO SDK's driver list, read from the registry. cpal's ASIO listing takes its names
+        // from this same call, before loading each driver, so they are its device names; the call
+        // loads no driver, and cpal already makes it while one is open.
+        return Some(asio_sys::Asio::new().driver_names()).filter(|names| !names.is_empty());
+    }
+    let _ = system;
+    None
+}
+
+/// What is known of each audio system that lists only while idle: `(system, outputs, inputs)`.
+static LISTED: std::sync::Mutex<Listed> = std::sync::Mutex::new(Vec::new());
+
+/// The kept lists: `(system, outputs, inputs)`.
+type Listed = Vec<(String, Vec<DeviceInfo>, Vec<DeviceInfo>)>;
+
+/// What to show for `system`, which lists only while idle, given what it listed now; and keep
+/// what is known for the next time. `held`: one of its devices is open, so the list may have ended
+/// early, and what is kept is completed with it rather than replaced. `installed`: its installed
+/// drivers by name, when they can be read (see [`installed`]); while held, a driver that is
+/// neither listed nor known is shown by name only.
+fn remember(
+    system: &str,
+    outputs: Vec<DeviceInfo>,
+    inputs: Vec<DeviceInfo>,
+    held: bool,
+    installed: Option<&[String]>,
+) -> (Vec<DeviceInfo>, Vec<DeviceInfo>) {
+    let mut listed = LISTED.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+    store(&mut listed, system, outputs, inputs, held, installed)
+}
+
+/// [`remember`] under a `LISTED` guard the caller holds, so that what it read from the list and
+/// what it stores are one step.
+fn store(
+    listed: &mut Listed,
+    system: &str,
+    outputs: Vec<DeviceInfo>,
+    inputs: Vec<DeviceInfo>,
+    held: bool,
+    installed: Option<&[String]>,
+) -> (Vec<DeviceInfo>, Vec<DeviceInfo>) {
+    let (outputs, inputs) = match listed.iter().find(|(s, ..)| s == system) {
+        Some((_, kept_out, kept_in)) if held => (remembered(kept_out, outputs), remembered(kept_in, inputs)),
+        _ => (outputs, inputs),
+    };
+    listed.retain(|(s, ..)| s != system);
+    listed.push((system.to_string(), outputs.clone(), inputs.clone()));
+    match installed {
+        Some(names) if held => with_installed(outputs, inputs, names),
+        _ => (outputs, inputs),
+    }
+}
+
+/// After `device` was chosen to be opened: when its audio system lists only while idle, keep what
+/// the device offers, so that the settings window shows it while it is open. cpal read that when
+/// it found the device; this loads no driver, so opening costs nothing more (the other drivers are
+/// not listed before opening: each would be loaded in turn on the launch path).
+///
+/// `output` is the direction the device was opened for, and `from_default` whether it came from
+/// the default lookup (no device chosen, or the chosen one not found; see [`candidates`]): then it is
+/// the default of that direction, whichever driver a listing would have taken for it.
+pub(crate) fn keep_opened(device: &cpal::Device, output: bool, from_default: bool) {
+    let Some(name) = device.id().ok().map(|id| id.host().name()).filter(|name| lists_only_when_idle(name)) else {
+        return;
+    };
+    let Some(ident) = ident(device) else {
+        return;
+    };
+    let outputs = describe(device, &ident, false, true).into_iter().collect();
+    let inputs = describe(device, &ident, false, false).into_iter().collect();
+    remember_opened(name, outputs, inputs, from_default.then_some(output));
+}
+
+/// The audio system (cpal host name) `device` runs on.
+pub(crate) fn system_of(device: &cpal::Device) -> Option<String> {
+    device.id().ok().map(|id| id.host().name().to_string())
+}
+
+/// [`remember`] what an opened device offers (`outputs`, `inputs`: the device, described without
+/// knowing the default). Whether it is the default is kept from what is known of it: the default
+/// a listing found stays the default (an installed driver that cannot be loaded is not listed,
+/// and is not the one the default opens). A device nothing is known of is not marked.
+///
+/// `default_of`: the direction (`true`: output) in which the device came from the default lookup,
+/// if it did. It is then the default of that direction, and no other kept device is.
+fn remember_opened(
+    system: &str,
+    mut outputs: Vec<DeviceInfo>,
+    mut inputs: Vec<DeviceInfo>,
+    default_of: Option<bool>,
+) -> (Vec<DeviceInfo>, Vec<DeviceInfo>) {
+    // One guard from reading the default marks to storing the list: a listing in between
+    // would otherwise be overwritten with marks from the older one.
+    let mut listed = LISTED.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+    if let Some((_, kept_out, kept_in)) = listed.iter().find(|(s, ..)| s == system) {
+        for (now, kept) in [(&mut outputs, kept_out), (&mut inputs, kept_in)] {
+            for d in now.iter_mut() {
+                d.is_default = kept.iter().any(|k| k.name == d.name && k.is_default);
+            }
+        }
+    }
+    if let Some(output) = default_of {
+        // `remembered` clears the mark on the kept devices this list does not describe.
+        for d in if output { &mut outputs } else { &mut inputs } {
+            d.is_default = true;
+        }
+    }
+    store(&mut listed, system, outputs, inputs, true, None)
+}
+
+/// The devices `kept` from a whole list, brought up to date with a list `now` that may have ended
+/// early: in the kept order, each as `now` describes it if it is there, then what only `now` has.
+/// A device that is in neither is not there. When `now` marks a default, no kept device that `now`
+/// does not describe stays marked: the default is the one `now` found.
+fn remembered(kept: &[DeviceInfo], now: Vec<DeviceInfo>) -> Vec<DeviceInfo> {
+    let now_has_default = now.iter().any(|n| n.is_default);
+    let mut out: Vec<DeviceInfo> = kept
+        .iter()
+        .map(|k| match now.iter().find(|n| n.name == k.name) {
+            Some(n) => n.clone(),
+            None => DeviceInfo { is_default: k.is_default && !now_has_default, ..k.clone() },
+        })
+        .collect();
+    out.extend(now.into_iter().filter(|n| !kept.iter().any(|k| k.name == n.name)));
+    out
+}
+
+/// Lists known while a driver is held, set against the drivers `installed`: one known in neither
+/// list is added to both by name only (which directions it has is read when it is loaded), one no
+/// longer installed goes, and the order is the installed order. When neither list marks a default,
+/// the first is the default, as cpal's default is the first driver it lists.
+fn with_installed(mut outputs: Vec<DeviceInfo>, mut inputs: Vec<DeviceInfo>, installed: &[String]) -> (Vec<DeviceInfo>, Vec<DeviceInfo>) {
+    let unknown: Vec<&String> = installed.iter().filter(|n| !outputs.iter().chain(&inputs).any(|d| &d.name == *n)).collect();
+    for name in unknown {
+        outputs.push(DeviceInfo::name_only(name));
+        inputs.push(DeviceInfo::name_only(name));
+    }
+    for list in [&mut outputs, &mut inputs] {
+        list.retain(|d| installed.contains(&d.name));
+        list.sort_by_key(|d| installed.iter().position(|n| *n == d.name));
+        if !list.iter().any(|d| d.is_default)
+            && let Some(first) = list.first_mut()
+        {
+            first.is_default = true;
+        }
+    }
+    (outputs, inputs)
+}
+
 /// True when a cpal error means the stream is dead and only a rebuild can restore audio. cpal 0.18
 /// reports every operation through one [`cpal::Error`]: `DeviceNotAvailable` means the device went
-/// away, and `StreamInvalidated` explicitly requires the stream to be rebuilt. SoundCraft has no
-/// in-place rebuild, so both map to the existing actionable "reconnect audio device" trouble
-/// instead of leaving a dead stream silently logging. A rerouted default device
+/// away, and `StreamInvalidated` explicitly requires the stream to be rebuilt. Neither is left as a
+/// dead stream silently logging: a device that went away is reported for the user to reconnect,
+/// and an invalidated stream on a present device (see [`stream_reset`]) is reopened by SoundCraft
+/// itself, on every audio system. A rerouted default device
 /// (`DeviceChanged`) keeps playing, and an xrun is transient, so neither is a lost stream.
 /// `HostUnavailable`, `DeviceBusy` and `BackendError` stay log-only until their retry/rebuild
 /// policies exist.
@@ -340,8 +608,17 @@ fn kind_lost(kind: cpal::ErrorKind, mobile: bool) -> bool {
     kind == cpal::ErrorKind::DeviceNotAvailable || (!mobile && kind == cpal::ErrorKind::StreamInvalidated)
 }
 
+/// True when a lost stream (see [`stream_lost`]) is still on a present device that asked for the
+/// stream to be rebuilt (`StreamInvalidated`). Any audio system can report it: cpal reports an
+/// ASIO driver's reset request this way (for example after the buffer size changed in the driver's
+/// own settings), and Core Audio a device whose sample rate another app changed. The device can be
+/// reopened at once; `DeviceNotAvailable` means it went away.
+pub(crate) fn stream_reset(e: &cpal::Error) -> bool {
+    e.kind() == cpal::ErrorKind::StreamInvalidated
+}
+
 /// The device's configuration at `sample_rate` in the best sample format these streams convert.
-/// cpal 0.18 ranks `I24` (and `F64`) above `I16` when it picks a default configuration, so a
+/// cpal 0.18 can pick a default configuration with `F64`, so a
 /// default alone can name a format the callbacks do not decode; this looks for the same rate in a
 /// format [`FORMATS`] holds. The exact channel count is preferred; when the device offers none in
 /// a usable format at that rate (for example only an 8-channel F32 stream), the fallback takes the
@@ -509,6 +786,114 @@ pub(crate) fn candidates(cfg: &AudioConfig, output: bool) -> (impl Iterator<Item
     lazy_candidates(chosen, move || default, move |tried| fallback_devices(&host, tried, output))
 }
 
+/// A device as the input-first open compares it (see [`open_in_order`]): the identity the audio
+/// system keeps for it, when it is known to stand for one interface. The name is no guide: two
+/// devices can share one (a Bluetooth headset on macOS lists its microphone and its speakers as two
+/// Core Audio devices of one name).
+pub(crate) trait Identified {
+    fn identity(&self) -> Option<String>;
+}
+
+impl Identified for cpal::Device {
+    fn identity(&self) -> Option<String> {
+        Some(device_id(self)).filter(|id| !id.is_empty() && one_device(self))
+    }
+}
+
+/// Whether the audio system `host` calls a device's input and output callbacks one after the
+/// other in each device cycle, in the order the streams opened (ASIO, Core Audio). There an input
+/// opened before the output on the same device is mixed by the output callback of the same cycle;
+/// WASAPI and the others run the two on threads of their own, and the order gains nothing.
+pub(crate) fn in_open_order(host: &str) -> bool {
+    matches!(host, "ASIO" | "CoreAudio")
+}
+
+/// Whether an input `cfg` leaves unchosen (`chosen`: it names one) is the output's own device
+/// under audio system `system`, not the system default input: under ASIO only one driver loads at
+/// a time, so the input left at Default opens on the driver that plays (`Player::open_input`), and
+/// the Playback Engine picker says so. On Core Audio it is the system default input, which can be
+/// another device than the output.
+pub(crate) fn input_follows_output(system: &str, chosen: bool) -> bool {
+    system == "ASIO" && !chosen
+}
+
+/// The device `cfg` chooses for output (or input), else the system default when it chooses none;
+/// an ASIO input left at Default is the output's device ([`input_follows_output`]). A chosen
+/// device that is not there gives `None`: the input does not open first in its place.
+pub(crate) fn chosen_or_default(host: &cpal::Host, cfg: &AudioConfig, output: bool) -> Option<cpal::Device> {
+    let output = output || input_follows_output(host.id().name(), cfg.input.is_some());
+    match choice(cfg, output) {
+        Some(name) => chosen_device(host, Some(name), output),
+        None => default_device(host, output),
+    }
+}
+
+/// Whether an input opened first as the system default under audio system `system` is compared
+/// with the default of the moment (see [`moved`]): only with no input `chosen`, and only on Core
+/// Audio, where the input opens first and the system default input can change; ASIO has no
+/// system default, and cpal's ASIO host lists no other driver while one is loaded.
+pub(crate) fn checks_default_input(system: &str, chosen: bool) -> bool {
+    system == "CoreAudio" && !chosen
+}
+
+/// Whether a device opened as the default (id `open`) is no longer the default (`now`). Unknown on
+/// either side (an empty id, or no default now) is not a move.
+pub(crate) fn moved(open: Option<&str>, now: Option<&str>) -> bool {
+    open.zip(now).is_some_and(|(open, now)| !open.is_empty() && !now.is_empty() && open != now)
+}
+
+/// Look up the output and the input under audio system `host` and, where the input opens first
+/// ([`in_open_order`], and the two are one device by [`Identified::identity`]), open the input:
+/// `Some` with the output device to open on and the input that opened, else `None` (nothing was
+/// opened; the output opens as it always did, and the input on the first record or monitor).
+/// `find` looks up the output (`true`) or the input device. `open_input` gets the output and the
+/// input device and opens the input, or gives `None` (the output then still opens on the device
+/// found here).
+///
+/// Before the input opens, `set_rate` gets the output device and brings its driver to the rate
+/// about to open; when it tried (`true`), both devices are looked up again. cpal's ASIO host keeps
+/// the channel counts and the buffer range it read while listing, at the rate the driver ran at.
+/// An RME Fireface UFX on its own ASIO driver offers 30 inputs and outputs and 256 frames at
+/// 48 kHz, but 22 and only 512 frames at 96 kHz (Windows 11, its buffer setting at 256): an input
+/// opened at 96 kHz on the device listed at 48 kHz asked for the 30 inputs and was refused.
+///
+/// Both devices are found before either stream opens. On ASIO an open stream keeps its driver
+/// loaded, and while one driver is loaded cpal's ASIO host loads no other: its device list ends at
+/// the first other driver it comes to (`DriverAlreadyExists`), so a device looked up after the
+/// input opened could be missing.
+pub(crate) fn open_in_order<D: Identified, I>(
+    host: &str,
+    find: impl Fn(bool) -> Option<D>,
+    set_rate: impl FnOnce(&D) -> bool,
+    open_input: impl FnOnce(&D, &D) -> Option<I>,
+) -> Option<(D, Option<I>)> {
+    if !in_open_order(host) {
+        return None;
+    }
+    let one = |output: &D, input: &D| output.identity().is_some_and(|o| input.identity().is_some_and(|i| i == o));
+    let (output, input) = (find(true)?, find(false)?);
+    if !one(&output, &input) {
+        return None;
+    }
+    let (output, input) = if set_rate(&output) {
+        // Listed again, the two must still be the one device: an input that is another device now
+        // (the chosen one went away meanwhile) is not opened first.
+        let output = find(true)?;
+        let input = find(false).filter(|input| one(&output, input));
+        (output, input)
+    } else {
+        (output, Some(input))
+    };
+    let opened = input.and_then(|input| open_input(&output, &input));
+    Some((output, opened))
+}
+
+/// The output device of `host` that the saved `name` means, and no other in its place.
+#[cfg(not(target_arch = "wasm32"))]
+pub(crate) fn saved_output(host: &cpal::Host, name: &str) -> Option<cpal::Device> {
+    find_saved(name, host.output_devices().ok()?, ident)
+}
+
 /// Why the device does not run at the chosen buffer size, when it does not. `running` is the
 /// size the open stream reports it runs at, when it reports one.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -586,9 +971,366 @@ pub(crate) fn buffer_size(want: Option<u32>, supported: &cpal::SupportedBufferSi
     }
 }
 
+/// Buffer sizes Core Audio devices ran at before SoundCraft first set one, by device id; `None`
+/// when that size could not be read before the first fixed size.
+static DEFAULT_BUFFERS: DefaultBuffers = std::sync::Mutex::new(Vec::new());
+
+/// What is remembered for one device in [`DEFAULT_BUFFERS`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Remembered {
+    /// The probe is running. `raced` is set when another open at a fixed size went ahead
+    /// meanwhile, so the probe may have read that size.
+    Probing { raced: bool },
+    /// The size read before the first fixed size, or `None` when it could not be read.
+    Known(Option<u32>),
+}
+
+/// The remembered buffer sizes by device id; the lock is never held while a probe runs.
+type DefaultBuffers = std::sync::Mutex<Vec<(String, Remembered)>>;
+
+fn lock_known(known: &DefaultBuffers) -> std::sync::MutexGuard<'_, Vec<(String, Remembered)>> {
+    known.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
+}
+
+/// The device's own default buffer when SoundCraft has to ask for it by size, so that choosing
+/// the default after a fixed size goes back to it; `None` when cpal's `BufferSize::Default` is
+/// enough.
+///
+/// Core Audio keeps a buffer size set on a device for the rest of the process, and cpal opens a
+/// `BufferSize::Default` stream without setting one (RustAudio/cpal#1427), so the last fixed size
+/// would stay. Before the first fixed size is set on a Core Audio device, `probe` reads the size
+/// it runs at, which is remembered for this run. The probe builds a device stream, which may never
+/// return (#2222), so it runs without the lock held, and on a thread of its own that is waited for
+/// at most [`PROBE_LIMIT`]: a probe that has not answered by then leaves no size remembered for the
+/// device, and the open goes on with the sizes it has. Opens of other devices do not wait for it.
+pub(crate) fn default_buffer(device: &cpal::Device, want: cpal::BufferSize, probe: impl FnOnce() -> Option<u32> + Send + 'static) -> Option<u32> {
+    let id = device.id().ok()?;
+    remember_for_host(id.host().name(), &DEFAULT_BUFFERS, &id.to_string(), want, within(PROBE_LIMIT, probe))
+}
+
+/// How long an open waits for the probe that reads a device's own buffer size. Core Audio opens a
+/// cold device in about half a second; a stuck audio system does not answer at all.
+const PROBE_LIMIT: std::time::Duration = std::time::Duration::from_secs(2);
+
+/// `probe` run on a thread of its own, waited for up to `limit`: `None` when it has not answered
+/// by then, when it panicked, or when the thread could not be started. The probe is never run on
+/// the calling thread, and a probe that answers late is dropped: by then the open has set a fixed
+/// size on the device, which the late probe may have read.
+fn within(limit: std::time::Duration, probe: impl FnOnce() -> Option<u32> + Send + 'static) -> impl FnOnce() -> Option<u32> {
+    move || {
+        let (tx, rx) = std::sync::mpsc::channel();
+        let spawned = std::thread::Builder::new().name("audio-buffer-probe".into()).spawn(move || {
+            // The receiver is gone when the answer is late.
+            let _ = tx.send(probe());
+        });
+        if let Err(e) = spawned {
+            log::warn!("cannot start the audio buffer probe: {e}");
+            return None;
+        }
+        match rx.recv_timeout(limit) {
+            Ok(size) => size,
+            Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {
+                log::warn!("the audio device's own buffer size was not read within {limit:?}; the default is not restored by size");
+                None
+            }
+            Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => None,
+        }
+    }
+}
+
+/// Whether `host` (a cpal host name, `HostId::name`) keeps a buffer size set on a device for the
+/// rest of the process: Core Audio only. WASAPI shared mode asks for its own period with every
+/// stream, and an ASIO driver's default is its preferred size, which cpal reads every time it
+/// creates the buffers, so `BufferSize::Default` already opens at the device default there.
+fn keeps_buffer_size(host: &str) -> bool {
+    host == "CoreAudio"
+}
+
+/// [`remember_default`] on a host that keeps a buffer size ([`keeps_buffer_size`]); `None`, with
+/// no probe, on any other host.
+fn remember_for_host(host: &str, known: &DefaultBuffers, key: &str, want: cpal::BufferSize, probe: impl FnOnce() -> Option<u32>) -> Option<u32> {
+    if !keeps_buffer_size(host) {
+        return None;
+    }
+    remember_default(known, key, want, probe)
+}
+
+/// The default buffer remembered for `key`. Before a fixed size is first set, `probe` reads the
+/// size the device runs at, and that is remembered. A probe that cannot read it is not repeated:
+/// the fixed size is set on the device anyway, so a later probe would read that size instead.
+///
+/// The lock is held only to look the device up and to store the result, never while `probe` runs.
+/// While it runs the device is marked as being probed: an open of that device at a fixed size
+/// meanwhile gets `None` and marks the probe as raced, since it may read that size; its result is
+/// then dropped and `None` is remembered.
+fn remember_default(known: &DefaultBuffers, key: &str, want: cpal::BufferSize, probe: impl FnOnce() -> Option<u32>) -> Option<u32> {
+    let fixed = matches!(want, cpal::BufferSize::Fixed(_));
+    {
+        let mut entries = lock_known(known);
+        if let Some((_, state)) = entries.iter_mut().find(|(k, _)| k == key) {
+            return match state {
+                Remembered::Known(n) => *n,
+                Remembered::Probing { raced } => {
+                    *raced |= fixed;
+                    None
+                }
+            };
+        }
+        if !fixed {
+            return None;
+        }
+        entries.push((key.to_string(), Remembered::Probing { raced: false }));
+    }
+    let n = probe();
+    let mut entries = lock_known(known);
+    let (_, state) = entries.iter_mut().find(|(k, _)| k == key)?;
+    let n = if *state == (Remembered::Probing { raced: false }) { n } else { None };
+    *state = Remembered::Known(n);
+    n
+}
+
+/// The buffer sizes to open a stream with, in order: the chosen fixed size, then the device
+/// default by size when SoundCraft has to ask for it so (`default`, from [`default_buffer`]),
+/// then cpal's default.
+pub(crate) fn buffer_attempts(want: cpal::BufferSize, default: Option<u32>) -> Vec<cpal::BufferSize> {
+    let fixed = matches!(want, cpal::BufferSize::Fixed(_)).then_some(want);
+    let mut attempts: Vec<cpal::BufferSize> = Vec::new();
+    for b in fixed.into_iter().chain(default.map(cpal::BufferSize::Fixed)).chain([cpal::BufferSize::Default]) {
+        if !attempts.contains(&b) {
+            attempts.push(b);
+        }
+    }
+    attempts
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    impl Identified for &str {
+        fn identity(&self) -> Option<String> {
+            Some((*self).to_owned())
+        }
+    }
+
+    /// A device by its identity alone (`None`: none known, or not one interface).
+    impl Identified for Option<&str> {
+        fn identity(&self) -> Option<String> {
+            self.map(str::to_owned)
+        }
+    }
+
+    /// The input opens first only on ASIO and Core Audio, and only on the output's own device by
+    /// identity; nothing opens and the devices are not looked up elsewhere.
+    #[test]
+    fn the_input_opens_first_only_on_the_output_device() {
+        // (audio system, output, input, opens first?)
+        let cases = [
+            ("CoreAudio", "RMEUSBDevice-200-23693403", "RMEUSBDevice-200-23693403", true),
+            ("ASIO", "ASIO4ALL v2", "ASIO4ALL v2", true),
+            // Built-in speakers out, an interface in: two devices gain nothing from the order.
+            ("CoreAudio", "BuiltInSpeakerDevice", "RMEUSBDevice-200-23693403", false),
+            ("WASAPI", "same", "same", false),
+            ("ALSA", "hw:CARD=UFX", "hw:CARD=UFX", false),
+        ];
+        for (host, output, input, first) in cases {
+            let looked = std::cell::Cell::new(false);
+            let find = |o: bool| {
+                looked.set(true);
+                Some(if o { output } else { input })
+            };
+            let got = open_in_order(host, find, |_| false, |_: &&str, i: &&str| Some(*i));
+            assert_eq!(got.as_ref().is_some_and(|(_, input)| input.is_some()), first, "{host}: {output} / {input}");
+            assert_eq!(looked.get(), in_open_order(host), "{host}: devices looked up where the order does not apply");
+        }
+        // An unknown identity (an aggregate device, or none given) is not taken for one device.
+        assert!(open_in_order("CoreAudio", |_| Some(None::<&str>), |_| false, |_, _| Some(())).is_none());
+    }
+
+    /// A Bluetooth headset on macOS lists its microphone and its speakers as two Core Audio devices
+    /// that share one name, with identities of their own: its microphone does not open at launch
+    /// (opening it switches the headset to its call mode, which lowers the playback quality too).
+    #[test]
+    fn a_headset_listed_as_two_devices_of_one_name_does_not_open_its_input_first() {
+        struct Device {
+            name: &'static str,
+            uid: &'static str,
+        }
+        impl Identified for Device {
+            fn identity(&self) -> Option<String> {
+                Some(self.uid.to_owned())
+            }
+        }
+        let headset = |output: bool| Device { name: "Headset", uid: if output { "00-11-22-33-44-55:output" } else { "00-11-22-33-44-55:input" } };
+        assert_eq!(headset(true).name, headset(false).name, "the two share a name");
+        let opened = std::cell::Cell::new(false);
+        let got = open_in_order(
+            "CoreAudio",
+            |o| Some(headset(o)),
+            |_| false,
+            |_, _| {
+                opened.set(true);
+                Some(())
+            },
+        );
+        assert!(got.is_none() && !opened.get(), "the headset's microphone opened at launch");
+    }
+
+    #[test]
+    fn the_output_opens_on_the_device_found_before_the_input_opened() {
+        // An open stream keeps its ASIO driver loaded, and cpal's ASIO host stops listing devices
+        // at the first other driver while one is loaded: here nothing is found once the input is open.
+        let held = std::cell::Cell::new(false);
+        let found_while_held = std::cell::Cell::new(false);
+        let find = |_output: bool| {
+            found_while_held.set(found_while_held.get() || held.get());
+            (!held.get()).then_some("ASIO4ALL v2")
+        };
+        let open_input = |_: &&'static str, d: &&'static str| {
+            held.set(true);
+            Some(*d)
+        };
+        let (output, input) = open_in_order("ASIO", find, |_| false, open_input).expect("one device");
+        assert_eq!((output, input), ("ASIO4ALL v2", Some("ASIO4ALL v2")));
+        assert!(!found_while_held.get(), "no device was looked up while the input held the driver");
+    }
+
+    /// A fake ASIO driver like the RME Fireface UFX on its own driver (Windows 11, its buffer
+    /// setting at 256): 30 inputs and only 256 frames at 44.1 and 48 kHz, 22 and only 512 frames
+    /// at 96 kHz. A device listed from it keeps what the driver offered then, as cpal's ASIO host
+    /// does; a stream sets the driver's rate first and is then refused channels it no longer offers.
+    struct RateBoundDriver {
+        rate: std::cell::Cell<u32>,
+    }
+
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    struct Listed {
+        rate: u32,
+        ins: u16,
+        buffer: u32,
+    }
+
+    impl Identified for Listed {
+        fn identity(&self) -> Option<String> {
+            Some("ASIO Fireface USB".to_owned())
+        }
+    }
+
+    impl RateBoundDriver {
+        fn offers(rate: u32) -> (u16, u32) {
+            if rate > 48_000 { (22, 512) } else { (30, 256) }
+        }
+
+        fn list(&self) -> Listed {
+            let rate = self.rate.get();
+            let (ins, buffer) = Self::offers(rate);
+            Listed { rate, ins, buffer }
+        }
+
+        /// An input at `rate` asking for every input the listing found, at its one buffer size.
+        fn open_input(&self, listed: &Listed, rate: u32) -> Option<(u16, u32)> {
+            self.rate.set(rate);
+            let (ins, buffer) = Self::offers(rate);
+            (listed.ins <= ins && listed.buffer == buffer).then_some((listed.ins, buffer))
+        }
+    }
+
+    /// Measured on Windows 11 (RME native ASIO): Apply at 96 kHz from 48 kHz opened the input
+    /// first on the device listed at 48 kHz, asking for its 30 inputs: "input parameter invalid".
+    /// The driver is brought to the new rate and the device listed again first, so the input opens
+    /// at every step of a rate cycle with what the driver offers at that rate.
+    #[test]
+    fn after_a_rate_change_the_input_opens_with_what_the_driver_offers_at_the_new_rate() {
+        let open_at = |driver: &RateBoundDriver, rate: u32, set: bool| {
+            let settle = |d: &Listed| {
+                let differs = set && d.rate != rate;
+                if differs {
+                    driver.rate.set(rate);
+                }
+                differs
+            };
+            open_in_order("ASIO", |_| Some(driver.list()), settle, |_, d: &Listed| driver.open_input(d, rate)).and_then(|(_, input)| input)
+        };
+        let driver = RateBoundDriver { rate: std::cell::Cell::new(48_000) };
+        for rate in [48_000, 96_000, 44_100, 48_000] {
+            assert_eq!(open_at(&driver, rate, true), Some(RateBoundDriver::offers(rate)), "{rate} Hz");
+        }
+        let driver = RateBoundDriver { rate: std::cell::Cell::new(48_000) };
+        assert_eq!(open_at(&driver, 96_000, false), None, "without setting the rate first: 30 inputs asked of a driver that offers 22");
+    }
+
+    /// Listed again after the rate was set, the input is another device (the chosen one went away
+    /// in between and the lookup fell back): it is not opened first; the output still opens on
+    /// the device found.
+    #[test]
+    fn an_input_that_is_another_device_when_listed_again_is_not_opened_first() {
+        let finds = std::cell::Cell::new(0);
+        let find = |output: bool| {
+            finds.set(finds.get() + 1);
+            Some(if output || finds.get() <= 2 { "ASIO Fireface USB" } else { "ASIO4ALL v2" })
+        };
+        let got = open_in_order("ASIO", find, |_| true, |_, d: &&str| Some(*d));
+        assert_eq!(got, Some(("ASIO Fireface USB", None)));
+    }
+
+    /// An ASIO input left at Default is the output's driver, as the picker says, not the host's
+    /// default input, which can be another installed driver; on Core Audio it is the system
+    /// default input.
+    #[test]
+    fn an_unchosen_asio_input_is_the_outputs_device() {
+        assert!(input_follows_output("ASIO", false));
+        assert!(!input_follows_output("ASIO", true), "an input chosen by name is looked up by name");
+        assert!(!input_follows_output("CoreAudio", false), "Core Audio has its own default input");
+        assert!(!input_follows_output("WASAPI", false));
+    }
+
+    /// The default input moved only when both identities are known and differ, and is asked only
+    /// on Core Audio with no input chosen.
+    #[test]
+    fn the_default_input_moved_only_to_another_known_device() {
+        assert!(checks_default_input("CoreAudio", false));
+        assert!(!checks_default_input("CoreAudio", true), "an input chosen by name is not the default");
+        assert!(!checks_default_input("ASIO", false), "ASIO has no system default input");
+        assert!(!checks_default_input("WASAPI", false), "the input does not open first there");
+        assert!(moved(Some("BuiltInMicrophoneDevice"), Some("RMEUSBDevice-200-23693403")));
+        assert!(!moved(Some("RMEUSBDevice-200-23693403"), Some("RMEUSBDevice-200-23693403")), "still the default");
+        assert!(!moved(Some(""), Some("BuiltInMicrophoneDevice")), "the open input's identity is unknown");
+        assert!(!moved(Some("BuiltInMicrophoneDevice"), None), "no default input now: the open one stays");
+    }
+
+    /// Channel names exist only on Core Audio on macOS, so elsewhere (WASAPI, ALSA, ...) the
+    /// device is not listed or probed to read none, on every hover of an input selector. The OS is
+    /// passed as a value, so every case runs wherever the tests run.
+    #[test]
+    fn channel_names_are_read_only_where_the_system_gives_them() {
+        let names = |os: &str, system: &'static str| {
+            let (asked, read) = (std::cell::Cell::new(false), std::cell::Cell::new(false));
+            let names = names_where_given(
+                os,
+                || {
+                    asked.set(true);
+                    system
+                },
+                || {
+                    read.set(true);
+                    vec!["Analog 1".to_owned()]
+                },
+            );
+            (names.is_empty(), asked.get(), read.get())
+        };
+        // Core Audio on macOS reads the device's names.
+        assert_eq!(names("macos", "CoreAudio"), (false, true, true));
+        // Another system on macOS: the system is asked, the device is not read.
+        for system in ["JACK", ""] {
+            assert_eq!(names("macos", system), (true, true, false), "macos, {system}");
+        }
+        // Off macOS neither the system nor the device is asked, whatever the system.
+        for os in ["windows", "linux", "freebsd"] {
+            for system in ["WASAPI", "ASIO", "ALSA", "JACK", "CoreAudio"] {
+                assert_eq!(names(os, system), (true, false, false), "{os}, {system}");
+            }
+        }
+    }
 
     /// A buffer the driver does not take is said, not silently replaced (#1757).
     #[test]
@@ -647,6 +1389,7 @@ mod tests {
             input: None,
             sample_rate: Some(48_000),
             buffer_size: Some(256),
+            extra_outputs: vec![crate::extra::ExtraOutput { device: "Line 3-4".into(), first: 2, channels: 2 }],
         };
         let s = serde_json::to_string(&c).unwrap();
         assert_eq!(serde_json::from_str::<AudioConfig>(&s).unwrap(), c);
@@ -664,7 +1407,7 @@ mod tests {
     #[test]
     fn a_default_format_the_streams_cannot_convert_uses_a_supported_one_at_the_same_rate() {
         let configs = [
-            range(2, 44_100, 48_000, cpal::SampleFormat::I24),
+            range(2, 44_100, 48_000, cpal::SampleFormat::F64),
             range(2, 44_100, 48_000, cpal::SampleFormat::I16),
             range(2, 44_100, 48_000, cpal::SampleFormat::F32),
             range(2, 96_000, 96_000, cpal::SampleFormat::F32),
@@ -677,17 +1420,17 @@ mod tests {
             Some((2, cpal::SampleFormat::F32)),
             "with no mono stream, the nearest usable channel count keeps the device open"
         );
-        let i24_only = [range(2, 44_100, 48_000, cpal::SampleFormat::I24)];
-        assert!(supported_format_config(&i24_only, 48_000, 2).is_none(), "no supported format at this rate");
+        let f64_only = [range(2, 44_100, 48_000, cpal::SampleFormat::F64)];
+        assert!(supported_format_config(&f64_only, 48_000, 2).is_none(), "no supported format at this rate");
     }
 
-    /// cpal 0.18 may name an I24 stereo default while the only format the callbacks decode is a
+    /// cpal 0.18 may name an F64 stereo default while the only format the callbacks decode is a
     /// wider F32 stream at another supported rate. The default-rate search finds nothing usable,
     /// so the output fallback retries at the session rate over any usable channel count; the mix
     /// already folds or copies channels and resamples.
     #[test]
     fn a_default_format_with_no_usable_same_rate_stream_falls_back_to_the_session_rate() {
-        let configs = [range(2, 44_100, 44_100, cpal::SampleFormat::I24), range(8, 48_000, 48_000, cpal::SampleFormat::F32)];
+        let configs = [range(2, 44_100, 44_100, cpal::SampleFormat::F64), range(8, 48_000, 48_000, cpal::SampleFormat::F32)];
         assert!(supported_format_config(&configs, 44_100, 2).is_none(), "the default rate has no usable format");
         let c = supported_format_config(&configs, 48_000, 2).expect("the wider F32 stream at the session rate");
         assert_eq!((c.sample_rate(), c.channels(), c.sample_format()), (48_000, 8, cpal::SampleFormat::F32));
@@ -724,6 +1467,24 @@ mod tests {
         }
     }
 
+    /// Only an invalidated stream counts as a reset that can be reopened at once; a device that
+    /// went away, and errors that do not stop the stream, do not.
+    #[test]
+    fn only_an_invalidated_stream_is_a_reset() {
+        let error = |kind| cpal::Error::with_message(kind, "test");
+        assert!(stream_reset(&error(cpal::ErrorKind::StreamInvalidated)));
+        for kind in [
+            cpal::ErrorKind::DeviceNotAvailable,
+            cpal::ErrorKind::DeviceChanged,
+            cpal::ErrorKind::DeviceBusy,
+            cpal::ErrorKind::HostUnavailable,
+            cpal::ErrorKind::Xrun,
+            cpal::ErrorKind::BackendError,
+        ] {
+            assert!(!stream_reset(&error(kind)), "{kind:?} is not a reset");
+        }
+    }
+
     #[test]
     fn buffer_sizes_follow_the_device_range() {
         let r = cpal::SupportedBufferSize::Range { min: 64, max: 1024 };
@@ -738,11 +1499,13 @@ mod tests {
             id: String::new(),
             is_default: true,
             max_channels: 2,
+            channel_counts: vec![2],
             sample_rates: vec![48_000],
             rate_ranges: vec![],
             buffer_min: Some(64),
             buffer_max: Some(1024),
             server: false,
+            name_only: false,
         };
         assert_eq!(d.buffer_sizes(48_000), [64, 128, 256, 512, 1024]);
         let open = DeviceInfo { buffer_min: None, buffer_max: None, ..d };
@@ -770,11 +1533,13 @@ mod tests {
             id: String::new(),
             is_default: true,
             max_channels: 2,
+            channel_counts: vec![2],
             sample_rates: vec![],
             rate_ranges: vec![],
             buffer_min: Some(1),
             buffer_max: Some(1 << 20),
             server: true,
+            name_only: false,
         };
         let card = DeviceInfo { server: false, ..server.clone() };
         for (rate, size, runs) in measured {
@@ -799,11 +1564,13 @@ mod tests {
             id: String::new(),
             is_default: true,
             max_channels: 2,
+            channel_counts: vec![2],
             sample_rates: vec![],
             rate_ranges,
             buffer_min: None,
             buffer_max: None,
             server: true,
+            name_only: false,
         };
         let offered = |d: &DeviceInfo, wanted: &[u32]| d.buffer_sizes(d.opening_rate(wanted).unwrap());
         let fixed = device(vec![(48_000, 48_000)]);
@@ -828,6 +1595,167 @@ mod tests {
     fn a_device_that_runs_at_the_chosen_size_gets_no_note() {
         assert_eq!(buffer_note(Some(480), None, None, Some(480)), None);
         assert!(buffer_note(Some(256), None, None, Some(480)).is_some(), "another size still gets one");
+    }
+
+    #[test]
+    fn the_default_buffer_is_read_before_the_first_fixed_size_and_kept() {
+        let known = DefaultBuffers::new(Vec::new());
+        let fixed = cpal::BufferSize::Fixed(64);
+        // The default alone needs no probe: cpal's default is still the device's.
+        let mut probes = 0;
+        assert_eq!(
+            remember_default(&known, "a", cpal::BufferSize::Default, || {
+                probes += 1;
+                Some(64)
+            }),
+            None
+        );
+        assert_eq!(probes, 0);
+        // The first fixed size reads the size the device runs at, once.
+        assert_eq!(remember_default(&known, "a", fixed, || Some(512)), Some(512));
+        assert_eq!(remember_default(&known, "a", fixed, || Some(64)), Some(512));
+        // The default after a fixed size goes back to the size read before it.
+        assert_eq!(remember_default(&known, "a", cpal::BufferSize::Default, || Some(64)), Some(512));
+        // Another device has its own.
+        assert_eq!(remember_default(&known, "b", fixed, || Some(256)), Some(256));
+        // A probe that cannot read it is not repeated after the fixed size was set: a later probe
+        // would read that fixed size and restore it as the default.
+        assert_eq!(remember_default(&known, "c", fixed, || None), None);
+        let mut probes = 0;
+        let mut later = || {
+            probes += 1;
+            Some(64)
+        };
+        assert_eq!(remember_default(&known, "c", cpal::BufferSize::Fixed(128), &mut later), None);
+        assert_eq!(remember_default(&known, "c", cpal::BufferSize::Default, &mut later), None);
+        assert_eq!(probes, 0);
+    }
+
+    /// Only Core Audio keeps a buffer size for the whole process: other hosts are never probed and
+    /// never asked for a size by number, whatever the sequence (host as a value, as in #1749).
+    #[test]
+    fn only_core_audio_remembers_a_default_buffer() {
+        use cpal::BufferSize::{Default, Fixed};
+        for (host, expect) in [("CoreAudio", Some(512)), ("WASAPI", None), ("ASIO", None), ("ALSA", None), ("JACK", None)] {
+            let known = DefaultBuffers::new(Vec::new());
+            let mut probes = 0;
+            let mut got = None;
+            for want in [Default, Fixed(64), Default] {
+                got = remember_for_host(host, &known, "dev", want, || {
+                    probes += 1;
+                    Some(512)
+                });
+            }
+            assert_eq!(got, expect, "{host}");
+            assert_eq!(probes, usize::from(expect.is_some()), "{host}");
+        }
+    }
+
+    /// A probe that never returns must not stop opens of other devices: the lock is free while it
+    /// runs.
+    #[test]
+    fn a_held_probe_does_not_block_another_device() {
+        use std::sync::mpsc::channel;
+        let known = std::sync::Arc::new(DefaultBuffers::new(Vec::new()));
+        let fixed = cpal::BufferSize::Fixed(64);
+        let (started_tx, started_rx) = channel();
+        let (release_tx, release_rx) = channel::<()>();
+        let held = {
+            let known = known.clone();
+            std::thread::spawn(move || {
+                remember_for_host("CoreAudio", &known, "a", fixed, || {
+                    started_tx.send(()).unwrap();
+                    release_rx.recv().ok();
+                    Some(512)
+                })
+            })
+        };
+        started_rx.recv_timeout(std::time::Duration::from_secs(10)).expect("the probe started");
+        // Another device, and the same device at the default, return while the probe is held.
+        let other = {
+            let known = known.clone();
+            std::thread::spawn(move || {
+                let b = remember_for_host("CoreAudio", &known, "b", fixed, || Some(256));
+                let a = remember_for_host("CoreAudio", &known, "a", cpal::BufferSize::Default, || Some(1));
+                (b, a)
+            })
+        };
+        // Wait for it with a limit, so a regression fails instead of hanging.
+        let mut waited = 0;
+        while !other.is_finished() && waited < 200 {
+            std::thread::sleep(std::time::Duration::from_millis(10));
+            waited += 1;
+        }
+        let finished = other.is_finished();
+        release_tx.send(()).unwrap();
+        assert!(finished, "an open of another device waited for the held probe");
+        assert_eq!(other.join().unwrap(), (Some(256), None));
+        assert_eq!(held.join().unwrap(), Some(512), "nothing else opened device a at a fixed size");
+        assert_eq!(remember_default(&known, "a", cpal::BufferSize::Default, || None), Some(512));
+    }
+
+    /// A fixed-size open of the same device while its first probe runs may have set that size
+    /// before the probe read it: the late result is not trusted.
+    #[test]
+    fn a_probe_that_raced_a_fixed_open_remembers_no_size() {
+        let known = DefaultBuffers::new(Vec::new());
+        let fixed = cpal::BufferSize::Fixed(64);
+        let got = remember_default(&known, "a", fixed, || {
+            // Another open of the same device, at another fixed size, goes ahead.
+            assert_eq!(remember_default(&known, "a", cpal::BufferSize::Fixed(128), || Some(1)), None);
+            Some(128)
+        });
+        assert_eq!(got, None);
+        assert_eq!(remember_default(&known, "a", cpal::BufferSize::Default, || Some(1)), None);
+        // An open at the default meanwhile sets no size, so the probe stays good.
+        let got = remember_default(&known, "b", fixed, || {
+            assert_eq!(remember_default(&known, "b", cpal::BufferSize::Default, || Some(1)), None);
+            Some(512)
+        });
+        assert_eq!(got, Some(512));
+        assert_eq!(remember_default(&known, "b", cpal::BufferSize::Default, || None), Some(512));
+    }
+
+    /// A probe that never returns leaves the caller, not only other devices, free: the open goes on
+    /// with no size remembered, and the late answer is not used.
+    #[test]
+    fn a_probe_that_does_not_answer_does_not_hold_the_caller() {
+        use std::sync::mpsc::channel;
+        let limit = std::time::Duration::from_millis(100);
+        let (release_tx, release_rx) = channel::<()>();
+        let known = DefaultBuffers::new(Vec::new());
+        let fixed = cpal::BufferSize::Fixed(64);
+        let held = within(limit, move || {
+            release_rx.recv().ok();
+            Some(512)
+        });
+        let started = std::time::Instant::now();
+        assert_eq!(remember_for_host("CoreAudio", &known, "a", fixed, held), None);
+        assert!(started.elapsed() < std::time::Duration::from_secs(5), "the caller waited for the probe");
+        release_tx.send(()).ok();
+        // The late answer is not remembered, and the probe is not run again.
+        let mut probes = 0;
+        assert_eq!(
+            remember_for_host("CoreAudio", &known, "a", cpal::BufferSize::Default, || {
+                probes += 1;
+                Some(1)
+            }),
+            None
+        );
+        assert_eq!(probes, 0);
+        // A probe that answers in time, and one that panics.
+        assert_eq!(within(std::time::Duration::from_secs(10), || Some(256))(), Some(256));
+        assert_eq!(within(std::time::Duration::from_secs(10), || -> Option<u32> { panic!("probe") })(), None);
+    }
+
+    #[test]
+    fn the_device_default_is_asked_for_by_size_when_it_is_known() {
+        use cpal::BufferSize::{Default, Fixed};
+        assert_eq!(buffer_attempts(Fixed(64), None), [Fixed(64), Default]);
+        assert_eq!(buffer_attempts(Default, None), [Default]);
+        assert_eq!(buffer_attempts(Fixed(64), Some(512)), [Fixed(64), Fixed(512), Default]);
+        assert_eq!(buffer_attempts(Default, Some(512)), [Fixed(512), Default]);
+        assert_eq!(buffer_attempts(Fixed(512), Some(512)), [Fixed(512), Default]);
     }
 
     #[test]
@@ -992,7 +1920,8 @@ mod tests {
         }
     }
 
-    /// Low Latency Monitoring leaves an input to the interface only when that interface plays as well.
+    /// A take from the interface that also plays is left as it came, and Low Latency Monitoring leaves its input
+    /// to it; one from a device that may have a clock of its own is kept in time and played here.
     #[test]
     fn only_a_device_known_to_be_the_same_shares_a_clock() {
         let ids = |output, input| one_clock(("", output), ("", input));
@@ -1020,6 +1949,18 @@ mod tests {
         assert!(!one("ALSA", "desk", cpal::InterfaceType::Unknown));
     }
 
+    /// Under ASIO a device's id is its driver's name (cpal's ASIO `Device::id`), and an input opened on the open output's
+    /// driver has that id too: it is the interface that plays, so Low Latency Monitoring can leave
+    /// its monitored inputs to it. Another driver's input is not.
+    #[test]
+    fn an_input_on_the_open_asio_driver_is_the_interface_that_plays() {
+        for driver in ["ASIO4ALL v2", "Model Mixer ASIO", "ASIO Fireface USB"] {
+            assert!(names_one_interface("ASIO", driver, Some(cpal::InterfaceType::Unknown)), "{driver}");
+            assert!(one_clock((driver, driver), (driver, driver)), "{driver}");
+        }
+        assert!(!one_clock(("ASIO4ALL v2", "ASIO4ALL v2"), ("Model Mixer ASIO", "Model Mixer ASIO")));
+    }
+
     /// Two devices of one name: the window says which one is open, not which one was chosen.
     #[test]
     fn the_open_device_is_told_from_another_of_its_name() {
@@ -1035,17 +1976,177 @@ mod tests {
             id: id.into(),
             is_default: false,
             max_channels: 2,
+            channel_counts: vec![2],
             sample_rates: vec![48_000],
             rate_ranges: vec![],
             buffer_min: None,
             buffer_max: None,
             server: false,
+            name_only: false,
         }
+    }
+
+    /// A device as a listing describes it, for the tests of systems that list only while idle.
+    fn listed(name: &str, max_channels: u16) -> DeviceInfo {
+        DeviceInfo {
+            name: name.into(),
+            id: name.into(),
+            is_default: name == "A",
+            max_channels,
+            channel_counts: vec![max_channels],
+            sample_rates: vec![48_000],
+            rate_ranges: vec![(48_000, 48_000)],
+            buffer_min: Some(64),
+            buffer_max: Some(1024),
+            server: false,
+            name_only: false,
+        }
+    }
+
+    /// Names and channel counts of a list, and whether each is known by name only.
+    fn shown(l: &[DeviceInfo]) -> Vec<(String, u16, bool)> {
+        l.iter().map(|d| (d.name.clone(), d.max_channels, d.name_only)).collect()
+    }
+
+    fn expect(l: &[(&str, u16, bool)]) -> Vec<(String, u16, bool)> {
+        l.iter().map(|(n, c, o)| ((*n).to_string(), *c, *o)).collect()
+    }
+
+    /// The names of the devices of a list that are marked as the default.
+    fn defaults(l: &[DeviceInfo]) -> Vec<&str> {
+        l.iter().filter(|d| d.is_default).map(|d| d.name.as_str()).collect()
+    }
+
+    #[test]
+    fn a_system_that_lists_only_while_idle_keeps_its_devices_while_one_is_in_use() {
+        // A name of its own: the memory is shared by the whole process.
+        let system = "test: lists only while idle";
+        // Listed while nothing is open: that is the list.
+        let (out, ins) = remember(system, vec![listed("A", 2), listed("B", 8), listed("C", 4)], vec![listed("B", 8)], false, None);
+        assert_eq!(shown(&out), expect(&[("A", 2, false), ("B", 8, false), ("C", 4, false)]));
+        assert_eq!(shown(&ins), expect(&[("B", 8, false)]));
+        // B is open: the system lists nothing past the first other driver, here nothing at all.
+        let (out, ins) = remember(system, Vec::new(), Vec::new(), true, None);
+        assert_eq!(shown(&out), expect(&[("A", 2, false), ("B", 8, false), ("C", 4, false)]), "every device is still offered");
+        assert_eq!(shown(&ins), expect(&[("B", 8, false)]));
+        assert_eq!(out.iter().filter(|d| d.is_default).count(), 1);
+        // What it does list is as it is now, in its place; a driver installed meanwhile is added.
+        let (out, _) = remember(system, vec![listed("A", 4), listed("D", 2)], Vec::new(), true, None);
+        assert_eq!(shown(&out), expect(&[("A", 4, false), ("B", 8, false), ("C", 4, false), ("D", 2, false)]));
+        // Listed again with nothing open: B was removed meanwhile, and is gone from then on.
+        let (out, _) = remember(system, vec![listed("A", 4), listed("C", 4)], Vec::new(), false, None);
+        assert_eq!(shown(&out), expect(&[("A", 4, false), ("C", 4, false)]));
+        let (out, _) = remember(system, Vec::new(), Vec::new(), true, None);
+        assert_eq!(shown(&out), expect(&[("A", 4, false), ("C", 4, false)]));
+        // Only ASIO lists this way; the others list what is there whatever is open.
+        assert!(lists_only_when_idle("ASIO") && !lists_only_when_idle("WASAPI") && !lists_only_when_idle("CoreAudio"));
+    }
+
+    /// Launched straight into an ASIO driver, nothing was listed before it opened (listing loads
+    /// every installed driver in turn, on the launch path): the settings window
+    /// still offers every installed driver, the open one with what it offers, the others by name.
+    #[test]
+    fn a_system_opened_without_a_listing_still_offers_every_installed_driver() {
+        let system = "test: opened without a listing";
+        let installed = ["A", "B", "C"].map(String::from);
+        // B is opened: what is known of it is what cpal read when it found it.
+        remember(system, vec![listed("B", 10)], vec![listed("B", 10)], true, None);
+        // The settings window lists while B is open, and the listing ends at the first other driver.
+        let (out, ins) = remember(system, Vec::new(), Vec::new(), true, Some(&installed));
+        assert_eq!(shown(&out), expect(&[("A", 0, true), ("B", 10, false), ("C", 0, true)]));
+        assert_eq!(shown(&ins), shown(&out));
+        assert_eq!(out.iter().filter(|d| d.is_default).map(|d| d.name.as_str()).collect::<Vec<_>>(), ["A"], "the first is the default");
+        // Known by name only: nothing is offered that was not read from the driver.
+        assert!(out.iter().filter(|d| d.name_only).all(|d| d.sample_rates.is_empty() && d.buffer_min.is_none() && d.buffer_max.is_none()));
+        // The names only complete the list shown; they are not kept as what is known.
+        let (out, _) = remember(system, Vec::new(), Vec::new(), true, None);
+        assert_eq!(shown(&out), expect(&[("B", 10, false)]));
+    }
+
+    /// What a listing taken while nothing was open says of a driver wins over its name: a driver
+    /// it found output-only is not offered as an input. A driver no longer installed goes.
+    #[test]
+    fn installed_names_complete_only_the_drivers_nothing_is_known_of() {
+        let system = "test: names complete what is known";
+        remember(system, vec![listed("A", 2), listed("B", 8), listed("C", 2)], vec![listed("B", 8)], false, None);
+        let installed = ["A", "B", "D"].map(String::from);
+        let (out, ins) = remember(system, Vec::new(), Vec::new(), true, Some(&installed));
+        assert_eq!(shown(&out), expect(&[("A", 2, false), ("B", 8, false), ("D", 0, true)]));
+        assert_eq!(shown(&ins), expect(&[("B", 8, false), ("D", 0, true)]));
+        assert_eq!(ins.iter().filter(|d| d.is_default).count(), 1);
+    }
+
+    /// The working driver is the default and one listed before it cannot be loaded (cpal leaves
+    /// it out): once the default is opened it stays the default, and the other one, completed by
+    /// name, is not taken for it.
+    #[test]
+    fn an_opened_driver_keeps_being_the_default_a_listing_found() {
+        let system = "test: opened default stays the default";
+        let installed = ["A", "B"].map(String::from);
+        let mut b = listed("B", 8);
+        b.is_default = true;
+        remember(system, vec![b.clone()], vec![b], false, None);
+        remember_opened(system, vec![listed("B", 10)], vec![listed("B", 10)], None);
+        let (out, ins) = remember(system, Vec::new(), Vec::new(), true, Some(&installed));
+        assert_eq!(shown(&out), expect(&[("A", 0, true), ("B", 10, false)]));
+        for l in [&out, &ins] {
+            assert_eq!(defaults(l), ["B"]);
+        }
+        // Nothing known of it: not marked, and the first installed one is taken for the default.
+        let system = "test: opened without anything known";
+        remember_opened(system, vec![listed("B", 10)], Vec::new(), None);
+        let (out, _) = remember(system, Vec::new(), Vec::new(), true, Some(&installed));
+        assert_eq!(defaults(&out), ["A"]);
+        // The kept list never holds two defaults: B was marked while A could not load; once A is
+        // connected, opened and listed as the default, B is not the default any more.
+        let system = "test: one default after a listing";
+        let mut b = listed("B", 8);
+        b.is_default = true;
+        remember(system, vec![b.clone()], vec![b], false, None);
+        // A is connected and opened; the listing while it is open finds it, as the first driver.
+        remember_opened(system, vec![listed("A", 2)], vec![listed("A", 2)], None);
+        let (out, ins) = remember(system, vec![listed("A", 2)], vec![listed("A", 2)], true, Some(&installed));
+        for l in [&out, &ins] {
+            assert_eq!(defaults(l), ["A"]);
+        }
+        // And what is kept holds the one default too.
+        let (out, _) = remember(system, Vec::new(), Vec::new(), true, None);
+        assert_eq!(defaults(&out), ["A"]);
+        // A listing that marks no default leaves the mark of the kept devices it does not describe.
+        let (out, _) = remember(system, vec![listed("C", 2)], Vec::new(), true, None);
+        assert_eq!(shown(&out), expect(&[("B", 8, false), ("A", 2, false), ("C", 2, false)]));
+        assert_eq!(defaults(&out), ["A"]);
+    }
+
+    /// The default lookup opened the second installed driver (the first cannot load) and nothing
+    /// was listed before: it is the default of its direction, not the first installed driver.
+    #[test]
+    fn the_driver_the_default_opened_is_the_default_when_nothing_was_listed() {
+        let system = "test: default opened, nothing listed";
+        let installed = ["A", "B", "C"].map(String::from);
+        remember_opened(system, vec![listed("B", 10)], vec![listed("B", 10)], Some(true));
+        let (out, ins) = remember(system, Vec::new(), Vec::new(), true, Some(&installed));
+        assert_eq!(shown(&out), expect(&[("A", 0, true), ("B", 10, false), ("C", 0, true)]));
+        assert_eq!(defaults(&out), ["B"]);
+        // The input direction was not opened: nothing says what its default is.
+        assert_eq!(defaults(&ins), ["A"]);
+        // A driver opened by name does not take the mark from the default a listing found.
+        let system = "test: named driver opened";
+        let mut a = listed("A", 2);
+        a.is_default = true;
+        remember(system, vec![a, listed("B", 8)], Vec::new(), false, None);
+        remember_opened(system, vec![listed("B", 10)], Vec::new(), None);
+        let (out, _) = remember(system, Vec::new(), Vec::new(), true, Some(&installed));
+        assert_eq!(defaults(&out), ["A"]);
+        // When the default lookup opens B, A stops being the default.
+        remember_opened(system, vec![listed("B", 10)], Vec::new(), Some(true));
+        let (out, _) = remember(system, Vec::new(), Vec::new(), true, Some(&installed));
+        assert_eq!(defaults(&out), ["B"]);
     }
 
     #[test]
     fn enumeration_does_not_fail() {
-        let systems = audio_systems();
+        let systems = audio_systems(&[]);
         // Every listed system has a name; on a machine without audio the lists are just empty.
         assert!(systems.iter().all(|s| !s.name.is_empty()));
         assert!(systems.iter().filter(|s| s.is_default).count() <= 1);

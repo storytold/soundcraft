@@ -108,6 +108,87 @@ fn double_clicking_the_empty_ruler_opens_a_new_location_there() {
     assert!(start("Bridge") > start("Verse"), "it is where the ruler was double-clicked, right of Verse");
 }
 
+/// #2894: in Grid mode a marker added on the ruler starts on the grid; in Slip mode, where it was clicked.
+#[test]
+fn double_clicking_the_empty_ruler_follows_the_edit_mode() {
+    let start = |mode: &str| {
+        let mut r = Rig::new();
+        r.app.run("edit.mode", json!({"mode": mode})).unwrap();
+        r.frames(2);
+        let flag = r.flag("Verse");
+        r.double_click(flag + vec2(203.0, 0.0));
+        r.key(Key::Enter);
+        let s = r.app.engine.session();
+        assert_eq!(s.markers.len(), 2, "{mode}");
+        let at = s.markers.iter().find(|m| m.name != "Verse").unwrap().start;
+        (at, s.snap_to_grid(at))
+    };
+    let (slip, nearest) = start("slip");
+    assert_ne!(slip, nearest, "this spot is between two grid lines");
+    assert_eq!(start("grid").0, nearest);
+}
+
+// ---- going to a marker ---------------------------------------------------------------------------
+
+/// Where the view starts, and whether `at` is in it.
+fn view(r: &Rig, at: i64) -> (i64, bool) {
+    let z = &r.app.engine.session().edit.zoom;
+    let [x0, _, x1, _] = r.app.edit_layout.timeline;
+    let end = z.scroll + (f64::from(x1 - x0) * z.samples_per_px) as i64;
+    (z.scroll, (z.scroll..end).contains(&at))
+}
+
+/// #2892: a stopped recall shows where it went, and keeps the view when that is in it already.
+#[test]
+fn going_to_a_marker_out_of_view_scrolls_to_it() {
+    let mut r = Rig::new();
+    let far = 48_000 * 600;
+    r.app.run("markers.add", json!({"name": "Outro", "at": far, "number": 9})).unwrap();
+    r.app.run("view.zoom_set", json!({"samples_per_px": 100.0})).unwrap();
+    r.app.run("view.scroll", json!({"to": 0})).unwrap();
+    r.frames(2);
+    assert!(!view(&r, far).1);
+    r.app.run("markers.recall", json!({"number": 9})).unwrap();
+    r.frames(2);
+    let (scroll, shown) = view(&r, far);
+    assert!(shown && scroll < far, "the view starts at {scroll}");
+    r.app.run("view.scroll", json!({"to": far - 5_000})).unwrap();
+    r.app.run("markers.recall", json!({"number": 9})).unwrap();
+    assert_eq!(view(&r, far), (far - 5_000, true), "in view already, so nothing moves");
+
+    // Next and Previous Marker, from their keys.
+    let alt = |key| Event::Key { key, physical_key: None, pressed: true, repeat: false, modifiers: Modifiers::ALT };
+    r.frame(vec![alt(Key::Comma)]);
+    r.frames(2);
+    assert_eq!(r.app.engine.session().edit.selection, Range::point(96_000));
+    assert!(view(&r, 96_000).1);
+    r.frame(vec![alt(Key::Period)]);
+    r.frames(2);
+    assert_eq!(r.app.engine.session().edit.selection, Range::point(far));
+    assert!(view(&r, far).1);
+
+    // Playing, the scrolling option decides what the view does.
+    r.app.run("view.scroll", json!({"to": far - 5_000})).unwrap();
+    r.app.engine.transport.playing = true;
+    r.app.run("markers.recall", json!({"name": "Verse", "number": 1})).unwrap();
+    assert_eq!(view(&r, far).0, far - 5_000);
+}
+
+/// A script can go to a marker, open another session and move the playhead before the next frame.
+#[test]
+fn a_marker_gone_to_does_not_scroll_the_session_opened_after_it() {
+    let mut r = Rig::new();
+    let far = 48_000 * 600;
+    r.app.run("markers.add", json!({"name": "Outro", "at": far, "number": 9})).unwrap();
+    r.app.run("markers.recall", json!({"number": 9})).unwrap();
+    r.app.run("session.new", json!({"replace": true})).unwrap();
+    r.app.run("view.zoom_set", json!({"samples_per_px": 100.0})).unwrap();
+    r.app.run("view.scroll", json!({"to": 0})).unwrap();
+    r.app.run("transport.locate", json!({"at": far})).unwrap();
+    r.frames(2);
+    assert_eq!(view(&r, far), (0, false));
+}
+
 // ---- the dialog's own widgets, driven through the accessibility tree -----------------------------
 
 fn harness(app: SoundApp) -> Harness<'static, SoundApp> {
@@ -224,6 +305,28 @@ fn a_text_pasted_into_the_comments_of_a_new_location_ends_where_a_comment_does()
     assert_eq!(named(&h, "Bridge").comments.chars().count(), soundcraft_model::MAX_COMMENT_CHARS);
 }
 
+/// The line stands over the Comments box, so it is in view however tall a pasted text makes the box (#4178).
+#[test]
+fn the_line_about_a_full_comments_box_is_in_view_after_a_long_paste() {
+    let full = "Comments can hold 4096 characters";
+    for line in ["Walking down the road, and we sang\n", "The band comes in late here and the singer holds the last note "] {
+        let mut h = harness(SoundApp::new(engine(), None, Services::default()));
+        add_marker_key(&mut h);
+        h.get_by_role_and_label(Role::MultilineTextInput, "Comments").focus();
+        h.run_steps(1);
+        h.event(Event::Paste(line.repeat(3_000 / line.len())));
+        h.run_steps(3);
+        assert!(h.query_by_role_and_label(Role::Label, full).is_none(), "the box has room left");
+        h.event(Event::Paste(line.repeat(50)));
+        h.run_steps(5);
+        h.state_mut().ui.status.clear();
+        h.run_steps(1);
+        let note = h.get_by_role_and_label(Role::Label, full).rect();
+        // What is scrolled out of the dialog's rows has no height left.
+        assert!(note.height() > 5.0 && note.bottom() < h.get_by_role_and_label(Role::Button, "OK").rect().top(), "{note:?} is not in view");
+    }
+}
+
 #[test]
 fn ok_adds_the_fields_set_through_the_widgets_as_one_undo_step() {
     let mut h = harness(SoundApp::new(engine(), None, Services::default()));
@@ -329,6 +432,20 @@ fn adding_during_playback_keeps_where_the_dialog_opened() {
             assert_eq!(markers(&h).len(), 1);
         }
     }
+}
+
+/// With the selections unlinked, a new marker goes where the counters are, as one added during playback does (#1925).
+#[test]
+fn an_unlinked_new_marker_goes_where_play_starts() {
+    let mut engine = engine();
+    let edit = &mut engine.session_mut().edit;
+    (edit.selection, edit.timeline_selection, edit.link_timeline_edit) = (Range::new(10_000, 30_000), Range::point(50_000), false);
+    let mut app = SoundApp::new(engine, None, Services::default());
+    soundcraft_ui_egui::menus::invoke_shortcut_dialog(&mut app, "markers.add");
+    let mut h = harness(app);
+    click(&mut h, Role::Button, "OK");
+    let m = markers(&h).into_iter().find(|m| m.name != "Verse").expect("added");
+    assert_eq!((m.kind, m.start, m.end), (MarkerKind::Marker, 50_000, 50_000));
 }
 
 #[test]
@@ -934,4 +1051,223 @@ fn memory_locations_show_how_long_a_selection_is() {
         h.run_steps(2);
         assert_eq!(h.query_all_by_label(length).count(), 1, "{format:?}");
     }
+}
+
+/// The list is scrolled while a name is typed: the name is kept once something else is clicked, also after a visit to
+/// another app.
+#[test]
+fn a_name_typed_in_memory_locations_survives_a_scroll() {
+    for other_app in [false, true] {
+        let names = names_after_typing_and_scrolling(other_app);
+        assert_eq!(names[1], "Door slam", "the typed name is kept, another app was in front: {other_app}: {names:?}");
+    }
+}
+
+fn names_after_typing_and_scrolling(other_app: bool) -> Vec<String> {
+    let mut app = SoundApp::new(engine(), None, Services::default());
+    for i in 2..60 {
+        app.run("markers.add", json!({"name": format!("Loc {i}"), "at": i * 48_000})).unwrap();
+    }
+    app.run("window.memory_locations", json!({"value": true})).unwrap();
+    let mut h = Harness::builder().with_context_setup(soundcraft_ui_egui::framework::install_headless).with_size(vec2(1600.0, 900.0)).build_ui_state(
+        |ui, app: &mut SoundApp| {
+            app.logic(&ui.ctx().clone());
+            app.ui(ui);
+        },
+        app,
+    );
+    h.run_steps(4);
+    let name = |h: &Harness<'_, SoundApp>, nth| h.get_all_by_role_and_label(Role::TextInput, "Name").nth(nth).unwrap().rect().center();
+    let at = name(&h, 1);
+    let click = |h: &mut Harness<'_, SoundApp>, pos| {
+        h.event(Event::PointerMoved(pos));
+        for pressed in [true, false] {
+            h.event(Event::PointerButton { pos, button: PointerButton::Primary, pressed, modifiers: Modifiers::NONE });
+        }
+        h.run_steps(3);
+    };
+    click(&mut h, at);
+    h.key_press_modifiers(Modifiers::COMMAND, Key::A);
+    h.event(Event::Text("Door slam".into()));
+    h.run_steps(2);
+    let modifiers = Modifiers::NONE;
+    let (unit, phase, source) = (egui::MouseWheelUnit::Point, egui::TouchPhase::Move, egui::MouseWheelSource::Unknown);
+    h.event(Event::MouseWheel { unit, delta: vec2(0.0, -600.0), phase, source, modifiers });
+    h.run_steps(20);
+    if other_app {
+        for focused in [false, true] {
+            h.input_mut().focused = focused;
+            h.event(Event::WindowFocused(focused));
+            h.run_steps(3);
+        }
+    }
+    click(&mut h, at);
+    h.state().engine.session().markers.iter().map(|m| m.name.clone()).collect()
+}
+
+/// Scrolling Memory Locations across row boundaries moves rows steadily without jumping or overlapping.
+#[test]
+fn scrolling_memory_locations_across_a_row_boundary_does_not_jump() {
+    let mut app = SoundApp::new(engine(), None, Services::default());
+    for i in 2..=40 {
+        app.run("markers.add", json!({"name": format!("Loc {i}"), "at": i * 48_000})).unwrap();
+    }
+    app.run("window.memory_locations", json!({"value": true})).unwrap();
+    let mut h = Harness::builder().with_context_setup(soundcraft_ui_egui::framework::install_headless).with_size(vec2(1600.0, 900.0)).build_ui_state(
+        |ui, app: &mut SoundApp| {
+            app.logic(&ui.ctx().clone());
+            app.ui(ui);
+        },
+        app,
+    );
+    h.run_steps(4);
+    let deletes: Vec<_> = h.query_all_by_label_contains("Delete marker #").map(|n| n.rect()).collect();
+    assert!(deletes.len() >= 4);
+    for pair in deletes.windows(2) {
+        assert!(pair[1].top() >= pair[0].bottom(), "adjacent delete buttons must not overlap: {pair:?}");
+    }
+    let row_y = |h: &Harness<'_, SoundApp>, value: &str| {
+        h.query_all_by_role_and_label(Role::TextInput, "Name")
+            .find(|n| n.value().as_deref() == Some(value))
+            .expect("tracked row stays visible")
+            .rect()
+            .top()
+    };
+    let hover = h.get_all_by_role_and_label(Role::TextInput, "Name").nth(2).unwrap().rect().center();
+    h.event(Event::PointerMoved(hover));
+    h.run_steps(2);
+    let mut prev = row_y(&h, "Loc 6");
+    let mut deltas = Vec::new();
+    for _ in 0..10 {
+        h.event(Event::MouseWheel {
+            unit: egui::MouseWheelUnit::Point,
+            delta: vec2(0.0, -5.0),
+            phase: egui::TouchPhase::Move,
+            source: egui::MouseWheelSource::Unknown,
+            modifiers: Modifiers::NONE,
+        });
+        h.run_steps(10);
+        let now = row_y(&h, "Loc 6");
+        deltas.push(prev - now);
+        prev = now;
+    }
+    for (step, delta) in deltas.iter().enumerate() {
+        assert!((*delta - 5.0).abs() < 0.75, "step {step} jumped instead of scrolling 5 pt: deltas={deltas:?}");
+    }
+}
+
+/// Long selections (e.g. 20+ minutes, or a shorter span at a faster tempo with more bars) keep the Type, Track and
+/// action columns aligned across every row.
+#[test]
+fn memory_locations_columns_stay_aligned_with_a_long_selection() {
+    use soundcraft_time::TimeFormat;
+    let mut app = SoundApp::new(engine(), None, Services::default());
+    app.run("ui.dock", json!({"operation": "open", "panel": "memory"})).unwrap();
+    app.run("markers.add", json!({"name": "Short", "kind": "selection", "start": 0, "end": 48_000 * 10})).unwrap();
+    app.run("markers.add", json!({"name": "Long", "kind": "selection", "start": 0, "end": 48_000 * 60 * 25})).unwrap();
+    let mut h = harness(app);
+    for format in [TimeFormat::BarsBeats, TimeFormat::MinSecs, TimeFormat::Timecode, TimeFormat::Samples] {
+        h.state_mut().engine.session_mut().edit.main_counter = format;
+        h.run_steps(3);
+        let edit_x = |label: &str| h.get_by_role_and_label(Role::Button, label).rect().left();
+        let x1 = edit_x("Edit #1 Verse");
+        let x2 = edit_x("Edit #2 Short");
+        let x3 = edit_x("Edit #3 Long");
+        assert!((x1 - x2).abs() < 0.5 && (x1 - x3).abs() < 0.5, "{format:?}: action column shifted: Verse={x1}, Short={x2}, Long={x3}");
+    }
+
+    // With a tempo change, 120 s at 30 BPM is 15 bars while 100 s at 300 BPM is 125 bars (fewer samples, wider in Bars|Beats).
+    let mut app = SoundApp::new(engine(), None, Services::default());
+    app.run("ui.dock", json!({"operation": "open", "panel": "memory"})).unwrap();
+    app.run("event.tempo", json!({"bpm": 30.0, "at": 0})).unwrap();
+    app.run("event.tempo", json!({"bpm": 300.0, "at": 48_000 * 120})).unwrap();
+    app.run("markers.add", json!({"name": "Slow", "kind": "selection", "start": 0, "end": 48_000 * 120})).unwrap();
+    app.run("markers.add", json!({"name": "Fast", "kind": "selection", "start": 48_000 * 120, "end": 48_000 * 220})).unwrap();
+    let mut h = harness(app);
+    for format in [TimeFormat::BarsBeats, TimeFormat::MinSecs, TimeFormat::Timecode, TimeFormat::Samples] {
+        h.state_mut().engine.session_mut().edit.main_counter = format;
+        h.run_steps(3);
+        let edit_x = |label: &str| h.get_by_role_and_label(Role::Button, label).rect().left();
+        let x1 = edit_x("Edit #1 Verse");
+        let x2 = edit_x("Edit #2 Slow");
+        let x3 = edit_x("Edit #3 Fast");
+        assert!(
+            (x1 - x2).abs() < 0.5 && (x1 - x3).abs() < 0.5,
+            "{format:?} with tempo change: action column shifted: Verse={x1}, Slow={x2}, Fast={x3}"
+        );
+    }
+
+    // In 12/8, `22| 11| 000` is wider than `25| 1| 000` (2 beat digits vs 1), and the same applies to Location
+    // when an earlier bar has a 2-digit beat while a later bar (or baseline) has a 1-digit beat.
+    let mut app = SoundApp::new(engine(), None, Services::default());
+    app.run("ui.dock", json!({"operation": "open", "panel": "memory"})).unwrap();
+    app.run("event.meter", json!({"numerator": 12, "denominator": 8, "at": 0})).unwrap();
+    let (sr, tempo) = {
+        let s = app.engine.session();
+        (s.sample_rate, s.tempo.clone())
+    };
+    let bar_ticks = tempo.meter_at_tick(0).ticks_per_bar();
+    let beat_ticks = tempo.meter_at_tick(0).ticks_per_beat();
+    let at = |bars: i64, beats: i64| tempo.tick_to_samples(bars * bar_ticks + beats * beat_ticks, sr);
+    // Selections: 25| 1| 000 (more bars, 1-digit beat) vs 22| 11| 000 (fewer bars, 2-digit beat).
+    app.run("markers.add", json!({"name": "LongOneBeat", "kind": "selection", "start": 0, "end": at(25, 1)})).unwrap();
+    app.run("markers.add", json!({"name": "WideElevenBeats", "kind": "selection", "start": 0, "end": at(22, 11)})).unwrap();
+    // Locations: 1200| 11| 000 (earlier bar, 2-digit beat) vs 1205| 1| 000 (later bar, 1-digit beat).
+    app.run("markers.add", json!({"name": "LocElevenBeats", "at": at(1199, 10)})).unwrap();
+    app.run("markers.add", json!({"name": "LocOneBeat", "at": at(1204, 0)})).unwrap();
+    let mut h = harness(app);
+    h.state_mut().engine.session_mut().edit.main_counter = TimeFormat::BarsBeats;
+    h.run_steps(3);
+    let edit_x = |label: &str| h.get_by_role_and_label(Role::Button, label).rect().left();
+    let xs = [
+        edit_x("Edit #1 Verse"),
+        edit_x("Edit #2 LongOneBeat"),
+        edit_x("Edit #3 WideElevenBeats"),
+        edit_x("Edit #4 LocElevenBeats"),
+        edit_x("Edit #5 LocOneBeat"),
+    ];
+    for x in &xs[1..] {
+        assert!((xs[0] - x).abs() < 0.5, "12/8 BarsBeats: action column shifted: {xs:?}");
+    }
+}
+
+/// Marker numbers with five or more digits keep the Name and action columns lined up across every row.
+#[test]
+fn memory_locations_columns_stay_aligned_with_large_marker_numbers() {
+    let mut app = SoundApp::new(engine(), None, Services::default());
+    app.run("ui.dock", json!({"operation": "open", "panel": "memory"})).unwrap();
+    app.run("markers.add", json!({"number": 10_000, "name": "TenK", "at": 48_000 * 2})).unwrap();
+    app.run("markers.add", json!({"number": 123_456, "name": "Big", "at": 48_000 * 4})).unwrap();
+    let mut h = harness(app);
+    h.run_steps(3);
+    let name_xs: Vec<f32> = h.query_all_by_role_and_label(Role::TextInput, "Name").map(|n| n.rect().left()).collect();
+    assert_eq!(name_xs.len(), 3, "three marker rows shown: {name_xs:?}");
+    for x in &name_xs[1..] {
+        assert!((name_xs[0] - x).abs() < 0.5, "name column shifted for large marker number: {name_xs:?}");
+    }
+    let edit_x = |label: &str| h.get_by_role_and_label(Role::Button, label).rect().left();
+    let x1 = edit_x("Edit #1 Verse");
+    let x2 = edit_x("Edit #10000 TenK");
+    let x3 = edit_x("Edit #123456 Big");
+    assert!((x1 - x2).abs() < 0.5 && (x1 - x3).abs() < 0.5, "action column shifted: Verse={x1}, TenK={x2}, Big={x3}");
+}
+
+/// Deleting a middle memory location from the keyboard keeps focus on the delete button of the location
+/// that moves into its slot, rather than dropping focus from the list.
+#[test]
+fn deleting_a_middle_memory_location_by_keyboard_keeps_focus_on_the_next_delete_button() {
+    let mut app = SoundApp::new(engine(), None, Services::default());
+    app.run("markers.add", json!({"number": 2, "name": "Chorus", "at": 144_000})).unwrap();
+    app.run("markers.add", json!({"number": 3, "name": "Bridge", "at": 192_000})).unwrap();
+    app.run("ui.dock", json!({"operation": "open", "panel": "memory"})).unwrap();
+    let mut h = harness(app);
+    h.get_by_role_and_label(Role::Button, "Delete marker #2 Chorus").focus();
+    h.run_steps(2);
+    assert!(h.get_by_role_and_label(Role::Button, "Delete marker #2 Chorus").is_focused());
+    press(&mut h, Key::Enter);
+    assert_eq!(markers(&h).iter().map(|m| m.name.as_str()).collect::<Vec<_>>(), ["Verse", "Bridge"]);
+    assert!(
+        h.get_by_role_and_label(Role::Button, "Delete marker #3 Bridge").is_focused(),
+        "focus stays on the delete button of the location that moved into the deleted slot"
+    );
 }

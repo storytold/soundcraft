@@ -3,6 +3,7 @@
 use std::ffi::OsString;
 use std::path::{Path, PathBuf};
 
+use serde_json::{Map, Value};
 use soundcraft_ui_egui::docking;
 
 pub(crate) use soundcraft_automation::profile::PORTABLE_MARKER;
@@ -45,8 +46,24 @@ impl Default for Start {
 /// on is saved again. A file that can't be read right now may be fine: it stays, and this run doesn't write over it.
 pub fn start_ui(path: &Path) -> Start {
     use soundcraft_ui_egui::{UiState, localization::text, localized_format};
-    let error = match load_ui(path) {
-        Ok(ui) => return Start { ui: ui.unwrap_or_default(), ..Default::default() },
+    let error = match read_ui(path, true) {
+        Ok(None) => return Start::default(),
+        Ok(Some(settings)) => {
+            let mut notices = Vec::new();
+            if !settings.unknown.is_empty() {
+                let names: Vec<_> = settings.unknown.iter().map(|(at, _)| at.join(".")).collect();
+                log::warn!("Settings with a value this version doesn't know use their default: {}", names.join(", "));
+                notices.push(text(
+                    "This version of SoundCraft doesn't know some of your settings, so those use their defaults. They stay in the settings file.",
+                ));
+            }
+            if settings.layout_unreadable {
+                log::warn!("A saved panel layout could not be read, so this run uses the default layout and settings changed now are not saved");
+                notices.push(text("The saved panel layout could not be read, so settings you change now are not saved."));
+            }
+            let notice = (!notices.is_empty()).then(|| notices.join(" "));
+            return Start { ui: settings.ui, notice, save: !settings.layout_unreadable };
+        }
         Err(error) => error,
     };
     log::warn!("{error}");
@@ -100,12 +117,82 @@ impl std::fmt::Display for SettingsError {
     }
 }
 
-/// Read bounded settings, recovering unreadable docking metadata independently of other settings.
-pub fn load_ui(path: &std::path::Path) -> Result<Option<soundcraft_ui_egui::UiState>, SettingsError> {
-    read_ui(path, true)
+/// The settings a file holds.
+struct Settings {
+    ui: soundcraft_ui_egui::UiState,
+    /// The values this version can't use, usually from a newer one, with where they stand. `ui` has the default there.
+    unknown: Vec<(Vec<String>, Value)>,
+    /// The settings whose name this version doesn't know. Nothing here depends on them.
+    unknown_names: Vec<(Vec<String>, Value)>,
+    /// A saved panel layout could not be read, so this run uses the default layout and won't write over the file.
+    layout_unreadable: bool,
 }
 
-fn read_ui(path: &std::path::Path, recover_docking: bool) -> Result<Option<soundcraft_ui_egui::UiState>, SettingsError> {
+/// Settings of earlier versions that no longer exist. Any other name this version doesn't know is taken for one of a
+/// newer version and stays in the file, so a setting that is removed for good is added here.
+const REMOVED: &[&str] = &["show_step_grid"];
+
+/// Read bounded settings, recovering unreadable docking metadata independently of other settings.
+#[cfg(test)]
+pub(crate) fn load_ui(path: &std::path::Path) -> Result<Option<soundcraft_ui_egui::UiState>, SettingsError> {
+    Ok(read_ui(path, true)?.map(|settings| settings.ui))
+}
+
+/// The fields `parses` accepts, each tried alone. The others go to `unknown`; inside an object only the ones that don't
+/// parse do.
+fn known_fields(
+    fields: Map<String, Value>,
+    at: &[String],
+    parses: &dyn Fn(Value) -> bool,
+    unknown: &mut Vec<(Vec<String>, Value)>,
+) -> Map<String, Value> {
+    let mut known = Map::new();
+    for (key, value) in fields {
+        let alone = |value: Value| parses(Value::Object(Map::from_iter([(key.clone(), value)])));
+        if alone(value.clone()) {
+            known.insert(key, value);
+            continue;
+        }
+        let at = [at, std::slice::from_ref(&key)].concat();
+        match value {
+            Value::Object(inner) if !inner.is_empty() && alone(Value::Object(Map::new())) => {
+                let inner = known_fields(inner, &at, &alone, unknown);
+                known.insert(key, Value::Object(inner));
+            }
+            value => unknown.push((at, value)),
+        }
+    }
+    known
+}
+
+/// The fields of `file` that `known`, the same settings as this version writes them, has no place for.
+fn unknown_names(file: &Value, known: &Value, at: &[String], names: &mut Vec<(Vec<String>, Value)>) {
+    let (Value::Object(file), Value::Object(known)) = (file, known) else { return };
+    for (key, value) in file {
+        let at = [at, std::slice::from_ref(key)].concat();
+        match known.get(key) {
+            Some(known) => unknown_names(value, known, &at, names),
+            None => names.push((at, value.clone())),
+        }
+    }
+}
+
+/// Puts a value this version doesn't know back where it stood in the file, unless that setting was changed since.
+fn put_back(saved: &mut Value, loaded: &Value, at: &[String], value: Value) {
+    let find = |settings: &Value| at.iter().try_fold(settings.clone(), |inside, key| inside.get(key).cloned());
+    if find(saved) != find(loaded) {
+        return;
+    }
+    if let Some((key, parents)) = at.split_last()
+        && let Some(Value::Object(fields)) = parents
+            .iter()
+            .try_fold(saved, |inside, key| Some(inside.as_object_mut()?.entry(key.clone()).or_insert_with(|| Value::Object(Map::new()))))
+    {
+        fields.insert(key.clone(), value);
+    }
+}
+
+fn read_ui(path: &std::path::Path, recover_docking: bool) -> Result<Option<Settings>, SettingsError> {
     use SettingsError::{Damaged, Unavailable};
     use std::io::Read as _;
     let file = match std::fs::File::open(path) {
@@ -120,6 +207,7 @@ fn read_ui(path: &std::path::Path, recover_docking: bool) -> Result<Option<sound
     }
     let mut saved: serde_json::Value = serde_json::from_slice(&bytes).map_err(|error| Damaged(format!("Settings could not be restored: {error}")))?;
     docking::reset_old_layouts(&mut saved);
+    let mut layout_unreadable = false;
     if recover_docking && let Some(fields) = saved.as_object_mut() {
         for (field, mix) in [("docking", false), ("mix_docking", true)] {
             let unreadable = fields.get(field).is_some_and(|value| match serde_json::from_value::<docking::Workspace>(value.clone()) {
@@ -128,13 +216,14 @@ fn read_ui(path: &std::path::Path, recover_docking: bool) -> Result<Option<sound
             });
             if unreadable {
                 fields.remove(field);
+                layout_unreadable = true;
             }
         }
     }
     // A number too large for an `f32` is read as infinity and saved as `null`, which the next start can't read: drop
     // that setting, so it falls back to its default and the rest is kept. Only a setting whose decoder takes such a
     // number is dropped: a number in a member nothing reads is kept as it is. A setting that can't be read at all is
-    // not repaired here: the file is refused (and kept) below. A saved window configuration is raw JSON that is read
+    // not repaired here: it uses its default below and stays in the file. A saved window configuration is raw JSON that is read
     // when it is recalled, so the same repair is made inside each one.
     if let Some(fields) = saved.as_object_mut() {
         if let Some(serde_json::Value::Array(configurations)) = fields.get_mut("configurations") {
@@ -146,21 +235,57 @@ fn read_ui(path: &std::path::Path, recover_docking: bool) -> Result<Option<sound
         }
         let damaged = damaged_settings(fields);
         // Saving keeps a layout it can't read as it is, and doesn't swap in the default.
-        if !recover_docking && damaged.iter().any(|field| field == "docking" || field == "mix_docking") {
-            return Err(Damaged("Settings docking layout holds a number too large for an f32".into()));
+        if damaged.iter().any(|field| field == "docking" || field == "mix_docking") {
+            if !recover_docking {
+                return Err(Damaged("Settings docking layout holds a number too large for an f32".into()));
+            }
+            layout_unreadable = true;
         }
         for field in &damaged {
             fields.remove(field);
         }
     }
-    let mut state: soundcraft_ui_egui::UiState =
-        serde_json::from_value(saved).map_err(|error| Damaged(format!("Settings could not be restored: {error}")))?;
+    let parse = serde_json::from_value::<soundcraft_ui_egui::UiState>;
+    let mut unknown = Vec::new();
+    let mut ui = parse(saved.clone())
+        .or_else(|error| {
+            let Value::Object(fields) = std::mem::take(&mut saved) else { return Err(error) };
+            saved = Value::Object(known_fields(fields, &[], &|value| parse(value).is_ok(), &mut unknown));
+            parse(saved.clone())
+        })
+        .map_err(|error| Damaged(format!("Settings could not be restored: {error}")))?;
+    // A panel layout is used as a whole or not at all.
+    if unknown.iter().any(|(at, _)| at.first().is_some_and(|field| field == "docking" || field == "mix_docking")) {
+        return Err(Damaged("The saved panel layout could not be restored".into()));
+    }
     // A position this far out can't be shown (the same limit the Preferences window uses).
     let limit = soundcraft_ui_egui::preferences::MAX_WINDOW_POSITION;
-    state.preferences_window_pos = state.preferences_window_pos.filter(|pos| pos.iter().all(|v| v.abs() < limit));
-    docking::validate(&state.docking).map_err(|error| Damaged(error.to_string()))?;
-    docking::validate_mix(&state.mix_docking).map_err(|error| Damaged(error.to_string()))?;
-    Ok(Some(state))
+    ui.preferences_window_pos = ui.preferences_window_pos.filter(|pos| pos.iter().all(|v| v.abs() < limit));
+    docking::validate(&ui.docking).map_err(|error| Damaged(error.to_string()))?;
+    docking::validate_mix(&ui.mix_docking).map_err(|error| Damaged(error.to_string()))?;
+    if let Some(fields) = saved.as_object_mut() {
+        // The panel layouts are written whole.
+        fields.retain(|name, _| name != "docking" && name != "mix_docking" && !REMOVED.contains(&name.as_str()));
+    }
+    let known = serde_json::to_value(&ui).map_err(|error| Damaged(format!("Settings could not be restored: {error}")))?;
+    let mut names = Vec::new();
+    unknown_names(&saved, &known, &[], &mut names);
+    // An older name of a setting is read too, and written under the one it has now: test it alone so a current name
+    // beside it can't hide that this version reads it.
+    names.retain(|(at, value)| {
+        let Some((key, parents)) = at.split_last() else { return true };
+        let nest = |leaf| parents.iter().rev().fold(leaf, |inside, parent| Value::Object(Map::from_iter([(parent.clone(), inside)])));
+        let parsed = |leaf| parse(nest(leaf)).ok().and_then(|ui| serde_json::to_value(ui).ok());
+        let with = parsed(Value::Object(Map::from_iter([(key.clone(), value.clone())])));
+        let without = parsed(Value::Object(Map::new()));
+        let same = |settings: &Value| at.first().and_then(|field| settings.get(field)).cloned();
+        match (with, without) {
+            (Some(with), Some(without)) => same(&with) == same(&without),
+            (None, None) => true,
+            _ => false,
+        }
+    });
+    Ok(Some(Settings { ui, unknown, unknown_names: names, layout_unreadable }))
 }
 
 /// Whether a number in `value` is too large for an `f32`: it would be read as infinity and saved as `null`.
@@ -179,8 +304,8 @@ fn damaged_settings(fields: &serde_json::Map<String, serde_json::Value>) -> Vec<
 }
 
 /// Whether reading the setting `field` as `value` and saving it again turns a number into `null`: the number is one
-/// the setting's decoder takes and can't hold. A setting that can't be read is not that: it stays, so that the file is
-/// refused whole and kept.
+/// the setting's decoder takes and can't hold. A setting that can't be read is not that: it stays, and
+/// [`known_fields`] sets it apart.
 fn loses_a_number(field: &str, value: &serde_json::Value) -> bool {
     let mut only = serde_json::Map::new();
     only.insert(field.to_owned(), value.clone());
@@ -215,19 +340,30 @@ pub fn save_ui(path: &std::path::Path, ui: &soundcraft_ui_egui::UiState) -> Resu
 
 fn save_ui_with(path: &std::path::Path, ui: &soundcraft_ui_egui::UiState, follow_links: bool) -> Result<(), String> {
     // Loading can recover a future layout for this session, but saving must preserve its source.
-    read_ui(path, false).map_err(|error| error.to_string())?;
+    let before = read_ui(path, false).map_err(|error| error.to_string())?;
     docking::validate(&ui.docking)?;
     docking::validate_mix(&ui.mix_docking)?;
     let mut saved = ui.clone();
     saved.plugin_windows.clear();
     saved.status.clear();
-    // Shortcuts changed in the open Keyboard Shortcuts dialog are in force but not accepted: the file keeps what Cancel
-    // there goes back to, so a quit with the dialog open cannot make them permanent.
+    // Shortcuts and sets changed in the open Keyboard Shortcuts dialog are in force but not accepted: the file keeps what
+    // Cancel there goes back to, so a quit with the dialog open cannot make them permanent.
     if let Some(before) = &ui.shortcut_edit {
-        saved.shortcuts = before.clone();
+        saved.shortcuts = before.shortcuts.clone();
+        saved.shortcut_sets = before.sets.clone();
     }
     saved.docking_version = docking::LAYOUT_VERSION;
-    let bytes = serde_json::to_vec_pretty(&saved).map_err(|error| error.to_string())?;
+    let bytes = match before.filter(|before| !before.unknown.is_empty() || !before.unknown_names.is_empty()) {
+        None => serde_json::to_vec_pretty(&saved),
+        Some(before) => serde_json::to_value(&saved).and_then(|mut saved| {
+            let loaded = serde_json::to_value(&before.ui)?;
+            for (at, value) in before.unknown.into_iter().chain(before.unknown_names) {
+                put_back(&mut saved, &loaded, &at, value);
+            }
+            serde_json::to_vec_pretty(&saved)
+        }),
+    }
+    .map_err(|error| error.to_string())?;
     if bytes.len() as u64 > MAX_UI_BYTES {
         return Err("Settings exceed the 4 MiB limit".into());
     }
@@ -244,25 +380,28 @@ mod config_tests {
     use super::*;
 
     /// A quit with the Keyboard Shortcuts dialog open: what was changed there and not accepted is in force, but the file
-    /// keeps the shortcuts Cancel goes back to.
+    /// keeps the shortcuts and the sets Cancel goes back to.
     #[test]
     fn shortcuts_changed_in_the_open_dialog_are_not_saved_until_accepted() {
-        use soundcraft_ui_egui::{Services, SoundApp};
+        use soundcraft_ui_egui::{Services, SoundApp, keymap};
         let directory = std::env::temp_dir().join(format!("soundcraft-shortcut-prefs-{}", std::process::id()));
         let path = directory.join("ui.json");
         let _ = std::fs::remove_dir_all(&directory);
         let mut app = SoundApp::new(soundcraft_engine::Engine::default(), None, Services::default());
         app.ui.shortcuts.set("session.save", Some("Cmd+Alt+F9")).unwrap();
-        let accepted = app.ui.shortcuts.clone();
-        app.ui.shortcut_edit = Some(accepted.clone());
+        let in_force = |ui: &soundcraft_ui_egui::UiState| (ui.shortcuts.clone(), ui.shortcut_sets.clone());
+        let accepted = in_force(&app.ui);
+        app.ui.shortcut_edit = Some(keymap::Before { shortcuts: accepted.0.clone(), sets: accepted.1.clone() });
         app.ui.shortcuts.set("window.shortcuts", Some("Cmd+Alt+K")).unwrap();
-        assert_ne!(app.ui.shortcuts, accepted);
+        app.ui.shortcut_sets = keymap::Sets { active: "Film".into(), sets: [("Film".into(), app.ui.shortcuts.clone())].into() };
+        let changed = in_force(&app.ui);
+        assert!(changed.0 != accepted.0 && changed.1 != accepted.1);
         save_ui(&path, &app.ui).unwrap();
-        assert_eq!(load_ui(&path).unwrap().unwrap().shortcuts, accepted, "the unaccepted change is not saved");
-        assert_ne!(app.ui.shortcuts, accepted, "and it stays in force while the dialog is open");
+        assert_eq!(in_force(&load_ui(&path).unwrap().unwrap()), accepted, "the unaccepted change is not saved");
+        assert_eq!(in_force(&app.ui), changed, "and it stays in force while the dialog is open");
         app.ui.shortcut_edit = None;
         save_ui(&path, &app.ui).unwrap();
-        assert_eq!(load_ui(&path).unwrap().unwrap().shortcuts, app.ui.shortcuts, "accepted, it is saved");
+        assert_eq!(in_force(&load_ui(&path).unwrap().unwrap()), changed, "accepted, it is saved");
         std::fs::remove_dir_all(directory).unwrap();
     }
 
@@ -279,12 +418,12 @@ mod config_tests {
         app.ui.narrow_mix = true;
         let mut saved = serde_json::to_value(&app.ui).unwrap();
         saved["preferences_window_pos"] = serde_json::json!([1e300, 100.0]);
-        saved["track_tint"] = serde_json::json!(1e300);
+        saved["ui_scale"] = serde_json::json!(1e300);
         saved["video_window_rect"] = serde_json::json!([0.0, 0.0, 1e300, 100.0]);
         std::fs::write(&path, serde_json::to_vec(&saved).unwrap()).unwrap();
         let loaded = load_ui(&path).unwrap().unwrap();
         assert_eq!(loaded.preferences_window_pos, None);
-        assert!(loaded.track_tint.is_finite());
+        assert!(loaded.ui_scale.is_finite());
         assert_eq!(loaded.video_window_rect, None);
         assert!(loaded.narrow_mix, "the other settings are kept");
         save_ui(&path, &loaded).unwrap();
@@ -314,23 +453,28 @@ mod config_tests {
         let mut app = SoundApp::new(soundcraft_engine::Engine::default(), None, Services::default());
         app.ui.audio.output = Some("Speakers".into());
         app.ui.configurations = vec![
-            ("Wide".into(), serde_json::json!({"size": 1e300, "track_tint": 1e300, "narrow_mix": true})),
+            ("Wide".into(), serde_json::json!({"size": 1e300, "ui_scale": 1e300, "narrow_mix": true})),
             ("Plain".into(), serde_json::json!({"size": 1.0})),
         ];
         let mut saved = serde_json::to_value(&app.ui).unwrap();
         saved["audio"]["unknown"] = serde_json::json!(1e300);
-        saved["track_tint"] = serde_json::json!(1e300);
+        saved["ui_scale"] = serde_json::json!(1e300);
         std::fs::write(&path, serde_json::to_vec(&saved).unwrap()).unwrap();
         let loaded = load_ui(&path).unwrap().unwrap();
         assert_eq!(loaded.audio.output.as_deref(), Some("Speakers"));
-        assert!(loaded.track_tint.is_finite());
+        assert!(loaded.ui_scale.is_finite());
         // A saved configuration keeps what nothing reads and what is fine, and loses the number its recall would save as `null`.
         assert_eq!(loaded.configurations[0].1, serde_json::json!({"size": 1e300, "narrow_mix": true}));
         assert_eq!(loaded.configurations[1], app.ui.configurations[1]);
-        // An audio setting that can't be read is not repaired: the file is refused and so kept.
+        // An audio setting that can't be read uses its default, and its value stays in the file.
         saved["audio"]["sample_rate"] = serde_json::json!(1e300);
         std::fs::write(&path, serde_json::to_vec(&saved).unwrap()).unwrap();
-        assert!(matches!(load_ui(&path), Err(SettingsError::Damaged(_))));
+        let loaded_without_rate = load_ui(&path).unwrap().unwrap();
+        assert_eq!(loaded_without_rate.audio.output.as_deref(), Some("Speakers"));
+        assert_eq!(loaded_without_rate.audio.sample_rate, None);
+        save_ui(&path, &loaded_without_rate).unwrap();
+        let kept: serde_json::Value = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+        assert_eq!(kept["audio"]["sample_rate"], serde_json::json!(1e300));
         saved["audio"]["sample_rate"] = serde_json::Value::Null;
         // A layout that can't be read, with a number too large in it: loading starts without it, saving refuses.
         saved["docking"] = serde_json::json!([1e300]);
@@ -545,6 +689,192 @@ mod config_tests {
             assert_eq!(std::fs::read_to_string(directory.join(kept)).unwrap(), damage);
         }
         assert_eq!(std::fs::read_to_string(directory.join("ui.json.unreadable")).unwrap(), "{\"theme\":", "the earlier file is not replaced");
+        std::fs::remove_dir_all(directory).unwrap();
+    }
+
+    /// A value only a newer version knows takes nothing else with it, and the newer version finds it again.
+    #[test]
+    fn a_setting_from_a_newer_version_uses_its_default_and_stays_in_the_file() {
+        use soundcraft_ui_egui::{UiState, theme::ThemeMode};
+        let directory = std::env::temp_dir().join(format!("soundcraft-newer-prefs-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&directory);
+        std::fs::create_dir_all(&directory).unwrap();
+        let path = directory.join("ui.json");
+        let mut ui = UiState { narrow_mix: true, theme: ThemeMode::Light, ..Default::default() };
+        ui.shortcuts.0.insert("session.save".into(), vec!["Cmd+Alt+F9".into()]);
+        ui.audio.output = Some("Speakers".into());
+        let mut newer = serde_json::to_value(&ui).unwrap();
+        newer["theme"] = serde_json::json!({"Sunset": {"warmth": 3}});
+        newer["shortcuts"]["session.open"] = serde_json::json!({"press": "Cmd+O", "hold": true});
+        newer["audio"]["buffer_size"] = serde_json::json!("automatic");
+        std::fs::write(&path, serde_json::to_vec(&newer).unwrap()).unwrap();
+        let file = || serde_json::from_slice::<Value>(&std::fs::read(&path).unwrap()).unwrap();
+
+        let start = start_ui(&path);
+        assert!(start.notice.is_some() && start.save);
+        assert_eq!(start.ui.theme, UiState::default().theme);
+        assert!(start.ui.narrow_mix);
+        assert_eq!(start.ui.shortcuts, ui.shortcuts, "the shortcuts this version knows are kept");
+        assert_eq!((start.ui.audio.output.as_deref(), start.ui.audio.buffer_size), (Some("Speakers"), None));
+
+        // Another setting is changed: the newer values are still there, at every save.
+        let mut now = start.ui;
+        now.narrow_mix = false;
+        for _ in 0..2 {
+            save_ui(&path, &now).unwrap();
+        }
+        let written = file();
+        assert_eq!(written["narrow_mix"], false);
+        for at in ["/theme", "/shortcuts/session.open", "/audio/buffer_size"] {
+            assert_eq!(written.pointer(at), newer.pointer(at), "{at}");
+        }
+
+        // The settings themselves are changed here: that counts.
+        now.theme = ThemeMode::Light;
+        now.audio.buffer_size = Some(256);
+        save_ui(&path, &now).unwrap();
+        let next = start_ui(&path).ui;
+        assert_eq!((next.theme, next.audio.buffer_size), (ThemeMode::Light, Some(256)));
+        assert_eq!(file()["shortcuts"]["session.open"], newer["shortcuts"]["session.open"]);
+        std::fs::remove_dir_all(directory).unwrap();
+    }
+
+    /// A setting this version has no name for changes nothing here, so nothing is said, and it isn't lost either.
+    #[test]
+    fn a_setting_this_version_has_no_name_for_stays_in_the_file_without_a_word() {
+        use soundcraft_ui_egui::{UiState, theme::ThemeMode};
+        let directory = std::env::temp_dir().join(format!("soundcraft-unnamed-prefs-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&directory);
+        std::fs::create_dir_all(&directory).unwrap();
+        let path = directory.join("ui.json");
+        let mut ui = UiState { theme: ThemeMode::Light, ..Default::default() };
+        ui.shortcuts.0.insert("session.save".into(), vec!["Cmd+Alt+F9".into()]);
+        let mut newer = serde_json::to_value(&ui).unwrap();
+        newer["a_setting_from_later"] = serde_json::json!([1, 2]);
+        newer["audio"]["exclusive"] = serde_json::json!({"output": true});
+        newer["midi_sync"]["compensation"]["clock"] = serde_json::json!(false);
+        newer["show_step_grid"] = serde_json::json!(true);
+        let file = || serde_json::from_slice::<Value>(&std::fs::read(&path).unwrap()).unwrap();
+        let kept = |newer: &Value| {
+            for at in ["/a_setting_from_later", "/audio/exclusive", "/midi_sync/compensation/clock"] {
+                assert_eq!(file().pointer(at), newer.pointer(at), "{at}");
+            }
+        };
+
+        std::fs::write(&path, serde_json::to_vec(&newer).unwrap()).unwrap();
+        let start = start_ui(&path);
+        assert_eq!((start.notice, start.ui.theme), (None, ThemeMode::Light));
+        let mut now = start.ui;
+        now.narrow_mix = !now.narrow_mix;
+        now.audio.output = Some("Speakers".into());
+        now.shortcuts.0.clear();
+        for _ in 0..2 {
+            save_ui(&path, &now).unwrap();
+        }
+        kept(&newer);
+        let next = start_ui(&path);
+        assert_eq!((next.notice, next.ui.narrow_mix, &next.ui.audio), (None, now.narrow_mix, &now.audio));
+        assert_eq!(next.ui.shortcuts, now.shortcuts, "a shortcut taken off here stays off");
+        assert_eq!(file().get("show_step_grid"), None, "a setting that was removed for good goes");
+
+        // Beside a value this version doesn't know, too.
+        newer["theme"] = serde_json::json!({"Sunset": {"warmth": 3}});
+        std::fs::write(&path, serde_json::to_vec(&newer).unwrap()).unwrap();
+        let start = start_ui(&path);
+        assert!(start.notice.is_some());
+        save_ui(&path, &start.ui).unwrap();
+        kept(&newer);
+        assert_eq!(file()["theme"], newer["theme"]);
+        std::fs::remove_dir_all(directory).unwrap();
+    }
+
+    /// `midi_sync.port_ids` is left out of serialized settings when empty: restoring its only unreadable entry must
+    /// recreate that parent object, without overwriting a parent that is not an object.
+    #[test]
+    fn an_unreadable_midi_port_binding_stays_when_it_is_the_only_one() {
+        use soundcraft_ui_egui::UiState;
+        let directory = std::env::temp_dir().join(format!("soundcraft-port-ids-prefs-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&directory);
+        std::fs::create_dir_all(&directory).unwrap();
+        let path = directory.join("ui.json");
+        let mut newer = serde_json::to_value(UiState::default()).unwrap();
+        newer["midi_sync"]["port_ids"] = serde_json::json!({"DIN": {"id": "x"}});
+        std::fs::write(&path, serde_json::to_vec(&newer).unwrap()).unwrap();
+        let start = start_ui(&path);
+        assert!(start.notice.is_some() && start.save);
+        assert!(start.ui.midi_sync.port_ids.is_empty());
+        for _ in 0..2 {
+            save_ui(&path, &start.ui).unwrap();
+        }
+        let written: Value = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+        assert_eq!(written["midi_sync"]["port_ids"], serde_json::json!({"DIN": {"id": "x"}}));
+
+        let mut non_object = serde_json::json!({"midi_sync": null});
+        put_back(&mut non_object, &serde_json::json!({}), &["midi_sync".into(), "port_ids".into(), "DIN".into()], serde_json::json!({"id": "x"}));
+        assert_eq!(non_object, serde_json::json!({"midi_sync": null}));
+        std::fs::remove_dir_all(directory).unwrap();
+    }
+
+    /// The accent of a custom look saved under its older name is read as the accent of today. It is no setting this version
+    /// has no name for, so it isn't put back beside it (even when the current name is also present): a reset accent stays reset.
+    #[test]
+    fn a_setting_read_under_its_older_name_does_not_come_back() {
+        use soundcraft_ui_egui::UiState;
+        let directory = std::env::temp_dir().join(format!("soundcraft-older-name-prefs-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&directory);
+        std::fs::create_dir_all(&directory).unwrap();
+        let path = directory.join("ui.json");
+        let mut older = serde_json::to_value(UiState::default()).unwrap();
+        older["custom_look"]["dark"]["accent.solid"] = serde_json::json!("#ff8800");
+        std::fs::write(&path, serde_json::to_vec(&older).unwrap()).unwrap();
+        let mut now = start_ui(&path).ui;
+        assert_eq!(now.custom_look.dark.values().collect::<Vec<_>>(), ["#ff8800"]);
+        now.custom_look.dark.clear();
+        save_ui(&path, &now).unwrap();
+        assert!(start_ui(&path).ui.custom_look.dark.is_empty(), "the accent was reset");
+
+        let mut both = serde_json::to_value(UiState::default()).unwrap();
+        both["custom_look"]["dark"]["accent.solid"] = serde_json::json!("#ff8800");
+        both["custom_look"]["dark"]["accent.indicator"] = serde_json::json!("#112233");
+        std::fs::write(&path, serde_json::to_vec(&both).unwrap()).unwrap();
+        let start = start_ui(&path);
+        assert_eq!(start.notice, None);
+        let mut now = start.ui;
+        assert_eq!(now.custom_look.dark.get("accent.indicator").map(String::as_str), Some("#112233"));
+        now.custom_look.dark.clear();
+        save_ui(&path, &now).unwrap();
+        let written: Value = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+        assert_eq!(written["custom_look"]["dark"], serde_json::json!({}));
+        assert!(start_ui(&path).ui.custom_look.dark.is_empty(), "the reset stays reset when both names were saved");
+        std::fs::remove_dir_all(directory).unwrap();
+    }
+
+    /// An unreadable panel layout prevents saving so the file is kept as it was; tell the user, including beside an
+    /// unknown value from a newer version.
+    #[test]
+    fn an_unreadable_panel_layout_beside_an_unknown_setting_says_changes_are_not_saved() {
+        use soundcraft_ui_egui::UiState;
+        let directory = std::env::temp_dir().join(format!("soundcraft-layout-notice-prefs-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&directory);
+        std::fs::create_dir_all(&directory).unwrap();
+        let path = directory.join("ui.json");
+        for (field, unknown_theme) in [("docking", true), ("mix_docking", true), ("docking", false)] {
+            let mut saved = serde_json::to_value(UiState::default()).unwrap();
+            saved[field] = serde_json::json!({"layout": {"root": {"FutureLayout": {}}}});
+            if unknown_theme {
+                saved["theme"] = serde_json::json!({"Sunset": {"warmth": 3}});
+            }
+            let bytes = serde_json::to_vec(&saved).unwrap();
+            std::fs::write(&path, &bytes).unwrap();
+            let start = start_ui(&path);
+            let notice = start.notice.expect("should warn about unreadable panel layout");
+            assert!(!start.save, "{field}, unknown_theme={unknown_theme}");
+            assert!(notice.contains("panel layout could not be read"), "{notice}");
+            assert!(notice.contains("not saved"), "{notice}");
+            assert_eq!(notice.contains("doesn't know some of your settings"), unknown_theme, "{notice}");
+            assert!(save_ui(&path, &start.ui).is_err());
+            assert_eq!(std::fs::read(&path).unwrap(), bytes);
+        }
         std::fs::remove_dir_all(directory).unwrap();
     }
 

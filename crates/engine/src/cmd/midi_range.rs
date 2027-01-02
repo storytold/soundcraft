@@ -157,6 +157,8 @@ pub(super) fn delete(e: &mut Engine, p: &Value, keep_sysex: bool) -> Result<Valu
 
     let (mut deleted, mut cut) = (0usize, 0usize);
     let mut notes = Vec::with_capacity(seq.notes.len());
+    // Each note cut short where it starts, with what is left of it there.
+    let (mut was, mut now) = (Vec::new(), Vec::new());
     for n in &seq.notes {
         let note_end = end_of(n);
         if note_end <= start {
@@ -168,6 +170,8 @@ pub(super) fn delete(e: &mut Engine, p: &Value, keep_sysex: bool) -> Result<Valu
             let after = note_end > end;
             if before {
                 notes.push(Note { length: start - n.start, ..*n });
+                was.push(*n);
+                now.push(Note { length: start - n.start, ..*n });
             }
             if after {
                 notes.push(Note { start: resume, length: note_end - end, ..*n });
@@ -183,6 +187,16 @@ pub(super) fn delete(e: &mut Engine, p: &Value, keep_sysex: bool) -> Result<Valu
     let length = played_before(e, id);
     let hold = if resume >= length && start < length { length - 1 } else { resume };
     seq.ctrls.sort_by_key(|c| c.tick);
+    // For a pedal or bend it pushes past the clip's end, `range_insert` puts a copy on the last tick. When the pushed one
+    // comes back into the clip, the copy goes.
+    let returning: Vec<CtrlEvent> =
+        seq.ctrls.iter().filter(|c| c.tick >= end.max(length) && c.tick - back < length && needs_release(c)).copied().collect();
+    for r in in_force(&returning) {
+        // One only, the last: an event of the clip's own can be on that tick with the same value, and the copy is after it.
+        if let Some(copy) = seq.ctrls.iter().rposition(|c| *c == CtrlEvent { tick: length - 1, ..r }) {
+            seq.ctrls.remove(copy);
+        }
+    }
     let mut ctrls: Vec<CtrlEvent> = seq.ctrls.iter().filter(|c| c.tick < start).copied().collect();
     // An event of the range past the clip's end (with the track's delay) never played, so what it sets is not kept.
     let inside: Vec<CtrlEvent> =
@@ -207,7 +221,9 @@ pub(super) fn delete(e: &mut Engine, p: &Value, keep_sysex: bool) -> Result<Valu
         }
     });
     super::midi::sort_tracked(&mut seq);
-    store(e, id, seq);
+    if store(e, id, seq) {
+        crate::clip_effects::follow_swing(e.session_mut(), id, (&was, &now), (&[], &[]));
+    }
     Ok(json!({"deleted": deleted, "cut": cut}))
 }
 
@@ -227,11 +243,15 @@ fn range_insert(e: &mut Engine, p: &Value) -> Result<Value> {
     let sounded = sounding(&seq.notes);
     let mut cut = 0usize;
     let mut notes = Vec::with_capacity(seq.notes.len());
+    // Each note cut in two, with the part that keeps its start.
+    let (mut was, mut now) = (Vec::new(), Vec::new());
     for n in &seq.notes {
         if n.start >= at {
             notes.push(Note { start: later(n.start), ..*n });
         } else if end_of(n) > at {
             notes.push(Note { length: at - n.start, ..*n });
+            was.push(*n);
+            now.push(Note { length: at - n.start, ..*n });
             notes.push(Note { start: later(at), length: end_of(n) - at, ..*n });
             cut += 1;
         } else {
@@ -253,7 +273,9 @@ fn range_insert(e: &mut Engine, p: &Value) -> Result<Value> {
         x.tick = later(x.tick);
     }
     super::midi::sort_tracked(&mut seq);
-    store(e, id, seq);
+    if store(e, id, seq) {
+        crate::clip_effects::follow_swing(e.session_mut(), id, (&was, &now), (&[], &[]));
+    }
     Ok(json!({"cut": cut, "past_end": past_end}))
 }
 
@@ -408,6 +430,41 @@ mod tests {
         assert_eq!(spans(&mut e, clip), notes, "the note is back where it was");
         let at = |ctrls: &[CtrlEvent]| ctrls.iter().map(|c| (c.tick, c.value)).collect::<Vec<_>>();
         assert_eq!(at(&seq(&mut e, clip).ctrls), at(&fade), "and so is the fade under it");
+    }
+
+    #[test]
+    fn closing_the_gap_an_insert_made_takes_its_copy_of_a_pedal_or_bend_away() {
+        for kind in [CtrlKind::Cc(64), CtrlKind::PitchBend] {
+            // A gap at the clip's start, and one that reaches to its last tick.
+            for from_end in [None, Some(200)] {
+                let (mut e, clip) = clip_with(&[]);
+                let length = clip_ticks(&e, ClipId(clip));
+                let at = from_end.map_or(0, |t| length - t);
+                // The first gap puts the first two events on the last tick, before the copy of the last one.
+                let before: Vec<_> = [(length - 961, 0), (length - 961, 100), (length - 150, 100), (length - 50, 0)]
+                    .map(|(tick, value)| CtrlEvent { tick, channel: 0, kind, value })
+                    .to_vec();
+                seq(&mut e, clip).ctrls = before.clone();
+                e.execute("midi.range_insert", &json!({"clip": clip, "at_ticks": at, "length_ticks": 960})).unwrap();
+                assert_eq!(seq(&mut e, clip).ctrls.len(), 5, "the insert makes a copy");
+                e.execute("midi.range_delete", &json!({"clip": clip, "start_ticks": at, "end_ticks": at + 960, "shift": true})).unwrap();
+                assert_eq!(seq(&mut e, clip).ctrls, before, "{kind:?}, gap at {at}");
+            }
+        }
+    }
+
+    #[test]
+    fn closing_a_gap_keeps_a_last_tick_that_is_no_copy() {
+        let (mut e, clip) = clip_with(&[]);
+        let length = clip_ticks(&e, ClipId(clip));
+        // Another value than the event that comes back.
+        seq(&mut e, clip).ctrls = vec![cc(length - 1, 64, 0), cc(length + 50, 64, 127)];
+        e.execute("midi.range_delete", &json!({"clip": clip, "start_ticks": 0, "end_ticks": 100, "shift": true})).unwrap();
+        assert_eq!(seq(&mut e, clip).ctrls, [cc(length - 101, 64, 0), cc(length - 50, 64, 127)]);
+        // The same value, but the pushed event is deleted with the range and does not come back.
+        seq(&mut e, clip).ctrls = vec![cc(length - 1, 64, 0), cc(length + 50, 64, 0)];
+        e.execute("midi.range_delete", &json!({"clip": clip, "start_ticks": length, "end_ticks": length + 100, "shift": true})).unwrap();
+        assert_eq!(seq(&mut e, clip).ctrls.first(), Some(&cc(length - 1, 64, 0)));
     }
 
     /// An All Notes Off in a deleted range is not moved to the tick where the notes after it begin.

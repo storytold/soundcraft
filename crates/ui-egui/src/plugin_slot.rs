@@ -17,6 +17,7 @@
 //! them, Enter inserts, F marks a favorite, and Escape returns to the search. Results go to a live region.
 
 use crate::SoundApp;
+use crate::controls::EditorUi as _;
 use crate::plugin_browser::{Plugin, Target, mark, refresh, slot_letter, tint};
 use crate::plugin_manager::{category_label, chip, format_label};
 use crate::theme::{Tokens, bold, regular};
@@ -91,6 +92,9 @@ pub struct SlotPanel {
     /// Aimed at a slot while docked behind another tab: the dock brings it to the front, in the window the click
     /// came from (`Some(Some(window))`), or the first that has the panel (`Some(None)`, a command with no pointer).
     pub(crate) reveal: Option<Option<egui::ViewportId>>,
+    /// Incremented whenever the panel closes, opens, forgets its target, or changes target, so a failed queued pick
+    /// does not restore an old target onto a newer panel state.
+    target_gen: u64,
 }
 
 impl SlotPanel {
@@ -107,9 +111,21 @@ impl SlotPanel {
         app.plugin_slot.focus_search.here(ctx);
     }
 
+    pub(crate) fn bump_target_gen(&mut self) {
+        self.target_gen = self.target_gen.wrapping_add(1);
+    }
+
+    /// Close the panel and clear its target so older queued picks cannot retarget a later opening.
+    pub(crate) fn close(app: &mut SoundApp) {
+        app.plugin_slot.slot = None;
+        app.plugin_slot.bump_target_gen();
+        app.ui.show_plugin_slot = false;
+    }
+
     /// The document was replaced: the slot aimed at belongs to the old session.
     pub fn forget_target(&mut self) {
         self.slot = None;
+        self.bump_target_gen();
         self.selected = None;
         self.selected_preset = None;
     }
@@ -125,6 +141,7 @@ impl SlotPanel {
     pub fn open(app: &mut SoundApp, slot: Option<(TrackId, usize)>) {
         let s = &mut app.plugin_slot;
         s.slot = slot;
+        s.bump_target_gen();
         s.reveal = Some(None);
         s.selected = None;
         s.selected_preset = None;
@@ -206,6 +223,7 @@ enum Ask {
     View(View),
     Fold(String),
     FullBrowser,
+    ControlFocused,
     Close,
 }
 
@@ -245,6 +263,14 @@ pub(crate) fn show(app: &mut SoundApp, ui: &mut Ui) {
     }
 }
 
+/// The dock holds egui focus on behalf of its Craft controls. Its rectangle covers the whole
+/// workspace, so remember the actual component before Escape releases the keyboard.
+fn note_focus(asks: &mut Vec<Ask>, response: &egui::Response) {
+    if craft_ui::runtime::focus::is_focused(&response.ctx, response.id) {
+        asks.push(Ask::ControlFocused);
+    }
+}
+
 /// Whether something in the panel's `rect` other than the search field has the keyboard.
 fn control_focused(ui: &Ui, rect: Rect) -> bool {
     let focused = ui.ctx().memory(egui::Memory::focused).filter(|&id| id != search_id());
@@ -257,21 +283,22 @@ fn title_bar(app: &SoundApp, ui: &mut Ui, t: &Tokens, aim: Option<(TrackId, usiz
     ui.horizontal_centered(|ui| {
         match aim {
             Some((track, slot)) => {
-                ui.label(egui::RichText::new(track_name(track)).font(bold(13.0)).color(t.text));
+                ui.caption(egui::RichText::new(track_name(track)).font(bold(13.0)).color(t.text));
                 let where_ = crate::localized_format!("· Insert {slot}", slot = slot_letter(slot));
-                ui.label(egui::RichText::new(where_).font(regular(13.0)).color(t.text_dim));
+                ui.caption(egui::RichText::new(where_).font(regular(13.0)).color(t.text_dim));
             }
             None => {
                 let note = match app.engine.target_tracks().first() {
                     Some(&id) => crate::localized_format!("No slot picked: inserts on {track}'s first free slot", track = track_name(id)),
                     None => crate::localization::text("No slot picked: select a track, or click an empty insert slot").to_string(),
                 };
-                ui.add(egui::Label::new(egui::RichText::new(note).font(regular(12.5)).color(t.text_dim)).truncate());
+                ui.add(crate::controls::Caption::new(egui::RichText::new(note).font(regular(12.5)).color(t.text_dim)).truncate());
             }
         }
         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-            let close = ui.add(egui::Button::new(egui::RichText::new("×").font(regular(18.0))).frame(false).min_size(vec2(32.0, 32.0)));
+            let close = ui.add(crate::controls::Action::new(egui::RichText::new("×").font(regular(18.0))).frame(false).min_size(vec2(32.0, 32.0)));
             close.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, true, crate::localization::text("Close")));
+            note_focus(asks, &close);
             if close.clicked() {
                 asks.push(Ask::Close);
             }
@@ -340,6 +367,8 @@ fn contents(app: &mut SoundApp, ui: &mut Ui, t: &Tokens, asks: &mut Vec<Ask>) {
         app.plugin_slot.note = crate::plugin_manager::match_count(n);
     }
     let s = &mut app.plugin_slot;
+    // An entry of the open Category list has the keyboard: the list is drawn over the panel, on a layer of its own.
+    let mut entry_focused = false;
     ui.horizontal(|ui| {
         if chip(ui, t, &format!("★ {}", crate::localization::text("Favorites")), s.favorites) {
             s.favorites = !s.favorites;
@@ -354,19 +383,20 @@ fn contents(app: &mut SoundApp, ui: &mut Ui, t: &Tokens, asks: &mut Vec<Ask>) {
         let mut categories: Vec<&str> = plugins.iter().filter(|p| !p.hidden && !p.instrument()).map(|p| p.category.as_str()).collect();
         categories.sort_unstable();
         categories.dedup();
-        let category = egui::ComboBox::from_id_salt("soundcraft-plugin-slot-category").selected_text(shown).show_ui(ui, |ui| {
+        let category = crate::controls::Picker::new("soundcraft-plugin-slot-category").selected_text(shown).show_ui(ui, |ui| {
             ui.visuals_mut().selection.stroke.color = t.on_selection;
-            ui.selectable_value(&mut s.category, None, crate::localization::text("All effects"));
+            entry_focused |= ui.choose(&mut s.category, None, crate::localization::text("All effects")).has_focus();
             for c in categories {
-                ui.selectable_value(&mut s.category, Some(c.to_string()), crate::localization::text(category_label(c)));
+                entry_focused |= ui.choose(&mut s.category, Some(c.to_string()), crate::localization::text(category_label(c))).has_focus();
             }
         });
+        note_focus(asks, &category.response);
         category.response.accessible_name(crate::localization::text("Category"));
     });
     let (group, view) = (s.group, s.view);
     ui.horizontal(|ui| {
         ui.spacing_mut().item_spacing = vec2(2.0, 0.0);
-        ui.label(egui::RichText::new(crate::localization::text("Group by")).font(regular(11.5)).color(t.text_dim));
+        ui.caption(egui::RichText::new(crate::localization::text("Group by")).font(regular(11.5)).color(t.text_dim));
         egui::Frame::new().fill(t.panel_bg2).corner_radius(6.0).inner_margin(2.0).show(ui, |ui| {
             ui.horizontal(|ui| {
                 for g in Group::ALL {
@@ -392,7 +422,7 @@ fn contents(app: &mut SoundApp, ui: &mut Ui, t: &Tokens, asks: &mut Vec<Ask>) {
     });
 
     // The live region: results and warnings are read out when they change.
-    let note = ui.label(egui::RichText::new(app.plugin_slot.note.as_str()).color(t.text_dim).font(regular(11.0)));
+    let note = ui.add(crate::controls::report_text(egui::RichText::new(app.plugin_slot.note.as_str()).color(t.text_dim).font(regular(11.0))));
     ui.ctx().accesskit_node_builder(note.id, |node| node.set_live(egui::accesskit::Live::Polite));
     ui.painter().hline(ui.max_rect().x_range(), ui.cursor().min.y - 4.0, egui::Stroke::new(1.0, t.border));
 
@@ -409,7 +439,7 @@ fn contents(app: &mut SoundApp, ui: &mut Ui, t: &Tokens, asks: &mut Vec<Ask>) {
     let s = &app.plugin_slot;
     if groups.is_empty() {
         let why = if s.recent { "Nothing inserted lately." } else { "No plugins match." };
-        ui.label(egui::RichText::new(crate::localization::text(why)).color(t.text_dim));
+        ui.caption(egui::RichText::new(crate::localization::text(why)).color(t.text_dim));
     }
     // The items in the order the keyboard walks them, as they are drawn: in the list each plugin then its matched
     // presets; in the grid a pair of tiles, then the presets of both.
@@ -440,13 +470,15 @@ fn contents(app: &mut SoundApp, ui: &mut Ui, t: &Tokens, asks: &mut Vec<Ask>) {
             asks.push(Ask::Favorite(*i));
         }
     }
-    if esc && (focused.is_some() || app.plugin_slot.item_focused) {
+    let panel_has_keys = focused.is_some() || app.plugin_slot.item_focused;
+    if panel_has_keys && (esc || crate::widgets::fresh_press(ui.ctx(), |key, _| key == Key::Escape)) {
         app.plugin_slot.focus_search.here(ui.ctx());
     }
-    app.plugin_slot.item_focused = focused.is_some() || ui.ctx().memory(|m| groups.iter().any(|g| m.has_focus(group_id(&g.title))));
+    app.plugin_slot.item_focused = entry_focused || focused.is_some() || ui.ctx().memory(|m| groups.iter().any(|g| m.has_focus(group_id(&g.title))));
     let s = &app.plugin_slot;
     let want = want.map(|w| item_id(&plugins[order[w].0].id, order[w].1.as_deref()));
-    let mut cx = Cx { t, s, want, asks };
+    let thumbs = &mut app.plugin_browser.thumbs;
+    let mut cx = Cx { t, s, want, asks, thumbs };
     // The items the keyboard has or asks for are always laid out, wherever they are scrolled to.
     let focused = focused.map(|at| item_id(&plugins[order[at].0].id, order[at].1.as_deref()));
     let kept = |id: egui::Id| want == Some(id) || focused == Some(id);
@@ -612,6 +644,8 @@ struct Cx<'a> {
     s: &'a SlotPanel,
     want: Option<egui::Id>,
     asks: &'a mut Vec<Ask>,
+    /// The plugins' kept pictures, for grid tiles.
+    thumbs: &'a mut crate::plugin_thumbnails::Thumbs,
 }
 
 /// A list row: the category swatch, the name and `sub` (the maker or category). A preset line names the preset, and
@@ -682,9 +716,17 @@ fn tile(ui: &mut Ui, cx: &mut Cx<'_>, p: &Plugin, i: usize, width: f32) {
     }
     let on = s.selected.as_ref() == Some(&p.id) && s.selected_preset.is_none();
     let block = Rect::from_min_size(r.min, vec2(width, 72.0));
+    // Read only for a tile on screen: tiles scrolled out of view load nothing.
+    let picture = p.thumbnail.as_deref().filter(|_| ui.is_rect_visible(block)).and_then(|path| cx.thumbs.get(ui.ctx(), path));
     let painter = ui.painter();
     let fill = tint(t, &p.category);
-    painter.rect_filled(block, 6.0, fill);
+    // The plugin's own window when a thumbnail was captured, else the category's colour.
+    match &picture {
+        Some(tex) => crate::plugin_thumbnails::paint(painter, block, tex, 6.0),
+        None => {
+            painter.rect_filled(block, 6.0, fill);
+        }
+    }
     if on {
         painter.rect_stroke(block, 6.0, egui::Stroke::new(2.5, t.accent), egui::StrokeKind::Outside);
     } else if resp.hovered() {
@@ -694,8 +736,15 @@ fn tile(ui: &mut Ui, cx: &mut Cx<'_>, p: &Plugin, i: usize, width: f32) {
         painter.rect_stroke(block.expand(3.0), 8.0, egui::Stroke::new(1.5, t.text), egui::StrokeKind::Outside);
     }
     let star = Rect::from_center_size(pos2(block.max.x - 12.0, block.min.y + 12.0), vec2(22.0, 22.0));
-    // Filled or hollow says whether it is a favorite; the colour only has to read on the tile.
-    painter.text(star.center(), egui::Align2::CENTER_CENTER, if p.favorite { "★" } else { "☆" }, regular(15.0), t.text_on(fill));
+    // Filled or hollow says whether it is a favorite; the colour only has to read on the tile. Over a
+    // picture it sits on a chip of the panel's colour, as the format badge does.
+    let star_on = if picture.is_some() {
+        painter.circle_filled(star.center(), 10.0, t.panel_bg);
+        t.text
+    } else {
+        t.text_on(fill)
+    };
+    painter.text(star.center(), egui::Align2::CENTER_CENTER, if p.favorite { "★" } else { "☆" }, regular(15.0), star_on);
     let badge_text = crate::localization::text(format_label(&p.format)).to_uppercase();
     let g = painter.layout_no_wrap(badge_text, bold(10.0), t.text);
     let badge = Rect::from_min_size(pos2(block.min.x + 6.0, block.max.y - 6.0 - g.size().y - 2.0), g.size() + vec2(10.0, 2.0));
@@ -728,20 +777,55 @@ fn buttons(app: &SoundApp, ui: &mut Ui, t: &Tokens, asks: &mut Vec<Ask>) {
     let s = &app.plugin_slot;
     let picked = insertable(app);
     ui.horizontal_centered(|ui| {
-        let full = egui::Button::new(crate::localization::text("Full browser")).min_size(vec2(0.0, 32.0));
+        let full = crate::controls::Action::new(crate::localization::text("Full browser")).min_size(vec2(0.0, 32.0));
         let full_w = 110.0;
         let label = egui::RichText::new(crate::localization::text("Insert")).font(bold(13.0)).color(t.on_selection);
-        let insert =
-            ui.add_enabled(picked.is_some(), egui::Button::new(label).fill(t.accent).min_size(vec2(ui.available_width() - full_w - 6.0, 32.0)));
+        let insert = ui.add_enabled_control(
+            picked.is_some(),
+            crate::controls::Action::new(label).fill(t.accent).min_size(vec2(ui.available_width() - full_w - 6.0, 32.0)),
+        );
         if insert.clicked()
             && let Some(i) = picked
         {
             asks.push(Ask::Insert(i, s.selected_preset.clone()));
         }
-        if ui.add_sized(vec2(full_w, 32.0), full).clicked() {
+        let full = ui.add_sized(vec2(full_w, 32.0), full);
+        note_focus(asks, &insert);
+        note_focus(asks, &full);
+        if full.clicked() {
             asks.push(Ask::FullBrowser);
         }
     });
+}
+
+/// Shows here what the insert just made said. With `plugin` tried first that is only that it waits: then the result
+/// follows once it is in, and the insert in `slot` opens. Returns whether it waits.
+fn take_note(app: &mut SoundApp, plugin: &str, slot: Option<(TrackId, usize)>) -> bool {
+    let target_gen = app.plugin_slot.target_gen;
+    app.plugin_slot.note = std::mem::take(&mut app.plugin_browser.note);
+    let waits = app.plugin_slot.note == crate::app::trying_note();
+    if let Some(pick) = app.waiting_picks.last_mut().filter(|_| waits) {
+        let insert = std::mem::replace(&mut pick.run, Box::new(|_| {}));
+        let plugin = plugin.to_string();
+        pick.run = Box::new(move |app| {
+            insert(app);
+            app.plugin_slot.note = std::mem::take(&mut app.plugin_browser.note);
+            let Some(at) = slot else { return };
+            match crate::plugin_windows::slot_plugin(app, at) {
+                Some(held) if held == plugin => app.defer_open(at, true, false),
+                // It didn't go in: the panel is aimed at the slot again, unless it was aimed elsewhere, closed, or reopened since.
+                None if app.ui.show_plugin_slot
+                    && app.plugin_slot.slot.is_none()
+                    && app.plugin_slot.target_gen == target_gen
+                    && app.engine.session().track(at.0).is_some() =>
+                {
+                    app.plugin_slot.slot = slot;
+                }
+                _ => {}
+            }
+        });
+    }
+    waits
 }
 
 fn act(app: &mut SoundApp, ask: Ask) {
@@ -756,7 +840,7 @@ fn act(app: &mut SoundApp, ask: Ask) {
             let Some((track, slot)) = app.plugin_slot.slot else {
                 // No slot aimed at: the selected track's first free insert, as the browser does with no target.
                 crate::plugin_browser::insert_for(app, None, p, preset.as_deref());
-                app.plugin_slot.note = std::mem::take(&mut app.plugin_browser.note);
+                take_note(app, &p.id, None);
                 return;
             };
             // Filled meanwhile (the quick menu, an agent): `mix.insert` would replace it, so say so instead.
@@ -768,11 +852,14 @@ fn act(app: &mut SoundApp, ask: Ask) {
                 return;
             }
             let done = crate::plugin_browser::insert_for(app, Some(Target::Insert(track, slot)), p, preset.as_deref());
-            app.plugin_slot.note = std::mem::take(&mut app.plugin_browser.note);
             if done {
                 // The slot is filled; the docked panel stays, aimed at none until another empty slot is clicked.
                 app.plugin_slot.slot = None;
-                // The new insert opens, as a pick from the quick menu does.
+                app.plugin_slot.bump_target_gen();
+            }
+            let waits = take_note(app, &p.id, Some((track, slot)));
+            if done && !waits {
+                // The new insert opens, as a pick from the quick menu does: now, or once it is in.
                 app.defer_open((track, slot), true, false);
             }
         }
@@ -798,7 +885,9 @@ fn act(app: &mut SoundApp, ask: Ask) {
         }
         Ask::FullBrowser => {
             app.plugin_browser.search = std::mem::take(&mut app.plugin_slot.search);
-            if let Some((track, slot)) = app.plugin_slot.slot.take() {
+            let taken = app.plugin_slot.slot.take();
+            app.plugin_slot.bump_target_gen();
+            if let Some((track, slot)) = taken {
                 let filled = app.engine.session().track(track).and_then(|t| t.mixer.inserts.get(slot)).is_some_and(Option::is_some);
                 if filled {
                     // Filled meanwhile: aimed at it, a pick would replace that insert. Open on the selected track instead.
@@ -816,9 +905,9 @@ fn act(app: &mut SoundApp, ask: Ask) {
             // The floating browser takes over the pick; the docked panel stays where it is.
             app.ui.show_plugin_browser = true;
         }
+        Ask::ControlFocused => app.plugin_slot.item_focused = true,
         Ask::Close => {
-            app.plugin_slot.slot = None;
-            app.ui.show_plugin_slot = false;
+            SlotPanel::close(app);
         }
     }
 }
@@ -866,6 +955,52 @@ mod tests {
         assert!(!crate::plugin_browser::insert(&mut app, &other, None), "the Browser still waits on A only while it is empty");
         let a = app.engine.session().track(track).unwrap().mixer.inserts[0].clone().map(|i| i.plugin);
         assert_eq!(a, Some(first), "A keeps what filled it meanwhile");
+    }
+
+    /// The panel says that a plugin tried first waits only while it does: then what came of it, however it ended.
+    #[test]
+    fn the_panel_says_what_came_of_a_plugin_that_was_tried_first() {
+        let mut app = crate::SoundApp::new(soundcraft_engine::Engine::default(), None, crate::Services::default());
+        let t = app.run("track.new", serde_json::json!({"name": "Voice"})).unwrap()["tracks"][0].as_u64().unwrap();
+        let track = soundcraft_model::TrackId(t);
+        app.plugin_browser.stale = true;
+        crate::plugin_browser::refresh(&mut app);
+        let plugin = app.plugin_browser.plugins.iter().find(|p| !p.instrument()).unwrap().clone();
+        let pick = |app: &mut crate::SoundApp, slot: usize| {
+            let (p, at) = (plugin.clone(), crate::plugin_browser::Target::Insert(track, slot));
+            let insert = move |app: &mut crate::SoundApp| assert!(crate::plugin_browser::insert_for(app, Some(at), &p, None));
+            app.queue_pick("clap:tried", Some((track, slot)), Box::new(insert));
+            app.plugin_browser.note.clone_from(&app.ui.status);
+            assert!(super::take_note(app, &plugin.id, Some((track, slot))));
+            assert!(!app.plugin_slot.note.is_empty());
+            app.plugin_slot.note.clone()
+        };
+
+        let waiting = pick(&mut app, 0);
+        app.run_tried_picks(|_| true);
+        assert_eq!(app.plugin_slot.note, waiting, "still being tried");
+        app.run_tried_picks(|_| false);
+        assert!(app.plugin_slot.note.contains(&plugin.name) && app.plugin_slot.note != waiting, "{}", app.plugin_slot.note);
+        app.open_inserted();
+        assert!(app.ui.plugin_windows.contains(&(track, 0)), "it opens, as one that wasn't tried does");
+
+        pick(&mut app, 1);
+        app.run_chosen("edit.undo", serde_json::json!({}));
+        assert!(app.waiting_picks.is_empty());
+        assert_ne!(app.plugin_slot.note, waiting, "Undo took it back");
+
+        pick(&mut app, 1);
+        app.run("mix.insert", serde_json::json!({"track": t, "slot": 1, "plugin": "gain"})).unwrap();
+        app.run_tried_picks(|_| false);
+        assert_ne!(app.plugin_slot.note, waiting, "the slot was filled meanwhile");
+
+        pick(&mut app, 2);
+        app.drop_waiting_picks();
+        assert_ne!(app.plugin_slot.note, waiting, "a step in Undo History was chosen");
+
+        pick(&mut app, 2);
+        app.document_replaced();
+        assert_eq!((app.plugin_slot.note.as_str(), app.ui.status == waiting), ("", false), "another session is open");
     }
 
     #[test]
@@ -929,5 +1064,36 @@ mod tests {
         let b = super::preset_line(Some("Flanger"), "Vocal");
         assert_ne!(a, b);
         assert!(a.contains("Chorus") && b.contains("Flanger"));
+    }
+
+    /// A failed queued pick restores the panel's target when the panel stayed as it was, and leaves a closed and
+    /// reopened untargeted panel alone.
+    #[test]
+    fn a_failed_queued_pick_does_not_retarget_a_reopened_slot_panel() {
+        let mut app = crate::SoundApp::new(soundcraft_engine::Engine::default(), None, crate::Services::default());
+        let t = app.run("track.new", serde_json::json!({"name": "Voice"})).unwrap()["tracks"][0].as_u64().unwrap();
+        let track = soundcraft_model::TrackId(t);
+        let queue_failed = |app: &mut crate::SoundApp| {
+            let fail = Box::new(|app: &mut crate::SoundApp| {
+                app.plugin_browser.note = "failed".into();
+            });
+            app.queue_pick("clap:tried", Some((track, 0)), fail);
+            app.plugin_browser.note.clone_from(&app.ui.status);
+            app.plugin_slot.slot = None;
+            app.plugin_slot.bump_target_gen();
+            assert!(super::take_note(app, "clap:tried", Some((track, 0))));
+        };
+
+        super::SlotPanel::open_for(&mut app, track, 0);
+        queue_failed(&mut app);
+        app.run_tried_picks(|_| false);
+        assert_eq!(app.plugin_slot.slot, Some((track, 0)), "unchanged panel gets its target back");
+
+        super::SlotPanel::open_for(&mut app, track, 0);
+        queue_failed(&mut app);
+        super::SlotPanel::close(&mut app);
+        super::SlotPanel::open(&mut app, None);
+        app.run_tried_picks(|_| false);
+        assert_eq!(app.plugin_slot.slot, None, "reopened untargeted panel stays untargeted");
     }
 }

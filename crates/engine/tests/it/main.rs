@@ -1,24 +1,29 @@
 //! Integration tests, built as one test binary: each file is a module.
 
+mod aaf_export;
 mod armed_input_monitoring;
 mod automation_follows_slip;
 mod autosave_kill;
+mod basic_folder;
 #[cfg(any(windows, target_os = "linux", target_os = "macos"))]
 mod big_session_memory;
 mod bounce;
 mod clap_e2e;
 mod cleanq_solo;
 mod clip_effects;
+mod clip_gain_bypass;
 mod clip_group_round_trip;
 mod clip_width;
 mod coalesce_vca;
 mod commit_mix;
 mod commit_multichannel;
+mod conformed_copies;
 mod consolidate_selection;
 mod crossfade_handles;
 mod current_feet_frames_position;
 mod edit_modes;
 mod fader_merge_full_history;
+mod find_by_name;
 mod float_source_preservation;
 mod folder_moves;
 mod freeze;
@@ -33,6 +38,7 @@ mod long_renders;
 mod media_catalog;
 mod merge_to_stereo;
 mod midi_across_tempo;
+mod midi_key_names;
 mod midi_offset;
 mod midi_performance;
 mod midi_quantize_in_clips;
@@ -45,6 +51,7 @@ mod muted_clip_audio;
 mod muted_midi_export;
 mod new_track_rows;
 mod paste_tracks;
+mod patterns;
 mod playlist_copies;
 mod plugin_presets;
 #[cfg(windows)]
@@ -56,6 +63,8 @@ mod record_safe;
 mod recording;
 mod recovery;
 mod selection_repeat;
+mod session_copy;
+mod session_import_tempo;
 mod session_inspect;
 mod session_transport;
 mod split_into_mono;
@@ -66,9 +75,11 @@ mod tap_tempo;
 mod time_key_signatures;
 mod track_name_collisions;
 mod track_palette_color;
+mod track_preset_buses;
 mod trim_to_selection;
 mod undo_midi_settings;
 mod width_pan;
 
 #[cfg(any(unix, windows))]
 mod media_relink;
+mod track_bounce;
