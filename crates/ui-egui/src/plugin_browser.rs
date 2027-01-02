@@ -19,6 +19,7 @@
 //! search. Results and engine warnings go to a live region.
 
 use crate::SoundApp;
+use crate::controls::EditorUi as _;
 use crate::plugin_manager::{category_label, format_label};
 use crate::theme::{Tokens, bold, regular};
 use egui::{Color32, Key, Rect, Sense, Ui, pos2, vec2};
@@ -56,6 +57,8 @@ pub(crate) struct Plugin {
     pub(crate) hidden: bool,
     /// Lower-cased name, maker and category, for the search.
     pub(crate) haystack: String,
+    /// The picture kept for it (`plugins.set_thumbnail`), drawn on its tile.
+    pub(crate) thumbnail: Option<std::path::PathBuf>,
 }
 
 impl Plugin {
@@ -80,6 +83,7 @@ impl Plugin {
             favorite: v["favorite"] == true,
             hidden: v["hidden"] == true,
             haystack,
+            thumbnail: v["thumbnail"].as_str().map(std::path::PathBuf::from),
         })
     }
 
@@ -187,6 +191,8 @@ pub struct PluginBrowser {
     naming: Option<(Option<String>, (egui::ViewportId, u64))>,
     /// The name asked for was taken, so its menu closes. A refused one leaves the menu open for another name.
     named: bool,
+    /// The plugins' kept pictures, read again with the list.
+    pub(crate) thumbs: crate::plugin_thumbnails::Thumbs,
     /// The read roots the last read ran under (`None` with no roots in force), which decide which preset folders were in
     /// reach: the first read under other roots (leaving them, entering them, or another set) reads again, so the list
     /// shows what the caller in force may see.
@@ -361,12 +367,11 @@ pub(crate) fn drop_target(app: &mut SoundApp, ui: &Ui, resp: &egui::Response, ta
         return false;
     }
     let Some(drag) = resp.dnd_release_payload::<PluginDrag>() else { return false };
-    drop_plugin(app, &drag, target);
-    true
-}
-
-fn drop_plugin(app: &mut SoundApp, drag: &PluginDrag, target: DropTarget) {
-    let name = |app: &SoundApp, t: soundcraft_model::TrackId| app.engine.session().track(t).map(|t| t.name.clone()).unwrap_or_default();
+    let slot = match target {
+        DropTarget::Insert(t, slot) => Some((t, slot)),
+        DropTarget::Instrument(t) => Some((t, soundcraft_mix::INSTRUMENT_SLOT)),
+        DropTarget::Track(t) => drag.instrument.then_some((t, soundcraft_mix::INSTRUMENT_SLOT)),
+    };
     let refused = match (target, drag.instrument) {
         (DropTarget::Insert(..), true) => {
             Some(crate::localized_format!("{plugin} is an instrument: drop it on an instrument track's instrument slot", plugin = drag.name))
@@ -377,8 +382,16 @@ fn drop_plugin(app: &mut SoundApp, drag: &PluginDrag, target: DropTarget) {
     if let Some(note) = refused {
         app.ui.status.clone_from(&note);
         app.plugin_browser.note = note;
-        return;
+        return true;
     }
+    let plugin = drag.plugin.clone();
+    app.pick_tried(&plugin, slot, move |app| drop_plugin(app, &drag, target));
+    true
+}
+
+/// Carries out a drop [`drop_target`] took.
+fn drop_plugin(app: &mut SoundApp, drag: &PluginDrag, target: DropTarget) {
+    let name = |app: &SoundApp, t: soundcraft_model::TrackId| app.engine.session().track(t).map(|t| t.name.clone()).unwrap_or_default();
     let held = match target {
         DropTarget::Insert(t, slot) => Some((t, slot)),
         DropTarget::Instrument(t) => Some((t, soundcraft_mix::INSTRUMENT_SLOT)),
@@ -483,7 +496,7 @@ fn drag_label(ctx: &egui::Context) {
         .interactable(false)
         .show(ctx, |ui| {
             egui::Frame::popup(ui.style()).show(ui, |ui| {
-                ui.label(egui::RichText::new(drag.name.as_str()).color(t.text));
+                ui.caption(egui::RichText::new(drag.name.as_str()).color(t.text));
             });
         });
 }
@@ -494,7 +507,8 @@ pub(crate) fn refresh(app: &mut SoundApp) {
     // for the read itself) nor at an opening or the first read: recounted below.
     let moved = app.engine.plugin_changes() != app.plugin_browser.changes_read;
     let from_elsewhere = moved && app.plugin_browser.reads > 0 && !app.plugin_browser.stale;
-    // Never read yet (a Browser restored open with the layout matches the engine's count too), or changed since.
+    // Never read yet (a Browser restored open with the layout matches the engine's count too), or changed since:
+    // a command from elsewhere (an agent, a capture, the Manager) changed the catalog or its pictures.
     if app.plugin_browser.reads == 0 || app.engine.plugin_changes() != app.plugin_browser.changes_read {
         app.plugin_browser.stale = true;
     }
@@ -549,14 +563,16 @@ pub(crate) fn refresh(app: &mut SoundApp) {
             presets.insert(p.id.clone(), names);
         }
     }
+    let changes = app.engine.plugin_changes();
     let warnings = app.engine.messages_since(messages_before).to_vec();
     let b = &mut app.plugin_browser;
     if from_elsewhere {
         b.recount = Some(warnings);
     }
     // Counted after this read, so the read itself doesn't start another.
-    b.changes_read = app.engine.plugin_changes();
+    b.changes_read = changes;
     b.scan_blocked = app.engine.plugin_scan_blocked();
+    b.thumbs.clear();
     b.plugins = Arc::new(plugins);
     b.recent = Arc::new(recent);
     b.presets = Arc::new(presets);
@@ -628,14 +644,75 @@ pub(crate) fn slot_letter(slot: usize) -> String {
 /// selected track: an effect in its first free insert, an instrument as the track's instrument. The result, or why
 /// not, goes to the live region and the status line.
 /// Returns whether the plugin went in, or was already there and is kept: false when that one couldn't be loaded again.
+///
+/// A hosted plugin that has to be tried first goes in once that is done, on the track or slot this pick was for (true).
 pub(crate) fn insert(app: &mut SoundApp, plugin: &Plugin, preset: Option<&str>) -> bool {
-    let instrument = plugin.instrument();
-    if preset.is_some() && instrument {
-        app.plugin_browser.note =
-            crate::localization::text("Presets for instruments aren't supported yet: the engine applies presets to inserts only.").to_string();
-        app.ui.status.clone_from(&app.plugin_browser.note);
+    insert_with(app, plugin, preset, false)
+}
+
+fn insert_with(app: &mut SoundApp, plugin: &Plugin, preset: Option<&str>, borrowed: bool) -> bool {
+    let first = app.engine.target_tracks().first().copied();
+    if let Some(why) = cannot_insert(app, plugin, preset, first) {
+        // With no track selected only the browser says so: a screen reader would read it out twice.
+        if first.is_some() || app.plugin_browser.target.is_some() {
+            app.ui.status.clone_from(&why);
+        }
+        app.plugin_browser.note = why;
         return false;
     }
+    let (target, empty_only) = (app.plugin_browser.target, app.plugin_browser.empty_only);
+    let slot = match target {
+        Some(Target::Insert(t, slot)) => Some((t, slot)),
+        Some(Target::Instrument(t)) => Some((t, soundcraft_mix::INSTRUMENT_SLOT)),
+        None => first.filter(|_| plugin.instrument()).map(|t| (t, soundcraft_mix::INSTRUMENT_SLOT)),
+    };
+    let (later, named) = (plugin.clone(), preset.map(str::to_string));
+    let waits = app.wait_for_try(&plugin.id, slot, move |app| {
+        finish_deferred_insert(app, target, empty_only, borrowed, &later, named.as_deref(), first);
+    });
+    if waits {
+        app.plugin_browser.note.clone_from(&app.ui.status);
+        return true;
+    }
+    insert_now(app, plugin, preset, first)
+}
+
+fn finish_deferred_insert(
+    app: &mut SoundApp,
+    target: Option<Target>,
+    empty_only: bool,
+    borrowed: bool,
+    plugin: &Plugin,
+    preset: Option<&str>,
+    first: Option<soundcraft_model::TrackId>,
+) {
+    let b = &mut app.plugin_browser;
+    let before = (std::mem::replace(&mut b.target, target), std::mem::replace(&mut b.empty_only, empty_only));
+    insert_now(app, plugin, preset, first);
+    // Another picker only borrowed the browser's target; or the browser was aimed elsewhere meanwhile: it stays so.
+    if borrowed || before != (target, empty_only) {
+        (app.plugin_browser.target, app.plugin_browser.empty_only) = before;
+    }
+}
+
+/// Why this pick can't go in whatever its plugin's try says.
+fn cannot_insert(app: &SoundApp, plugin: &Plugin, preset: Option<&str>, first: Option<soundcraft_model::TrackId>) -> Option<String> {
+    let why = match (app.plugin_browser.target, plugin.instrument()) {
+        (_, true) if preset.is_some() => {
+            let why = "Presets for instruments aren't supported yet: the engine applies presets to inserts only.";
+            return Some(crate::localization::text(why).to_string());
+        }
+        (Some(Target::Insert(..)), true) => "an instrument goes in an instrument slot",
+        (Some(Target::Instrument(_)), false) => "an effect goes in an insert slot",
+        (None, _) if first.is_none() => "select a track first",
+        _ => return None,
+    };
+    Some(crate::localized_format!("{plugin} not inserted: {why}", plugin = plugin.name, why = crate::localization::text(why)))
+}
+
+/// [`insert`], with `first` the track for a browser aimed at no slot.
+fn insert_now(app: &mut SoundApp, plugin: &Plugin, preset: Option<&str>, first: Option<soundcraft_model::TrackId>) -> bool {
+    let instrument = plugin.instrument();
     // Handed over as an empty slot: filled meanwhile, a pick would replace what is there now.
     if let (Some(Target::Insert(t, slot)), false, true) = (app.plugin_browser.target, instrument, app.plugin_browser.empty_only) {
         let filled = app.engine.session().track(t).and_then(|tr| tr.mixer.inserts.get(slot)).is_some_and(Option::is_some);
@@ -651,7 +728,7 @@ pub(crate) fn insert(app: &mut SoundApp, plugin: &Plugin, preset: Option<&str>) 
         (Some(Target::Insert(t, slot)), false) if preset.is_none() => Some((t, slot)),
         (Some(Target::Instrument(t)), true) => Some((t, soundcraft_mix::INSTRUMENT_SLOT)),
         // `mix.instrument` without a track takes the first of these.
-        (None, true) => app.engine.target_tracks().first().map(|&t| (t, soundcraft_mix::INSTRUMENT_SLOT)),
+        (None, true) => first.map(|t| (t, soundcraft_mix::INSTRUMENT_SLOT)),
         _ => None,
     };
     if let Some((t, slot)) = held
@@ -668,17 +745,11 @@ pub(crate) fn insert(app: &mut SoundApp, plugin: &Plugin, preset: Option<&str>) 
         return true;
     }
     let command = if instrument { "mix.instrument" } else { "mix.insert" };
-    let params = match (app.plugin_browser.target, instrument) {
-        (Some(Target::Insert(t, slot)), false) => json!({"plugin": plugin.id, "track": t.0, "slot": slot}),
-        (Some(Target::Instrument(t)), true) => json!({"plugin": plugin.id, "track": t.0}),
-        (Some(_), _) => {
-            let why = if instrument { "an instrument goes in an instrument slot" } else { "an effect goes in an insert slot" };
-            app.plugin_browser.note =
-                crate::localized_format!("{plugin} not inserted: {why}", plugin = plugin.name, why = crate::localization::text(why));
-            app.ui.status.clone_from(&app.plugin_browser.note);
-            return false;
-        }
-        (None, _) => json!({"plugin": plugin.id}),
+    let params = match (app.plugin_browser.target, first) {
+        (Some(Target::Insert(t, slot)), _) => json!({"plugin": plugin.id, "track": t.0, "slot": slot}),
+        (Some(Target::Instrument(t)), _) => json!({"plugin": plugin.id, "track": t.0}),
+        (None, Some(t)) => json!({"plugin": plugin.id, "track": t.0}),
+        (None, None) => json!({"plugin": plugin.id}),
     };
     let (result, mut warnings) = run_noted(app, command, params);
     let v = match result {
@@ -727,13 +798,13 @@ pub(crate) fn insert(app: &mut SoundApp, plugin: &Plugin, preset: Option<&str>) 
 pub(crate) fn insert_for(app: &mut SoundApp, target: Option<Target>, plugin: &Plugin, preset: Option<&str>) -> bool {
     let b = &mut app.plugin_browser;
     let before = (std::mem::replace(&mut b.target, target), std::mem::take(&mut b.empty_only));
-    let done = insert(app, plugin, preset);
+    let done = insert_with(app, plugin, preset, true);
     (app.plugin_browser.target, app.plugin_browser.empty_only) = before;
     done
 }
 
 /// The stored name of the factory default, as the insert's preset menu stores it.
-const FACTORY_DEFAULT: &str = "<factory default>";
+pub(crate) const FACTORY_DEFAULT: &str = "<factory default>";
 
 fn preset_label(name: &str) -> &str {
     if name == FACTORY_DEFAULT { crate::localization::text("Default") } else { name }
@@ -741,12 +812,16 @@ fn preset_label(name: &str) -> &str {
 
 /// Load a preset into an insert: the factory default, or one of the user's preset files.
 fn apply_preset(app: &mut SoundApp, plugin: &str, track: soundcraft_model::TrackId, slot: u64, name: &str) -> Result<(), String> {
+    if soundcraft_mix::is_third_party(plugin) {
+        let slot = usize::try_from(slot).map_err(|e| e.to_string())?;
+        return crate::panels::plugin_header::load(app, (track, slot), name).map_err(|e| crate::localization::error_text(&e));
+    }
     let params: serde_json::Map<String, Value> = if name == FACTORY_DEFAULT {
         let info = soundcraft_dsp::plugins()
             .iter()
             .find(|p| p.id == plugin)
             .ok_or_else(|| crate::localization::text("no factory default for this plugin").to_string())?;
-        info.params.iter().map(|p| (p.id.to_string(), json!(p.default))).collect()
+        info.params.iter().map(|p| (p.id.to_string(), json!(info.start(p)))).collect()
     } else {
         let dir = crate::panels::preset_dir(app, plugin).ok_or_else(|| crate::localization::text("user presets need the desktop app").to_string())?;
         let file = crate::panels::preset_file(&dir, name, false).map_err(|e| e.to_string())?;
@@ -1106,7 +1181,7 @@ fn list(app: &mut SoundApp, ui: &mut Ui, t: &Tokens, asks: &mut Vec<Ask>) {
     } else {
         b.note.clone()
     };
-    let note = ui.label(egui::RichText::new(drawn).color(t.text_dim).font(regular(11.0)));
+    let note = ui.add(crate::controls::report_text(egui::RichText::new(drawn).color(t.text_dim).font(regular(11.0))));
     ui.ctx().accesskit_node_builder(note.id, |node| {
         node.set_value(b.note.as_str());
         node.set_live(egui::accesskit::Live::Polite);
@@ -1115,11 +1190,11 @@ fn list(app: &mut SoundApp, ui: &mut Ui, t: &Tokens, asks: &mut Vec<Ask>) {
         let row = egui::Rect::from_min_size(note.rect.min, vec2(ui.available_width(), note.rect.height()));
         ui.scope_builder(egui::UiBuilder::new().max_rect(row), |ui| {
             let count = crate::mix_window::scanning_text(b.scan.done, b.scan.total);
-            ui.add(egui::Label::new(egui::RichText::new(count).color(t.text).font(regular(11.0))).truncate());
+            ui.add(crate::controls::report_text(egui::RichText::new(count).color(t.text).font(regular(11.0))).truncate());
         });
     }
     if !b.saved {
-        ui.label(
+        ui.caption(
             egui::RichText::new(crate::localization::text("Favorites and hidden plugins are kept for this run only."))
                 .color(t.text_dim)
                 .font(regular(11.0)),
@@ -1144,7 +1219,7 @@ fn list(app: &mut SoundApp, ui: &mut Ui, t: &Tokens, asks: &mut Vec<Ask>) {
     ui.painter().hline(head.x_range(), head.max.y, egui::Stroke::new(1.0, t.border));
     if lines.is_empty() {
         let why = if b.side == Side::Recent { "Nothing inserted lately." } else { "No plugins match." };
-        ui.label(egui::RichText::new(crate::localization::text(why)).color(t.text_dim));
+        ui.caption(egui::RichText::new(crate::localization::text(why)).color(t.text_dim));
     }
     // Not where a scan adds nothing: what is there was inserted, starred or hidden by the user.
     let offered = lines.is_empty() && b.scan_blocked.is_none() && !matches!(b.side, Side::Recent | Side::Favorites | Side::Hidden);
@@ -1318,17 +1393,17 @@ fn list(app: &mut SoundApp, ui: &mut Ui, t: &Tokens, asks: &mut Vec<Ask>) {
                 asks.push(Ask::Select(l.plugin, l.preset.clone()));
             }
             resp.context_menu(|ui| {
-                if ui.button(crate::localization::text("Insert")).clicked() {
+                if ui.action(crate::localization::text("Insert")).clicked() {
                     asks.push(Ask::Insert(l.plugin, l.preset.clone()));
                     ui.close();
                 }
                 let fav = if p.favorite { "Remove from Favorites" } else { "Add to Favorites" };
-                if ui.button(crate::localization::text(fav)).clicked() {
+                if ui.action(crate::localization::text(fav)).clicked() {
                     asks.push(Ask::Mark(l.plugin, "plugins.set_favorite"));
                     ui.close();
                 }
                 let hide = if p.hidden { "Show" } else { "Hide" };
-                if ui.button(crate::localization::text(hide)).clicked() {
+                if ui.action(crate::localization::text(hide)).clicked() {
                     asks.push(Ask::Mark(l.plugin, "plugins.set_hidden"));
                     ui.close();
                 }
@@ -1349,21 +1424,27 @@ fn details(app: &mut SoundApp, ui: &mut Ui, t: &Tokens, asks: &mut Vec<Ask>) {
     ui.spacing_mut().item_spacing = vec2(6.0, 8.0);
     let plugins = Arc::clone(&app.plugin_browser.plugins);
     let Some((at, p)) = app.plugin_browser.selected.as_ref().and_then(|s| plugins.iter().enumerate().find(|(_, p)| &p.id == s)) else {
-        ui.label(egui::RichText::new(crate::localization::text("Select a plugin to see its details and presets.")).color(t.text_dim));
+        ui.caption(egui::RichText::new(crate::localization::text("Select a plugin to see its details and presets.")).color(t.text_dim));
         return;
     };
-    // The picture: a placeholder coloured by category, with the category named on it.
     // A pane too short for what follows (a window made low) gives the tile less room, not the presets.
     let tile_height = (ui.available_height() - TILE_SPARE).clamp(TILE_MIN, TILE_HEIGHT);
     let (tile, _) = ui.allocate_exact_size(vec2(ui.available_width(), tile_height), Sense::hover());
     let fill = tint(t, &p.category);
-    ui.painter().rect_filled(tile, 6.0, fill);
-    let label = crate::localization::text(category_label(&p.category));
-    ui.painter().text(tile.center(), egui::Align2::CENTER_CENTER, label, bold(18.0), t.text_on(fill));
+    // The plugin's own window, when a thumbnail was captured; else the category's colour and name.
+    let picture = p.thumbnail.as_deref().and_then(|path| app.plugin_browser.thumbs.get(ui.ctx(), path));
+    match picture {
+        Some(tex) => crate::plugin_thumbnails::paint(ui.painter(), tile, &tex, 6.0),
+        None => {
+            ui.painter().rect_filled(tile, 6.0, fill);
+            let label = crate::localization::text(category_label(&p.category));
+            ui.painter().text(tile.center(), egui::Align2::CENTER_CENTER, label, bold(18.0), t.text_on(fill));
+        }
+    }
     ui.vertical(|ui| {
         ui.spacing_mut().item_spacing.y = 2.0;
-        ui.label(egui::RichText::new(&p.name).font(bold(15.0)).color(t.text));
-        ui.label(egui::RichText::new(p.details()).font(regular(11.5)).color(t.text_dim));
+        ui.add(crate::controls::report_text(egui::RichText::new(&p.name).font(bold(15.0)).color(t.text)));
+        ui.add(crate::controls::report_text(egui::RichText::new(p.details()).font(regular(11.5)).color(t.text_dim)));
     });
     let destination = destination(app, p.instrument());
     ui.horizontal(|ui| {
@@ -1371,14 +1452,14 @@ fn details(app: &mut SoundApp, ui: &mut Ui, t: &Tokens, asks: &mut Vec<Ask>) {
             Some(d) => crate::localized_format!("Insert on {track}", track = d),
             None => crate::localization::text("Insert").to_string(),
         };
-        let insert = egui::Button::new(egui::RichText::new(label).font(bold(12.0)).color(t.on_selection))
+        let insert = crate::controls::Action::new(egui::RichText::new(label).font(bold(12.0)).color(t.on_selection))
             .fill(t.accent)
             .min_size(vec2(ui.available_width() - 40.0, 28.0));
-        let resp = ui.add_enabled(destination.is_some(), insert);
+        let resp = ui.add_enabled_control(destination.is_some(), insert);
         if resp.on_disabled_hover_text(crate::localization::text("Select a track first")).clicked() {
             asks.push(Ask::Insert(at, app.plugin_browser.selected_preset.clone()));
         }
-        let star = egui::Button::new(egui::RichText::new(if p.favorite { "★" } else { "☆" }).font(regular(15.0)).color(if p.favorite {
+        let star = crate::controls::Action::new(egui::RichText::new(if p.favorite { "★" } else { "☆" }).font(regular(15.0)).color(if p.favorite {
             t.meter_yellow
         } else {
             t.text
@@ -1391,38 +1472,31 @@ fn details(app: &mut SoundApp, ui: &mut Ui, t: &Tokens, asks: &mut Vec<Ask>) {
             asks.push(Ask::Mark(at, "plugins.set_favorite"));
         }
     });
-    ui.separator();
+    ui.rule();
     presets(app, ui, t, at, p, asks);
 }
 
 /// The selected plugin's presets: the user's own (with save, rename and delete), then the factory ones.
 fn presets(app: &mut SoundApp, ui: &mut Ui, t: &Tokens, at: usize, p: &Plugin, asks: &mut Vec<Ask>) {
-    // A hosted plugin keeps settings of its own beside its parameters, which a preset doesn't hold yet: saving one
-    // would bring back only part of what it had.
-    let hosted = p.format != "builtin";
-    let can_save = !hosted && on_destination(app, &p.id).is_some() && !p.instrument() && crate::panels::preset_dir(app, &p.id).is_some();
-    let why_not = if hosted {
-        "Saving a hosted plugin's settings as a preset isn't supported yet: its own state wouldn't be kept."
-    } else {
-        "Insert the plugin on the track first: Save current keeps its settings there."
-    };
+    let can_save = on_destination(app, &p.id).is_some() && !p.instrument() && crate::panels::preset_dir(app, &p.id).is_some();
+    let why_not = "Insert the plugin on the track first: Save current keeps its settings there.";
     ui.horizontal(|ui| {
-        ui.label(egui::RichText::new(crate::localization::text("Presets")).font(bold(13.0)).color(t.text));
+        ui.caption(egui::RichText::new(crate::localization::text("Presets")).font(bold(13.0)).color(t.text));
         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
             ui.add_enabled_ui(can_save, |ui| {
                 let b = &mut app.plugin_browser;
                 let menu = crate::widgets::menu_with_a_field(ui, crate::localization::text("Save current"), |ui| {
                     b.name_from(None, ui.ctx(), || crate::localized_format!("{plugin} preset", plugin = p.name));
                     let field = crate::widgets::named_text_field(
-                        ui.add(egui::TextEdit::singleline(&mut b.preset_name).desired_width(160.0)),
+                        ui.add(crate::controls::Input::new(&mut b.preset_name).desired_width(160.0)),
                         crate::localization::text("Preset name"),
                     );
                     let enter = crate::widgets::entered(&field);
                     crate::widgets::menu_field_has_keys(&field);
-                    if ui.button(crate::localization::text("Save")).clicked() || enter {
+                    if ui.action(crate::localization::text("Save")).clicked() || enter {
                         asks.push(Ask::SavePreset(at, b.preset_name.clone()));
                         // The menu closes once the name is taken ([`PluginBrowser::named`]); until then the keys stay here.
-                        field.request_focus();
+                        crate::controls::take_input_focus(&field);
                     }
                 });
                 menu.response.on_disabled_hover_text(crate::localization::text(why_not));
@@ -1431,7 +1505,7 @@ fn presets(app: &mut SoundApp, ui: &mut Ui, t: &Tokens, at: usize, p: &Plugin, a
     });
     let section = |ui: &mut Ui, title: &str| {
         ui.add_space(4.0);
-        ui.label(egui::RichText::new(crate::localization::text(title).to_uppercase()).font(bold(10.5)).color(t.text_dim));
+        ui.caption(egui::RichText::new(crate::localization::text(title).to_uppercase()).font(bold(10.5)).color(t.text_dim));
     };
     let selected = app.plugin_browser.selected_preset.clone();
     let own = app.plugin_browser.presets.get(&p.id).cloned().unwrap_or_default();
@@ -1439,58 +1513,96 @@ fn presets(app: &mut SoundApp, ui: &mut Ui, t: &Tokens, at: usize, p: &Plugin, a
         ui.spacing_mut().item_spacing.y = 2.0;
         // A picked preset's text on the accent, as on every selected item here.
         ui.visuals_mut().selection.stroke.color = t.on_selection;
+        // Re-read the host interaction only on passes that could open a menu.
+        let context_press = ui.input(|i| i.pointer.secondary_released() || i.any_touches());
         let mut line = |ui: &mut Ui, name: &str, own: bool| {
             let on = selected.as_deref() == Some(name);
             let shown = preset_label(name);
-            let resp =
-                ui.add(egui::Button::selectable(on, egui::RichText::new(shown).font(regular(12.0))).min_size(vec2(ui.available_width(), 24.0)));
+            let resp = ui
+                .add(crate::controls::Action::choice(on, egui::RichText::new(shown).font(regular(12.0))).min_size(vec2(ui.available_width(), 24.0)));
             let spoken = crate::localized_format!("{preset}, preset", preset = shown);
             resp.widget_info(|| egui::WidgetInfo::selected(egui::Role::ListBoxOption, true, on, &spoken));
             let resp = resp.on_hover_text(crate::localization::text("Click to select, double-click to insert with this preset"));
-            if resp.double_clicked() {
-                asks.push(Ask::Insert(at, Some(name.to_string())));
-            } else if resp.clicked() {
-                asks.push(Ask::Select(at, Some(name.to_string())));
+            let context_key = |key: egui::Key, mods: egui::Modifiers| {
+                (key == egui::Key::F10 && mods.matches_logically(egui::Modifiers::SHIFT)) || (key == egui::Key::Menu && mods.is_none())
+            };
+            let by_key = own
+                && resp.has_focus()
+                && (crate::widgets::fresh_press(ui.ctx(), context_key)
+                    || ui.input_mut(|i| {
+                        i.consume_key(egui::Modifiers::SHIFT, egui::Key::F10) || i.consume_key(egui::Modifiers::NONE, egui::Key::Menu)
+                    }));
+            let keyed_menu = by_key || (own && crate::widgets::context_menu_by_key(&resp));
+            if !keyed_menu {
+                if resp.double_clicked() {
+                    asks.push(Ask::Insert(at, Some(name.to_string())));
+                } else if resp.clicked() {
+                    asks.push(Ask::Select(at, Some(name.to_string())));
+                }
             }
             if own {
-                let menu = egui::Popup::context_menu(&resp).close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside);
+                // Craft handles the primary action. Ask the host for the same
+                // row's secondary click or long touch, including the press origin.
+                let row = if context_press { ui.ctx().read_response(resp.id).unwrap_or(resp) } else { resp };
+                let popup_id = egui::Popup::default_response_id(&row);
+                if by_key {
+                    egui::Popup::open_id(ui.ctx(), popup_id);
+                }
+                let close = if crate::framework::craft_popup_open(ui.ctx()) {
+                    egui::PopupCloseBehavior::IgnoreClicks
+                } else {
+                    egui::PopupCloseBehavior::CloseOnClickOutside
+                };
+                let mut menu = egui::Popup::context_menu(&row).close_behavior(close);
+                if keyed_menu {
+                    menu = menu.open_memory(None);
+                }
+                if egui::Popup::is_id_open(ui.ctx(), popup_id) && egui::Popup::position_of_id(ui.ctx(), popup_id).is_none() {
+                    menu = menu.anchor(row.rect);
+                }
+                let was_open = egui::Popup::is_id_open(ui.ctx(), popup_id);
                 menu.show(|ui| {
                     let b = &mut app.plugin_browser;
                     b.name_from(Some(name), ui.ctx(), || name.to_string());
                     let field = crate::widgets::named_text_field(
-                        ui.add(egui::TextEdit::singleline(&mut b.preset_name).desired_width(160.0)),
+                        ui.add(crate::controls::Input::new(&mut b.preset_name).desired_width(160.0)),
                         crate::localization::text("New name"),
                     );
                     let enter = crate::widgets::entered(&field);
                     crate::widgets::menu_field_has_keys(&field);
-                    if ui.button(crate::localization::text("Rename")).clicked() || enter {
+                    if ui.action(crate::localization::text("Rename")).clicked() || enter {
                         asks.push(Ask::RenamePreset(at, name.to_string(), b.preset_name.clone()));
                         // The menu closes once the name is taken ([`PluginBrowser::named`]); until then the keys stay here.
-                        field.request_focus();
+                        crate::controls::take_input_focus(&field);
                     }
-                    if ui.button(crate::localization::text("Delete")).clicked() {
+                    if ui.action(crate::localization::text("Delete")).clicked() {
                         asks.push(Ask::DeletePreset(at, name.to_string()));
                         ui.close();
                     }
                 });
+                let escaped = crate::framework::escape_pressed(ui.ctx())
+                    || crate::widgets::fresh_press(ui.ctx(), |key, mods| key == egui::Key::Escape && mods.is_none());
+                if was_open && !egui::Popup::is_id_open(ui.ctx(), popup_id) && escaped {
+                    row.request_focus();
+                }
             }
         };
         section(ui, "Your presets");
         if own.is_empty() {
-            ui.label(egui::RichText::new(crate::localization::text("None yet")).font(regular(11.5)).color(t.text_dim));
+            ui.caption(egui::RichText::new(crate::localization::text("None yet")).font(regular(11.5)).color(t.text_dim));
         }
         for name in &own {
             line(ui, name, true);
         }
         section(ui, "Factory");
         if p.instrument() {
-            ui.label(
+            ui.caption(
                 egui::RichText::new(crate::localization::text("Presets for instruments aren't supported yet.")).font(regular(11.5)).color(t.text_dim),
             );
         } else if p.format == "builtin" {
             line(ui, FACTORY_DEFAULT, false);
         } else {
-            ui.label(
+            ui.caption(
                 egui::RichText::new(crate::localization::text("This plugin's own presets aren't read yet.")).font(regular(11.5)).color(t.text_dim),
             );
         }
@@ -1609,13 +1721,9 @@ fn rename_without_replacing(source: &std::path::Path, target: &std::path::Path) 
 
 /// Save the settings of the plugin's insert on the destination track as a user preset.
 fn save_current(app: &mut SoundApp, p: &Plugin, name: &str) -> Result<String, String> {
-    if p.format != "builtin" {
-        return Err(crate::localization::text("saving a hosted plugin's settings as a preset isn't supported yet").to_string());
-    }
     let (track, slot) = on_destination(app, &p.id).ok_or_else(|| crate::localization::text("the plugin isn't on the track").to_string())?;
-    let params = app.engine.session().track(track).and_then(|t| t.mixer.inserts.get(slot)?.as_ref().map(|i| json!(i.params))).unwrap_or_default();
     let dir = crate::panels::preset_dir(app, &p.id).ok_or_else(|| crate::localization::text("user presets need the desktop app").to_string())?;
-    let body = json!({"format": "soundcraft-plugin-preset", "plugin": p.id, "params": params});
+    let body = crate::panels::plugin_header::preset_body(app, (track, slot)).map_err(|e| crate::localization::error_text(&e))?;
     let clean = crate::panels::save_preset_as(&dir, name, &body)?;
     let _ = app.run("mix.insert_params", json!({"track": track.0, "slot": slot, "params": {}, "preset": clean}));
     Ok(crate::localized_format!("Saved preset {clean}", clean = clean))
@@ -1744,15 +1852,6 @@ mod tests {
         let got = app.engine.session().track(track).unwrap().mixer.inserts[0].as_ref().unwrap().params[good.id];
         assert!((f64::from(got) - value).abs() < 1e-3, "{got} vs {value}");
         let _ = std::fs::remove_dir_all(&dir);
-    }
-
-    /// Save current refuses a hosted plugin and says why: a preset of its parameters alone would lose its own state.
-    #[test]
-    fn save_current_says_a_hosted_plugins_preset_isnt_supported() {
-        let mut app = crate::SoundApp::new(soundcraft_engine::Engine::default(), None, crate::Services::default());
-        let p = super::Plugin::from_value(&json!({"id": "clap:x", "name": "X", "format": "clap", "kind": "effect", "category": "eq"})).unwrap();
-        let err = super::save_current(&mut app, &p, "Mine").unwrap_err();
-        assert!(err.contains("isn't supported"), "{err}");
     }
 
     #[test]
@@ -2149,5 +2248,30 @@ mod tests {
         h.run_steps(2);
         assert_eq!(head(&h), during, "the list doesn't move when the progress goes");
         assert_eq!(h.state_mut().engine.plugin_scan_status().finished, 0, "no other scan ran");
+    }
+
+    /// A deferred Slot panel insert (`borrowed == true`) always restores the Browser's target even when both aimed at
+    /// the same empty slot with `empty_only == false`, while the Browser's own pick still clears it.
+    #[test]
+    fn a_deferred_slot_panel_insert_keeps_the_browsers_matching_target() {
+        let mut app = crate::SoundApp::new(soundcraft_engine::Engine::default(), None, crate::Services::default());
+        let t = app.run("track.new", serde_json::json!({"name": "Voice"})).unwrap()["tracks"][0].as_u64().unwrap();
+        let track = soundcraft_model::TrackId(t);
+        app.plugin_browser.stale = true;
+        super::refresh(&mut app);
+        let gain = app.plugin_browser.plugins.iter().find(|p| !p.instrument()).unwrap().clone();
+
+        app.plugin_browser.target = Some(super::Target::Insert(track, 0));
+        app.plugin_browser.empty_only = false;
+        super::finish_deferred_insert(&mut app, Some(super::Target::Insert(track, 0)), false, true, &gain, None, Some(track));
+        assert!(app.engine.session().track(track).unwrap().mixer.inserts[0].is_some());
+        assert_eq!(app.plugin_browser.target, Some(super::Target::Insert(track, 0)));
+        assert!(!app.plugin_browser.empty_only);
+
+        app.plugin_browser.target = Some(super::Target::Insert(track, 1));
+        app.plugin_browser.empty_only = false;
+        super::finish_deferred_insert(&mut app, Some(super::Target::Insert(track, 1)), false, false, &gain, None, Some(track));
+        assert!(app.engine.session().track(track).unwrap().mixer.inserts[1].is_some());
+        assert_eq!(app.plugin_browser.target, None);
     }
 }

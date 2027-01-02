@@ -209,11 +209,18 @@ fn an_edit_that_deletes_a_sounding_note_still_ends_it_at_its_original_time() {
     assert_eq!(off.0, b.instant_for((480 * TICK) as f64));
 }
 
+/// Makes `track` a member of a new VCA Master.
+fn join_vca(s: &mut Session, track: TrackId) -> TrackId {
+    let vca = s.add_track(TrackKind::Vca, ChannelFormat::Mono, None);
+    s.track_mut(track).unwrap().mixer.vca = Some(vca.0);
+    vca
+}
+
 #[test]
-fn mute_and_solo_silence_a_midi_track_and_release_its_notes_but_not_an_instrument_track() {
+fn mute_and_solo_silence_a_tracks_midi_output_and_release_its_notes() {
     let base = Instant::now();
     type Change = fn(&mut Session, TrackId, TrackId);
-    let cases: [(&str, Change, bool); 5] = [
+    let cases: [(&str, Change, bool); 8] = [
         ("mute", |s, t, _| s.track_mut(t).unwrap().mixer.mute = true, true),
         ("another track soloed", |s, _, o| s.track_mut(o).unwrap().mixer.solo = true, true),
         (
@@ -234,6 +241,34 @@ fn mute_and_solo_silence_a_midi_track_and_release_its_notes_but_not_an_instrumen
             },
             true,
         ),
+        (
+            "mute of its VCA",
+            |s, t, _| {
+                let vca = join_vca(s, t);
+                s.track_mut(vca).unwrap().mixer.mute = true;
+            },
+            true,
+        ),
+        (
+            "mute automation of its VCA",
+            |s, t, _| {
+                let vca = join_vca(s, t);
+                let vca = s.track_mut(vca).unwrap();
+                vca.mixer.automation_mode = soundcraft_model::AutomationMode::Read;
+                let lane = vca.lane_mut(&AutoParam::Mute);
+                lane.points = vec![AutomationPoint { at: 0, value: 0.0 }, AutomationPoint { at: 600 * TICK, value: 1.0 }];
+            },
+            true,
+        ),
+        (
+            "mute of its VCA, which is inactive",
+            |s, t, _| {
+                let vca = join_vca(s, t);
+                let vca = s.track_mut(vca).unwrap();
+                (vca.mixer.mute, vca.inactive) = (true, true);
+            },
+            false,
+        ),
         ("nothing", |_, _, _| {}, false),
     ];
     for (case, change, silenced) in cases {
@@ -250,14 +285,13 @@ fn mute_and_solo_silence_a_midi_track_and_release_its_notes_but_not_an_instrumen
             let before = wire.len();
             run(&mut enc, &s, b, Duration::from_millis(310), Duration::from_millis(2000), &mut wire);
             let ons = note_ons(&wire[before..]).len();
-            let muted = silenced && kind == TrackKind::Midi;
-            assert_eq!(ons == 0, muted, "{case} on {kind:?}: {ons} note-ons");
-            if muted {
+            assert_eq!(ons == 0, silenced, "{case} on {kind:?}: {ons} note-ons");
+            if silenced {
                 // Every note it held ended when it went silent, before its own end (from 500 ms).
                 let held = note_ons(&wire[..before]).len();
                 let offs: Vec<_> = wire.iter().filter(|(_, m)| m[0] & 0xf0 == 0x80).collect();
-                assert_eq!(offs.len(), held, "{case}");
-                assert!(offs.iter().all(|(at, _)| *at < base + Duration::from_millis(320)), "{case}: {offs:?}");
+                assert_eq!(offs.len(), held, "{case} on {kind:?}");
+                assert!(offs.iter().all(|(at, _)| *at < base + Duration::from_millis(320)), "{case} on {kind:?}: {offs:?}");
             }
         }
     }
@@ -473,6 +507,70 @@ fn a_track_routed_here_while_playing_is_chased_like_a_locate() {
 }
 
 #[test]
+fn a_track_routed_here_while_playing_plays_nothing_from_before_it_arrived() {
+    let mut s = session();
+    add_track(&mut s, TrackKind::Midi, vec![], vec![], "DIN", 0);
+    // Tick 150 is sample 3750, between the two updates.
+    let late = add_track(&mut s, TrackKind::Midi, vec![note(64, 100, 150, 960)], vec![cc(0, CtrlKind::Cc(7), 70)], "Other", 2);
+    let base = Instant::now();
+    let b = rolling(base, 1, 0);
+    let mut enc = TrackMidi::new("DIN");
+    let mut wire = Wire::new();
+    enc.update(b, base + Duration::from_millis(50), &s, &mut |at, m| wire.push((at, m.to_vec())));
+    MidiOutput::store(&mut s.edit, late, Some(MidiOutput { device: "DIN", channel: 2 }));
+    wire.clear();
+    enc.update(b, base + Duration::from_millis(100), &s, &mut |at, m| wire.push((at, m.to_vec())));
+    // Chased at the play position like a locate, which starts no note that began before it.
+    assert_eq!(bytes(&wire), [vec![0xb2, 7, 70]]);
+}
+
+#[test]
+fn a_note_after_mute_automation_unmutes_a_track_between_two_updates_still_plays() {
+    // Muted by automation up to sample 2000. The updates are at 40 ms (sample 1920, muted) and
+    // 100 ms (sample 4800); the note starts at tick 100, sample 2500, between them and unmuted.
+    let mut s = session();
+    let t = add_track(&mut s, TrackKind::Midi, vec![note(60, 100, 100, 960)], vec![cc(0, CtrlKind::Cc(7), 70)], "DIN", 0);
+    let track = s.track_mut(t).unwrap();
+    track.mixer.automation_mode = soundcraft_model::AutomationMode::Read;
+    track.lane_mut(&AutoParam::Mute).points =
+        vec![AutomationPoint { at: 0, value: 1.0 }, AutomationPoint { at: 2000, value: 1.0 }, AutomationPoint { at: 2001, value: 0.0 }];
+    let base = Instant::now();
+    let b = rolling(base, 1, 0);
+    let mut enc = TrackMidi::new("DIN");
+    let mut wire = Wire::new();
+    enc.update(b, base + Duration::from_millis(40), &s, &mut |at, m| wire.push((at, m.to_vec())));
+    assert!(wire.is_empty(), "muted: {wire:?}");
+    enc.update(b, base + Duration::from_millis(100), &s, &mut |at, m| wire.push((at, m.to_vec())));
+    // The controller it set while muted first, then the note that began after the unmute: its
+    // own deadline, not the update's.
+    assert_eq!(bytes(&wire), [vec![0xb0, 7, 70], vec![0x90, 60, 100]]);
+    assert!(wire[1].0 < base + Duration::from_millis(100), "on time: {wire:?}");
+}
+
+#[test]
+fn a_controller_changed_while_mute_automation_held_a_track_in_the_same_interval_reaches_its_next_note() {
+    // As above, with the volume changed at tick 78 (sample 1950), after the update at sample 1920
+    // and before the unmute at sample 2001. The note at tick 100 plays with that volume.
+    let mut s = session();
+    let ctrls = vec![cc(0, CtrlKind::Cc(7), 70), cc(78, CtrlKind::Cc(7), 99), cc(90, CtrlKind::Cc(10), 5)];
+    let t = add_track(&mut s, TrackKind::Midi, vec![note(60, 100, 100, 960)], ctrls, "DIN", 0);
+    let track = s.track_mut(t).unwrap();
+    track.mixer.automation_mode = soundcraft_model::AutomationMode::Read;
+    track.lane_mut(&AutoParam::Mute).points =
+        vec![AutomationPoint { at: 0, value: 1.0 }, AutomationPoint { at: 2000, value: 1.0 }, AutomationPoint { at: 2001, value: 0.0 }];
+    let base = Instant::now();
+    let b = rolling(base, 1, 0);
+    let mut enc = TrackMidi::new("DIN");
+    let mut wire = Wire::new();
+    enc.update(b, base + Duration::from_millis(40), &s, &mut |at, m| wire.push((at, m.to_vec())));
+    assert!(wire.is_empty(), "muted: {wire:?}");
+    enc.update(b, base + Duration::from_millis(100), &s, &mut |at, m| wire.push((at, m.to_vec())));
+    // The volume of the muted part is chased, the pan after the unmute plays in order, both
+    // before the note.
+    assert_eq!(bytes(&wire), [vec![0xb0, 7, 99], vec![0xb0, 10, 5], vec![0x90, 60, 100]]);
+}
+
+#[test]
 fn a_timing_loss_before_a_stop_does_not_restart_the_next_pass() {
     // The timing was lost while playing, then the transport stopped before the next update. The
     // next pass starts once: its notes are not cut by a second start one update later.
@@ -513,6 +611,31 @@ fn a_reconnect_quieting_that_did_not_go_out_is_sent_again_on_the_next_reopen() {
     // This time the port took it: the reopen after that has nothing to make good.
     enc.delivered();
     assert!(reopen(&mut enc, 3600).is_empty());
+}
+
+#[test]
+fn a_reopened_port_is_quieted_at_once_without_waiting_for_a_presentation() {
+    // MIDI Thru may play on the channel before the next usable presentation: the quieting goes
+    // out when the port opens, not later, where it would end a note the player just struck.
+    let base = Instant::now();
+    let mut s = session();
+    add_track(&mut s, TrackKind::Midi, vec![note(60, 100, 0, 9600)], vec![], "DIN", 3);
+    let b = rolling(base, 1, 0);
+    let mut enc = TrackMidi::new("DIN");
+    let mut wire = Wire::new();
+    run(&mut enc, &s, b, Duration::ZERO, Duration::from_millis(100), &mut wire);
+    enc.reset();
+    let mut quiet = Vec::new();
+    enc.quiet(&mut |m| quiet.push(m.to_vec()));
+    assert_eq!(quiet, [vec![0xb3, 64, 0], vec![0xb3, 123, 0]]);
+    wire.clear();
+    run(&mut enc, &s, b, Duration::from_millis(500), Duration::from_millis(1100), &mut wire);
+    assert!(!bytes(&wire).contains(&vec![0xb3, 123, 0]), "not sent again by the update: {wire:?}");
+    // Not delivered (the port failed again): the next reopen quiets the channel again.
+    enc.reset();
+    let mut again = Vec::new();
+    enc.quiet(&mut |m| again.push(m.to_vec()));
+    assert_eq!(again, [vec![0xb3, 64, 0], vec![0xb3, 123, 0]]);
 }
 
 #[test]

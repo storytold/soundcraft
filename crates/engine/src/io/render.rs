@@ -1,5 +1,8 @@
-use super::import::{RenderFolder, add_source};
-pub(crate) use super::import::{add_rendered, begin_rendered, end_rendered};
+pub(crate) use super::import::{
+    RENDER_BLOCK, Render, RenderOut, RenderedFiles, add_rendered, add_whole, begin_rendered, copy_blocks, end_rendered, go_on, render_audio,
+    render_audio_and_tail, take_rendered,
+};
+use super::import::{RenderFolder, add_source, collect_blocks};
 #[cfg(test)]
 use super::midi::{MAX_MIDI_METERS, MAX_MIDI_TEMPOS, MAX_MIDI_TRACKS, import_midi_bytes};
 use super::{AudioBuffer, Clip, ClipContent, Engine, EngineError, FileFormat, Range, Result, Samples, Session, TrackId, TrackKind};
@@ -7,6 +10,57 @@ use soundcraft_model::{AutoParam, AutomationLane, AutomationPoint, Mixer};
 
 use soundcraft_model::SourceId;
 use std::collections::HashSet;
+
+/// A plugin a render is without because it could not be loaded.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
+pub struct MissingPlugin {
+    /// Its name, or its id when that isn't known.
+    pub plugin: String,
+    pub track: String,
+    pub reason: String,
+    /// Tells two of the same name apart.
+    #[serde(skip)]
+    pub place: (TrackId, usize),
+}
+
+/// Adds the plugins in `slots` of `s` to `missing`, each once.
+pub(crate) fn note_missing_plugins(missing: &mut Vec<MissingPlugin>, s: &Session, slots: &[(TrackId, usize)]) {
+    for (track, slot) in slots {
+        let Some(t) = s.track(*track) else { continue };
+        let insert = if *slot == soundcraft_mix::INSTRUMENT_SLOT { &t.instrument } else { t.mixer.inserts.get(*slot).unwrap_or(&None) };
+        let Some(insert) = insert else { continue };
+        // One that is switched off after a crash is named in `left_out` instead.
+        if crate::cmd::clap::held_name(&insert.plugin).is_some() {
+            continue;
+        }
+        let one = MissingPlugin {
+            plugin: crate::cmd::hosted_plugin_name(&insert.plugin),
+            track: t.name.clone(),
+            reason: crate::cmd::no_plugin(&insert.plugin),
+            place: (*track, *slot),
+        };
+        if !missing.contains(&one) {
+            missing.push(one);
+        }
+    }
+}
+
+/// Puts `missing` in a command's `reply` as `missing_plugins`, and says it in its `warning`.
+pub(crate) fn report_missing_plugins(reply: &mut serde_json::Value, missing: &[MissingPlugin]) {
+    let text = match missing {
+        [] => return,
+        [one] => format!("{} on {} could not be loaded, so the result is without it", one.plugin, one.track),
+        many => {
+            let names: Vec<String> = many.iter().map(|m| format!("{} on {}", m.plugin, m.track)).collect();
+            format!("{} plugins could not be loaded, so the result is without them: {}", many.len(), names.join(", "))
+        }
+    };
+    reply["warning"] = match reply["warning"].as_str() {
+        Some(other) => format!("{other}; {text}").into(),
+        None => text.into(),
+    };
+    reply["missing_plugins"] = serde_json::json!(missing);
+}
 
 /// Render one track and reject unreadable streamed media before replacing or exporting audio.
 pub(crate) fn render_track_checked(
@@ -22,6 +76,41 @@ pub(crate) fn render_track_checked(
         return Err(EngineError::Io(format!("{label}: a streamed source could not be read")));
     }
     Ok(audio)
+}
+
+/// Hands the clips of `track` over `range` to `out` as [`soundcraft_mix::render_clips`] renders them,
+/// a block at a time, and fails like [`render_track_checked`] when streamed media can't be read.
+pub(crate) fn render_clips_to(s: &Session, track: TrackId, range: Range, label: &str, out: &mut RenderOut) -> Result<()> {
+    let mut render = soundcraft_mix::ClipsRender::new(s, track, range);
+    checked_blocks(s, track, range, label, || {
+        while let Some((block, n)) = render.next_block(RENDER_BLOCK) {
+            out(block, n)?;
+        }
+        Ok(())
+    })
+}
+
+/// All of what [`render_clips_to`] hands over, in memory: at most what one offline render holds.
+pub(crate) fn render_clips_whole(s: &Session, track: TrackId, range: Range, label: &str) -> Result<Vec<Vec<f32>>> {
+    render_clips_within(s, track, range, label, soundcraft_mix::MAX_RENDER_SAMPLES)
+}
+
+/// [`render_clips_whole`] of at most `most` samples, all channels together: memory is taken for no
+/// more than that, however long the range is.
+fn render_clips_within(s: &Session, track: TrackId, range: Range, label: &str, most: usize) -> Result<Vec<Vec<f32>>> {
+    let channels = s.track(track).map_or(1, |t| t.channels().max(1));
+    let frames = usize::try_from(range.len()).unwrap_or(0).min(most / channels);
+    let range = Range::new(range.start, range.start.saturating_add(Samples::try_from(frames).unwrap_or(Samples::MAX)));
+    collect_blocks(channels, frames, |out| render_clips_to(s, track, range, label, out))
+}
+
+fn checked_blocks(s: &Session, track: TrackId, range: Range, label: &str, render: impl FnOnce() -> Result<()>) -> Result<()> {
+    let before = soundcraft_mix::track_read_failures(s, track, range);
+    render()?;
+    if soundcraft_mix::track_read_failures(s, track, range) > before {
+        return Err(EngineError::Io(format!("{label}: a streamed source could not be read")));
+    }
+    Ok(())
 }
 
 /// A plugin that put out NaN or infinity while it was rendered: the mixer silences that block and
@@ -72,10 +161,15 @@ pub(crate) fn missing_audio(s: &Session, heard: &HashSet<TrackId>, range: Range)
         let offset = soundcraft_mix::midi_offset(s, t);
         let shifted = Range::new(range.start.saturating_sub(offset), range.end.saturating_sub(offset));
         let plays = |c: &&Clip| !c.muted && c.range().overlaps(if matches!(c.content, ClipContent::Midi { .. }) { &shifted } else { &range });
-        // A plugin's sample is heard only while its track plays something; a track without a playlist is fed by others.
-        let sounding = !t.kind.has_playlist() || t.clips().iter().any(|c| plays(&c));
+        // A track that monitors the bus that is its input plays that instead of its clips (`tracks_heard_in`).
+        let on_bus = soundcraft_mix::can_play_bus(t) && t.mixer.input_monitor;
+        // A plugin's sample is heard only while its track plays something; a track without a playlist, or one on a bus, is
+        // fed by others.
+        // A note can ring on into the range from a clip that ends before it.
+        let rings = || !soundcraft_mix::notes_ringing_at(s, t, shifted.start).is_empty();
+        let sounding = on_bus || !t.kind.has_playlist() || t.clips().iter().any(|c| plays(&c)) || rings();
         let samples = crate::track_plugins(t).filter(|plugin| sounding && plugin.active && !plugin.bypass).filter_map(|plugin| plugin.sample);
-        let clips = t.clips().iter().filter(plays).filter_map(Clip::source);
+        let clips = t.clips().iter().filter(|c| !on_bus && plays(c)).filter_map(Clip::source);
         for source in clips.chain(samples).filter(|source| s.pool.get(*source).is_none()) {
             let place = (t.id, source);
             if seen.insert(place) {
@@ -107,7 +201,7 @@ pub(crate) fn report_missing_audio(reply: &mut serde_json::Value, missing: &[Mis
 }
 
 /// Adds `text` to the `warning` of a command's answer, after one already there.
-fn add_warning(reply: &mut serde_json::Value, text: String) {
+pub(super) fn add_warning(reply: &mut serde_json::Value, text: String) {
     reply["warning"] = match reply["warning"].as_str() {
         Some(other) => format!("{other}; {text}").into(),
         None => text.into(),
@@ -166,15 +260,12 @@ pub fn consolidate(e: &mut Engine, cmd: &str, t: TrackId, r: Range) -> Result<bo
     }
     let r = Range::new(start, start + len);
     refuse_missing_audio(s, cmd, t, r)?;
-    let audio = render_track_checked(s, t, r, &tr.name, soundcraft_mix::render_clips)?;
-    if audio.iter().any(|ch| ch.len() as i64 != len) {
-        return Err(EngineError::Internal(cmd.to_string(), "consolidate rendered the wrong length".into()));
-    }
     let name = format!("{}_consolidated", tr.name);
-    let buf = AudioBuffer { sample_rate: s.sample_rate.hz(), channels: audio };
-    let folder = RenderFolder::for_session(e);
+    let run = |out: &mut RenderOut| render_clips_to(s, t, r, &tr.name, out);
+    let frames = usize::try_from(len).unwrap_or(usize::MAX);
+    let audio = render_audio(s, RenderFolder::for_session(e).as_ref(), &Render { name: &name, channels: tr.channels().max(1), frames, run: &run })?;
     let s = e.session_mut();
-    let src = add_rendered(s, folder.as_ref(), &name, buf);
+    let src = add_rendered(s, &name, audio);
     crate::edit::clear_range(s, t, r, false);
     let cid = s.new_clip_id();
     crate::edit::place_clip(s, t, Clip::audio(cid, name, src, 0, r.start, r.len()));
@@ -266,11 +357,13 @@ pub fn render_clip_gain(e: &mut Engine, cmd: &str, id: soundcraft_model::ClipId,
     if !effects {
         tmp.edit.set_flag(&format!("clip_fx.bypass.{}", id.0), true);
     }
-    let audio = render_track_checked(&tmp, t, c.range(), &c.name, soundcraft_mix::render_clips)?;
-    let buf = AudioBuffer { sample_rate: s.sample_rate.hz(), channels: audio };
-    let folder = RenderFolder::for_session(e);
+    let name = format!("{}_gain", c.name);
+    let run = |out: &mut RenderOut| render_clips_to(&tmp, t, c.range(), &c.name, out);
+    let channels = s.track(t).map_or(1, |x| x.channels().max(1));
+    let frames = usize::try_from(c.range().len()).unwrap_or(0);
+    let audio = render_audio(s, RenderFolder::for_session(e).as_ref(), &Render { name: &name, channels, frames, run: &run })?;
     let s = e.session_mut();
-    let src = add_rendered(s, folder.as_ref(), &format!("{}_gain", c.name), buf);
+    let src = add_rendered(s, &name, audio);
     if let Some(cl) = s.find_clip_mut(id) {
         cl.content = ClipContent::Audio { source: src, offset: 0 };
         if !bypassed {
@@ -283,6 +376,32 @@ pub fn render_clip_gain(e: &mut Engine, cmd: &str, id: soundcraft_model::ClipId,
     }
     crate::cmd::more_util::audio_rendered(s, &c, c.length);
     Ok(true)
+}
+
+/// The last tick a note of `clip` can reach (see [`soundcraft_mix::MOST_RING_SECS`]).
+pub(crate) fn last_ring_tick(s: &Session, clip: &Clip) -> i64 {
+    s.tempo.samples_to_ticks(clip.end().saturating_add(s.sample_rate.samples(soundcraft_mix::MOST_RING_SECS)), s.sample_rate)
+}
+
+/// The end of the last clip of `t`, or of its last note if that is later. 0 without clips.
+fn track_end(s: &Session, t: &soundcraft_model::Track) -> Samples {
+    let end = t.clips().iter().map(Clip::end).max().unwrap_or(0);
+    end.max(soundcraft_mix::notes_end(s, t, s.sample_rate.samples(soundcraft_mix::MOST_RING_SECS)))
+}
+
+/// Whether anything of `t` can reach the mix: it isn't muted, or it has a send before the fader that
+/// goes somewhere, which plays on under a mute.
+fn may_be_heard(t: &soundcraft_model::Track) -> bool {
+    !t.mixer.mute || t.mixer.sends.iter().flatten().any(|send| send.pre_fader && send.target != soundcraft_model::Route::None)
+}
+
+/// Where the session stops sounding: the end of the last clip, or of the last note, which can be
+/// longer than its clip. What a bounce without a range covers, so a note alone never makes that
+/// longer than a bounce can be.
+pub fn sounding_end(s: &Session) -> Samples {
+    let end = s.content_end();
+    let notes = s.tracks.iter().filter(|t| t.instrument.is_some() && !t.inactive && may_be_heard(t)).map(|t| track_end(s, t)).max().unwrap_or(0);
+    end.max(notes.min(s.sample_rate.samples(super::MAX_BOUNCE_SECS)))
 }
 
 /// Move the curve of `lane` along with the sound it acts on. Each `(from, by)` holds from sample `from` to the next one's:
@@ -348,8 +467,8 @@ fn stereo_pan_lanes(lane: &AutomationLane) -> [AutomationLane; 2] {
 }
 
 /// Commit a track's inserts into a new audio track (Track › Commit). Plugins that drop out of the
-/// render are added to `failed`.
-pub fn commit_track(e: &mut Engine, t: TrackId, failed: &mut Vec<FailedPlugin>) -> Result<Option<TrackId>> {
+/// render are added to `failed`, and those that could not be loaded to `missing`.
+pub fn commit_track(e: &mut Engine, t: TrackId, failed: &mut Vec<FailedPlugin>, missing: &mut Vec<MissingPlugin>) -> Result<Option<TrackId>> {
     let s = e.session();
     let Some(tr) = s.track(t) else { return Ok(None) };
     // A MIDI track with an instrument of its own sounds as an instrument track does.
@@ -359,53 +478,54 @@ pub fn commit_track(e: &mut Engine, t: TrackId, failed: &mut Vec<FailedPlugin>) 
     if !sounds || tr.kind == TrackKind::Master || tr.inactive {
         return Ok(None);
     }
-    let end = tr.clips().iter().map(Clip::end).max().unwrap_or(0);
+    let end = track_end(s, tr);
     if end <= 0 {
         return Ok(None);
     }
     let fmt = tr.format;
-    if fmt.channels() > soundcraft_mix::MAX_CHANNELS {
-        return Err(EngineError::BadParams(
-            "track.commit".into(),
-            format!("track commit supports at most {} channels; cannot render {}", soundcraft_mix::MAX_CHANNELS, fmt.label()),
-        ));
-    }
     let too_long = || EngineError::BadParams("track.commit".into(), format!("`{}` is too long to commit within the offline render limit", tr.name));
-    let end = end.checked_add(s.sample_rate.samples(2.0)).ok_or_else(too_long)?;
-    let frames = usize::try_from(end).map_err(|_| too_long())?;
+    let least = end.checked_add(s.sample_rate.samples(2.0)).ok_or_else(too_long)?;
+    let longest = end.checked_add(s.sample_rate.samples(soundcraft_mix::MAX_TAIL_SECS)).ok_or_else(too_long)?;
     // The shared renderer uses a stereo main mix for a mono track, too, and may fold it back to mono.
     // Reject requests it would truncate before rendering or replacing the source track.
-    if frames > soundcraft_mix::MAX_RENDER_SAMPLES / fmt.channels().max(2) {
+    let limit = Samples::try_from(soundcraft_mix::MAX_RENDER_SAMPLES / fmt.channels().max(2)).unwrap_or(Samples::MAX);
+    if least > limit {
         return Err(too_long());
     }
     // An instrument plays in stereo on a mono track, too.
     let fmt = soundcraft_mix::strip_processing_format(tr, fmt.channels());
-    let range = Range::new(0, end);
+    let range = Range::new(0, longest.min(limit));
     refuse_missing_audio(s, "track.commit", t, range)?;
     // An insert that is off or bypassed isn't heard, so its sample isn't needed.
     let inserts = tr.mixer.inserts.iter().flatten().filter(|i| i.active && !i.bypass);
     if tr.instrument.iter().chain(inserts).filter_map(|i| i.sample).any(|sample| s.pool.get(sample).is_none()) {
         return Err(EngineError::BadParams("track.commit".into(), format!("a sample is unavailable for a plug-in on `{}`", tr.name)));
     }
-    let mut late = Vec::new();
-    let mut slots = Vec::new();
-    let audio = render_track_checked(s, t, range, &tr.name, |s, t, range| {
-        let render = soundcraft_mix::render_track_pre_fader(s, t, range);
-        late = render.late;
-        slots = render.failed;
-        render.audio
-    })?;
-    note_failed_plugins(failed, s, &slots);
-    if audio.len() != fmt.channels() || audio.iter().any(|channel| channel.len() != frames) {
-        return Err(EngineError::Io("track commit did not render the complete channel format and range".into()));
-    }
     let name = format!("{}.cm", tr.name);
+    let played = std::cell::RefCell::new(crate::hosted::Played::default());
+    let run = |out: &mut RenderOut| {
+        checked_blocks(s, t, range, &tr.name, || {
+            let done = crate::hosted::render_pre_fader(s, t, range, least, out)?;
+            // What still gets quieter after the longest tail ends there.
+            if !done.rung_out && longest > limit {
+                return Err(too_long());
+            }
+            played.replace(done);
+            Ok(())
+        })
+    };
+    let frames = usize::try_from(least).map_err(|_| too_long())?;
+    let render = Render { name: &name, channels: fmt.channels(), frames, run: &run };
+    let audio = render_audio_and_tail(s, RenderFolder::for_session(e).as_ref(), &render)?;
+    let played = played.into_inner();
+    note_failed_plugins(failed, s, &played.failed);
+    note_missing_plugins(missing, s, &played.missing);
     let (mut mixer, mut automation) = (tr.mixer.clone(), tr.automation.clone());
     automation.retain(|lane| !matches!(lane.param, AutoParam::Plugin { slot, .. } if slot != u8::MAX));
     // The mixer reads a curve where its sound comes from on the timeline (docs/send-automation.md). Where the clip is
     // late against the timeline it can't tell that any more, so the points go with the sound.
     for lane in &mut automation {
-        move_curve(lane, &late);
+        move_curve(lane, &played.late);
     }
     if fmt.channels() > tr.channels() {
         mixer.pan = soundcraft_mix::mono_instrument_pan(mixer.pan.first().copied().unwrap_or(0.0)).to_vec();
@@ -413,10 +533,9 @@ pub fn commit_track(e: &mut Engine, t: TrackId, failed: &mut Vec<FailedPlugin>) 
         automation.retain(|lane| !matches!(lane.param, AutoParam::Pan(_)));
         automation.extend(pan.into_iter().flatten());
     }
-    let buf = AudioBuffer { sample_rate: s.sample_rate.hz(), channels: audio };
-    let folder = RenderFolder::for_session(e);
     let s = e.session_mut();
-    let src = add_rendered(s, folder.as_ref(), &name, buf);
+    let src = add_rendered(s, &name, audio);
+    let length = s.source(src).and_then(|made| Samples::try_from(made.frames).ok()).unwrap_or(least);
     let nt = s.add_track(TrackKind::Audio, fmt, Some(&name));
     if let (Some(idx), Some(new_idx)) = (s.track_index(t), s.track_index(nt)) {
         let tr = s.tracks.remove(new_idx);
@@ -430,7 +549,7 @@ pub fn commit_track(e: &mut Engine, t: TrackId, failed: &mut Vec<FailedPlugin>) 
         ntr.mixer = Mixer { input, record_arm, input_monitor, trim_db, phase_invert, inserts, ..mixer };
         ntr.automation = automation;
         if let Some(pl) = ntr.playlist_mut() {
-            pl.clips.push(Clip::audio(cid, name, src, 0, 0, range.len()));
+            pl.clips.push(Clip::audio(cid, name, src, 0, 0, length));
         }
     }
     // What moves the other tracks of a group moves the new track in place of the old one, which is hidden now.
@@ -883,6 +1002,18 @@ mod long_render_tests {
         e.execute("edit.consolidate", &json!({"tracks": [track], "start": 0, "end": LEN})).unwrap();
     }
 
+    /// However long the range is, a render held in memory takes no more of it than it may, and that
+    /// much of it is the same.
+    #[test]
+    fn a_render_in_memory_takes_no_more_than_the_limit() {
+        let (e, t, _) = session_with_a_clip();
+        let (s, t, most) = (e.session(), TrackId(t), 3_000);
+        let some = render_clips_within(s, t, Range::new(0, soundcraft_time::MAX_POSITION), "Vox", most).unwrap();
+        assert!(some.iter().map(Vec::capacity).sum::<usize>() <= most);
+        let all = render_clips_whole(s, t, Range::new(0, LEN), "Vox").unwrap();
+        assert!(!some[0].is_empty() && some.iter().zip(&all).all(|(some, all)| all.starts_with(some)));
+    }
+
     /// Every command that renders audio leaves a long result on disk, not in memory,
     /// once the session has a folder, and it sounds the same as one held in memory. Undo, Redo, the
     /// next save and opening the session again all use that one file.
@@ -891,12 +1022,16 @@ mod long_render_tests {
         let dir = Dir::new("saved");
         // The clip itself is held in memory while the session is first saved.
         type Params = fn(u64, u64) -> Value;
-        let commands: [(&str, Params); 10] = [
+        let commands: [(&str, Params); 14] = [
             ("edit.consolidate", |t, _| json!({"tracks": [t], "start": 0, "end": LEN})),
             ("clip.gain_render", |_, c| json!({"clips": [c]})),
             ("track.commit", |t, _| json!({"tracks": [t]})),
             ("track.split_into_mono", |t, _| json!({"tracks": [t]})),
             ("audiosuite.process", |_, c| json!({"process": "reverse", "clips": [c]})),
+            ("audiosuite.process", |_, c| json!({"process": "invert", "clips": [c]})),
+            ("audiosuite.process", |_, c| json!({"process": "gain", "params": {"db": 3.0}, "clips": [c]})),
+            ("audiosuite.process", |_, c| json!({"process": "duplicate", "clips": [c]})),
+            ("audiosuite.process", |_, c| json!({"process": "maximizer", "clips": [c]})),
             ("audiosuite.process", |t, _| json!({"process": "signal_generator", "tracks": [t], "start": 0, "end": LEN})),
             ("edit.tce_to_timeline", |_, c| json!({"clips": [c], "start": 0, "end": LEN * 2})),
             ("clip.effects_render", |_, c| json!({"clips": [c]})),
@@ -941,6 +1076,21 @@ mod long_render_tests {
             assert!(open_session(&mut back, dir.session(&name)).unwrap().is_empty(), "{what}");
             assert!(mix(&back) == sound, "{what}: opened again");
         }
+    }
+
+    /// Each new track gets its own channel, also where the audio split plays from disk itself.
+    #[test]
+    fn splitting_audio_that_plays_from_disk_keeps_left_and_right_apart() {
+        let dir = Dir::new("split");
+        let (mut e, t, _) = session_with_a_clip();
+        let want = samples(&e, e.session().sources[0].id);
+        save_session(&mut e, &dir.session("Song")).unwrap();
+        let _threshold = StreamThreshold::set(1_000);
+        open_session(&mut e, dir.session("Song")).unwrap();
+        assert!(soundcraft_mix::streamed(&audio(&e, e.session().sources[0].id)).is_some());
+        e.execute("track.split_into_mono", &json!({"tracks": [t]})).unwrap();
+        let split: Vec<Vec<f32>> = e.session().sources[1..].iter().flat_map(|s| samples(&e, s.id)).collect();
+        assert!(split == want);
     }
 
     /// Undo can bring back a document from before a Save As. What is rendered then still belongs to
@@ -1146,5 +1296,486 @@ mod long_render_tests {
             assert!(open_session(&mut back, dir.session(&name)).unwrap().is_empty());
             assert!(mix(&back) == sound, "blocked: {blocked}");
         }
+    }
+
+    /// A disk that fills up while a render is written to it: the part written goes, and the render
+    /// is held in memory, as in a folder that can't be written.
+    #[test]
+    fn a_disk_that_fills_up_halfway_leaves_no_part_of_the_render() {
+        use super::super::import::BLOCKS_UNTIL_FULL;
+        let dir = Dir::new("full");
+        let (mut e, t, _) = session_with_a_clip();
+        let sound = mix(&e);
+        save_session(&mut e, &dir.session("Song")).unwrap();
+        let files = dir.audio_files("Song").len();
+        let _threshold = StreamThreshold::set(1_000);
+        for blocks in [0, 3] {
+            BLOCKS_UNTIL_FULL.set(Some(blocks));
+            consolidate_all(&mut e, t);
+            let left = BLOCKS_UNTIL_FULL.take();
+            assert_eq!(left, Some(0), "the render got as far as the full disk");
+            let src = e.session().sources.last().unwrap();
+            assert!(src.unsaved && soundcraft_mix::streamed(&audio(&e, src.id)).is_none());
+            assert_eq!(dir.audio_files("Song").len(), files);
+            assert!(mix(&e) == sound);
+            assert!(e.undo());
+        }
+    }
+
+    /// A render that stops halfway, whatever stops it, leaves no file and nothing in the session.
+    #[test]
+    fn a_render_that_stops_halfway_leaves_no_file() {
+        let dir = Dir::new("stops");
+        let (mut e, ..) = session_with_a_clip();
+        save_session(&mut e, &dir.session("Song")).unwrap();
+        let files = dir.audio_files("Song").len();
+        let _threshold = StreamThreshold::set(1_000);
+        let folder = RenderFolder::for_session(&e);
+        type Stop = fn() -> Result<()>;
+        let stops: [Stop; 3] = [|| Err(EngineError::Io("the source is gone".into())), || panic!("a plugin fell over"), || Ok(())];
+        for (n, stop) in stops.into_iter().enumerate() {
+            let during = std::cell::Cell::new(0);
+            let run = |out: &mut RenderOut| {
+                out(&[vec![0.5; 4_000]], 4_000)?;
+                during.set(dir.audio_files("Song").len());
+                stop()
+            };
+            let render = Render { name: "Vox", channels: 1, frames: 8_000, run: &run };
+            let made = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| render_audio(e.session(), folder.as_ref(), &render).map(|_| ())));
+            assert_eq!(during.get(), files + 1, "stop {n}: it is written as it is made");
+            assert!(!matches!(made, Ok(Ok(()))), "stop {n}");
+            assert_eq!(dir.audio_files("Song").len(), files, "stop {n}");
+        }
+    }
+
+    /// A clip whose file breaks while it is rendered fails the command, and the session is as before.
+    #[test]
+    fn a_clip_that_cannot_be_read_leaves_no_file() {
+        let dir = Dir::new("unread");
+        let (mut e, t, c) = session_with_a_clip();
+        save_session(&mut e, &dir.session("Song")).unwrap();
+        let _threshold = StreamThreshold::set(1_000);
+        open_session(&mut e, dir.session("Song")).unwrap();
+        let played = soundcraft_mix::streamed(&audio(&e, e.session().sources[0].id)).unwrap().path().to_path_buf();
+        // (cut short behind the back of the session that plays it)
+        std::fs::OpenOptions::new().write(true).open(&played).unwrap().set_len(60_000).unwrap();
+        let before = (e.session().sources.len(), dir.audio_files("Song").len());
+        for (command, params) in [
+            ("edit.consolidate", json!({"tracks": [t], "start": 0, "end": LEN})),
+            ("clip.gain_render", json!({"clips": [c]})),
+            ("track.commit", json!({"tracks": [t]})),
+            ("track.split_into_mono", json!({"tracks": [t]})),
+            ("audiosuite.process", json!({"process": "invert", "clips": [c]})),
+            ("audiosuite.process", json!({"process": "maximizer", "clips": [c]})),
+        ] {
+            assert!(e.execute(command, &params).is_err(), "{command}");
+            assert_eq!((e.session().sources.len(), dir.audio_files("Song").len()), before, "{command}");
+        }
+    }
+
+    fn offered(e: &mut Engine, command: &str, params: &Value) {
+        let done = e.work(command, params).unwrap().run().unwrap();
+        assert!(e.offer_work(done), "{command}");
+    }
+
+    /// The tail of a reverb goes to disk with the rest of a long commit, as long and as loud as one held in memory.
+    #[test]
+    fn the_tail_of_a_commit_is_whole_on_disk_too() {
+        let dir = Dir::new("tail");
+        let made = |saved: bool, apart: bool| {
+            let (mut e, t, _) = session_with_a_clip();
+            let reverb = json!({"track": t, "slot": 0, "plugin": "room_reverb", "params": {"decay": 4.0, "mix": 100.0}});
+            e.execute("mix.insert", &reverb).unwrap();
+            if saved {
+                save_session(&mut e, &dir.session(&format!("Song {apart}"))).unwrap();
+            }
+            let _threshold = StreamThreshold::set(1_000);
+            let commit = json!({"tracks": [t]});
+            if apart {
+                offered(&mut e, "track.commit", &commit);
+            }
+            e.execute("track.commit", &commit).unwrap();
+            let src = e.session().sources.last().unwrap();
+            let clip = e.session().track_by_name("Vox.cm").unwrap().clips()[0].range();
+            assert_eq!(clip, Range::new(0, src.frames as i64));
+            assert_eq!(soundcraft_mix::streamed(&audio(&e, src.id)).is_some(), saved);
+            samples(&e, src.id)
+        };
+        let held = made(false, false);
+        assert!(held[0].len() as i64 > LEN + 3 * 48_000, "{}", held[0].len());
+        for apart in [false, true] {
+            assert!(made(true, apart) == held, "apart: {apart}");
+        }
+    }
+
+    type Call = (&'static str, fn(u64, u64) -> Value);
+
+    /// What can run on a worker thread: one of each kind.
+    const APART: [Call; 10] = [
+        ("edit.consolidate", |t, _| json!({"tracks": [t], "start": 0, "end": LEN})),
+        ("audiosuite.process", |_, c| json!({"process": "gain", "params": {"db": 3.0}, "clips": [c]})),
+        ("audiosuite.process", |_, c| json!({"process": "maximizer", "clips": [c]})),
+        ("audiosuite.process", |_, c| json!({"process": "normalize", "clips": [c]})),
+        ("audiosuite.process", |_, c| json!({"process": "pitch_shift", "params": {"semitones": 3.0}, "clips": [c]})),
+        ("audiosuite.process", |t, _| json!({"process": "signal_generator", "tracks": [t], "start": 0, "end": LEN})),
+        ("track.commit", |t, _| json!({"tracks": [t]})),
+        ("track.split_into_mono", |t, _| json!({"tracks": [t]})),
+        ("clip.gain_render", |_, c| json!({"clips": [c]})),
+        ("clip.effects_render", |_, c| json!({"clips": [c]})),
+    ];
+
+    /// Run on a worker thread, a command does what it does run at once: the same document and audio,
+    /// one step with the same name, the same answer. The session's own audio is shared, not copied.
+    #[test]
+    fn a_command_run_apart_does_the_same() {
+        let dir = Dir::new("apart");
+        for (n, (command, params)) in APART.into_iter().enumerate() {
+            for saved in [false, true] {
+                let what = format!("{command} ({n}, saved: {saved})");
+                let make = |name: &str| {
+                    let (mut e, t, c) = session_with_a_clip();
+                    if saved {
+                        save_session(&mut e, &dir.session(name)).unwrap();
+                    }
+                    (e, params(t, c))
+                };
+                let (mut at_once, p) = make(&format!("A{n}"));
+                let (mut e, _) = make(&format!("B{n}"));
+                let _threshold = StreamThreshold::set(1_000);
+                let answer = at_once.execute(command, &p).unwrap();
+
+                let before = e.session_arc();
+                let work = e.work(command, &p).unwrap();
+                let follow = work.follow();
+                let done = std::thread::scope(|s| {
+                    let run = || {
+                        let _threshold = StreamThreshold::set(1_000);
+                        work.run()
+                    };
+                    s.spawn(run).join().unwrap().unwrap()
+                });
+                assert!(Arc::ptr_eq(&before, &e.session_arc()), "{what}: the session changed before the result was used");
+                assert!(follow.progress() > 0.9, "{what}: {}", follow.progress());
+                assert!(e.offer_work(done), "{what}");
+                assert_eq!(e.execute(command, &p).unwrap(), answer, "{what}");
+
+                assert_eq!(e.session().tracks, at_once.session().tracks, "{what}");
+                assert_eq!(e.undo_history(), at_once.undo_history(), "{what}");
+                assert_eq!(e.journal, at_once.journal, "{what}");
+                assert!(mix(&e) == mix(&at_once), "{what}: it sounds different");
+                let first = e.session().sources[0].id;
+                assert!(Arc::ptr_eq(&audio(&e, first), before.pool.get(first).unwrap()), "{what}: the audio was copied");
+                let made = e.session().sources.last().unwrap().id;
+                assert_eq!(soundcraft_mix::streamed(&audio(&e, made)).is_some(), saved, "{what}");
+                let after = e.session_arc();
+                assert!(e.undo() && e.session().tracks == before.tracks && e.redo() && e.session().tracks == after.tracks, "{what}");
+            }
+        }
+    }
+
+    /// Cancelled, failed, never used, or no longer fitting: the session stays as it was, and the files
+    /// it wrote are gone.
+    #[test]
+    fn a_command_run_apart_and_not_used_leaves_nothing() {
+        let dir = Dir::new("unused");
+        for (n, (command, params)) in APART.into_iter().enumerate() {
+            let what = format!("{command} ({n})");
+            let (mut e, t, c) = session_with_a_clip();
+            let name = format!("Song{n}");
+            save_session(&mut e, &dir.session(&name)).unwrap();
+            let (files, p) = (dir.audio_files(&name), params(t, c));
+            let _threshold = StreamThreshold::set(1_000);
+            let before = e.session_arc();
+
+            let work = e.work(command, &p).unwrap();
+            work.follow().cancel();
+            assert!(work.run().is_err(), "{what}");
+            assert_eq!(dir.audio_files(&name), files, "{what}: cancelled");
+
+            let done = e.work(command, &p).unwrap().run().unwrap();
+            assert!(dir.audio_files(&name).len() > files.len(), "{what}");
+            drop(done);
+            assert_eq!(dir.audio_files(&name), files, "{what}: dropped");
+            assert!(Arc::ptr_eq(&before, &e.session_arc()) && !e.can_undo(), "{what}");
+
+            let done = e.work(command, &p).unwrap().run().unwrap();
+            e.execute("clip.gain", &json!({"clips": [c], "db": -9.0})).unwrap();
+            let (edited, steps) = (e.session_arc(), e.undo_history());
+            assert!(!e.offer_work(done), "{what}: the clip changed");
+            assert_eq!(dir.audio_files(&name), files, "{what}: the clip changed");
+
+            // One offered and then not asked for does not answer another call.
+            offered(&mut e, command, &p);
+            e.execute("transport.stop", &json!({})).unwrap();
+            assert_eq!(dir.audio_files(&name), files, "{what}: another command ran");
+            assert!(e.session().tracks == edited.tracks && e.undo_history() == steps, "{what}");
+        }
+        let (e, t, _) = session_with_a_clip();
+        assert!(e.work("edit.consolidate", &json!({"tracks": [t], "start": 5, "end": 5})).unwrap().run().is_err());
+    }
+
+    /// The commands that only listen to the audio do what they do run at once too, and stop when they
+    /// are cancelled.
+    #[test]
+    fn a_command_that_listens_to_audio_runs_apart_too() {
+        let make = || {
+            let mut e = Engine::default();
+            let s = e.session_mut();
+            let tone = |i: i64| if (48_000..96_000).contains(&i) { 0.0 } else { (i as f32 * 0.03).sin() * 0.5 };
+            let audio = AudioBuffer { sample_rate: 48_000, channels: vec![(0..144_000).map(tone).collect()] };
+            let src = add_source(s, "Vox", audio, None, FileFormat::Wav);
+            let t = s.add_track(TrackKind::Audio, ChannelFormat::Mono, Some("Vox"));
+            let clip = Clip::audio(s.new_clip_id(), "Vox", src, 0, 0, 144_000);
+            s.track_mut(t).unwrap().playlist_mut().unwrap().clips.push(clip);
+            (e, json!({"tracks": [t.0], "start": 0, "end": 144_000}))
+        };
+        for command in ["edit.separate_at_transients", "edit.strip_silence", "edit.copy_audio_as_midi"] {
+            let ((mut at_once, p), (mut e, _)) = (make(), make());
+            let answer = at_once.execute(command, &p).unwrap();
+            let (before, clipboard) = (e.session_arc(), e.clipboard.clone());
+
+            let work = e.work(command, &p).unwrap();
+            work.follow().cancel();
+            assert!(work.run().is_err(), "{command}: cancelled");
+            let work = e.work(command, &p).unwrap();
+            let follow = work.follow();
+            let done = work.run().unwrap();
+            assert!(follow.progress() > 0.9, "{command}: {}", follow.progress());
+            assert!(Arc::ptr_eq(&before, &e.session_arc()) && e.clipboard == clipboard, "{command}: too early");
+
+            assert!(e.offer_work(done), "{command}");
+            assert_eq!(e.execute(command, &p).unwrap(), answer, "{command}");
+            assert_eq!(e.session().tracks, at_once.session().tracks, "{command}");
+            assert_eq!(e.undo_history(), at_once.undo_history(), "{command}");
+            assert_eq!(e.clipboard, at_once.clipboard, "{command}");
+            assert!(e.session().tracks != before.tracks || e.clipboard != clipboard, "{command}: did nothing");
+        }
+    }
+
+    /// A commit through a hosted plugin says that this thread has to render it, and doesn't run without.
+    #[test]
+    fn a_commit_through_a_hosted_plugin_asks_for_this_thread() {
+        let (mut e, t, _) = session_with_a_clip();
+        e.execute("track.new", &json!({"format": "stereo"})).unwrap();
+        let other = e.session().tracks[1].id;
+        e.session_mut().track_mut(other).unwrap().mixer.inserts[1] = Some(soundcraft_model::Insert::new("clap:does.not.exist"));
+        let work = |tracks: Value| e.work("track.commit", &json!({"tracks": tracks})).unwrap();
+        let asks = |tracks: Value| work(tracks).hosted().is_some();
+        assert!(!asks(json!([t])) && asks(json!([other.0])) && asks(json!([t, other.0])));
+        assert!(work(json!([t])).run().is_ok() && work(json!([other.0])).run().is_err());
+    }
+
+    /// When the disk fills up, the thread with the hosted plugins renders the track again, for memory.
+    #[test]
+    fn a_disk_that_fills_up_has_the_hosted_plugins_play_again() {
+        use super::super::import::BLOCKS_UNTIL_FULL;
+        let dir = Dir::new("hosted-full");
+        let (mut e, t, _) = session_with_a_clip();
+        // (not installed: it stands for one, and lets the sound through)
+        e.session_mut().tracks[0].mixer.inserts[1] = Some(soundcraft_model::Insert::new("clap:does.not.exist"));
+        save_session(&mut e, &dir.session("Song")).unwrap();
+        let files = dir.audio_files("Song").len();
+        let params = json!({"tracks": [t]});
+        let mut work = e.work("track.commit", &params).unwrap();
+        let mut hosted = work.hosted().unwrap();
+        let worker = std::thread::spawn(move || {
+            let _threshold = StreamThreshold::set(1_000);
+            BLOCKS_UNTIL_FULL.set(Some(3));
+            let done = work.run();
+            (done, BLOCKS_UNTIL_FULL.take())
+        });
+        while !worker.is_finished() {
+            hosted.step(|| true);
+            std::thread::yield_now();
+        }
+        let (done, left) = worker.join().unwrap();
+        assert_eq!(left, Some(0), "the render got as far as the full disk");
+        assert!(e.offer_work(done.unwrap()));
+        e.execute("track.commit", &params).unwrap();
+        let made = e.session().sources.last().unwrap().id;
+        assert!(soundcraft_mix::streamed(&audio(&e, made)).is_none());
+        assert_eq!(dir.audio_files("Song").len(), files);
+        let start = &samples(&e, made)[0][..LEN as usize];
+        assert!(start[..4_000].iter().any(|x| x.abs() > 0.5) && start[20_000..].iter().any(|x| x.abs() > 0.5));
+    }
+
+    /// What a plugin's window, playback or a scroll changes meanwhile is kept, and Undo takes back
+    /// the command alone.
+    #[test]
+    fn a_command_run_apart_keeps_mixer_automation_and_view_changes() {
+        let (mut e, t, c) = session_with_a_clip();
+        let p = json!({"process": "reverse", "clips": [c]});
+        let done = e.work("audiosuite.process", &p).unwrap().run().unwrap();
+        e.execute("mix.volume", &json!({"track": t, "db": -7.0})).unwrap();
+        e.execute("automation.set_point", &json!({"track": t, "param": "volume", "at": 100, "value": -3.0})).unwrap();
+        e.execute("edit.select", &json!({"start": 10, "end": 20})).unwrap();
+        e.execute("view.scroll", &json!({"to": 500})).unwrap();
+        let now = e.session_arc();
+        assert!(e.offer_work(done));
+        e.execute("audiosuite.process", &p).unwrap();
+        let (was, is) = (&now.tracks[0], &e.session().tracks[0]);
+        assert!(is.mixer == was.mixer && is.automation == was.automation && e.session().edit == now.edit);
+        assert!(is.playlists != was.playlists);
+        assert!(e.undo() && e.session().tracks == now.tracks);
+    }
+
+    /// Commit and Split into Mono give the track's fader and automation to the tracks they make. One that moved
+    /// meanwhile (automation written while it plays, say) would stay behind on the old track without a word, so the
+    /// result isn't used then. Nor is a commit's when a plugin's knob moved or it was bypassed, as the new audio has its
+    /// old sound. A split leaves the plugins behind, so there it doesn't matter.
+    #[test]
+    fn a_strip_that_moved_while_new_tracks_took_it_over_is_not_left_behind() {
+        type Change = fn(&mut soundcraft_model::Track);
+        fn lane(t: &mut soundcraft_model::Track, param: AutoParam) {
+            let mut lane = soundcraft_model::AutomationLane::new(param);
+            lane.set_point(100, -3.0);
+            t.automation.push(lane);
+        }
+        for command in ["track.commit", "track.split_into_mono"] {
+            let split = command == "track.split_into_mono";
+            let changes: [(Change, bool); 5] = [
+                (|t| t.mixer.volume_db = -7.0, false),
+                (|t| lane(t, AutoParam::Volume), false),
+                (|t| t.mixer.inserts[0].as_mut().unwrap().params.extend([("gain".into(), 3.0)]), split),
+                (|t| t.mixer.inserts[0].as_mut().unwrap().bypass = true, split),
+                (|t| lane(t, AutoParam::Plugin { slot: 0, param: "gain".into() }), split),
+            ];
+            for (i, (change, fits)) in changes.into_iter().enumerate() {
+                let (mut e, t, _) = session_with_a_clip();
+                e.session_mut().track_mut(TrackId(t)).unwrap().mixer.inserts[0] = Some(soundcraft_model::Insert::new("gain"));
+                let other = e.session_mut().add_track(TrackKind::Audio, ChannelFormat::Mono, None);
+                let p = json!({"tracks": [t]});
+                let done = e.work(command, &p).unwrap().run().unwrap();
+                e.session_mut().track_mut(other).unwrap().mixer.volume_db = -9.0;
+                change(e.session_mut().track_mut(TrackId(t)).unwrap());
+                let tracks = e.session().tracks.len();
+                assert_eq!(e.offer_work(done), fits, "{command}, change {i}");
+                if fits {
+                    e.execute(command, &p).unwrap();
+                    assert!(e.session().tracks.len() > tracks);
+                    assert_eq!(e.session().track(other).unwrap().mixer.volume_db, -9.0);
+                }
+            }
+        }
+    }
+
+    /// A comment typed in the separate Mix window during the run doesn't throw the result away.
+    #[test]
+    fn a_command_run_apart_keeps_a_comment_typed_meanwhile() {
+        let (mut e, t, c) = session_with_a_clip();
+        let p = json!({"process": "reverse", "clips": [c]});
+        let done = e.work("audiosuite.process", &p).unwrap().run().unwrap();
+        e.execute_merged("track.comments", &json!({"track": t, "comments": "louder in reel 2"}), "comments:1").unwrap();
+        assert!(e.offer_work(done), "the finished work was turned down because of a comment");
+        e.execute("audiosuite.process", &p).unwrap();
+        assert_eq!(e.session().tracks[0].comments, "louder in reel 2");
+    }
+
+    /// Clip Effects are kept with the view settings. Rendering them takes them off the clip, also when
+    /// the view scrolled meanwhile, and leaves another clip's alone.
+    #[test]
+    fn rendering_clip_effects_apart_takes_them_off_while_the_view_scrolls() {
+        let (mut e, t, c) = session_with_a_clip();
+        e.execute("edit.duplicate", &json!({"tracks": [t], "start": 0, "end": LEN})).unwrap();
+        let other = e.session().track(TrackId(t)).unwrap().clips().iter().map(|c| c.id.0).find(|id| *id != c).unwrap();
+        for clip in [c, other] {
+            e.execute("clip.effects_set", &json!({"clips": [clip], "params": {"gain": 3.0}})).unwrap();
+        }
+        let effects = |e: &Engine, clip: u64| e.session().edit.values.keys().any(|k| k.starts_with(&format!("clip_fx.{clip}.")));
+        assert!(effects(&e, c) && effects(&e, other));
+        let p = json!({"clips": [c]});
+        let render = |e: &Engine| e.work("clip.effects_render", &p).unwrap().run().unwrap();
+
+        let done = render(&e);
+        e.execute("view.scroll", &json!({"to": 500})).unwrap();
+        let view = e.session().edit.clone();
+        assert!(e.offer_work(done));
+        e.execute("clip.effects_render", &p).unwrap();
+        assert!(!effects(&e, c) && effects(&e, other));
+        let mut now = e.session().edit.clone();
+        let of_c = format!("clip_fx.{c}.");
+        now.values.extend(view.values.iter().filter(|(k, _)| k.starts_with(&of_c)).map(|(k, v)| (k.clone(), *v)));
+        assert!(now == view, "the scrolled view stays");
+        assert!(e.undo() && effects(&e, c));
+
+        // Changed while they were rendered, they aren't what was heard.
+        let done = render(&e);
+        e.execute("clip.effects_set", &json!({"clips": [c], "params": {"gain": 6.0}})).unwrap();
+        assert!(!e.offer_work(done));
+    }
+
+    /// Moving the playhead during the run takes away the selection the command began with. It is
+    /// used all the same.
+    #[test]
+    fn a_command_run_apart_outlives_its_selection() {
+        let (mut e, t, _) = session_with_a_clip();
+        e.execute("edit.select", &json!({"tracks": [t], "start": 0, "end": LEN})).unwrap();
+        e.session_mut().edit.selected_clips.clear();
+        let none = json!({});
+        let done = e.work("edit.consolidate", &none).unwrap().run().unwrap();
+        e.execute("transport.locate", &json!({"at": 2 * LEN})).unwrap();
+        assert!(e.work("edit.consolidate", &none).is_err(), "nothing is selected any more");
+        assert!(e.offer_work(done));
+        assert_eq!(e.execute("edit.consolidate", &none).unwrap(), json!({"consolidated": 1}));
+    }
+
+    /// The render of a clip conformed to tempo takes away the lengths kept for it. A scroll or a zoom meanwhile, also the
+    /// one that follows playback, is kept beside that. A setting both changed is not guessed.
+    #[test]
+    fn a_scroll_meanwhile_leaves_the_render_of_a_conformed_clip() {
+        let make = || {
+            let (mut e, _, c) = session_with_a_clip();
+            e.execute("clip.conform_to_tempo", &json!({"clips": [c]})).unwrap();
+            let c = e.session().tracks[0].clips()[0].id.0;
+            (e, format!("clip.len0.{c}"), json!({"process": "reverse", "clips": [c]}))
+        };
+        let (mut at_once, length, p) = make();
+        assert!(at_once.session().edit.values.contains_key(&length));
+        at_once.execute("audiosuite.process", &p).unwrap();
+        let (mut e, ..) = make();
+        let done = e.work("audiosuite.process", &p).unwrap().run().unwrap();
+        e.execute("view.scroll", &json!({"to": 500})).unwrap();
+        e.session_mut().edit.values.insert("click.volume_db".into(), -9.0);
+        let view = e.session().edit.clone();
+        assert!(e.offer_work(done), "the finished render was turned down because of a scroll");
+        e.execute("audiosuite.process", &p).unwrap();
+        let edit = &e.session().edit;
+        assert!(edit.zoom == view.zoom && edit.value("click.volume_db", 0.0) == -9.0);
+        assert_eq!(edit.values.contains_key(&length), at_once.session().edit.values.contains_key(&length));
+        assert!(e.session().tracks == at_once.session().tracks);
+
+        let (mut e, ..) = make();
+        let done = e.work("audiosuite.process", &p).unwrap().run().unwrap();
+        e.session_mut().edit.values.insert(length, 5.0);
+        assert!(!e.offer_work(done));
+    }
+
+    /// Targets given as null count as not given, as they do at once.
+    #[test]
+    fn a_command_run_apart_leaves_out_null_targets() {
+        let (mut e, t, _) = session_with_a_clip();
+        let p = json!({"process": "signal_generator", "tracks": [t], "clips": null, "start": 0, "end": LEN});
+        let done = e.work("audiosuite.process", &p).unwrap().run().unwrap();
+        assert!(e.offer_work(done));
+        let sources = e.session().sources.len();
+        assert_eq!(e.execute("audiosuite.process", &p).unwrap()["processed"], 1);
+        assert_eq!(e.session().sources.len(), sources + 1);
+    }
+
+    /// A file only Redo still uses keeps its name.
+    #[test]
+    fn a_command_run_apart_leaves_the_files_of_undo_and_redo() {
+        let dir = Dir::new("names");
+        let (mut e, t, c) = session_with_a_clip();
+        save_session(&mut e, &dir.session("Song")).unwrap();
+        let _threshold = StreamThreshold::set(1_000);
+        let p = APART[0].1(t, c);
+        e.execute("edit.consolidate", &p).unwrap();
+        let redone = std::path::PathBuf::from(&e.session().sources.last().unwrap().path);
+        assert!(e.undo());
+        std::fs::remove_file(&redone).unwrap();
+        offered(&mut e, "edit.consolidate", &p);
+        e.execute("edit.consolidate", &p).unwrap();
+        assert_ne!(std::path::PathBuf::from(&e.session().sources.last().unwrap().path), redone);
     }
 }

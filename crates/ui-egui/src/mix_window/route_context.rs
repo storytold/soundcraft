@@ -2,6 +2,7 @@
 //! path the selector shows, and select or show the tracks using it. Each entry runs a command.
 
 use super::{SoundApp, TrackId, Ui, json};
+use crate::controls::EditorUi as _;
 use egui::{Key, Modifiers, Popup, PopupCloseBehavior, Pos2, SetOpenCommand};
 use soundcraft_engine::cmd::{PathRef, feeds_output, path_view};
 
@@ -136,7 +137,7 @@ fn mark_chosen(ui: &Ui, origin: egui::Id) {
 fn path_menu(app: &mut SoundApp, ui: &mut Ui, id: TrackId, input: bool, focus_first: bool, origin: egui::Id) {
     let paths = PathActions::of(app, id, input);
     let used = paths.path.is_some() && paths.users > 0;
-    let rename = ui.add_enabled(paths.rename.is_some(), egui::Button::new(crate::localization::text("Rename…")));
+    let rename = ui.add_enabled(paths.rename.is_some(), crate::controls::Action::new(crate::localization::text("Rename…")));
     // A disabled entry cannot take focus: the first enabled one does.
     if focus_first && paths.rename.is_some() {
         rename.request_focus();
@@ -148,7 +149,7 @@ fn path_menu(app: &mut SoundApp, ui: &mut Ui, id: TrackId, input: bool, focus_fi
         mark_chosen(ui, origin);
         ui.close();
     }
-    ui.separator();
+    ui.rule();
     let entries = [
         ("Select tracks using this path", "track.select_using_path", used),
         ("Show tracks using this path", "track.show_using_path", used && paths.show.0),
@@ -156,7 +157,7 @@ fn path_menu(app: &mut SoundApp, ui: &mut Ui, id: TrackId, input: bool, focus_fi
     ];
     let mut focus_next = focus_first && paths.rename.is_none();
     for (label, cmd, enabled) in entries {
-        let entry = ui.add_enabled(enabled, egui::Button::new(crate::localization::text(label)));
+        let entry = ui.add_enabled(enabled, crate::controls::Action::new(crate::localization::text(label)));
         if focus_next && enabled {
             entry.request_focus();
             focus_next = false;
@@ -198,7 +199,7 @@ mod tests {
         let mut new =
             |name: &str, kind: &str| TrackId(app.run("track.new", json!({"name": name, "kind": kind})).unwrap()["tracks"][0].as_u64().unwrap());
         let ids = [new("Kick", "audio"), new("Snare", "audio"), new("Verb", "aux"), new("Vox", "audio")];
-        app.run("track.output", json!({"tracks": [ids[0].0, ids[1].0], "output": "Drums"})).unwrap();
+        app.run("track.output", json!({"tracks": [ids[0].0, ids[1].0], "output": "Drums", "create_bus": true})).unwrap();
         app.run("track.input", json!({"tracks": [ids[2].0], "input": "Drums"})).unwrap();
         app.run("edit.select", json!({"tracks": [ids[3].0], "exact": true})).unwrap();
         app.ui.window = window;
@@ -552,7 +553,7 @@ mod tests {
         // session can hold one, so the names are set on the session directly.
         for (track, bus) in [(to_main, "Main"), (to_master, "Master"), (to_out, "Out 1-2")] {
             let temp = format!("Temp {bus}");
-            app.run("track.output", json!({"tracks": [track.0], "output": temp})).unwrap();
+            app.run("track.output", json!({"tracks": [track.0], "output": temp, "create_bus": true})).unwrap();
             let b = app.engine.session_mut().busses.iter_mut().find(|b| b.name == temp).expect("the temporary bus");
             b.name = bus.into();
         }

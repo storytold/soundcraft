@@ -5,13 +5,13 @@ use egui::accesskit::Role;
 use egui::os::OperatingSystem;
 use egui::{Key, Modifiers, vec2};
 use egui_kittest::Harness;
-use egui_kittest::kittest::Queryable as _;
+use egui_kittest::kittest::{NodeT as _, Queryable as _};
 use serde_json::json;
 use soundcraft_engine::file_access::AutomationRoots;
 use soundcraft_ui_egui::control::AgentScope;
 use soundcraft_ui_egui::{ControlRequest, Services, SoundApp, keymap, windows};
 
-fn harness(app: SoundApp) -> Harness<'static, SoundApp> {
+pub(crate) fn harness(app: SoundApp) -> Harness<'static, SoundApp> {
     let mut h =
         Harness::builder().with_context_setup(soundcraft_ui_egui::framework::install_headless).with_size(vec2(1600.0, 1000.0)).build_ui_state(
             |ui, app: &mut SoundApp| {
@@ -20,20 +20,23 @@ fn harness(app: SoundApp) -> Harness<'static, SoundApp> {
             },
             app,
         );
+    // SoundCraft's own theme is in force before the first click, as in the app: its buttons have another width.
+    let ctx = h.ctx.clone();
+    h.state_mut().before_input(&ctx, &egui::RawInput::default());
     h.run_steps(3);
     h
 }
 
-fn demo() -> SoundApp {
+pub(crate) fn demo() -> SoundApp {
     SoundApp::new(soundcraft_engine::demo::demo_engine(), None, Services::default())
 }
 
-fn press(h: &mut Harness<'_, SoundApp>, mods: Modifiers, key: Key) {
+pub(crate) fn press(h: &mut Harness<'_, SoundApp>, mods: Modifiers, key: Key) {
     h.key_press_modifiers(mods, key);
     h.run_steps(3);
 }
 
-const CMD_ALT: Modifiers = Modifiers { alt: true, ctrl: false, shift: false, mac_cmd: false, command: true };
+pub(crate) const CMD_ALT: Modifiers = Modifiers { alt: true, ctrl: false, shift: false, mac_cmd: false, command: true };
 
 #[test]
 fn a_command_runs_from_the_keys_it_was_given() {
@@ -147,7 +150,7 @@ fn what_cannot_be_a_shortcut_is_refused_and_changes_nothing() {
 }
 
 /// `app` with the Keyboard Shortcuts dialog open and its list narrowed to the command `id`.
-fn dialog(mut app: SoundApp, id: &str) -> Harness<'static, SoundApp> {
+pub(crate) fn dialog(mut app: SoundApp, id: &str) -> Harness<'static, SoundApp> {
     app.ui.show_shortcuts = true;
     let mut h = harness(app);
     search(&mut h, id);
@@ -174,13 +177,13 @@ fn cell(h: &Harness<'_, SoundApp>, id: &str) -> String {
     format!("{}: {keys}", keymap::label_of(id))
 }
 
-fn click(h: &mut Harness<'_, SoundApp>, label: &str) {
+pub(crate) fn click(h: &mut Harness<'_, SoundApp>, label: &str) {
     h.get_by_label(label).click();
     h.run_steps(4);
 }
 
 /// Choose a command's shortcut: the dialog waits for its new keys.
-fn edit(h: &mut Harness<'_, SoundApp>, id: &str) {
+pub(crate) fn edit(h: &mut Harness<'_, SoundApp>, id: &str) {
     let cell = cell(h, id);
     click(h, &cell);
     assert!(h.query_by_label(&waiting(id)).is_some(), "{cell} waits for keys");
@@ -888,14 +891,8 @@ fn tooltips_name_the_keys_a_command_has_now() {
     let mut h = harness(demo());
     h.ctx.set_os(OperatingSystem::Mac);
     h.run_steps(3);
-    for name in [
-        "New Tracks… (Cmd+Shift+N)",
-        "New Group… (Cmd+G)",
-        "Zoom in (Cmd+])",
-        "Zoom Toggle (E)",
-        "Loop Playback (Cmd+Shift+L)",
-        "Return to Zero (Home)",
-    ] {
+    for name in ["New Tracks… (Cmd+Shift+N)", "New Group… (Cmd+G)", "Zoom in (Cmd+])", "Zoom Toggle (E)", "Go to End (End)", "Return to Zero (Home)"]
+    {
         assert!(has(&h, name), "{name}");
     }
 
@@ -904,14 +901,13 @@ fn tooltips_name_the_keys_a_command_has_now() {
         ("track.new", json!("Cmd+G")),
         ("view.zoom_in", json!("Cmd+Alt+K")),
         ("view.zoom_toggle", json!("Cmd+Alt+J")),
-        ("options.loop_playback", json!(null)),
+        ("transport.go_to_end", json!(null)),
         ("transport.rtz", json!("Shift+Home")),
     ] {
         h.state_mut().run("ui.shortcut", json!({"command": command, "shortcut": shortcut})).unwrap();
     }
     h.run_steps(3);
-    for name in
-        ["New Tracks… (Cmd+G)", "New Group…", "Zoom in (Cmd+Alt+K)", "Zoom Toggle (Cmd+Alt+J)", "Loop Playback", "Return to Zero (Shift+Home)"]
+    for name in ["New Tracks… (Cmd+G)", "New Group…", "Zoom in (Cmd+Alt+K)", "Zoom Toggle (Cmd+Alt+J)", "Go to End", "Return to Zero (Shift+Home)"]
     {
         assert!(has(&h, name), "{name}");
     }
@@ -931,15 +927,19 @@ fn the_tooltip_of_a_tool_does_not_name_a_key_that_was_given_away() {
         h.state_mut().run("ui.shortcut", json!({"command": command, "shortcut": key})).unwrap();
     }
     h.run_steps(3);
-    for name in ["Grabber", "Selector (F7)", "Smart Tool", "Waveform zoom in"] {
+    for name in ["Grabber", "Selector (F7)", "Waveform zoom in"] {
         assert!(has(&h, name), "{name}");
     }
+    // Smart Tool's name never has keys: its tooltip is its description.
+    let smart = h.get_by_role_and_label(Role::Button, "Smart Tool").accesskit_node().description();
+    assert_eq!(smart.as_deref(), Some("Smart Tool"));
 }
 
-/// F12 records as well as Cmd+Space, and is named with it until it is given to another command.
+/// F12 records at once as well as Cmd+Space, and the Record button (which arms Record Ready) names it with it until
+/// it is given to another command.
 #[test]
 fn the_tooltip_of_record_names_f12_only_while_it_records() {
-    for (given, shown) in [(false, "Record (F12 or Cmd+Space)"), (true, "Record (Cmd+Space)")] {
+    for (given, shown) in [(false, "Record Ready (record at once: F12 or Cmd+Space)"), (true, "Record Ready (record at once: Cmd+Space)")] {
         let mut app = demo();
         if given {
             app.run("ui.shortcut", json!({"command": "edit.undo", "shortcut": "F12"})).unwrap();
@@ -1000,7 +1000,7 @@ fn keys_that_copy_given_to_another_command_do_not_copy_selected_text() {
 }
 
 /// The answer to a request an agent sends by the channel `tx`, once the passes it takes have run.
-fn agent_sends(
+pub(crate) fn agent_sends(
     h: &mut Harness<'_, SoundApp>,
     tx: &std::sync::mpsc::Sender<ControlRequest>,
     method: &str,

@@ -1,13 +1,15 @@
 use clap_sys::ext::gui::clap_window_handle;
+use soundcraft_dsp::Dock;
 use std::collections::HashSet;
 use std::ffi::c_void;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::{Mutex, OnceLock, PoisonError};
 use x11rb::connection::Connection;
 use x11rb::properties::WmSizeHints;
 use x11rb::protocol::Event;
+use x11rb::protocol::shape::{ConnectionExt as _, SK, SO};
 use x11rb::protocol::xproto::{
-    AtomEnum, ConfigureWindowAux, ConnectionExt as _, CreateWindowAux, EventMask, PropMode, StackMode, Window, WindowClass,
+    AtomEnum, ClipOrdering, ConfigureWindowAux, ConnectionExt as _, CreateWindowAux, EventMask, PropMode, Rectangle, StackMode, Window, WindowClass,
 };
 use x11rb::rust_connection::RustConnection;
 use x11rb::wrapper::ConnectionExt as _;
@@ -83,6 +85,12 @@ impl X {
         let _ = self.conn.flush();
     }
 
+    /// Names the window for the window manager's title bar.
+    fn set_title(&self, w: Window, title: &str) {
+        let _ = self.conn.change_property8(PropMode::REPLACE, w, AtomEnum::WM_NAME, AtomEnum::STRING, title.as_bytes());
+        let _ = self.conn.change_property8(PropMode::REPLACE, w, self.net_wm_name, self.utf8, title.as_bytes());
+    }
+
     /// Fixes the window's size for the window manager (plugins resize through the host).
     fn size_hints(&self, w: Window, width: u32, height: u32) {
         let (width, height) = (width as i32, height as i32);
@@ -98,6 +106,8 @@ fn dims(w: f64, h: f64) -> (u16, u16) {
 pub struct HostWindow {
     id: Window,
     shown: AtomicBool,
+    /// The window of SoundCraft's it is in, or 0.
+    parent: AtomicU32,
 }
 
 impl HostWindow {
@@ -113,15 +123,14 @@ impl HostWindow {
         x.conn
             .create_window(x11rb::COPY_DEPTH_FROM_PARENT, id, x.root, 0, 0, width, height, 0, WindowClass::INPUT_OUTPUT, x.visual, &aux)
             .map_err(|e| err(&e))?;
-        let _ = x.conn.change_property8(PropMode::REPLACE, id, AtomEnum::WM_NAME, AtomEnum::STRING, title.as_bytes());
-        let _ = x.conn.change_property8(PropMode::REPLACE, id, x.net_wm_name, x.utf8, title.as_bytes());
+        x.set_title(id, title);
         let _ = x.conn.change_property8(PropMode::REPLACE, id, AtomEnum::WM_CLASS, AtomEnum::STRING, b"soundcraft\0SoundCraft\0");
         let _ = x.conn.change_property32(PropMode::REPLACE, id, x.wm_protocols, AtomEnum::ATOM, &[x.wm_delete]);
         x.size_hints(id, width.into(), height.into());
         // A round trip, so the window exists before the plugin (on its own connection)
         // parents its GUI in it.
         x.conn.get_input_focus().map_err(|e| err(&e))?.reply().map_err(|e| err(&e))?;
-        Ok(HostWindow { id, shown: AtomicBool::new(false) })
+        Ok(HostWindow { id, shown: AtomicBool::new(false), parent: AtomicU32::new(0) })
     }
 
     /// The window id (for resizes).
@@ -147,17 +156,87 @@ impl HostWindow {
         self.shown.store(true, Ordering::Relaxed);
     }
 
-    /// Per-frame service (#1447): only Windows starves editor timers/paints while repaints run.
-    pub fn service(&self) {}
+    /// Takes the window off screen because the plugin hid its editor: the window stays open (not
+    /// closed by the user), and `raise` shows it again.
+    pub fn hide(&self) {
+        let Some(x) = x().filter(|_| on_main_thread()) else { return };
+        let _ = x.conn.unmap_window(self.id);
+        let _ = x.conn.flush();
+    }
+
+    pub fn set_title(&self, title: &str) {
+        let Some(x) = x().filter(|_| on_main_thread()) else { return };
+        x.set_title(self.id, title);
+        let _ = x.conn.flush();
+    }
 
     /// The window manager puts the window behind SoundCraft's when that is clicked, so it covers no
     /// question asked there.
     pub fn set_aside(&self, _aside: bool) {}
 
     pub fn is_open(&self) -> bool {
+        #[cfg(test)]
+        if self.id == 0 {
+            return self.shown.load(Ordering::Relaxed);
+        }
         let Some(x) = x().filter(|_| on_main_thread()) else { return false };
         x.pump();
         self.shown.load(Ordering::Relaxed) && !x.closed().contains(&self.id)
+    }
+
+    /// A window value that names no window and says it is `open`, for tests of the editor link.
+    #[cfg(test)]
+    pub fn stand_in(open: bool) -> HostWindow {
+        HostWindow { id: 0, shown: AtomicBool::new(open), parent: AtomicU32::new(0) }
+    }
+
+    /// Puts the window inside a window of SoundCraft's, or moves it there. False when that can't be done.
+    pub fn dock(&self, dock: &Dock) -> bool {
+        let Some(x) = x().filter(|_| on_main_thread()) else { return false };
+        let Ok(parent) = Window::try_from(dock.window) else { return false };
+        let (left, top) = (dock.x.clamp(0, 16_384) as i16, dock.y.clamp(0, 16_384) as i16);
+        if self.parent.load(Ordering::Relaxed) == parent {
+            let _ = x.conn.configure_window(self.id, &ConfigureWindowAux::new().x(dock.x).y(dock.y));
+        } else {
+            // Never shown before, so no window manager holds it.
+            let moved = x.conn.reparent_window(self.id, parent, left, top).is_ok_and(|asked| asked.check().is_ok());
+            if !moved {
+                return false;
+            }
+            if let Ok(owner) = Window::try_from(dock.owner) {
+                let _ = x.conn.change_property32(PropMode::REPLACE, parent, AtomEnum::WM_TRANSIENT_FOR, AtomEnum::WINDOW, &[owner]);
+            }
+            self.parent.store(parent, Ordering::Relaxed);
+        }
+        let _ = x.conn.shape_mask(SO::SET, SK::BOUNDING, self.id, 0, 0, x11rb::NONE);
+        let part = |&[left, top, right, bottom]: &[i32; 4]| Rectangle {
+            x: left.clamp(0, 16_384) as i16,
+            y: top.clamp(0, 16_384) as i16,
+            width: (right - left.max(0)).clamp(0, 16_384) as u16,
+            height: (bottom - top.max(0)).clamp(0, 16_384) as u16,
+        };
+        let covered: Vec<_> = dock.covered.iter().map(part).collect();
+        if !covered.is_empty() {
+            let _ = x.conn.shape_rectangles(SO::SUBTRACT, SK::BOUNDING, ClipOrdering::UNSORTED, self.id, 0, 0, &covered);
+        }
+        let _ = x.conn.flush();
+        true
+    }
+
+    /// The docked window's size.
+    pub fn docked(&self) -> Option<(u32, u32)> {
+        let x = x().filter(|_| on_main_thread() && self.parent.load(Ordering::Relaxed) != 0)?;
+        let size = x.conn.get_geometry(self.id).ok()?.reply().ok()?;
+        Some((size.width.into(), size.height.into()))
+    }
+
+    /// Takes a docked window out again, hidden: the window it is in may go away before the plugin let go
+    /// of this one, and would take it along.
+    pub fn undock(&self) {
+        let Some(x) = x().filter(|_| on_main_thread() && self.parent.swap(0, Ordering::Relaxed) != 0) else { return };
+        let _ = x.conn.unmap_window(self.id);
+        let _ = x.conn.reparent_window(self.id, x.root, 0, 0);
+        let _ = x.conn.flush();
     }
 
     pub fn close(self) {
@@ -167,6 +246,12 @@ impl HostWindow {
         let _ = x.conn.flush();
     }
 }
+
+/// User resizes aren't negotiated on this system yet (see `set_resizable`).
+pub fn offer_size(_window: *mut c_void, _w: f64, _h: f64) {}
+
+/// Per-frame service (#1447): only Windows starves editor timers/paints while repaints run.
+pub fn service(_window: *mut c_void) {}
 
 /// Resizes a host window (`window` from [`HostWindow::raw`]); main thread only.
 pub fn resize(window: *mut c_void, w: f64, h: f64) {
@@ -179,4 +264,10 @@ pub fn resize(window: *mut c_void, w: f64, h: f64) {
     x.size_hints(id, width.into(), height.into());
     let _ = x.conn.configure_window(id, &ConfigureWindowAux::new().width(u32::from(width)).height(u32::from(height)));
     let _ = x.conn.flush();
+}
+
+/// Capturing a host window (`window` from [`HostWindow::raw`]) isn't built on this system yet
+/// (see `PluginEditor::capture`).
+pub fn capture(_window: *mut c_void) -> Result<(u32, u32, Vec<u8>), String> {
+    Err(soundcraft_dsp::CAPTURE_UNSUPPORTED.into())
 }

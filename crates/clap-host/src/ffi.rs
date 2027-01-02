@@ -14,10 +14,10 @@ use crate::{ClapError, scan};
 use clap_sys::audio_buffer::clap_audio_buffer;
 use clap_sys::entry::clap_plugin_entry;
 use clap_sys::events::{
-    CLAP_CORE_EVENT_SPACE_ID, CLAP_EVENT_MIDI, CLAP_EVENT_NOTE_OFF, CLAP_EVENT_NOTE_ON, CLAP_EVENT_PARAM_VALUE, CLAP_EVENT_TRANSPORT,
-    CLAP_TRANSPORT_HAS_BEATS_TIMELINE, CLAP_TRANSPORT_HAS_SECONDS_TIMELINE, CLAP_TRANSPORT_HAS_TEMPO, CLAP_TRANSPORT_HAS_TIME_SIGNATURE,
-    CLAP_TRANSPORT_IS_PLAYING, CLAP_TRANSPORT_IS_RECORDING, clap_event_header, clap_event_midi, clap_event_note, clap_event_param_value,
-    clap_event_transport, clap_input_events, clap_output_events,
+    CLAP_CORE_EVENT_SPACE_ID, CLAP_EVENT_MIDI, CLAP_EVENT_MIDI_SYSEX, CLAP_EVENT_NOTE_OFF, CLAP_EVENT_NOTE_ON, CLAP_EVENT_PARAM_VALUE,
+    CLAP_EVENT_TRANSPORT, CLAP_TRANSPORT_HAS_BEATS_TIMELINE, CLAP_TRANSPORT_HAS_SECONDS_TIMELINE, CLAP_TRANSPORT_HAS_TEMPO,
+    CLAP_TRANSPORT_HAS_TIME_SIGNATURE, CLAP_TRANSPORT_IS_PLAYING, CLAP_TRANSPORT_IS_RECORDING, clap_event_header, clap_event_midi,
+    clap_event_midi_sysex, clap_event_note, clap_event_param_value, clap_event_transport, clap_input_events, clap_output_events,
 };
 use clap_sys::ext::audio_ports::{CLAP_AUDIO_PORT_IS_MAIN, CLAP_EXT_AUDIO_PORTS, clap_audio_port_info, clap_plugin_audio_ports};
 use clap_sys::ext::gui::{CLAP_EXT_GUI, clap_host_gui, clap_plugin_gui, clap_window};
@@ -29,6 +29,9 @@ use clap_sys::ext::params::{
 };
 use clap_sys::ext::render::{CLAP_EXT_RENDER, CLAP_RENDER_OFFLINE, CLAP_RENDER_REALTIME, clap_plugin_render};
 use clap_sys::ext::state::{CLAP_EXT_STATE, clap_host_state, clap_plugin_state};
+use clap_sys::ext::track_info::{
+    CLAP_EXT_TRACK_INFO, CLAP_EXT_TRACK_INFO_COMPAT, CLAP_TRACK_INFO_HAS_TRACK_NAME, clap_host_track_info, clap_plugin_track_info, clap_track_info,
+};
 #[cfg(all(unix, not(target_os = "macos")))]
 use clap_sys::ext::{
     posix_fd_support::{CLAP_EXT_POSIX_FD_SUPPORT, clap_host_posix_fd_support, clap_plugin_posix_fd_support},
@@ -47,7 +50,7 @@ use std::collections::HashMap;
 use std::ffi::{CStr, CString, c_char, c_void};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU32, AtomicU64, Ordering};
-use std::sync::{Arc, Mutex, OnceLock, PoisonError};
+use std::sync::{Arc, Condvar, Mutex, OnceLock, PoisonError};
 
 mod activation;
 mod bundle;
@@ -84,7 +87,9 @@ pub(crate) const MAX_PORT_CHANNELS: u32 = 64;
 /// Most feature strings read from a descriptor.
 const MAX_FEATURES: usize = 64;
 /// Capacity of the per-block event list (preallocated: `process` never allocates).
-pub(crate) const EVENT_CAP: usize = 1024;
+// A seek can restore 16 channels of CCs, bend, pressure, program and bank state
+// before current-block events arrive. Leave space for that chase and note-offs.
+pub(crate) const EVENT_CAP: usize = 8192;
 /// Largest plugin state we accept from `clap_plugin_state.save` (hostile-input cap).
 pub(crate) const MAX_STATE_BYTES: usize = 64 << 20;
 /// Most editor parameter edits buffered between two UI frames.
@@ -111,6 +116,17 @@ fn read_name(buf: &[c_char]) -> String {
     String::from_utf8_lossy(&bytes).into_owned()
 }
 
+/// Writes `s` into a fixed-size `char[N]` name buffer as UTF-8, cut on a character boundary to
+/// leave room for the NUL it always ends with. NULs in `s` are left out: the name would end there.
+fn write_name(s: &str, dst: &mut [c_char]) {
+    let Some(room) = dst.len().checked_sub(1) else { return };
+    let s = s.replace('\0', "");
+    let text = &s[..s.floor_char_boundary(room)];
+    for (d, b) in dst.iter_mut().zip(text.bytes().chain(Some(0))) {
+        *d = c_char::from_ne_bytes([b]);
+    }
+}
+
 // ---- host window for embedded editors ------------------------------------------------------
 
 /// The Windows host window for embedded editors: a top-level window owned by the app's active
@@ -130,10 +146,37 @@ mod hostwin;
 #[path = "ffi/hostwin/x11.rs"]
 mod hostwin;
 
+/// The macOS host window for embedded editors: a floating, transient `NSWindow` whose content view
+/// is the `NSView` the plugin adds its GUI's view to. Closing it only orders it out; the editor
+/// link notices in `idle`, destroys the GUI, then closes the window. Modelled on the VST3 host's
+/// window (same behaviour, `GuiSizer` in place of its `ViewSizer`).
+#[cfg(target_os = "macos")]
+#[path = "ffi/hostwin/macos.rs"]
+mod hostwin;
+
 /// Other platforms: embedded editors are not hosted (floating ones still are).
-#[cfg(not(any(windows, all(unix, not(target_os = "macos")))))]
+#[cfg(not(any(windows, target_os = "macos", all(unix, not(target_os = "macos")))))]
 #[path = "ffi/hostwin/other.rs"]
 mod hostwin;
+
+/// Ends this process at once. Not with `exit`: that would run the exit code of the plugin, which may hang.
+pub(crate) fn end_now() -> ! {
+    // `abort` counts as a crash on Windows, which then writes a report, and holds the process for as long as that takes.
+    #[cfg(windows)]
+    {
+        use windows_sys::Win32::System::Threading::{GetCurrentProcess, TerminateProcess};
+        // SAFETY: no pointers are passed, and the pseudo handle of this process is always valid and is not closed.
+        unsafe { TerminateProcess(GetCurrentProcess(), 1) };
+    }
+    // So does it on macOS. `_exit` runs no exit code either.
+    #[cfg(unix)]
+    // SAFETY: ends the process without returning, and takes no pointers.
+    unsafe {
+        libc::_exit(1)
+    }
+    #[cfg(not(unix))]
+    std::process::abort()
+}
 
 #[cfg(test)]
 mod tests {
@@ -162,5 +205,19 @@ mod tests {
         assert_eq!((e.tempo, e.bar_number, e.tsig_num, e.tsig_denom), (90.0, 1, 3, 4));
         let nan = transport_event(&Transport { quarters: f64::NAN, ..t });
         assert_eq!(nan.song_pos_beats, 0);
+    }
+
+    /// A value the plugin reported while the UI was reading the queue is not lost.
+    #[test]
+    fn a_report_made_while_the_queue_is_read_is_published_later() {
+        let queue = Mutex::new(Vec::with_capacity(4));
+        let mut reported = vec![(7, 0.5)];
+        let reading = queue.lock().unwrap();
+        instance::publish_edits(&mut reported, &queue);
+        drop(reading);
+        reported.push((7, 0.75));
+        instance::publish_edits(&mut reported, &queue);
+        assert_eq!(*queue.lock().unwrap(), [(7, 0.5), (7, 0.75)], "both, in the order reported");
+        assert!(reported.is_empty());
     }
 }

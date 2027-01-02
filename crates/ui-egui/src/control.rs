@@ -60,8 +60,8 @@ pub const AGENT_FOLDERS_METHOD: &str = "agent.folders";
 
 /// UI commands an agent's request may not run. `ui.set` patches fields that later drive file
 /// reads outside the command's folder checks; `ui.agent_settings` controls the agent folders; what
-/// `ui.shortcut` changes, the person's next key press runs with their own rights.
-const NOT_FOR_AGENTS: &[&str] = &["ui.agent_settings", "ui.set", "ui.shortcut"];
+/// `ui.shortcut` and `ui.shortcut_set` change, the person's next key press runs with their own rights.
+const NOT_FOR_AGENTS: &[&str] = &["ui.agent_settings", "ui.set", "ui.shortcut", "ui.shortcut_set"];
 
 impl ControlRequest {
     pub fn new(method: impl Into<String>, params: Value) -> (Self, Receiver<Value>) {
@@ -101,8 +101,8 @@ fn agent_refuses(method: &str, p: &Value, scope: &AgentScope) -> Result<(), Stri
     if let Some(id) = command.filter(|id| NOT_FOR_AGENTS.contains(&id.as_str())) {
         let reason = match id.as_str() {
             "ui.set" => "can change UI paths outside the agent's folder confinement; only the person may set UI state",
-            "ui.shortcut" => "changes what the person's keys do; only the person can change them, in Setup › Keyboard Shortcuts",
-            _ => "changes what agents may do; only the person can change it, in Preferences › AI Agents",
+            "ui.shortcut" | "ui.shortcut_set" => "changes what the person's keys do; only the person can change them, in Setup › Keyboard Shortcuts",
+            _ => "changes what agents may do; only the person can change it, in Settings › AI Agents",
         };
         return Err(format!("`{id}` {reason}"));
     }
@@ -642,6 +642,10 @@ fn handle(app: &mut SoundApp, ctx: &egui::Context, req: &ControlRequest) -> Opti
         "engine.execute" | "command" => {
             let id = p.get("command").or_else(|| p.get("id")).and_then(Value::as_str).unwrap_or("");
             let params = p.get("params").cloned().unwrap_or(json!({}));
+            // A script names a plugin by its slot, its automation lane (explicit or implied by the track's lanes) or as its track's instrument too, and can't tell that it is still being tried:
+            // its command waits for that.
+            let names_one = control_command_waits_for_try(id, &params);
+            let _wait = names_one.then(|| soundcraft_mix::TryWaiting::set(true));
             if id == soundcraft_engine::io::BOUNCE_STEMS_ID {
                 return crate::bounce::start_stems(app, &params, req.reply.clone()).err().map(err);
             }
@@ -687,6 +691,8 @@ fn handle(app: &mut SoundApp, ctx: &egui::Context, req: &ControlRequest) -> Opti
                 ok(json!({
                     "device": player.device_name,
                     "silent": player.silent,
+                    // The output cannot play until the device is reopened.
+                    "lost": player.lost(),
                     // The device has not answered yet; the silent clock runs until it does.
                     "pending": player.output_pending(),
                     "input": input,
@@ -699,6 +705,7 @@ fn handle(app: &mut SoundApp, ctx: &egui::Context, req: &ControlRequest) -> Opti
             }
             None => err("no audio output"),
         },
+        "ui.system_usage" => ok(json!(crate::system_usage::usage(app.engine.session(), app.engine.disk_trouble_at_open()))),
         "ui.inspect" => {
             let mut v = app.inspect(ctx);
             v["edit_layout"] = json!(app.edit_layout);
@@ -728,6 +735,7 @@ fn handle(app: &mut SoundApp, ctx: &egui::Context, req: &ControlRequest) -> Opti
                 Some(id) if let Some(why) = crate::menus::unavailable(&id, path) => err(why),
                 // Refused while a take records: the caller is told, not given the receipt of a dispatch.
                 Some(id) if let Some(why) = crate::menus::refuse_while_recording(app, &id) => err(why),
+                Some(id) if crate::work::refuses(app, &id) => err(app.ui.status.clone()),
                 Some(id) => {
                     if let Some(result) = crate::bounce::publication_command(app, &id) {
                         return Some(match result {
@@ -735,12 +743,17 @@ fn handle(app: &mut SoundApp, ctx: &egui::Context, req: &ControlRequest) -> Opti
                             Err(e) => err(e),
                         });
                     }
-                    if id == crate::menus::CLIP_GAIN_DIALOG_COMMAND {
+                    if id == "setup.preferences" {
+                        if let Err(message) = app.run(&id, json!({"value": true})) {
+                            return Some(err(message));
+                        }
+                    } else if id == crate::menus::CLIP_GAIN_DIALOG_COMMAND {
                         if let Err(message) = crate::menus::invoke_clip_gain_dialog(app) {
                             return Some(err(message));
                         }
                     } else {
-                        crate::menus::invoke_menu(app, &id, path);
+                        // The answer comes when the command is done, as every other control call's does.
+                        crate::work::at_once(app, |app| crate::menus::invoke_menu(app, &id, path));
                     }
                     ok(json!({"invoked": id, "dialog": app.dialogs.open_name()}))
                 }
@@ -838,6 +851,7 @@ fn handle(app: &mut SoundApp, ctx: &egui::Context, req: &ControlRequest) -> Opti
             if crate::bounce::refuse_during_publication(app) {
                 err(app.ui.status.clone())
             } else {
+                crate::work::cancel(app);
                 app.request_quit();
                 ok(quit_unasked(app, p, json!({})))
             }
@@ -852,9 +866,13 @@ fn handle(app: &mut SoundApp, ctx: &egui::Context, req: &ControlRequest) -> Opti
 fn quit_unasked(app: &mut SoundApp, params: &Value, mut reply: Value) -> Value {
     let discard = params.get("discard").and_then(Value::as_bool) == Some(true);
     app.quit_keeps_work = !discard;
+    if !discard || app.recovery_retention == crate::RecoveryRetention::UnsavedCommand {
+        // A plugin's change that couldn't be read may be readable by now, so the reply counts it.
+        app.retry_unstored_plugins();
+    }
     // A take, and work a command recovered, stay whatever the request says (`close_autosave`).
     let take = app.take_at_quit || app.engine.transport.recording || app.take_plan.is_some();
-    let keep = take || ((!discard || app.recovered_by_command) && app.has_unsaved_changes());
+    let keep = take || ((!discard || app.recovery_retention == crate::RecoveryRetention::UnsavedCommand) && app.has_unsaved_changes());
     // Written now, so `true` is only said of work that is on disk.
     reply["unsaved_work_kept"] = json!(keep && app.write_autosave());
     reply
@@ -1133,6 +1151,11 @@ fn encode(img: &egui::ColorImage, path: Option<&str>, token: u64) -> Value {
 
 /// Standard padded Base64 without line wrapping, shared across Craft apps.
 pub use craft_mime::transfer::base64;
+
+fn control_command_waits_for_try(id: &str, params: &Value) -> bool {
+    let lane = params.get("param").and_then(Value::as_str).is_some_and(|param| param.starts_with("plugin:"));
+    lane || params.get("slot").is_some() || matches!(id, "mix.instrument_param" | "automation.write_to_current" | "automation.write_to_all")
+}
 
 #[cfg(test)]
 mod tests;

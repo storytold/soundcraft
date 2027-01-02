@@ -81,8 +81,8 @@ impl WindowSystem for ScriptedWindows {
     fn key_held(&self, name: &str) -> Option<bool> {
         self.system.key_held(name)
     }
-    fn warp_pointer(&self, to: [f32; 2]) -> bool {
-        self.system.warp_pointer(to)
+    fn app_active(&self) -> Option<bool> {
+        self.system.app_active()
     }
     fn monitors(&self) -> Vec<Monitor> {
         self.system.monitors()
@@ -104,13 +104,285 @@ pub(crate) fn hold_scripted_button(ctx: &egui::Context, button: Option<egui::Poi
     }
 }
 
+/// Desktop windows send held Enter, Space and Escape presses with `repeat: false`, and egui marks repeats only after
+/// Craft's runtime has copied raw events into `pass_events`. Mark any second press without an intervening release
+/// before the runtime reads the raw input, so held keys never confirm destructive dialogs. egui is told that the key is
+/// down too: it never saw a first press a shared control took, and would take the next one for a fresh press, which
+/// runs a shortcut or closes a window behind the dialog the key has just answered. The keys are held on one keyboard,
+/// not per window: a dialog in its own window closes on the press, and the repeats come up in the window behind it.
+#[derive(Default)]
+struct ConfirmKeyRepeats {
+    held: [bool; 3],
+}
+
+impl egui::Plugin for ConfirmKeyRepeats {
+    fn debug_name(&self) -> &'static str {
+        "soundcraft.confirm_key_repeats"
+    }
+
+    fn input_hook(&mut self, ctx: &egui::Context, input: &mut egui::RawInput) {
+        if !input.focused && input.viewports.values().all(|v| v.focused == Some(false)) {
+            *self = Self::default();
+        }
+        let mut seen = [false; 3];
+        for event in &mut input.events {
+            match event {
+                egui::Event::WindowFocused(false) => *self = Self::default(),
+                egui::Event::Key { key, pressed, repeat, .. } => {
+                    let index = match key {
+                        egui::Key::Enter => 0,
+                        egui::Key::Space => 1,
+                        egui::Key::Escape => 2,
+                        _ => continue,
+                    };
+                    if *pressed && self.held[index] {
+                        *repeat = true;
+                        // egui has yet to read this batch. Only restore a press from an earlier frame.
+                        if !seen[index] {
+                            ctx.input_mut_for(input.viewport_id, |i| i.keys_down.insert(*key));
+                        }
+                    }
+                    seen[index] = true;
+                    self.held[index] = *pressed;
+                }
+                _ => {}
+            }
+        }
+    }
+}
+
+/// Per-viewport snapshot of whether a Craft popup sits above an open egui popup, recorded while that viewport is
+/// current so `input_hook` decides for `input.viewport_id` even when egui has not switched the current viewport yet
+/// (as for the separate Mix window, whose pass runs inside the main window's).
+#[derive(Clone, Copy, Default)]
+struct ViewportOverlayState {
+    top_popup: Option<egui::Id>,
+    active: bool,
+    space_activates: bool,
+}
+
+#[derive(Clone, Default)]
+struct PendingEndPass {
+    top_popup: Option<egui::Id>,
+    pre_focus: Option<egui::Id>,
+    pre_rec: Option<craft_ui::runtime::focus::StopRec>,
+}
+
+#[derive(Default)]
+struct OverlayOverPopupShared {
+    viewports: std::collections::HashMap<egui::ViewportId, ViewportOverlayState>,
+    pending_end: std::collections::HashMap<egui::ViewportId, PendingEndPass>,
+    pending_escape_close: std::collections::HashMap<egui::ViewportId, egui::Id>,
+    closed_this_pass: std::collections::HashMap<egui::ViewportId, (egui::Id, u64)>,
+}
+
+/// While an egui popup is open underneath one of Craft's own popups (such as a text field's right-click edit menu
+/// opened inside a preset popup), Craft's key stage marks `foreign` for the underlying egui popup and leaves plain
+/// Escape and Enter in egui's input. That lets Escape dismiss both layers together (losing typed edits) and keeps
+/// Enter from activating the focused Craft menu row.
+///
+/// Registered after [`ConfirmKeyRepeats`] and before Craft's input hook, this decides from the stored state of
+/// `input.viewport_id`, queues plain Escape to close the top Craft popup once that viewport is current (via
+/// [`OverlayOverPopupPass`]), and rewrites a fresh plain Enter on a Space-activatable Craft stop to Space so Craft
+/// executes the row cleanly without closing or submitting the underlying egui popup.
+#[derive(Default)]
+struct OverlayOverPopupKeys {
+    shared: Arc<Mutex<OverlayOverPopupShared>>,
+    /// Viewports where a fresh plain Enter press was rewritten to Space, so its matching release rewrites too and
+    /// leaves neither Craft nor egui thinking Space is still held.
+    enter_as_space: std::collections::HashSet<egui::ViewportId>,
+    /// Viewports where a fresh plain Escape press closed the top Craft popup, so repeats of that same held Escape
+    /// cannot also dismiss the underlying egui popup.
+    swallowed_escape: std::collections::HashSet<egui::ViewportId>,
+}
+
+impl egui::Plugin for OverlayOverPopupKeys {
+    fn debug_name(&self) -> &'static str {
+        "soundcraft.overlay_over_popup_keys"
+    }
+
+    fn input_hook(&mut self, _ctx: &egui::Context, input: &mut egui::RawInput) {
+        let viewport = input.viewport_id;
+        if !input.focused && input.viewports.values().all(|v| v.focused == Some(false)) {
+            self.enter_as_space.clear();
+            self.swallowed_escape.clear();
+        }
+        let state = self.shared.lock().unwrap_or_else(PoisonError::into_inner).viewports.get(&viewport).copied().unwrap_or_default();
+        let mut close_escape = false;
+
+        input.events.retain_mut(|event| {
+            match event {
+                egui::Event::WindowFocused(false) => {
+                    self.enter_as_space.remove(&viewport);
+                    self.swallowed_escape.remove(&viewport);
+                    return true;
+                }
+                egui::Event::Key { key: egui::Key::Space, pressed: false, .. } => {
+                    self.enter_as_space.remove(&viewport);
+                    return true;
+                }
+                egui::Event::Key { key: egui::Key::Escape, pressed, repeat, modifiers, .. } => {
+                    if !*pressed {
+                        self.swallowed_escape.remove(&viewport);
+                        return true;
+                    }
+                    if *repeat && self.swallowed_escape.contains(&viewport) {
+                        return false;
+                    }
+                    if state.active && modifiers.is_none() {
+                        if !*repeat {
+                            close_escape = true;
+                            self.swallowed_escape.insert(viewport);
+                        }
+                        return false;
+                    }
+                }
+                egui::Event::Key { key: key @ egui::Key::Enter, physical_key, pressed, repeat, modifiers } => {
+                    if !*pressed {
+                        if self.enter_as_space.remove(&viewport) {
+                            *key = egui::Key::Space;
+                            *physical_key = None;
+                        }
+                        return true;
+                    }
+                    if *repeat && self.enter_as_space.contains(&viewport) {
+                        return false;
+                    }
+                    if state.space_activates && modifiers.is_none() {
+                        if *repeat {
+                            return false;
+                        }
+                        *key = egui::Key::Space;
+                        *physical_key = None;
+                        self.enter_as_space.insert(viewport);
+                        return true;
+                    }
+                }
+                _ => {}
+            }
+            true
+        });
+        if close_escape && let Some(top) = state.top_popup {
+            let mut shared = self.shared.lock().unwrap_or_else(PoisonError::into_inner);
+            shared.pending_escape_close.insert(viewport, top);
+            shared.viewports.remove(&viewport);
+        }
+    }
+
+    fn on_end_pass(&mut self, ui: &mut egui::Ui) {
+        // Runs before Craft's `RuntimePlugin::on_end_pass`, while both `ctx.viewport_id()` and Craft's
+        // `pass::current_viewport(ctx)` still name this viewport. Capture the overlay and pre-`focus::end` focus
+        // stop here; [`OverlayOverPopupPass::on_end_pass`] finishes the snapshot once `focus::end` has settled.
+        let ctx = ui.ctx();
+        let viewport = ctx.viewport_id();
+        let pass = ctx.cumulative_pass_nr();
+        let closed = self.shared.lock().unwrap_or_else(PoisonError::into_inner).closed_this_pass.get(&viewport).copied();
+        let top_popup = craft_top_popup(ctx).filter(|&id| closed != Some((id, pass)));
+        let pre_focus = ctx.memory(|m| m.focused());
+        let pre_rec = if top_popup.is_some() || egui::Popup::is_any_open(ctx) { craft_ui::runtime::focus::focused_rec(ctx) } else { None };
+        self.shared.lock().unwrap_or_else(PoisonError::into_inner).pending_end.insert(viewport, PendingEndPass { top_popup, pre_focus, pre_rec });
+    }
+}
+
+fn craft_top_popup(ctx: &egui::Context) -> Option<egui::Id> {
+    overlay::top(ctx).filter(|&id| {
+        overlay::entry(ctx, id).is_some_and(|layer| {
+            layer.rank == overlay::Rank::Popup && matches!(layer.keys, craft_behavior::OwnerClass::Menu | craft_behavior::OwnerClass::PassivePopup)
+        })
+    })
+}
+
+/// On the first pass a Craft popup draws, `overlay::top` still holds the previous pass's stack until
+/// `Context::end_pass` advances `cumulative_pass_nr`. Identify that newly opened Craft popup from the focused stop's
+/// root Foreground layer (excluding egui popups and modal layers) so the very next pass's `input_hook` handles Escape
+/// and Enter without waiting for an extra idle pass.
+fn focused_craft_popup_layer(ctx: &egui::Context, focused_id: egui::Id) -> Option<egui::Id> {
+    let mut layer = ctx.viewport(|v| v.this_pass.widgets.get(focused_id).map(|w| w.layer_id))?;
+    let (root, is_modal) = ctx.memory(|m| {
+        let areas = m.areas();
+        while let Some(parent) = areas.parent_layer(layer) {
+            layer = parent;
+        }
+        (layer, m.top_modal_layer() == Some(layer))
+    });
+    (root.order == egui::Order::Foreground && !is_modal && !egui::Popup::is_id_open(ctx, root.id)).then_some(root.id)
+}
+
+/// Companion to [`OverlayOverPopupKeys`], registered after Craft's runtime plugin so `on_begin_pass` runs once Craft
+/// has pushed this viewport onto its running pass stack and `on_end_pass` sees egui's post-`focus::end` state.
+struct OverlayOverPopupPass {
+    shared: Arc<Mutex<OverlayOverPopupShared>>,
+}
+
+impl egui::Plugin for OverlayOverPopupPass {
+    fn debug_name(&self) -> &'static str {
+        "soundcraft.overlay_over_popup_pass"
+    }
+
+    fn on_begin_pass(&mut self, ui: &mut egui::Ui) {
+        let ctx = ui.ctx();
+        let viewport = ctx.viewport_id();
+        let pending = self.shared.lock().unwrap_or_else(PoisonError::into_inner).pending_escape_close.remove(&viewport);
+        if let Some(top) = pending {
+            let target = craft_top_popup(ctx).unwrap_or(top);
+            overlay::request_close(ctx, target, overlay::CloseReason::Escape);
+            self.shared.lock().unwrap_or_else(PoisonError::into_inner).closed_this_pass.insert(viewport, (target, ctx.cumulative_pass_nr()));
+        }
+    }
+
+    fn on_end_pass(&mut self, ui: &mut egui::Ui) {
+        // Runs after Craft's `RuntimePlugin::on_end_pass` (`focus::end`), while `ctx.viewport_id()` still names this
+        // viewport so `Popup::is_any_open`, `text_edit_focused`, and `memory().focused()` reflect the settled state.
+        let ctx = ui.ctx();
+        let viewport = ctx.viewport_id();
+        let pass = ctx.cumulative_pass_nr();
+        let (pending, closed) = {
+            let mut shared = self.shared.lock().unwrap_or_else(PoisonError::into_inner);
+            (shared.pending_end.remove(&viewport).unwrap_or_default(), shared.closed_this_pass.get(&viewport).copied())
+        };
+        let popup_and_not_text = egui::Popup::is_any_open(ctx) && !ctx.text_edit_focused();
+        let post_focus = ctx.memory(|m| m.focused());
+        let focused = if !popup_and_not_text {
+            None
+        } else if post_focus == pending.pre_focus {
+            pending.pre_rec
+        } else if viewport == egui::ViewportId::ROOT {
+            craft_ui::runtime::focus::focused_rec(ctx)
+        } else {
+            None
+        };
+        let top_popup = pending.top_popup.or_else(|| {
+            if !popup_and_not_text || focused.as_ref().is_some_and(|rec| rec.stop.host || rec.stop.text) {
+                return None;
+            }
+            focused_craft_popup_layer(ctx, post_focus?).filter(|&id| closed != Some((id, pass)))
+        });
+        let active = popup_and_not_text && top_popup.is_some() && focused.as_ref().is_none_or(|rec| !rec.stop.text);
+        let space_activates = active && focused.is_some_and(|rec| !rec.stop.host && rec.stop.keys.activate.space());
+        self.shared
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .viewports
+            .insert(viewport, ViewportOverlayState { top_popup, active, space_activates });
+    }
+}
+
 pub(crate) fn install_with(ctx: &egui::Context, shell: ShellInfo, system: Arc<dyn WindowSystem>) -> Result<(), String> {
     let shell = without_system_menu(shell);
     let scripted = ScriptedButton::default();
     ctx.data_mut(|d| d.insert_temp(egui::Id::NULL, scripted.clone()));
     let windows = Arc::new(ScriptedWindows { system, scripted });
     let spec = craft_ui::InstallSpec::new(shell, windows).app_id(crate::os_window::app_id());
-    embed::install(ctx, spec, &ui_fonts()).map(drop).map_err(|error| format!("the UI runtime could not be installed: {error}"))
+    let overlay_keys = Arc::new(Mutex::new(OverlayOverPopupShared::default()));
+    ctx.add_plugin(ConfirmKeyRepeats::default());
+    #[cfg(target_os = "macos")]
+    ctx.add_plugin(crate::os_dialog::Escape::default());
+    ctx.add_plugin(OverlayOverPopupKeys { shared: Arc::clone(&overlay_keys), ..OverlayOverPopupKeys::default() });
+    let result = embed::install(ctx, spec, &ui_fonts()).map(drop).map_err(|error| format!("the UI runtime could not be installed: {error}"));
+    if result.is_ok() {
+        ctx.add_plugin(OverlayOverPopupPass { shared: overlay_keys });
+    }
+    result
 }
 
 /// Installs the runtime on the desktop window's context, once, before the first pass. `forced_x11` when the app
@@ -148,7 +420,7 @@ pub fn install_headless_linux(ctx: &egui::Context) {
 pub(crate) fn host() -> Arc<Host> {
     Arc::new(
         Host::builder(AppInfo { id: "soundcraft", name: "SoundCraft", version: env!("CARGO_PKG_VERSION") })
-            .icon_png(include_bytes!("../../../assets/app-icon/hicolor/128x128/apps/ai.storyteller.soundcraft.png"))
+            .app_icon(craft_host::AppIconSource::new(include_bytes!("../../../assets/app-icon/hicolor/128x128/apps/ai.storyteller.soundcraft.png")))
             .build(),
     )
 }
@@ -170,6 +442,10 @@ fn app_overrides() -> Overrides {
 /// palette shows the keys in force, and a runtime default yields to a command that was given its chord. Built again
 /// only when the changes are other ones.
 pub(crate) fn command_overrides(changed: &crate::keymap::Rebinds, mac: bool) -> Arc<Overrides> {
+    crate::keymap::on_platform(mac, || command_overrides_current(changed, mac))
+}
+
+fn command_overrides_current(changed: &crate::keymap::Rebinds, mac: bool) -> Arc<Overrides> {
     type Built = Option<(crate::keymap::Rebinds, bool, Arc<Overrides>)>;
     thread_local!(static BUILT: std::cell::RefCell<Built> = const { std::cell::RefCell::new(None) });
     BUILT.with_borrow_mut(|built| {
@@ -178,9 +454,10 @@ pub(crate) fn command_overrides(changed: &crate::keymap::Rebinds, mac: bool) -> 
         }
         let mut overrides = app_overrides();
         if !changed.0.is_empty() {
-            for (id, _, _, default) in crate::keymap::commands() {
-                let now = changed.shortcut_of(id);
-                if now.as_deref() != default {
+            let defaults = crate::keymap::Rebinds::default();
+            for (id, _, _, _) in crate::keymap::commands() {
+                let now = changed.shortcut_on(id, mac);
+                if now != defaults.shortcut_on(id, mac) {
                     let text = now.map(|s| crate::shortcuts::shortcut_label(&s, mac)).filter(|s| craft_keymap::Binding::parse(s).is_ok());
                     overrides.insert(id, text.into_iter().collect());
                 }
@@ -198,6 +475,8 @@ impl SoundApp {
     /// `raw` is the frame's input, as the hook is given it.
     pub fn before_input(&mut self, ctx: &egui::Context, raw: &egui::RawInput) {
         let mac = ctx.os().is_mac();
+        let modal = crate::os_dialog::take_modal(ctx);
+        crate::os_dialog::block_main_window(ctx, modal.is_some());
         // The palette `logic` applies after this hook, decided as it decides it: `is_light()` still names the last
         // frame's, so a switch would reach craft-ui's chrome one frame after SoundCraft's own painting. Follow System
         // reads the OS theme from this frame's input, which `logic` sees once egui begins the pass; the context still
@@ -210,24 +489,29 @@ impl SoundApp {
         let light = crate::theme::wants_light(self.ui.theme, os.flatten());
         // The same goes for the custom look: put it in force before the root takes the theme.
         self.sync_look();
-        embed::before_input(ctx, |output| self.frame_input(output, mac, light));
+        embed::before_input(ctx, |output| self.frame_input(output, mac, light, modal));
     }
 
     /// The root values of this frame. SoundCraft registers its commands with the runtime (keys stay SoundCraft's own),
     /// so the command palette lists them and the menu bar leaves their Alt+letter chords alone; of the output it acts
     /// only on the menu bar's picked rows (`menubar::take_fired`), and it lets the runtime toggle no chrome. The
     /// interface scale is the one SoundCraft applied last (`extra_windows`), so the runtime's zoom and SoundCraft's agree.
-    fn frame_input(&mut self, output: FrameOutput, mac: bool, light: bool) -> FrameInput {
+    /// A modal dialog in a window of its own (`os_dialog`) blocks the app's other windows.
+    fn frame_input(&mut self, output: FrameOutput, mac: bool, light: bool, modal: Option<egui::ViewportId>) -> FrameInput {
+        crate::keymap::set_platform(mac);
+        crate::keymap::sync(&self.ui.shortcuts);
         crate::menubar::take_fired(self, &output.fired);
         self.end_agent_input();
         let mode = if light { craft_theme::Mode::Light } else { craft_theme::Mode::Dark };
         // SoundCraft zooms with Cmd/Ctrl+scroll itself, so a smooth Ctrl+wheel stays a wheel event. craft-ui's widgets
-        // take SoundCraft's own theme, so they draw with its colours in both modes.
-        let root = RootEnv::new()
+        // take SoundCraft's own theme, so they draw with its colours in both modes. Escape leaves focused fields outside
+        // closing dialogs so floating tool windows close on the next Escape instead of staying trapped in a field.
+        let mut root = RootEnv::new()
             .library_theme(crate::theme::shared_theme())
             .mode(mode)
             .scale(Scale::new(self.extra.applied_scale()))
             .ctrl_wheel_pinch(false);
+        root.escape_leaves_fields = true;
         let host = Arc::clone(&self.framework_host);
         let overrides = command_overrides(&self.ui.shortcuts, mac);
         let states = crate::menubar::edit_states(self);
@@ -235,7 +519,25 @@ impl SoundApp {
         if let Some(catalog) = crate::palette::catalog(mac) {
             commands = commands.catalog(catalog);
         }
-        FrameInput::new(root).commands(commands).host(host)
+        FrameInput::new(root).commands(commands).host(host).app_modal(modal)
+    }
+
+    /// Whether a native background clip export is currently running.
+    pub fn clip_export_busy(&self) -> bool {
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            self.clip_export.busy()
+        }
+        #[cfg(target_arch = "wasm32")]
+        {
+            false
+        }
+    }
+
+    /// Wait for any running native clip export worker to finish writing before process exit.
+    pub fn wait_for_clip_export(&mut self) {
+        #[cfg(not(target_arch = "wasm32"))]
+        self.clip_export.wait_for_export();
     }
 
     /// The framework's part of `App::logic`, after SoundCraft's own: the root window's close path. A close the app
@@ -243,6 +545,22 @@ impl SoundApp {
     /// the window open while Save Changes asks, and its answer quits the app.
     pub fn close_path(&mut self, ctx: &egui::Context) {
         embed::logic(ctx, || {
+            #[cfg(not(target_arch = "wasm32"))]
+            {
+                if self.clip_export.defer_close() {
+                    // The export will send a single close when it finishes. Keep any approval
+                    // bound to the document Quit saw, even if another close callback arrives.
+                    self.quit_requested = false;
+                    return CloseDecision::Hold;
+                }
+                if self.clip_export.needs_quit_snapshot() {
+                    self.finish_waiting_pass();
+                    self.apply_last_editor_edits();
+                }
+                if let Some(approved) = self.clip_export.take_deferred_approval(&self.engine, self.doc_epoch) {
+                    self.quit_requested = approved && self.editor_states.is_empty() && self.editor_instrument_params.is_empty();
+                }
+            }
             if crate::bounce::defer_close(self) {
                 return CloseDecision::Hold;
             }
@@ -266,6 +584,7 @@ impl SoundApp {
         // A setup form's OK runs its command in the pass that pressed it.
         crate::dialogs::setup_forms::finish(self);
         crate::panels::keyboard_shortcuts::finish(self);
+        crate::dialogs::wake_due_place_takes(self, ui.ctx());
     }
 }
 
@@ -314,6 +633,19 @@ pub(crate) fn dialog_open(app: &SoundApp, ctx: &egui::Context) -> bool {
     app.dialogs.open.as_ref().is_some_and(|d| !d.floats()) || app.ui.show_preferences || app.ui.show_search || modal_open(ctx)
 }
 
+/// Whether a Craft menu or choice list was open in the previous pass; a dock flyout is not counted.
+pub(crate) fn craft_popup_open(ctx: &egui::Context) -> bool {
+    use craft_behavior::OwnerClass;
+    overlay::open_popups(ctx)
+        .into_iter()
+        .any(|(id, ..)| overlay::entry(ctx, id).is_some_and(|layer| matches!(layer.keys, OwnerClass::Menu | OwnerClass::PassivePopup)))
+}
+
+/// Whether an egui popup or a Craft menu or choice list is open.
+pub(crate) fn any_popup_open(ctx: &egui::Context) -> bool {
+    egui::Popup::is_any_open(ctx) || craft_popup_open(ctx)
+}
+
 /// Whether a modal, egui's or the framework's, is up.
 pub(crate) fn modal_open(ctx: &egui::Context) -> bool {
     ctx.memory(|memory| memory.top_modal_layer()).is_some() || overlay::any_open(ctx, OpenFilter::Modal)
@@ -323,7 +655,7 @@ pub(crate) fn modal_open(ctx: &egui::Context) -> bool {
 /// tool windows that leave the rest usable are none. A bounce counts from its start, a pass before its progress shows.
 pub(crate) fn question_open(app: &SoundApp, ctx: &egui::Context) -> bool {
     app.dialogs.open.as_ref().is_some_and(|d| !d.floats())
-        || app.bounce.is_some()
+        || crate::bounce::under_way(app)
         || app.ui.show_preferences
         || app.ui.show_search
         || ctx.memory(|memory| memory.top_modal_layer()).is_some()
@@ -360,6 +692,73 @@ fn window_cancel_pending(ctx: &egui::Context) -> bool {
 mod tests {
     use super::*;
 
+    /// A dialog in its own window closes on the Enter that answers it, with the key still down. The repeats then come
+    /// up in the window behind it, where they must not count as a new press.
+    #[test]
+    fn a_key_held_since_another_window_took_it_is_a_repeat() {
+        let ctx = egui::Context::default();
+        install_headless(&ctx);
+        let dialog = egui::ViewportId::from_hash_of("dialog");
+        let enter = || egui::Event::Key { key: egui::Key::Enter, physical_key: None, pressed: true, repeat: false, modifiers: egui::Modifiers::NONE };
+        let input = |window: egui::ViewportId, front: egui::ViewportId| egui::RawInput {
+            viewport_id: window,
+            viewports: [egui::ViewportId::ROOT, dialog]
+                .map(|of| {
+                    (
+                        of,
+                        egui::ViewportInfo {
+                            parent: (of != egui::ViewportId::ROOT).then_some(egui::ViewportId::ROOT),
+                            focused: Some(of == front),
+                            ..Default::default()
+                        },
+                    )
+                })
+                .into_iter()
+                .collect(),
+            focused: window == front,
+            events: vec![enter()],
+            ..Default::default()
+        };
+        let repeats = |ui: &egui::Ui| {
+            ui.input(|i| {
+                i.events
+                    .iter()
+                    .find_map(|e| if let egui::Event::Key { key: egui::Key::Enter, pressed: true, repeat, .. } = e { Some(*repeat) } else { None })
+            })
+        };
+        let mut seen = [None; 2];
+        let mut out = ctx.run_ui(input(dialog, dialog), |ui| seen[0] = repeats(ui));
+        out.textures_delta.clear();
+        // The dialog's window is gone, so it never hears that it lost the focus.
+        let mut out = ctx.run_ui(input(egui::ViewportId::ROOT, egui::ViewportId::ROOT), |ui| seen[1] = repeats(ui));
+        out.textures_delta.clear();
+        assert_eq!(seen, [Some(false), Some(true)], "the press in the dialog, then its repeat in the main window");
+    }
+
+    #[test]
+    fn clearing_preferences_leaves_identify_sync_point_unbound_on_macos() {
+        for host_mac in [false, true] {
+            crate::keymap::on_platform(host_mac, || {
+                let mut changed = crate::keymap::Rebinds::default();
+                let mut dialog = changed.shared(true);
+                assert!(dialog.clear(&"setup.preferences".into()));
+                changed.follow(&dialog);
+                let mac = command_overrides(&changed, true);
+                assert_eq!(mac.get("setup.preferences"), Some(&[][..]));
+                assert_eq!(mac.get("clip.identify_sync_point"), None);
+                let pc = command_overrides(&changed, false);
+                assert_eq!(pc.get("setup.preferences"), None);
+                assert_eq!(pc.get("clip.identify_sync_point"), None);
+
+                let mut taken = crate::keymap::Rebinds::default();
+                crate::keymap::on_platform(true, || taken.set("clip.identify_sync_point", Some("Cmd+,")).unwrap());
+                let mac = command_overrides(&taken, true);
+                assert_eq!(mac.get("setup.preferences"), Some(&[][..]));
+                assert_eq!(mac.get("clip.identify_sync_point"), Some(&[crate::shortcuts::shortcut_label("Cmd+,", true)][..]));
+            });
+        }
+    }
+
     /// The runtime is told of a changed shortcut by the command's id, next to the keys the app itself takes from
     /// the runtime's commands: one set, so neither undoes the other.
     #[test]
@@ -381,6 +780,41 @@ mod tests {
         // Off macOS the keys are the ones shown there.
         let pc = command_overrides(&changed, false);
         assert_eq!(pc.get("window.shortcuts"), Some(&[crate::shortcuts::shortcut_label(save, false)][..]));
+    }
+
+    /// The runtime asks the system through [`ScriptedWindows`], which has to pass on every question: one it doesn't
+    /// know gets the answer of a system that can't tell.
+    #[test]
+    fn the_scripted_windows_pass_on_what_the_system_tells() {
+        struct Told;
+        impl WindowSystem for Told {
+            fn desktop_pointer(&self) -> Option<[f32; 2]> {
+                Some([1.0, 2.0])
+            }
+            fn buttons_held(&self) -> Option<HeldButtons> {
+                Some(HeldButtons::NONE)
+            }
+            fn discard_marked_text(&self) -> bool {
+                true
+            }
+            fn command_held(&self) -> Option<bool> {
+                Some(true)
+            }
+            fn key_held(&self, name: &str) -> Option<bool> {
+                Some(name == "Space")
+            }
+            fn app_active(&self) -> Option<bool> {
+                Some(false)
+            }
+            fn monitors(&self) -> Vec<Monitor> {
+                Vec::new()
+            }
+        }
+        let windows = ScriptedWindows { system: Arc::new(Told), scripted: ScriptedButton::default() };
+        assert_eq!(windows.desktop_pointer(), Some([1.0, 2.0]));
+        assert!(windows.buttons_held().is_some() && windows.discard_marked_text());
+        assert_eq!((windows.command_held(), windows.key_held("Space")), (Some(true), Some(true)));
+        assert_eq!(windows.app_active(), Some(false), "palettes would stay above other apps");
     }
 
     /// The bar SoundCraft draws in the window is not left empty for a system menu bar, in a Mac build either.

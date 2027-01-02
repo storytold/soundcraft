@@ -2,6 +2,7 @@
 //! burn-in; in the main window or in an OS window of its own, which can go full screen) and Window › Video Universe (the whole Video track as a strip; click to locate).
 
 use crate::SoundApp;
+use crate::controls::EditorUi as _;
 use crate::theme::{mono, regular};
 use crate::video_track::{MovieKey, movie_secs, online, picture_at};
 use egui::{Align2, Color32, Rect, Sense, pos2, vec2};
@@ -84,7 +85,7 @@ fn fitted_picture(area: Rect, aspect: f32) -> Rect {
 /// A message over the picture (offline, unsupported, an error), wrapped to the picture's width so
 /// a long reason stays readable in a small window (#1756).
 fn message_galley(painter: &egui::Painter, message: String, img: Rect) -> std::sync::Arc<egui::Galley> {
-    painter.layout(message, regular(12.0), Color32::from_gray(170), (img.width() - 16.0).max(32.0))
+    painter.layout(message, regular(12.0), crate::theme::Tokens::current().video.message, (img.width() - 16.0).max(32.0))
 }
 
 /// The part of the picture a message may use: all of it, or what is above the burn-in's box.
@@ -158,7 +159,7 @@ fn picture_area(ui: &egui::Ui, least: egui::Vec2) -> egui::Vec2 {
 
 /// The status text's font and colour.
 fn status_style() -> (egui::FontId, Color32) {
-    (regular(10.5), Color32::from_gray(150))
+    (regular(10.5), crate::theme::Tokens::current().text_dim)
 }
 
 /// The reason's own row: its font, the colour it reads in and the backing behind it. Black like the picture, so
@@ -246,7 +247,7 @@ fn header(app: &mut SoundApp, ui: &mut egui::Ui) -> Rect {
                 set_separate(app, separate);
             }
         }
-        if app.ui.video_separate && ui.button(crate::localization::text("Full Screen")).clicked() {
+        if app.ui.video_separate && ui.action(crate::localization::text("Full Screen")).clicked() {
             app.ui.video_fullscreen = true;
         }
         let height = ui.fonts_mut(|f| f.row_height(&status_style().0));
@@ -262,7 +263,11 @@ fn status(app: &SoundApp, ui: &mut egui::Ui, p: &Picture, slot: Rect, row_reason
     if text.is_empty() || slot.width() <= 0.0 || row_reason.is_some_and(|why| why == crate::localization::text(&text)) {
         return;
     }
-    let (font, color) = status_style();
+    let (font, _) = status_style();
+    // A window of its own is painted like a panel, the one inside SoundCraft like a raised panel.
+    let t = crate::theme::Tokens::current();
+    let behind = if app.ui.video_separate { t.panel_bg } else { t.panel_bg2 };
+    let color = crate::theme::quiet_caption(&t, behind);
     let mut slot = ui.new_child(egui::UiBuilder::new().max_rect(slot).layout(egui::Layout::left_to_right(egui::Align::Center)));
     slot.add(egui::Label::new(egui::RichText::new(text).font(font).color(color)).truncate());
 }
@@ -621,7 +626,8 @@ fn universe(app: &mut SoundApp, ctx: &egui::Context) {
             let avail = ui.available_rect_before_wrap();
             let (r, resp) = ui.allocate_exact_size(vec2(avail.width().max(120.0), 64.0), Sense::click_and_drag());
             let painter = ui.painter_at(r);
-            painter.rect_filled(r, 0.0, Color32::from_rgb(14, 14, 15));
+            let colours = crate::theme::Tokens::current().video;
+            painter.rect_filled(r, 0.0, colours.strip);
             let end = s.content_end().max(s.sample_rate.samples(10.0)).max(1);
             let x_at = |at: i64| r.min.x + r.width() * (at as f32 / end as f32);
             let on = online(&s);
@@ -631,7 +637,7 @@ fn universe(app: &mut SoundApp, ctx: &egui::Context) {
                     Align2::CENTER_CENTER,
                     crate::localization::text("No Video track — File › Import › Video…"),
                     regular(11.0),
-                    Color32::from_gray(150),
+                    colours.status,
                 );
                 return;
             };
@@ -641,7 +647,7 @@ fn universe(app: &mut SoundApp, ctx: &egui::Context) {
                 let Some(v) = s.video(source) else { continue };
                 let key = MovieKey::new(source, &v.path);
                 let cr = Rect::from_min_max(pos2(x_at(c.start), r.min.y + 4.0), pos2(x_at(c.end()).max(x_at(c.start) + 2.0), r.max.y - 4.0));
-                painter.rect_filled(cr, 0.0, Color32::from_rgb(30, 30, 34));
+                painter.rect_filled(cr, 0.0, colours.strip_clip);
                 if !on || v.offline.is_some() {
                     continue;
                 }
@@ -665,9 +671,9 @@ fn universe(app: &mut SoundApp, ctx: &egui::Context) {
             let vs = s.edit.zoom.scroll.max(0);
             let ve = vs.saturating_add((spp * f64::from(ui.ctx().content_rect().width())) as i64);
             let view = Rect::from_min_max(pos2(x_at(vs), r.min.y + 1.0), pos2(x_at(ve).min(r.max.x), r.max.y - 1.0));
-            painter.rect_stroke(view, 0.0, egui::Stroke::new(1.0, Color32::from_rgb(230, 200, 80)), egui::StrokeKind::Inside);
+            painter.rect_stroke(view, 0.0, egui::Stroke::new(1.0, colours.view), egui::StrokeKind::Inside);
             let px = x_at(pos);
-            painter.line_segment([pos2(px, r.min.y), pos2(px, r.max.y)], egui::Stroke::new(1.5, Color32::from_rgb(240, 240, 240)));
+            painter.line_segment([pos2(px, r.min.y), pos2(px, r.max.y)], egui::Stroke::new(1.5, colours.playhead));
             if (resp.clicked() || resp.dragged())
                 && let Some(p) = resp.interact_pointer_pos()
             {
@@ -677,7 +683,7 @@ fn universe(app: &mut SoundApp, ctx: &egui::Context) {
     crate::panels::escape_window(ctx, &shown, &mut open);
     if let Some(at) = locate {
         let _ = app.run("transport.locate", json!({"at": at}));
-        let _ = app.run("edit.select", json!({"start": at, "end": at}));
+        let _ = app.run("edit.select", json!({"start": at, "end": at, "timeline": true}));
     }
     if !open {
         app.ui.show_video_universe = false;

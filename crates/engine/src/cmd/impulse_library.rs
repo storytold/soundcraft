@@ -1,7 +1,7 @@
-//! A folder of impulse responses for the IR Reverb: `mix.impulse_list` says what is in it, and
+//! A folder of impulse responses for the Convolution Reverb: `mix.impulse_list` says what is in it, and
 //! `mix.impulse_step` loads the next or the previous one in the same order, so a whole library can
 //! be tried without a file dialog for each response.
-use super::impulse::{MAX_IMPULSE_VALUES, check_channels, load_file, reverb_slot};
+use super::impulse::{MAX_IMPULSE_VALUES, Set, check_channels, load_file, reverb_slot, set_of, unfit};
 use super::{CommandSpec, always, bad, has_selection, str_param};
 
 use crate::{Engine, EngineError, Result, cmd};
@@ -20,14 +20,14 @@ const MAX_LOOKED_AT: usize = 50_000;
 
 pub fn specs() -> Vec<CommandSpec> {
     vec![
-        cmd!(query "mix.impulse_list", "List Impulse Responses", [], None, "{folder}: the audio files in the folder and the folders in it, in the order mix.impulse_step goes through them. A folder with one response goes by the folder's name → {responses: [{name, category?, path, error?}]} (`category`: the top-level folder; `error`: why it can't be loaded)", always, list),
+        cmd!(query "mix.impulse_list", "List Impulse Responses", [], None, "{folder}: the audio files in the folder and the folders in it, in the order mix.impulse_step goes through them. A folder with one response goes by the folder's name, and the four mono files of a true-stereo set are one response → {responses: [{name, category?, path, error?}]} (`category`: the top-level folder; `error`: why it can't be loaded)", always, list),
         cmd!(
             noundo
             "mix.impulse_step",
             "Browse Impulse Responses",
             [],
             None,
-            "{track?, slot, folder, by?: 1}: the IR Reverb in that insert slot plays the response `by` places further on in the folder (negative: back), in the order of mix.impulse_list, and stops at its ends. Files that can't be loaded are passed over. Steps in a row are one undo step → {track, slot, source, name, path, place, of, frames, channels, sample_rate, skipped: [reason]} (`place`: its number in the list, `of` how many there are), with `source` null when there was none to go to",
+            "{track?, slot, folder, by?: 1}: the Convolution Reverb in that insert slot plays the response `by` places further on in the folder (negative: back), in the order of mix.impulse_list, and stops at its ends. Files that can't be loaded are passed over. Steps in a row are one undo step → the result of mix.impulse_load, and {path, place, of, skipped: [reason]} (`place`: its number in the list, `of` how many there are), with `source` null when there was none to go to",
             has_selection,
             step
         ),
@@ -36,7 +36,10 @@ pub fn specs() -> Vec<CommandSpec> {
 
 /// One response of a library.
 struct Response {
+    /// Its file; for a true-stereo set the first of the four.
     path: PathBuf,
+    /// The set, where all four files are there.
+    set: Option<Set>,
     /// Its place in the library: the folders it is in, then its name.
     place: Vec<String>,
     /// Why it can't be loaded, with its name, when that is known without opening it.
@@ -48,6 +51,11 @@ impl Response {
     /// when its source names the session's own copy, also where every folder holds a `Close.wav`.
     fn label(&self) -> String {
         self.place.join("/")
+    }
+
+    /// What the session calls it when it is loaded by itself, with `mix.impulse_load`.
+    fn own_name(&self) -> Option<&std::ffi::OsStr> {
+        self.set.as_ref().map_or(self.path.as_path(), |(name, _)| Path::new(name)).file_stem()
     }
 
     fn json(&self) -> Value {
@@ -89,7 +97,7 @@ fn responses(library: &Path) -> Result<Vec<Response>> {
             Ok(contents) => contents,
             // The rest of the library is still of use: the folder is listed with the reason.
             Err(e) if folder != library => {
-                found.push(Response { place: place_in(library, &folder), path: folder, error: Some(e.to_string()) });
+                found.push(Response { place: place_in(library, &folder), path: folder, set: None, error: Some(e.to_string()) });
                 continue;
             }
             Err(e) => return Err(e),
@@ -122,7 +130,7 @@ fn place_in(library: &Path, path: &Path) -> Vec<String> {
 }
 
 /// The audio files of one folder as responses. Four mono files that make one true-stereo response
-/// are one entry, which can't be loaded yet.
+/// are one entry.
 fn in_folder(library: &Path, files: impl Iterator<Item = PathBuf>) -> Vec<Response> {
     let mut found = Vec::new();
     let mut sets: BTreeMap<String, BTreeMap<[char; 2], (PathBuf, Vec<String>)>> = BTreeMap::new();
@@ -145,14 +153,22 @@ fn in_folder(library: &Path, files: impl Iterator<Item = PathBuf>) -> Vec<Respon
         let whole = parts.len() == 4 && parts.values().all(|(path, _)| crate::io::probe_file(path).is_ok_and(|info| info.channels == 1));
         for (path, mut place) in parts.into_values() {
             if !whole {
-                found.push(response(path, place));
+                // A part of a set that can't be loaded is refused here as it is by `mix.impulse_load`.
+                let refused = set_of(&path).and_then(|(_, files)| unfit(&files));
+                let mut own = response(path, place);
+                own.error = own.error.or(refused);
+                found.push(own);
                 continue;
             }
             place.pop();
             place.push(if name.is_empty() { "LL LR RL RR".to_string() } else { name });
             let name = place.last().map_or("", String::as_str);
-            let error = Some(format!("{name}: four mono files that make one true-stereo response, which the IR Reverb doesn't play yet"));
-            found.push(Response { path, place, error });
+            // Other ways of naming them are known here, so that no quarter of a room passes for a response.
+            let set = set_of(&path);
+            let error = set.is_none().then(|| {
+                format!("{name}: four mono files that make one true-stereo response; the Convolution Reverb plays them when their names end in .L.L, .L.R, .R.L and .R.R")
+            });
+            found.push(Response { path, set, place, error });
             break;
         }
     }
@@ -162,7 +178,7 @@ fn in_folder(library: &Path, files: impl Iterator<Item = PathBuf>) -> Vec<Respon
 fn response(path: PathBuf, place: Vec<String>) -> Response {
     // Commands and sessions keep a path as text.
     let error = path.to_str().is_none().then(|| format!("{}: its path isn't valid Unicode", path.file_name().unwrap_or_default().to_string_lossy()));
-    Response { path, place, error }
+    Response { path, set: None, place, error }
 }
 
 /// The part of a true-stereo response that a file's name ends with (`.L.R`, `_LR`, `-L-R`), and the
@@ -210,7 +226,7 @@ fn position(library: &[Response], now: &Source) -> Option<usize> {
     if here.is_some() || file.is_absolute() {
         return here;
     }
-    find(&|r| r.label() == now.name).or_else(|| find(&|r| r.path.file_stem().is_some_and(|stem| stem == now.name.as_str())))
+    find(&|r| r.label() == now.name).or_else(|| find(&|r| r.own_name().is_some_and(|name| name == now.name.as_str())))
 }
 
 fn step(e: &mut Engine, p: &Value) -> Result<Value> {
@@ -271,22 +287,27 @@ fn load_response(e: &mut Engine, reverb: (TrackId, usize), r: &Response) -> Resu
     if let Some(error) = &r.error {
         return Err(EngineError::Io(error.clone()));
     }
-    check_headers(e, &r.path)?;
-    load_file(e, reverb, &r.path.to_string_lossy(), Some(&r.label()))
+    check_headers(e, r)?;
+    load_file(e, reverb, &r.path.to_string_lossy(), r.set.as_ref(), Some(&r.label()))
 }
 
-/// Refuses a file whose headers say that it has too many channels or is too long for a response,
-/// before it is read whole: a folder may hold a hundred surround files, or, chosen by mistake, hours
-/// of audio. What else is wrong with a file, loading it says.
-fn check_headers(e: &Engine, path: &Path) -> Result<()> {
-    let Ok(info) = crate::io::probe_file(path) else { return Ok(()) };
-    let name = path.file_name().unwrap_or_default().to_string_lossy();
-    check_channels(&name, info.channels)?;
-    let values = info.duration_secs() * e.session().sample_rate.as_f64() * f64::from(info.channels);
-    if values <= MAX_IMPULSE_VALUES as f64 {
+/// Refuses a response whose headers say that it has too many channels or is too long, before it is
+/// read whole: a folder may hold a hundred surround files, or, chosen by mistake, hours of audio.
+/// What else is wrong with a file, loading it says.
+fn check_headers(e: &Engine, r: &Response) -> Result<()> {
+    let files = r.set.as_ref().map_or(std::slice::from_ref(&r.path), |(_, files)| files);
+    let (mut seconds, mut channels) = (0.0_f64, 0.0);
+    for file in files {
+        let Ok(info) = crate::io::probe_file(file) else { return Ok(()) };
+        check_channels(&file.file_name().unwrap_or_default().to_string_lossy(), info.channels)?;
+        // A set is as long as the longest of its files.
+        seconds = seconds.max(info.duration_secs());
+        channels += f64::from(info.channels);
+    }
+    if seconds * e.session().sample_rate.as_f64() * channels <= MAX_IMPULSE_VALUES as f64 {
         return Ok(());
     }
-    Err(EngineError::Io(format!("{name}: too long for an impulse response")))
+    Err(EngineError::Io(format!("{}: too long for an impulse response", r.path.file_name().unwrap_or_default().to_string_lossy())))
 }
 
 /// Steps in a row through the responses of one reverb.
@@ -371,11 +392,24 @@ mod tests {
 
     /// Writes a generated response (a click, no recorded sound) of `channels` channels as a WAV.
     fn wav(path: &Path, channels: usize) {
-        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
         let mut one = vec![0.0; 480];
         one[0] = 0.8;
+        write(path, 48_000, vec![one; channels]);
+    }
+
+    fn write(path: &Path, sample_rate: u32, channels: Vec<Vec<f32>>) {
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
         let opts = EncodeOptions::new(craft_audio::EncodeFormat::Wav).with_bit_depth(BitDepth::Int24);
-        std::fs::write(path, craft_audio::encode(&AudioBuffer { sample_rate: 48_000, channels: vec![one; channels] }, &opts).unwrap()).unwrap();
+        std::fs::write(path, craft_audio::encode(&AudioBuffer { sample_rate, channels }, &opts).unwrap()).unwrap();
+    }
+
+    /// Writes the four mono files of a true-stereo set, each with its click in another place.
+    fn set(folder: &Path, name: &str, rate: u32) {
+        for (end, at) in [("L.L", 1000), ("L.R", 2000), ("R.L", 3000), ("R.R", 4000)] {
+            let mut one = vec![0.0; 4800];
+            one[at] = 0.5;
+            write(&folder.join(format!("{name}.{end}.wav")), rate, vec![one]);
+        }
     }
 
     /// A folder with a response at each of `files`: a mono one where the name is that of a part of a set, else a stereo one.
@@ -388,7 +422,7 @@ mod tests {
         d
     }
 
-    /// A session with the IR Reverb in the first insert slot of its one track.
+    /// A session with the Convolution Reverb in the first insert slot of its one track.
     fn reverb() -> (Engine, u64) {
         let mut e = Engine::default();
         e.execute("track.new", &json!({"name": "Dialog"})).unwrap();
@@ -426,6 +460,10 @@ mod tests {
             "Sets/Nave.R.L.wav",
             "Sets/Nave.R.R.wav",
             "Sets/Pair_LL.wav",
+            "Sets/Vault_LL.wav",
+            "Sets/Vault_LR.wav",
+            "Sets/Vault_RL.wav",
+            "Sets/Vault_RR.wav",
         ]);
         std::fs::write(d.path().join("Rooms/hall/notes.txt"), b"a photo and some notes").unwrap();
         let r = Engine::default().execute("mix.impulse_list", &json!({"folder": d.path().to_string_lossy()})).unwrap();
@@ -440,11 +478,12 @@ mod tests {
                 (Some("Rooms"), "hall"),
                 (Some("Sets"), "Nave"),
                 (Some("Sets"), "Pair_LL"),
+                (Some("Sets"), "Vault"),
                 (None, "Tunnel"),
             ]
         );
         let refused: Vec<_> = r["responses"].as_array().unwrap().iter().filter(|r| r["error"].is_string()).map(|r| r["name"].clone()).collect();
-        assert_eq!(refused, ["Nave"], "four files for one response say that they can't be loaded yet");
+        assert_eq!(refused, ["Vault"], "four files for one response, under names that don't load as a set, say so");
     }
 
     #[test]
@@ -452,7 +491,7 @@ mod tests {
         let d = library(&["A/one.wav", "A/two.wav", "B/four.wav", "B/three.wav"]);
         // Neither can be loaded: one is no audio, one has more channels than the reverb plays.
         std::fs::write(d.path().join("B/broken.wav"), b"not audio").unwrap();
-        wav(&d.path().join("B/a quad.wav"), 4);
+        wav(&d.path().join("B/a surround.wav"), 6);
         let (mut e, t) = reverb();
         let mut names = Vec::new();
         for by in [1, 1, 1, 1] {
@@ -570,13 +609,34 @@ mod tests {
     fn stereo_files_named_like_a_set_are_responses_of_their_own() {
         let files = ["Nave.L.L.wav", "Nave.L.R.wav", "Nave.R.L.wav", "Nave.R.R.wav"];
         let d = library(&files);
-        wav(&d.path().join(files[2]), 2);
+        files.iter().for_each(|file| wav(&d.path().join(file), 2));
         let (mut e, t) = reverb();
         for (i, file) in files.iter().enumerate() {
             let r = step(&mut e, t, d.path(), 1);
             assert_eq!((r["place"].as_u64(), r["of"].as_u64()), (Some(i as u64 + 1), Some(4)), "{r}");
             assert_eq!(r["path"].as_str(), d.path().join(file).to_str(), "{r}");
         }
+    }
+
+    /// With one stereo file among three mono ones, only that one is a response: each of the others is a quarter of one.
+    #[test]
+    fn a_step_goes_past_the_mono_files_of_a_set_with_a_stereo_one() {
+        let d = library(&["Nave.L.L.wav", "Nave.L.R.wav", "Nave.R.L.wav", "Nave.R.R.wav"]);
+        wav(&d.path().join("Nave.R.L.wav"), 2);
+        let (mut e, t) = reverb();
+        let r = step(&mut e, t, d.path(), 1);
+        assert_eq!(r["path"].as_str(), d.path().join("Nave.R.L.wav").to_str(), "{r}");
+        assert!(r["skipped"].as_array().is_some_and(|s| s.len() == 2 && s[0].to_string().contains("Nave.R.L.wav: 2 channels")), "{r}");
+    }
+
+    #[test]
+    fn a_step_goes_past_the_files_of_an_incomplete_set() {
+        let d = library(&["Hall.L.L.wav", "Hall.R.R.wav", "Room.L.L.wav"]);
+        let (mut e, t) = reverb();
+        let r = step(&mut e, t, d.path(), 1);
+        // A file with none of the others beside it is a response of its own.
+        assert_eq!(r["path"].as_str(), d.path().join("Room.L.L.wav").to_str(), "{r}");
+        assert_eq!(r["skipped"].as_array().map(Vec::len), Some(2), "{r}");
     }
 
     /// A track preset describes a response and holds no audio: it needs the response to stay in the session.
@@ -690,8 +750,71 @@ mod tests {
     }
 
     #[test]
+    fn a_step_onto_a_true_stereo_set_loads_all_four_files_and_the_next_goes_on_from_it() {
+        let d = library(&["a.wav", "Sets/z.wav"]);
+        set(&d.path().join("Sets"), "Nave", 48_000);
+        wav(&d.path().join("Sets/One file.wav"), 4);
+        let (mut e, t) = reverb();
+        step(&mut e, t, d.path(), 1);
+        let r = step(&mut e, t, d.path(), 1);
+        assert_eq!((r["name"].as_str(), r["channels"].as_u64(), &r["place"], &r["of"]), (Some("Sets/Nave"), Some(4), &json!(2), &json!(4)), "{r}");
+        assert_eq!((r["files"].as_array().map(Vec::len), &r["skipped"]), (Some(4), &json!([])), "{r}");
+        assert!(r["warning"].as_str().is_some_and(|w| w.contains("stereo track")), "the track is mono: {r}");
+        assert_eq!(e.session().sources.len(), 1, "one source holds the set, and the one before it is gone");
+        let audio = e.session().pool.get(response(&e).unwrap()).unwrap();
+        let clicks: Vec<_> = (0..4).map(|c| audio.channel(c).unwrap().iter().position(|v| *v > 0.1).unwrap()).collect();
+        assert_eq!(clicks, [1000, 2000, 3000, 4000], "in the order LL, LR, RL, RR");
+        // A set of the same name in another folder is another response: that folder starts at its first.
+        let other = library(&["b.wav", "Sets/z.wav"]);
+        set(&other.path().join("Sets"), "Nave", 48_000);
+        assert_eq!(step(&mut e, t, other.path(), 1)["name"], "b");
+        // The next step goes on from a set, also from one that was loaded by itself or that a save renamed.
+        step(&mut e, t, d.path(), 2);
+        assert_eq!(playing(&e).as_deref(), Some("Sets/Nave"));
+        let file = d.path().join("Sets/Nave.R.L.wav");
+        e.execute("mix.impulse_load", &json!({"track": t, "slot": 0, "path": file.to_string_lossy()})).unwrap();
+        assert_eq!(playing(&e).as_deref(), Some("Nave"));
+        let next = step(&mut e, t, d.path(), 1);
+        assert_eq!((next["name"].as_str(), next["channels"].as_u64()), (Some("Sets/One file"), Some(4)), "{next}");
+        step(&mut e, t, d.path(), -1);
+        let saved = tempfile::tempdir().unwrap();
+        let path = saved.path().join("film.scraft");
+        e.execute("session.save_as", &json!({"path": path.to_string_lossy()})).unwrap();
+        e.execute("session.open", &json!({"path": path.to_string_lossy()})).unwrap();
+        assert_eq!(playing(&e).as_deref(), Some("Sets/Nave"));
+        step(&mut e, t, d.path(), 1);
+        assert_eq!(playing(&e).as_deref(), Some("Sets/One file"));
+    }
+
+    /// No one file holds the audio of a set, so what the step remembers of the four is all that a
+    /// session at another rate can find it by.
+    #[test]
+    fn a_track_preset_saved_after_stepping_finds_a_true_stereo_set_in_any_session_that_has_it() {
+        let d = library(&["z.wav"]);
+        set(d.path(), "Nave", 96_000);
+        let preset = d.path().join("room.json");
+        let (mut e, t) = reverb();
+        step(&mut e, t, d.path(), 1);
+        let r = e.execute("track.save_preset", &json!({"path": preset.to_string_lossy(), "track": t})).unwrap();
+        assert!(r.get("warning").is_none(), "{r}");
+        step(&mut e, t, d.path(), 1);
+        assert_eq!(playing(&e).as_deref(), Some("z"));
+        let load = |e: &mut Engine, t: u64| e.execute("track.load_preset", &json!({"path": preset.to_string_lossy(), "tracks": [t]})).unwrap();
+        let r = load(&mut e, t);
+        assert_eq!((playing(&e).as_deref(), r.get("missing_samples")), (Some("Nave"), None), "the preset kept it in the session: {r}");
+        // A session at another rate that has the set, and one that doesn't.
+        for (steps, held, missing) in [(1, Some("Nave"), None), (2, None, Some(json!(["Nave"])))] {
+            let (mut other, u) = reverb();
+            other.session_mut().sample_rate = soundcraft_time::SampleRate::new(44_100).unwrap();
+            step(&mut other, u, d.path(), steps);
+            let r = load(&mut other, u);
+            assert_eq!((playing(&other).as_deref(), r.get("missing_samples")), (held, missing.as_ref()), "{r}");
+        }
+    }
+
+    #[test]
     fn a_step_says_where_it_is_and_what_it_passed_over() {
-        let d = library(&["a.wav", "Nave.L.L.wav", "Nave.L.R.wav", "Nave.R.L.wav", "Nave.R.R.wav", "z.wav"]);
+        let d = library(&["a.wav", "Nave_LL.wav", "Nave_LR.wav", "Nave_RL.wav", "Nave_RR.wav", "z.wav"]);
         let (mut e, t) = reverb();
         let first = step(&mut e, t, d.path(), 1);
         assert_eq!((&first["place"], &first["of"], &first["skipped"]), (&json!(1), &json!(3), &json!([])));

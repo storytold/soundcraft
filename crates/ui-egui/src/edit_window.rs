@@ -14,7 +14,7 @@ use std::collections::HashSet;
 use std::sync::Arc;
 
 mod automation;
-mod clips;
+pub(crate) mod clips;
 mod drag;
 pub(crate) mod file_drop;
 mod folder_block;
@@ -25,7 +25,7 @@ mod key_ruler;
 mod layout;
 mod overlay;
 mod rulers;
-mod scroll;
+pub(crate) mod scroll;
 mod start_hint;
 mod track_markers;
 mod tracks;
@@ -33,21 +33,22 @@ mod universe;
 
 #[cfg(test)]
 use automation::{automation_id, draw_automation};
-pub(crate) use clips::draw_clip_labels;
 pub use clips::strip_silence_stroke;
 #[cfg(test)]
 use clips::{
     ClipCut, PILL_BG, PILL_HEIGHT, PILL_INSET, PILL_MIN_WIDTH, PILL_PAD, clip_cut, clip_cut_in, clip_cuts, clip_marks, fade_curve_points,
     marks_pill_left, name_pill_width,
 };
-pub use drag::ClipDrag;
+pub(crate) use clips::{draw_clip_labels, missing_pill, text_pill};
 use drag::drive_drag;
 #[cfg(test)]
 use drag::fade_drag_range;
+pub use drag::{ClipDrag, TrimSource};
 pub use folder_block::BlockDrag;
-pub(crate) use header::arrow;
+pub(crate) use header::{arrow, drop_mark};
 #[cfg(test)]
 use header::{header_column, header_selector};
+pub(crate) use input::at_pointer;
 pub use input::{CLIP_FADER_TRAVEL, clip_gain_icon};
 #[cfg(test)]
 use input::{clip_at, fade_midpoint};
@@ -64,13 +65,16 @@ pub(crate) use overlay::playhead_colour;
 pub use rulers::ruler_height;
 pub(crate) use rulers::{DEFAULT_MARKER_COLOR, marker_has_keyboard};
 #[cfg(test)]
-use rulers::{arrow_half, selection_marker_colour, selection_markers};
+use rulers::{arrow_half, locator_boxes, selection_marker_colour, selection_markers};
 use rulers::{column_titles, draw_rulers, views_button};
 #[cfg(test)]
-use scroll::{FollowFrame, follow_update};
-use scroll::{follow_zoom_toggle, hscrollbar, scroll_and_zoom, scroll_into_view};
+use scroll::{FollowFrame, ScrollFollowMode, centered_scroll, follow_mode_update, follow_update};
+use scroll::{bar_drag, follow_playhead, follow_zoom_toggle, hscrollbar, scroll_and_zoom, scroll_into_view};
 pub(crate) use scroll::{leave_room_for_gutters, show_stopped};
 pub use scroll::{zoom_toggle, zoom_toggle_to_track_area};
+#[cfg(test)]
+pub(crate) use track_markers::marker_band;
+pub(crate) use track_markers::position_line;
 #[cfg(test)]
 pub(crate) use tracks::track_menu_item_enabled;
 pub(crate) use tracks::{click_track, height_targets, track_context_menu_among};
@@ -81,6 +85,7 @@ pub fn show(app: &mut SoundApp, ui: &mut Ui) {
     let t = Tokens::current();
     drive_drag(app, ui.ctx());
     egui::Panel::top("edit_toolbar").exact_size(toolbar::HEIGHT).frame(egui::Frame::NONE.fill(t.toolbar_bg)).show(ui, |ui| toolbar::show(app, ui));
+    crate::panels::lost_output::show(app, ui, crate::MainWindow::Edit);
     status_bar(app, ui);
     egui::Panel::bottom("lower_dock_tabs").exact_size(22.0).frame(egui::Frame::NONE.fill(t.panel_bg2)).show(ui, |ui| dock_tabs(app, ui));
     if app.ui.show_universe {
@@ -139,7 +144,7 @@ fn status_bar(app: &mut SoundApp, ui: &mut Ui) {
     // Each part capped on its own, so a long session name can't push the message out.
     // The session name is a caption, not an instruction to add rows to the status bar.
     let mut name = s.name.replace(['\r', '\n', '\u{2028}', '\u{2029}'], " ");
-    let status = capped_status(&app.ui.status);
+    let status = capped_status(&app.status_shown());
     soundcraft_model::truncate_chars(&mut name, soundcraft_model::MAX_NAME_CHARS);
     let left = crate::localized_format!("{} · {} Hz · {} · {} · {}", name, s.sample_rate.hz(), depth, tracks, status);
     let undo = app.engine.undo_label().map_or(String::new(), |l| crate::localized_format!("Undo {l}", l = crate::localization::text(l)));
@@ -149,6 +154,7 @@ fn status_bar(app: &mut SoundApp, ui: &mut Ui) {
     let height = (left.size().y + 8.0).max(22.0);
     egui::Panel::bottom("edit_status").exact_size(height).frame(egui::Frame::NONE.fill(t.toolbar_bg)).show(ui, |ui| {
         let r = ui.max_rect();
+        window_drag_area(ui, r);
         let left_pos = pos2(r.min.x + 10.0, r.center().y - left.size().y / 2.0);
         // Other controls announce their own messages. Avoid speaking them again in this live region.
         #[cfg(any(unix, windows))]
@@ -176,6 +182,25 @@ fn status_bar(app: &mut SoundApp, ui: &mut Ui) {
         ui.painter().galley(left_pos, left, t.text_dim);
         ui.painter().galley(pos2(r.max.x - 10.0 - right.size().x, r.center().y - right.size().y / 2.0), right, t.text_dim);
     });
+}
+
+/// On macOS a press-and-drag on `rect` moves the window, as the title bar does. The status bar only paints text, so all
+/// of it drags. It is no widget and takes no press, so a finger that lands on it holds nothing: a primary drag that
+/// began on it, with nothing shown over it, is handed to the system.
+fn window_drag_area(ui: &Ui, rect: Rect) {
+    if !cfg!(target_os = "macos") {
+        return;
+    }
+    let ctx = ui.ctx();
+    let origin = ctx.input(|i| {
+        (i.pointer.button_down(egui::PointerButton::Primary) && i.pointer.is_decidedly_dragging()).then(|| i.pointer.press_origin()).flatten()
+    });
+    let dragging = origin.is_some_and(|at| rect.contains(at) && ctx.layer_id_at(at) == Some(ui.layer_id())) && !ctx.egui_is_using_pointer();
+    // Once for each drag: the system moves the window from there.
+    let was = ctx.data_mut(|d| std::mem::replace(d.get_temp_mut_or_default::<bool>(ui.scope_id().with("window_drag")), dragging));
+    if dragging && !was {
+        ctx.send_viewport_cmd(egui::ViewportCommand::StartDrag);
+    }
 }
 
 /// `status` cut to the length either window's status line shows, so a very long one (a summary of
@@ -206,7 +231,7 @@ pub(crate) fn status_line(app: &SoundApp, ui: &mut Ui, pos: Pos2, galley: std::s
     let elided = galley.elided;
     ui.painter().galley(shown.min, galley, Tokens::current().text_dim);
     let mut said = ui.interact(shown, ui.scope_id().with("status"), egui::Sense::hover());
-    let status = capped_status(&app.ui.status);
+    let status = capped_status(&app.status_shown());
     if elided {
         said = said.on_hover_text(status.as_str());
     }
@@ -219,7 +244,7 @@ pub(crate) fn main_area(app: &mut SoundApp, ui: &mut Ui) {
     if session.edit.flag("view.ruler.tempo_editor") && session.edit.rulers.iter().any(|ruler| ruler == "tempo") {
         ruler_height_total += ruler_height("tempo_editor");
     }
-    let minimum = vec2(header_width(session, &edit_columns(session)) + 64.0, ruler_height_total + 100.0);
+    let minimum = vec2(header_width(session, &edit_columns(session)) + 64.0, ruler_height_total + COLUMN_TITLES_H + 100.0);
     crate::docking::minimum_body(ui, minimum, |ui| main_area_content(app, ui));
 }
 
@@ -239,8 +264,7 @@ fn edit_rulers(s: &soundcraft_model::Session) -> Vec<String> {
 /// command has just changed.
 pub(crate) fn track_area(s: &soundcraft_model::Session, full: Rect) -> Rect {
     let cols = edit_columns(s);
-    let titles_h = if cols.is_empty() { 0.0 } else { COLUMN_TITLES_H };
-    let rulers_h = edit_rulers(s).iter().map(|r| ruler_height(r)).sum::<f32>() + 6.0 + titles_h;
+    let rulers_h = edit_rulers(s).iter().map(|r| ruler_height(r)).sum::<f32>() + 6.0 + COLUMN_TITLES_H;
     let hscroll_h = 14.0;
     let hw = track_header_width(s) + cols.iter().map(|c| c.3).sum::<f32>();
     Rect::from_min_max(pos2(full.min.x + hw, full.min.y + rulers_h), pos2(full.max.x - 12.0, full.max.y - hscroll_h))
@@ -268,9 +292,10 @@ fn main_area_content(app: &mut SoundApp, ui: &mut Ui) {
     scroll_and_zoom(app, ui, full, tl);
     // What waited for a release is dropped by a wheel that turns right after it.
     show_stopped(app, ui);
+    follow_playhead(app, tl);
     draw_rulers(app, ui, rulers_rect, tl, &rulers);
-    views_button(app, ui, rulers_rect);
     column_titles(ui, app.engine.session(), rulers_rect, &cols, app.ui.insert_slots == crate::mix_window::InsertLayout::List);
+    views_button(app, ui, rulers_rect);
     if let Some(id) = app.edit_scroll_into_view.take() {
         scroll_into_view(app, id, tl.height());
     }
@@ -348,7 +373,7 @@ fn main_area_content(app: &mut SoundApp, ui: &mut Ui) {
         resp.widget_info(|| egui::WidgetInfo::labeled(egui::Role::ScrollBar, true, crate::localization::text("Scroll the tracks")));
         ui.painter().rect_filled(thumb, 3.0, t.scroll_thumb(t.panel_bg, resp.hovered() || resp.dragged()));
         if resp.dragged() {
-            app.edit_layout.scroll_by(resp.drag_delta().y / frac, tl.height());
+            app.edit_layout.scroll_by(bar_drag(&resp).y / frac, tl.height());
         }
     }
 }

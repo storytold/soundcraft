@@ -32,6 +32,82 @@ fn what_starts_playback_over() -> [(&'static str, serde_json::Value); 4] {
     ]
 }
 
+/// A script can queue all three commands before the host takes any of them.
+#[test]
+fn record_ready_queued_play_protects_the_take_from_a_restart() {
+    for (id, params) in what_starts_playback_over() {
+        let mut e = Engine::default();
+        e.execute("track.new", &json!({})).unwrap();
+        e.execute("mix.record_arm", &json!({"value": true})).unwrap();
+        e.execute("transport.record_ready", &json!({})).unwrap();
+        assert!(!e.blocked_while_recording(id), "armed only: {id}");
+        e.execute("transport.play", &json!({})).unwrap();
+        let before = e.transport_requests.clone();
+        let result = e.execute(id, &params);
+        assert!(matches!(result, Err(EngineError::Disabled(_, why)) if why == "stop recording first"), "{id}");
+        assert_eq!(e.transport_requests, before, "{id} must not queue a restart");
+        e.execute("transport.stop", &json!({})).unwrap();
+        assert!(e.execute(id, &params).is_ok(), "{id} after Stop");
+    }
+}
+
+/// What refuses or warns about a Record that waits for the host does so for a pass that Play starts in Record Ready.
+#[test]
+fn a_pass_waiting_in_record_ready_counts_as_a_waiting_record() {
+    for start in [&["transport.record"][..], &["transport.record_ready", "transport.play"][..]] {
+        let mut e = Engine::default();
+        let keys = e.execute("track.new", &json!({"kind": "instrument", "name": "Keys"})).unwrap()["tracks"][0].clone();
+        let clip = e.execute("midi.new_clip", &json!({"track": keys, "start": 0})).unwrap()["clip"].clone();
+        e.execute("mix.record_arm", &json!({"tracks": [keys], "value": true})).unwrap();
+        e.execute("markers.add", &json!({"name": "Verse", "at": 96_000})).unwrap();
+        for id in start {
+            e.execute(id, &json!({})).unwrap();
+            assert!(soundcraft_engine::cmd::needs_window(id), "{id}");
+        }
+        let waiting = e.transport_requests.clone();
+        for id in ["markers.next", "markers.previous"] {
+            assert!(e.execute(id, &json!({})).is_err(), "{start:?}: {id} would end the take");
+        }
+        let fret = json!({"clip": clip, "string": 1, "fret": 3});
+        assert!(e.execute("midi.fret_write", &fret).is_err(), "{start:?}: a write at the insertion point");
+        assert_eq!(e.transport_requests, waiting, "{start:?}");
+    }
+}
+
+/// The Record button says which tracks can't be recorded, as Record does, unless it only disarms.
+#[test]
+fn record_ready_names_the_tracks_that_cannot_be_recorded() {
+    let mut e = Engine::default();
+    let tracks = json!([e.execute("track.new", &json!({"name": "Vox"})).unwrap()["tracks"][0]]);
+    e.execute("track.input", &json!({"tracks": tracks, "input": "Mix", "create_bus": true})).unwrap();
+    e.execute("mix.record_arm", &json!({"tracks": tracks, "value": true})).unwrap();
+    e.execute("track.output", &json!({"tracks": tracks, "output": "Mix"})).unwrap();
+    let ready = e.execute("transport.record_ready", &json!({})).unwrap();
+    assert!(ready["warnings"][0].as_str().is_some_and(|w| w.contains("Vox")), "{ready}");
+    e.transport_requests.clear();
+    assert_eq!(ready, e.execute("transport.record", &json!({})).unwrap());
+    // Pressed again from stop it only disarms: nothing to warn about.
+    e.transport_requests.clear();
+    e.execute("transport.record_ready", &json!({})).unwrap();
+    assert_eq!(e.execute("transport.record_ready", &json!({})).unwrap(), json!({}));
+}
+
+/// Half-Speed is refused in Record Ready, judged by the requests still waiting: a Record button queued before it
+/// arms, and a Stop queued after that disarms again.
+#[test]
+fn half_speed_is_refused_in_record_ready_after_the_waiting_requests() {
+    for (before, refused) in [(&["transport.record_ready"][..], true), (&["transport.record_ready", "transport.stop"][..], false)] {
+        let mut e = Engine::default();
+        e.execute("track.new", &json!({})).unwrap();
+        e.execute("mix.record_arm", &json!({"value": true})).unwrap();
+        for id in before {
+            e.execute(id, &json!({})).unwrap();
+        }
+        let result = e.execute("transport.half_speed", &json!({}));
+        assert_eq!(result.is_err(), refused, "{before:?}: {result:?}");
+    }
+}
+
 #[test]
 fn what_starts_playback_over_waits_for_the_take() {
     let mut e = Engine::default();

@@ -1,5 +1,5 @@
 //! Bounded path compensation for acyclic Aux/Folder graphs.
-use super::routing::{processing_order, structure_fingerprint};
+use super::routing::{can_play_bus, feeds_itself, processing_order, structure_fingerprint};
 use super::send_automation::SignalAge;
 use super::{BusId, ChannelFormat, Route, Session, TrackId, is_aux, is_live};
 use std::collections::HashMap;
@@ -201,9 +201,13 @@ struct Edge {
 }
 
 struct Node {
+    /// A return: an aux or folder, or an audio track while it hears its bus.
     aux: bool,
     track: TrackId,
+    /// The bus that it plays.
     input: Option<usize>,
+    /// The bus that is the input of an audio track, and whether what the track plays leads back into it.
+    hearable: Option<(usize, bool)>,
     first: usize,
     end: usize,
     arrival: usize,
@@ -241,6 +245,7 @@ pub struct PreparedPathPdc {
     deadlines: Vec<usize>,
     feeds_main: bool,
     device_channels: usize,
+    main_device_channels: usize,
     output_spans: Vec<(usize, usize, usize)>,
     nodes: Vec<Node>,
     tracks: HashMap<TrackId, usize>,
@@ -297,6 +302,10 @@ impl PreparedPathPdc {
                 continue;
             }
             let input = if is_aux(t) { if let Route::Bus(bus) = t.mixer.input { Some(*buses.get(&bus)?) } else { None } } else { None };
+            let hearable = match t.mixer.input {
+                Route::Bus(bus) if !is_aux(t) && can_play_bus(t) => buses.get(&bus).map(|&bus| (bus, feeds_itself(s, t))),
+                _ => None,
+            };
             let first = edge_meta.len();
             let routes = std::iter::once((0, &t.mixer.output))
                 .chain(t.mixer.sends.iter().enumerate().filter_map(|(i, slot)| slot.as_ref().map(|slot| (i + 1, &slot.target))));
@@ -326,7 +335,7 @@ impl PreparedPathPdc {
                 };
                 edge_meta.push((Key { track: t.id, slot, dest, format: fmt }, target, nodes.len(), ch));
             }
-            nodes.push(Node { aux: is_aux(t), track: t.id, input, first, end: edge_meta.len(), arrival: 0, intrinsic: 0, held: 0 });
+            nodes.push(Node { aux: is_aux(t), track: t.id, input, hearable, first, end: edge_meta.len(), arrival: 0, intrinsic: 0, held: 0 });
         }
         // Prepare even without returns. Adding the first folder or restoring the
         // last one must not switch unrelated playback onto cold delay lines.
@@ -390,6 +399,7 @@ impl PreparedPathPdc {
             arrivals: vec![0; s.busses.len() + s.outputs.len().max(1)],
             feeds_main,
             device_channels: 0,
+            main_device_channels: 0,
             output_spans: Vec::with_capacity(s.outputs.len()),
 
             scratch: vec![vec![0.; block]; max_channels],
@@ -410,6 +420,11 @@ impl PreparedPathPdc {
         }
     }
 
+    /// When `id`'s strip has its output in this block: its own latency after that of what feeds it.
+    pub(crate) fn arrival(&self, id: TrackId) -> Option<usize> {
+        self.tracks.get(&id).and_then(|&i| self.nodes.get(i)).map(|n| n.arrival)
+    }
+
     pub(crate) fn set_latency(&mut self, id: TrackId, latency: usize) {
         if let Some(&i) = self.tracks.get(&id) {
             self.nodes[i].intrinsic = latency;
@@ -420,6 +435,16 @@ impl PreparedPathPdc {
         if let Some(&i) = self.tracks.get(&id) {
             self.nodes[i].held = held;
         }
+    }
+
+    /// An audio track is a return while it hears the bus that is its input. False if it then hears itself: feedback
+    /// has no exact delay.
+    pub(crate) fn set_hears_bus(&mut self, id: TrackId, hears: bool) -> bool {
+        let Some(&i) = self.tracks.get(&id) else { return true };
+        let node = &mut self.nodes[i];
+        let heard = node.hearable.filter(|_| hears);
+        (node.aux, node.input) = (hears, heard.map(|(bus, _)| bus));
+        !heard.is_some_and(|(_, feedback)| feedback)
     }
 
     pub(crate) fn bypassed(&self) -> bool {
@@ -484,14 +509,16 @@ impl PreparedPathPdc {
 
     /// Main passes through the master inserts. Other outputs bypass them, but
     /// paths sharing device channels must arrive together after those inserts.
-    pub(crate) fn solve(&mut self, s: &Session, channels: usize, master: usize) -> bool {
-        if channels != self.device_channels {
+    pub(crate) fn solve(&mut self, s: &Session, channels: usize, main_device: usize, master: usize) -> bool {
+        if channels != self.device_channels || main_device != self.main_device_channels {
             self.device_channels = channels;
+            self.main_device_channels = main_device;
             self.output_spans.clear();
             if channels > 0 && s.outputs.len() > 1 {
-                let first = super::main_first_channel(s, channels);
+                let first = super::main_first_channel(s, main_device);
+                let main = first..(first + super::main_channels(s)).min(main_device);
                 for i in 0..s.outputs.len() {
-                    if let Some(span) = super::path_channels(s, i, first, channels) {
+                    if let Some(span) = super::path_channels(s, i, &main, channels) {
                         let dest = if i == 0 { 0 } else { self.buses.len() + i };
                         self.output_spans.push((span.start, span.end, dest));
                     }
@@ -578,6 +605,67 @@ impl PreparedPathPdc {
         let e = &mut self.edges[edge];
         let channels = if e.ring.front_only { 2 } else { e.key.format.channels() };
         e.ring.prepend(&self.scratch[..channels], frames);
+    }
+
+    /// Only for the isolated Commit render. Prefer Main when the track can be
+    /// heard there. With a separate cue, a return on Main may have a longer
+    /// wait than any route that actually plays the committed clip.
+    pub(crate) fn commit_wait(&mut self, s: &Session, track: &soundcraft_model::Track) -> (usize, usize) {
+        let main = self.main;
+        let mut waits = vec![None; self.arrivals.len()];
+        waits[0] = Some(main);
+        self.trace_returns(&mut waits);
+        let muted = track.mixer.mute || super::active_vca(s, track).is_some_and(|vca| vca.mixer.mute);
+        // Reuse the measured latencies to solve named paths and overlaps, as if
+        // all configured outputs fit. No device or second plugin render is needed.
+        let channels = super::MAX_HARDWARE_CHANNELS;
+        if s.outputs.len() > 1
+            && !super::audible_routes(s, track, muted).any(|(r, _)| self.commit_deadline(s, r, &waits).is_some())
+            && self.propagate(None)
+            && self.solve(s, channels, channels, 0)
+        {
+            // An output fed only by the omitted track still shares the track clock.
+            let floor = self.nodes.iter().filter(|n| !n.aux).map(Node::reach).max().unwrap_or(0);
+            for &(_, _, dest) in &self.output_spans {
+                if dest != 0 {
+                    waits[dest] = Some(self.arrivals[dest].max(floor));
+                }
+            }
+            self.trace_returns(&mut waits);
+        }
+        let deadline = |route| self.commit_deadline(s, route, &waits);
+        // Every connected path sets the clock, even one muted now. If only
+        // sends play, use the least delayed return as the reference, regardless
+        // of slot order. This is the dry output when one goes straight to Main.
+        let output = deadline(&track.mixer.output);
+        let first = track.mixer.sends.iter().flatten().filter_map(|send| deadline(&send.target)).chain(output).min().unwrap_or(main);
+        let sends = || super::audible_routes(s, track, muted).filter_map(|(r, _)| deadline(r)).max();
+        let primary = output.filter(|_| !muted).or_else(sends).or(output).unwrap_or(first);
+        (primary, primary - first)
+    }
+
+    /// Trace only paths that lead to an output. An unused bus cannot set a wait.
+    fn trace_returns(&self, waits: &mut [Option<usize>]) {
+        for n in self.nodes.iter().rev() {
+            let Some(i) = n.input else { continue };
+            let downstream = self.edges[n.first..n.end].iter().filter_map(|e| waits.get(e.dest).copied().flatten()).min();
+            if let Some(wait) = downstream {
+                let by = wait.saturating_sub(n.intrinsic);
+                waits[i] = Some(waits[i].map_or(by, |old| old.min(by)));
+            }
+        }
+    }
+
+    fn commit_deadline(&self, s: &Session, route: &Route, waits: &[Option<usize>]) -> Option<usize> {
+        match route {
+            Route::Main => waits[0],
+            Route::Hardware(name) => {
+                let i = super::output_index(s, name)?;
+                waits[if i == 0 { 0 } else { self.buses.len() + i }]
+            }
+            Route::Bus(id) => waits[*self.buses.get(id)?],
+            _ => None,
+        }
     }
 
     pub(crate) fn bus(&self, id: BusId) -> Option<usize> {
@@ -734,7 +822,7 @@ mod tests {
         let mut full = PreparedPathPdc::prepare(&s, 64).unwrap();
         full.set_latency(slow, 240);
         full.set_latency(aux, 240);
-        assert!(full.propagate(None) && full.solve(&s, 0, 0));
+        assert!(full.propagate(None) && full.solve(&s, 0, 0, 0));
         let timing = full.timing();
         assert_eq!((full.bus(bus), full.main), (Some(240), 480));
 
@@ -742,12 +830,12 @@ mod tests {
         let mut stem = PreparedPathPdc::prepare(&s, 64).unwrap();
         stem.set_latency(slow, 240);
         stem.set_latency(aux, 240);
-        assert!(stem.propagate(Some(&timing)) && stem.solve(&s, 0, 0));
+        assert!(stem.propagate(Some(&timing)) && stem.solve(&s, 0, 0, 0));
         assert_eq!((stem.bus(bus), stem.main), (Some(240), 480));
         assert!(stem.edge(slow, 1).is_none(), "the absent send is not restored");
 
         stem.set_latency(fast, 360);
-        assert!(stem.propagate(Some(&timing)) && stem.solve(&s, 0, 0));
+        assert!(stem.propagate(Some(&timing)) && stem.solve(&s, 0, 0, 0));
         assert_eq!((stem.bus(bus), stem.main), (Some(360), 600));
     }
 
@@ -778,9 +866,9 @@ mod tests {
             assert!(floats <= FLOAT_BUDGET);
             let late = s.tracks[2].id;
             plan.set_latency(late, 2047);
-            assert!(plan.propagate(None) && plan.solve(&s, 0, 0));
+            assert!(plan.propagate(None) && plan.solve(&s, 0, 0, 0));
             plan.set_latency(late, 2048);
-            assert!(plan.propagate(None) && !plan.solve(&s, 0, 0));
+            assert!(plan.propagate(None) && !plan.solve(&s, 0, 0, 0));
             retired = Some(plan);
             for t in &mut s.tracks[..2] {
                 t.mixer.output = Route::Main;

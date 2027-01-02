@@ -136,6 +136,39 @@ pub(super) fn clip_ticks(e: &Engine, id: ClipId) -> i64 {
     s.find_clip(id).map_or(0, |(_, c)| s.tempo.samples_to_ticks(c.end(), s.sample_rate) - s.tempo.samples_to_ticks(c.start, s.sample_rate))
 }
 
+/// The same pedal release or bend can have been placed twice on purpose. Only the most recent
+/// change to these matching events can tell us that. An older Insert Space might already have
+/// been closed. With no proof (including after reopening), keep the usual one-copy cleanup.
+fn placed_separately(e: &Engine, id: ClipId, current: &[CtrlEvent], last: CtrlEvent) -> bool {
+    let tail = &current[current.partition_point(|c| c.tick < last.tick)..];
+    if !tail.contains(&last) {
+        return false;
+    }
+    let matching = |c: &&CtrlEvent| c.tick >= last.tick && c.channel == last.channel && c.kind == last.kind && c.value == last.value;
+    for step in e.undo.iter().rev() {
+        let did = |command| crate::find_command(command).is_some_and(|spec| spec.label == step.label);
+        let Some((_, clip)) = step.doc.find_clip(id) else {
+            // New MIDI Clip allocates the empty clip first. Other new IDs can be pieces of an existing clip.
+            return step.doc.next_id == id.0 && did("midi.new_clip");
+        };
+        let ClipContent::Midi { sequence } = &clip.content else { return false };
+        let before = &sequence.ctrls;
+        // Unrelated edits normally leave the entire end intact. Avoid walking all the earlier
+        // controllers for each channel and each Undo step. Older lists need not be sorted.
+        if before.len() == current.len() && before.ends_with(tail) {
+            continue;
+        }
+        if before.iter().filter(matching).eq(tail.iter().filter(matching)) {
+            continue;
+        }
+        // A paste only proves the pair is new if one side was missing. It could just have
+        // added another event alongside a copy still needed by a different, open insert.
+        return (did("edit.paste_merge_midi") || did("edit.paste") || did("midi.notes_paste"))
+            && (!before.contains(&last) || !before.iter().filter(matching).any(|c| c.tick > last.tick));
+    }
+    false
+}
+
 fn range_delete(e: &mut Engine, p: &Value) -> Result<Value> {
     delete(e, p, false)
 }
@@ -157,6 +190,8 @@ pub(super) fn delete(e: &mut Engine, p: &Value, keep_sysex: bool) -> Result<Valu
 
     let (mut deleted, mut cut) = (0usize, 0usize);
     let mut notes = Vec::with_capacity(seq.notes.len());
+    // Each note cut short where it starts, with what is left of it there.
+    let (mut was, mut now) = (Vec::new(), Vec::new());
     for n in &seq.notes {
         let note_end = end_of(n);
         if note_end <= start {
@@ -168,6 +203,8 @@ pub(super) fn delete(e: &mut Engine, p: &Value, keep_sysex: bool) -> Result<Valu
             let after = note_end > end;
             if before {
                 notes.push(Note { length: start - n.start, ..*n });
+                was.push(*n);
+                now.push(Note { length: start - n.start, ..*n });
             }
             if after {
                 notes.push(Note { start: resume, length: note_end - end, ..*n });
@@ -183,6 +220,19 @@ pub(super) fn delete(e: &mut Engine, p: &Value, keep_sysex: bool) -> Result<Valu
     let length = played_before(e, id);
     let hold = if resume >= length && start < length { length - 1 } else { resume };
     seq.ctrls.sort_by_key(|c| c.tick);
+    // For a pedal or bend it pushes past the clip's end, `range_insert` puts a copy on the last tick. When the pushed one
+    // comes back into the clip, the copy goes.
+    let returning: Vec<CtrlEvent> =
+        seq.ctrls.iter().filter(|c| c.tick >= end.max(length) && c.tick - back < length && needs_release(c)).copied().collect();
+    let mut copies = in_force(&returning);
+    // Check against the same unmodified controller list on every channel.
+    copies.retain(|r| !placed_separately(e, id, &seq.ctrls, CtrlEvent { tick: length - 1, ..*r }));
+    for r in copies {
+        // One only, the last: an event of the clip's own can be on that tick with the same value, and the copy is after it.
+        if let Some(copy) = seq.ctrls.iter().rposition(|c| *c == CtrlEvent { tick: length - 1, ..r }) {
+            seq.ctrls.remove(copy);
+        }
+    }
     let mut ctrls: Vec<CtrlEvent> = seq.ctrls.iter().filter(|c| c.tick < start).copied().collect();
     // An event of the range past the clip's end (with the track's delay) never played, so what it sets is not kept.
     let inside: Vec<CtrlEvent> =
@@ -192,7 +242,7 @@ pub(super) fn delete(e: &mut Engine, p: &Value, keep_sysex: bool) -> Result<Valu
     ctrls.extend(seq.ctrls.iter().filter(|c| c.tick >= end).map(|c| CtrlEvent { tick: c.tick - back, ..*c }));
 
     seq.notes = notes;
-    seq.ctrls = before_insert(e, id, &seq.ctrls, start, back, length).unwrap_or(ctrls);
+    seq.ctrls = ctrls;
     seq.sysex.retain_mut(|x| {
         if x.tick >= end {
             x.tick -= back;
@@ -207,48 +257,10 @@ pub(super) fn delete(e: &mut Engine, p: &Value, keep_sysex: bool) -> Result<Valu
         }
     });
     super::midi::sort_tracked(&mut seq);
-    store(e, id, seq);
+    if store(e, id, seq) {
+        crate::clip_effects::follow_swing(e.session_mut(), id, (&was, &now), (&[], &[]));
+    }
     Ok(json!({"deleted": deleted, "cut": cut}))
-}
-
-fn insert_controllers(ctrls: &mut Vec<CtrlEvent>, at: i64, length: i64, end: i64) {
-    let later = |t: i64| t.saturating_add(length);
-    // What the pedals and pitch bend pushed past the clip's end leave in force is also put on the last tick, so a pedal
-    // released near the end is still released. The other controllers go with their notes only.
-    ctrls.sort_by_key(|c| c.tick);
-    let pushed: Vec<CtrlEvent> = ctrls.iter().filter(|c| c.tick >= at && c.tick < end && later(c.tick) >= end && needs_release(c)).copied().collect();
-    for c in ctrls.iter_mut().filter(|c| c.tick >= at) {
-        c.tick = later(c.tick);
-    }
-    ctrls.extend(in_force(&pushed).into_iter().map(|c| CtrlEvent { tick: end - 1, ..c }));
-}
-
-/// A last-tick release and a deliberate event can look identical. Only undo the copies if an Undo step made by
-/// `midi.range_insert` went from a controller list to the current one, and replaying the insertion on that list
-/// accounts for the entire current list. Steps of other commands (a merge-paste, say) never count, and steps that
-/// don't fit (a Close Gap of a later insert, an edit in between) are passed over, so nested pairs still match.
-///
-/// The insertion is replayed against the clip's playable end now. If the track's delay changed since the insert,
-/// the replay doesn't match and the ordinary deletion result stands.
-fn before_insert(e: &Engine, id: ClipId, current: &[CtrlEvent], at: i64, length: i64, end: i64) -> Option<Vec<CtrlEvent>> {
-    if length == 0 || at >= end || !current.iter().any(|c| c.tick == end - 1 && needs_release(c)) {
-        return None;
-    }
-    let label = specs().into_iter().find(|s| s.id == "midi.range_insert")?.label;
-    e.undo
-        .iter()
-        .rev()
-        .map_while(|step| match &step.doc.find_clip(id)?.1.content {
-            ClipContent::Midi { sequence } => Some((step, sequence)),
-            _ => None,
-        })
-        .filter(|(step, seq)| step.label == label && seq.ctrls.len() < current.len() && seq.ctrls != current)
-        .find_map(|(_, seq)| {
-            let mut replay = seq.ctrls.clone();
-            insert_controllers(&mut replay, at, length, end);
-            replay.sort_by_key(|c| c.tick);
-            (replay == current).then(|| seq.ctrls.clone())
-        })
 }
 
 fn range_insert(e: &mut Engine, p: &Value) -> Result<Value> {
@@ -267,11 +279,15 @@ fn range_insert(e: &mut Engine, p: &Value) -> Result<Value> {
     let sounded = sounding(&seq.notes);
     let mut cut = 0usize;
     let mut notes = Vec::with_capacity(seq.notes.len());
+    // Each note cut in two, with the part that keeps its start.
+    let (mut was, mut now) = (Vec::new(), Vec::new());
     for n in &seq.notes {
         if n.start >= at {
             notes.push(Note { start: later(n.start), ..*n });
         } else if end_of(n) > at {
             notes.push(Note { length: at - n.start, ..*n });
+            was.push(*n);
+            now.push(Note { length: at - n.start, ..*n });
             notes.push(Note { start: later(at), length: end_of(n) - at, ..*n });
             cut += 1;
         } else {
@@ -280,12 +296,22 @@ fn range_insert(e: &mut Engine, p: &Value) -> Result<Value> {
     }
     let past_end = (sounded + cut).saturating_sub(sounding(&notes));
     seq.notes = notes;
-    insert_controllers(&mut seq.ctrls, at, length, end);
+    // What the pedals and pitch bend pushed past the clip's end leave in force is also put on the last tick, so a pedal
+    // released near the end is still released. The other controllers go with their notes only.
+    seq.ctrls.sort_by_key(|c| c.tick);
+    let pushed: Vec<CtrlEvent> =
+        seq.ctrls.iter().filter(|c| c.tick >= at && c.tick < end && later(c.tick) >= end && needs_release(c)).copied().collect();
+    for c in seq.ctrls.iter_mut().filter(|c| c.tick >= at) {
+        c.tick = later(c.tick);
+    }
+    seq.ctrls.extend(in_force(&pushed).into_iter().map(|c| CtrlEvent { tick: end - 1, ..c }));
     for x in seq.sysex.iter_mut().filter(|x| x.tick >= at) {
         x.tick = later(x.tick);
     }
     super::midi::sort_tracked(&mut seq);
-    store(e, id, seq);
+    if store(e, id, seq) {
+        crate::clip_effects::follow_swing(e.session_mut(), id, (&was, &now), (&[], &[]));
+    }
     Ok(json!({"cut": cut, "past_end": past_end}))
 }
 
@@ -484,6 +510,41 @@ mod tests {
         assert_eq!(seq(&mut e, clip).ctrls, [cc(end - 961, 64, 0), cc(end - 940, 64, 0)]);
     }
 
+    #[test]
+    fn closing_the_gap_an_insert_made_takes_its_copy_of_a_pedal_or_bend_away() {
+        for kind in [CtrlKind::Cc(64), CtrlKind::PitchBend] {
+            // A gap at the clip's start, and one that reaches to its last tick.
+            for from_end in [None, Some(200)] {
+                let (mut e, clip) = clip_with(&[]);
+                let length = clip_ticks(&e, ClipId(clip));
+                let at = from_end.map_or(0, |t| length - t);
+                // The first gap puts the first two events on the last tick, before the copy of the last one.
+                let before: Vec<_> = [(length - 961, 0), (length - 961, 100), (length - 150, 100), (length - 50, 0)]
+                    .map(|(tick, value)| CtrlEvent { tick, channel: 0, kind, value })
+                    .to_vec();
+                seq(&mut e, clip).ctrls = before.clone();
+                e.execute("midi.range_insert", &json!({"clip": clip, "at_ticks": at, "length_ticks": 960})).unwrap();
+                assert_eq!(seq(&mut e, clip).ctrls.len(), 5, "the insert makes a copy");
+                e.execute("midi.range_delete", &json!({"clip": clip, "start_ticks": at, "end_ticks": at + 960, "shift": true})).unwrap();
+                assert_eq!(seq(&mut e, clip).ctrls, before, "{kind:?}, gap at {at}");
+            }
+        }
+    }
+
+    #[test]
+    fn closing_a_gap_keeps_a_last_tick_that_is_no_copy() {
+        let (mut e, clip) = clip_with(&[]);
+        let length = clip_ticks(&e, ClipId(clip));
+        // Another value than the event that comes back.
+        seq(&mut e, clip).ctrls = vec![cc(length - 1, 64, 0), cc(length + 50, 64, 127)];
+        e.execute("midi.range_delete", &json!({"clip": clip, "start_ticks": 0, "end_ticks": 100, "shift": true})).unwrap();
+        assert_eq!(seq(&mut e, clip).ctrls, [cc(length - 101, 64, 0), cc(length - 50, 64, 127)]);
+        // The same value, but the pushed event is deleted with the range and does not come back.
+        seq(&mut e, clip).ctrls = vec![cc(length - 1, 64, 0), cc(length + 50, 64, 0)];
+        e.execute("midi.range_delete", &json!({"clip": clip, "start_ticks": length, "end_ticks": length + 100, "shift": true})).unwrap();
+        assert_eq!(seq(&mut e, clip).ctrls.first(), Some(&cc(length - 1, 64, 0)));
+    }
+
     /// An All Notes Off in a deleted range is not moved to the tick where the notes after it begin.
     #[test]
     fn a_delete_does_not_move_an_all_notes_off_onto_the_notes_after_the_range() {
@@ -556,5 +617,76 @@ mod tests {
         e.execute("midi.range_delete", &json!({"clip": clip, "start_ticks": 900, "end_ticks": 1100, "shift": true})).unwrap();
         let left: Vec<_> = seq(&mut e, clip).ctrls.iter().map(|c| (c.tick, c.value)).collect();
         assert_eq!(left, [(100, 127), (900, 0)]);
+    }
+
+    // A Merge MIDI paste can recreate the pair left by an insert that was already closed.
+    // The track delay puts the later event inside the clip but beyond its last played tick.
+    #[test]
+    fn closing_a_gap_keeps_a_paste_after_an_earlier_insert_was_closed() {
+        for kind in [CtrlKind::Cc(64), CtrlKind::PitchBend] {
+            let (mut e, clip) = clip_with(&[]);
+            let id = ClipId(clip);
+            let (track, host) = e.session().find_clip(id).unwrap();
+            let length = host.length;
+            e.execute("event.midi_rtp", &json!({"tracks": [track.0], "delay": 200})).unwrap();
+            let end = played_before(&e, id);
+            let release = |tick| CtrlEvent { tick, channel: 0, kind, value: 0 };
+            let initial = vec![cc(0, 64, 127), release(end - 1)];
+            seq(&mut e, clip).ctrls = initial.clone();
+            let close = json!({"clip": clip, "start_ticks": 100, "end_ticks": 200, "shift": true});
+            e.execute("midi.range_insert", &json!({"clip": clip, "at_ticks": 100, "length_ticks": 100})).unwrap();
+            let after_insert = seq(&mut e, clip).ctrls.clone();
+            e.execute("midi.range_delete", &close).unwrap();
+            assert_eq!(seq(&mut e, clip).ctrls, initial, "first close");
+            let source = e.session_mut().add_track(TrackKind::Instrument, ChannelFormat::Stereo, Some("Source"));
+            let create = json!({"track": source.0, "start": 0, "length": length});
+            let from = e.execute("midi.new_clip", &create).unwrap()["clip"].as_u64().unwrap();
+            seq(&mut e, from).ctrls.push(release(end + 99));
+            e.execute("edit.copy", &json!({"tracks": [source.0], "start": 0, "end": length})).unwrap();
+            let merged = e.execute("edit.paste_merge_midi", &json!({"tracks": [track.0], "at": 0})).unwrap();
+            assert_eq!(merged["merged"], 1);
+            assert_eq!(played_before(&e, id), end);
+            assert_eq!(seq(&mut e, clip).ctrls, after_insert, "the two histories present the same events");
+            e.execute("midi.range_delete", &close).unwrap();
+            let expected = [initial[0], release(end - 101), release(end - 1)];
+            assert_eq!(seq(&mut e, clip).ctrls, expected, "both real events move back");
+            assert!(e.undo());
+            assert_eq!(seq(&mut e, clip).ctrls, after_insert);
+            assert!(e.redo());
+            assert_eq!(seq(&mut e, clip).ctrls, expected);
+        }
+    }
+
+    #[test]
+    fn closing_a_gap_after_reopening_keeps_the_existing_copy_cleanup() {
+        let (mut e, clip) = clip_with(&[]);
+        let end = played_before(&e, ClipId(clip));
+        let start = vec![cc(end - 961, 64, 0), cc(end - 80, 64, 0)];
+        seq(&mut e, clip).ctrls = start.clone();
+        e.execute("midi.range_insert", &json!({"clip": clip, "at_ticks": 0, "length_ticks": 960})).unwrap();
+        let temp = tempfile::tempdir().unwrap();
+        let path = temp.path().join("Inserted.scraft");
+        e.execute("session.save_as", &json!({"path": path})).unwrap();
+        let mut opened = Engine::default();
+        opened.execute("session.open", &json!({"path": path})).unwrap();
+        assert!(opened.undo.is_empty());
+        opened.execute("midi.range_delete", &json!({"clip": clip, "start_ticks": 0, "end_ticks": 960, "shift": true})).unwrap();
+        assert_eq!(seq(&mut opened, clip).ctrls, start, "drop just the inserted copy even without history");
+    }
+
+    #[test]
+    fn the_same_pedal_in_another_channel_can_still_be_an_insert_copy() {
+        let (mut e, clip) = clip_with(&[]);
+        let end = played_before(&e, ClipId(clip));
+        let release = |tick, channel| CtrlEvent { tick, channel, kind: CtrlKind::Cc(64), value: 0 };
+        seq(&mut e, clip).ctrls.push(release(end - 1, 1));
+        e.execute("midi.range_insert", &json!({"clip": clip, "at_ticks": 100, "length_ticks": 100})).unwrap();
+        // The second channel has a temporary copy. Paste a real pair on the first.
+        let before = e.session_arc();
+        seq(&mut e, clip).ctrls.extend([release(end - 1, 0), release(end + 99, 0)]);
+        seq(&mut e, clip).ctrls.sort_by_key(|c| c.tick);
+        e.push_undo("Paste", before);
+        e.execute("midi.range_cut", &json!({"clip": clip, "start_ticks": 100, "end_ticks": 200, "shift": true})).unwrap();
+        assert_eq!(seq(&mut e, clip).ctrls, [release(end - 101, 0), release(end - 1, 1), release(end - 1, 0)]);
     }
 }

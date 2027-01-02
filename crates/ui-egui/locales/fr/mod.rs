@@ -310,6 +310,14 @@ pub(super) fn translate(source: &str) -> Option<&'static str> {
         "Delay (ticks)" => "Retard (ticks)",
         "Delay Compensation" => "Compensation du délai",
         "Delay compensation" => "Compensation du délai",
+        "Memory: SoundCraft {}; session audio in memory {:.1} MB; disk read-ahead {:.1} MB" => {
+            "Mémoire : SoundCraft {} ; audio de la session en mémoire {:.1} Mo ; lecture anticipée du disque {:.1} Mo"
+        }
+        "{:.0} MB" => "{:.0} Mo",
+        "Disk: {} files played from disk; {} samples read late, {} reads failed" => {
+            "Disque : {} fichiers lus depuis le disque ; {} échantillons lus en retard, {} lectures échouées"
+        }
+        "not reported" => "non indiqué",
         "Delete" => "Supprimer",
         "Delete Group" => "Supprimer le groupe",
         "Delete Memory Location" => "Supprimer l'emplacement mémoire",
@@ -384,6 +392,7 @@ pub(super) fn translate(source: &str) -> Option<&'static str> {
         "end bpm " => "bpm fin ",
         "End to Fill Selection" => "Fin pour remplir la sélection",
         "End to Insertion" => "Fin au point d'insertion",
+        "Czech" => "Tchèque",
         "English" => "Anglais",
         "EQ" => "EQ",
         "EQ 1-Band" => "EQ 1-Band",
@@ -489,6 +498,12 @@ pub(super) fn translate(source: &str) -> Option<&'static str> {
         "Hide All Floating Windows" => "Masquer toutes les fenêtres flottantes",
         "Hide automation" => "Masquer l'automation",
         "Hide Track" => "Masquer la piste",
+        "Hide Others" => "Masquer les autres",
+        "Hide SoundCraft" => "Masquer SoundCraft",
+        "Quit SoundCraft" => "Quitter SoundCraft",
+        "Services" => "Services",
+        "Settings..." => "Réglages...",
+        "Show All" => "Tout afficher",
         "High Freq" => "Fréq aiguës",
         "High Gain" => "Gain aiguës",
         "Highest Key" => "Note la plus haute",
@@ -940,7 +955,6 @@ pub(super) fn translate(source: &str) -> Option<&'static str> {
             "Reconnectez-le, puis utilisez Reconnecter le périphérique audio dans Configuration › Moteur de lecture."
         }
         "Record" => "Enregistrement",
-        "Record (F12 or Cmd+Space)" => "Enregistrement (F12 ou Cmd+Espace)",
         "Record Enable" => "Armement",
         "Record enable" => "Armement",
         "Recorded {} clip(s)" => "{} clip(s) enregistré(s)",
@@ -1073,6 +1087,7 @@ pub(super) fn translate(source: &str) -> Option<&'static str> {
         "Select All" => "Tout sélectionner",
         "Select an audio clip." => "Sélectionnez un clip audio.",
         "Select an instrument track" => "Sélectionnez une piste d'instrument",
+        "Make the track active to use its instrument" => "Activez la piste pour utiliser son instrument",
         "Select Playlist" => "Sélectionner la playlist",
         "Select Tracks in Group" => "Sélectionner les pistes du groupe",
         "Select/Split Notes..." => "Sélectionner/scinder des notes...",

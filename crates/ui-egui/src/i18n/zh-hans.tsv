@@ -109,6 +109,7 @@ Beat Analysis	The end cannot be beyond {max} samples.	终点不能超过 {max} �
 	Clear Special	特殊清除
 	Clear Trim Automation	清除微调自动化
 	Click	节拍器
+	Click on the beat to set the tempo	跟着节拍点击以设置速度
 	Click/Countoff...	节拍器/预备拍...
 	Clip	片段
 	Clip Effects	片段效果
@@ -170,6 +171,7 @@ Beat Analysis	The end cannot be beyond {max} samples.	终点不能超过 {max} �
 	Display on All Channels	在所有通道上显示
 	Dither (TPDF)	抖动（TPDF）
 	Double Edit	双倍编辑
+	Double Length	长度加倍
 	Dropped Video Frame Indicator	视频丢帧指示
 	Duplicate	复制
 	Duplicate Dolby Atmos Plugin Automation to Pan Automation	将 Dolby Atmos 插件自动化复制到声像自动化
@@ -230,11 +232,15 @@ Beat Analysis	The end cannot be beyond {max} samples.	终点不能超过 {max} �
 	Group...	编组...
 	HEAT	HEAT
 	Halve Edit	减半编辑
+	Halve Length	长度减半
 	Hardware...	硬件...
 	Harmonic	谐波
 	Heal Separation	修复分离
 	Hide All Floating Windows	隐藏全部浮动窗口
 	Hide automation	隐藏自动化
+	Hide Others	隐藏其他
+	Hide SoundCraft	隐藏 SoundCraft
+	Quit SoundCraft	退出 SoundCraft
 	I/O	I/O
 	I/O...	I/O...
 	Identify Beat...	识别节拍...
@@ -257,6 +263,7 @@ Beat Analysis	The end cannot be beyond {max} samples.	终点不能超过 {max} �
 	Layered Editing	分层编辑
 	Learn	学习
 	Linear...	线性...
+	Link Record and Play Faders	链接录音与播放推子
 	Link Timeline and Edit Selection	链接时间线与编辑选区
 	Link Track and Edit Selection	链接轨道与编辑选区
 	Lo-Fi	Lo-Fi
@@ -288,6 +295,8 @@ Beat Analysis	The end cannot be beyond {max} samples.	终点不能超过 {max} �
 	Main Counter	主计数器
 	Make Active	设为活动
 	Make Inactive	设为非活动
+	Make the selected notes (or the whole clip) take half as long. Controller data, such as the sustain pedal, moves only with the whole clip.	使所选音符（或整个片段）的时长减半。控制器数据（如延音踏板）仅随整个片段移动。
+	Make the selected notes (or the whole clip) take twice as long. Controller data, such as the sustain pedal, moves only with the whole clip.	使所选音符（或整个片段）的时长加倍。控制器数据（如延音踏板）仅随整个片段移动。
 	Marker Controls	标记控制
 	Marker Displays	标记显示
 	Marker Target Follows First Selected Track	标记目标跟随首个所选轨道
@@ -387,7 +396,7 @@ Beat Analysis	The end cannot be beyond {max} samples.	终点不能超过 {max} �
 	QuickPunch	快速穿插
 	Rating	评分
 	Real-Time Properties	实时属性
-	Record (F12 or Cmd+Space)	录音（F12 或 Cmd+Space）
+	Record level	录音电平
 	Recti-Fi	Recti-Fi
 	Rectified	整流
 	Regroup	重新编组
@@ -416,7 +425,10 @@ Beat Analysis	The end cannot be beyond {max} samples.	终点不能超过 {max} �
 	Rulers	标尺
 	S-Curve...	S 曲线...
 	Scroll Into View	滚动到可见位置
+	Services	服务
 	Set Preferences	设置首选项
+	Settings...	设置...
+	Show All	全部显示
 	Show volume automation	显示音量自动化
 	SIP (Solo In Place)	就地独奏 (SIP)
 	Samples	采样
@@ -491,6 +503,8 @@ Beat Analysis	The end cannot be beyond {max} samples.	终点不能超过 {max} �
 	System Usage	系统使用情况
 	TCE Edit to Timeline Selection	TCE 编辑到时间线选区
 	Tab to Transient	Tab 至瞬态
+	Tap	敲击
+	Tap Tempo	敲击速度
 	Target Playlist	目标播放列表
 	Task Manager	任务管理器
 	Tempo	速度
@@ -1008,6 +1022,10 @@ automation	trim	微调
 	Set the session tempo from the beats	用这些节拍设定会话速度
 	Timecode burn-in	烧录时间码
 	Delay compensation	延迟补偿
+	Memory: SoundCraft {}; session audio in memory {:.1} MB; disk read-ahead {:.1} MB	内存：SoundCraft {}；内存中的会话音频 {:.1} MB；磁盘预读 {:.1} MB
+	{:.0} MB	{:.0} MB
+	Disk: {} files played from disk; {} samples read late, {} reads failed	磁盘：{} 个文件从磁盘播放；{} 个采样读取过晚，{} 次读取失败
+	not reported	未报告
 	Volume	音量
 	Pan {n}	声像 {n}
 	Send {slot} level	发送 {slot} 电平
@@ -1191,9 +1209,12 @@ automation	trim	微调
 	A bounce is already running	已有导出任务正在进行
 	BED	声床
 	Bounce cancelled	导出已取消
-	Bounced {name} (peak {peak} dBFS, {lufs} LUFS)	已导出 {name}（峰值 {peak} dBFS，{lufs} LUFS）
+	Bounced {} (peak {:.1} dBFS, {:.1} LUFS, true peak {:.1} dBTP)	已导出 {}（峰值 {:.1} dBFS，{:.1} LUFS，真峰值 {:.1} dBTP）
 	Bouncing {name}	正在导出 {name}
 	Commands Keyboard Focus (single-key editing)	命令键盘焦点（单键编辑）
+	Tap	敲击
+	Tap Tempo	敲击速度
+	Click on the beat to set the tempo	跟着节拍点击以设置速度
 	Fill window with session (Alt+A)	让会话填满窗口 (Alt+A)
 	Finish or cancel the bounce first	请先完成或取消当前导出
 	Go to End (End)	到结尾 (End)
@@ -1209,6 +1230,7 @@ automation	trim	微调
 	Quantize	量化
 	Return to Zero (Home)	回到零点 (Home)
 	Select an instrument track	请选择一条乐器轨道
+	Make the track active to use its instrument	请先启用该轨道以使用其乐器
 	Send {which}	发送 {which}
 	Send {which} · Choose destination	发送 {which} · 选择目标
 	Send {which} · {name}	发送 {which} · {name}
@@ -1251,6 +1273,7 @@ automation	trim	微调
 	Check the audio device, then use Reconnect audio device in Setup › Playback Engine.	请检查音频设备，然后在 Setup › Playback Engine 中使用 Reconnect audio device。
 	Could not save the preset	无法保存预设
 	Create up to 128 tracks at a time.	一次最多可创建 128 条轨道。
+	Czech	捷克语
 	Drop an audio file here	将音频文件拖放到此处
 	End tempo (BPM)	结束速度（BPM）
 	English	英语
@@ -1261,6 +1284,8 @@ automation	trim	微调
 	Join us on Discord	加入我们的 Discord
 	Loading SoundCraft…	正在加载 SoundCraft…
 	Loop Length	循环长度
+	Fit to Grid	适应网格
+	{n} clip(s) were not looped: {reason}	有 {n} 个片段未被循环：{reason}
 	Loop Until End of Session or Next Clip	循环至会话结束或下一个片段
 	MIDI input	MIDI 输入
 	MIDI input was dropped during the take: it is incomplete, and notes held at that point end there	录音过程中 MIDI 输入中断：该次录音不完整，当时按住的音符会在中断处结束
@@ -1356,6 +1381,12 @@ automation	trim	微调
 	Panel layout could not be restored: {error}	无法恢复面板布局：{error}
 	Panel move was not applied: {error}	面板移动未生效：{error}
 	1 track	1 条轨道
+	1 note now starts past the clip's end and won't play	1 个音符现在从片段结尾之后开始，不会播放
+	{count} notes now start past the clip's end and won't play	{count} 个音符现在从片段结尾之后开始，不会播放
+	1 locked clip was left unchanged	1 个锁定的片段未作更改
+	{count} locked clips were left unchanged	{count} 个锁定的片段未作更改
+	1 note starts past the clip's end and won't play	1 个音符从片段结尾之后开始，不会播放
+	{count} notes start past the clip's end and won't play	{count} 个音符从片段结尾之后开始，不会播放
 	Undo {l}	撤销 {l}
 	{undo}   {ms:.1} ms/frame	{undo}   {ms:.1} ms/帧
 	{} · {} Hz · {} · {} · {}	{} · {} Hz · {} · {} · {}
@@ -1430,6 +1461,7 @@ automation	trim	微调
 	German	德语
 	Spanish	西班牙语
 	Finnish	芬兰语
+	Russian	俄语
 	Report a problem	报告问题
 	Updated by ArtCraft Launcher.	由 ArtCraft Launcher 更新。
 	The device allows {}–{} samples; it runs at its default buffer, {} samples.	设备允许 {}–{} 个采样；它以默认缓冲区运行，{} 个采样。
@@ -1438,6 +1470,11 @@ automation	trim	微调
 	The device did not take {} samples; it runs at its default buffer.	设备未接受 {} 个采样；它以默认缓冲区运行。
 	The device runs at {} samples, not {}.	设备以 {} 个采样运行，而不是 {}。
 	The device runs only at {} samples.	设备只能以 {} 个采样运行。
+
+# MIDI Studio messages (Setup > MIDI > MIDI Studio).
+	MIDI Studio is not available on this system yet: SoundCraft lists MIDI devices by the names the system gives them.	此系统暂不支持 MIDI 工作室：SoundCraft 按系统提供的名称列出 MIDI 设备。
+	{} opened: name your MIDI devices in its MIDI Studio window (Window > Show MIDI Studio). SoundCraft lists MIDI ports by the names the system reports.	已打开 {}：请在其 MIDI Studio 窗口（Window > Show MIDI Studio）中为 MIDI 设备命名。SoundCraft 按系统报告的名称列出 MIDI 端口。
+	Could not open the system's MIDI studio setup: {}	无法打开系统的 MIDI 工作室设置：{}
 	MIDI input {name} was disconnected. Notes held on it were released.	MIDI 输入 {name} 已断开连接。在它上面按住的音符已释放。
 	MIDI inputs {names} were disconnected. Notes held on them were released.	MIDI 输入 {names} 已断开连接。在它们上面按住的音符已释放。
 	MIDI input {name} is connected again.	MIDI 输入 {name} 已重新连接。
@@ -1450,6 +1487,20 @@ automation	trim	微调
 	Let AI agents use this window	允许 AI 代理使用此窗口
 	These settings are saved as you change them; Cancel doesn't undo them.	这些设置在更改时即被保存；“取消”不会撤销它们。
 	Browse… isn't available on this page yet: type the folder's path.	此页面暂不支持“浏览…”：请输入文件夹路径。
+	Add random variation to velocity, timing and duration	为力度、时间和时长添加随机变化
+	Timing	时间
+	 ticks	 Tick
+	960 ticks = one quarter note	960 Tick = 一个四分音符
+	Humanize	人性化
+	Humanize…	人性化…
+	Humanize all notes in the clip	人性化片段中的所有音符
+	Humanize 1 selected note	人性化所选的 1 个音符
+	Humanize {n} selected notes	人性化所选的 {n} 个音符
+	Humanized 1 note.	已人性化 1 个音符。
+	Humanized {n} notes.	已人性化 {n} 个音符。
+	New Variation	新的变化
+	Try another random pattern with the same amounts	以相同幅度尝试另一种随机模式
+	Set velocity, timing or duration above 0.	请将力度、时间或时长设为大于 0。
 	AAF with embedded audio	带内嵌音频的 AAF
 	Type: AAF • external PCM WAV	类型：AAF • 外部 PCM WAV
 	Copy full sources when saving	保存时复制完整源文件
@@ -1492,3 +1543,8 @@ automation	trim	微调
 	Groups resumed	已恢复编组
 	Groups suspended	已暂停编组
 	Suspend All Groups	暂停所有编组
+
+# Options › Punch Recording (QuickPunch) and Record during playback.
+	Punch Recording	穿插录音
+	Punch Recording is off: Record during playback does not punch in audio tracks. Turn on Options › Punch Recording, or record from a selection.	穿插录音已关闭：播放中按录音不会穿插录入音频轨道。请打开“选项 › 穿插录音”，或从选区开始录音。
+	Punch Recording is off: only the MIDI tracks punch in. Turn on Options › Punch Recording to punch in audio tracks too.	穿插录音已关闭：只有 MIDI 轨道穿插录入。打开“选项 › 穿插录音”即可同时穿插录入音频轨道。

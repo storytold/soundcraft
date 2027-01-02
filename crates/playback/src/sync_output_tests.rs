@@ -5,9 +5,17 @@ use std::sync::atomic::{AtomicBool, AtomicUsize};
 #[derive(Default)]
 struct FakePort {
     messages: Vec<(Instant, Vec<u8>)>,
+    /// The backend refuses every message.
+    refuse: bool,
+    /// How long it takes the backend to take one.
+    delay: Duration,
 }
 impl SyncPort for FakePort {
     fn send_at(&mut self, at: Instant, bytes: &[u8]) -> Result<Instant, String> {
+        if self.refuse {
+            return Err("MMSYSERR_NODRIVER".into());
+        }
+        std::thread::sleep(self.delay);
         self.messages.push((at, bytes.to_vec()));
         Ok(at)
     }
@@ -79,6 +87,10 @@ fn active_port(offset: i64, compensate: bool) -> Port<FakePort> {
         timing_epochs: [0; ROUTE_KINDS],
         waiting_for_timing: false,
         opened: true,
+        echo: None,
+        thru_keys: [0; 16],
+        thru_pedal: 0,
+        wire: Wire::default(),
     }
 }
 fn routes(ports: &[(&str, i64)], compensate: bool) -> Update {
@@ -233,6 +245,27 @@ fn destination_stamp_includes_device_lead_and_signed_port_offset_once() {
         }
         assert_eq!(port.link.unwrap().messages, [(due, tick(0).to_vec())]);
     }
+}
+
+#[test]
+fn what_the_clips_send_to_a_port_that_is_also_an_input_is_known_as_their_echo() {
+    // Windows: a 50-note clip played to SYN, which sends back what it gets, came out 100 times
+    // (thru sent the echo on) and recorded over itself.
+    let base = Instant::now();
+    let view = View::default();
+    view.lock().unwrap().push(block(base, 0., 4096., Duration::ZERO));
+    let feed = Arc::new(MidiFeed::default());
+    let syn = feed.ports().assign("SYN");
+    feed.attach_thru(std::thread::current());
+    feed.set_clock(5_000_000);
+    let mut port = active_port(0, false);
+    port.echo = Some(feed.clone());
+    port.poll("SYN", base, &Session::default(), &view, &Stats::default(), &mut Vec::new());
+    assert_eq!(port.link.as_ref().unwrap().messages.len(), 1);
+    feed.receive(syn, &tick(0));
+    let (_, e) = feed.next().unwrap();
+    assert!(e.echo, "marked as the clips' own");
+    assert!(feed.next_thru().is_none(), "not thru'd again");
 }
 
 #[test]
@@ -528,6 +561,18 @@ fn every_unavailable_output_is_named_in_the_status_error() {
 }
 
 #[test]
+fn percentiles_never_read_above_the_largest_value() {
+    // Windows: 200 thru latencies of 0.15–0.23 ms read p50 = p95 = 500 µs (the first bucket's
+    // ceiling) beside a max of 232 µs.
+    let buckets = [200, 0, 0, 0, 0, 0, 0];
+    assert_eq!((percentile(buckets, 50, 232), percentile(buckets, 95, 232)), (116, 220));
+    // Within a bucket, by rank: 3 of 4 values up to 0.5 ms and 1 between 1 and 2 ms.
+    assert_eq!(percentile([3, 0, 1, 0, 0, 0, 0], 50, 1500), 333);
+    assert_eq!(percentile([3, 0, 1, 0, 0, 0, 0], 95, 1500), 1500);
+    assert_eq!(percentile([0; 7], 50, 0), 0);
+}
+
+#[test]
 fn diagnostics_use_fixed_lateness_buckets_and_ignore_callback_subchunks() {
     let mut out = Output::default();
     let mut publisher = Publisher::new(out.view.clone(), out.metrics.clone());
@@ -602,7 +647,22 @@ fn stopping_an_already_stopped_presentation_does_not_expect_another_transition()
     let (audio, callback) = channel();
     output.send_transport(true, || audio.send(Cmd::Stop).is_ok());
     assert!(matches!(callback.try_recv(), Ok(Cmd::Stop)));
+    // The Stop still reaches the worker as a boundary for what thru holds, but expects no
+    // transition of the presentation.
+    assert!(matches!(requests.try_recv(), Ok(Update::Stop(_))));
     assert!(matches!(requests.try_recv(), Err(std::sync::mpsc::TryRecvError::Empty)));
+}
+
+#[test]
+fn the_worker_gets_the_session_when_the_audio_output_cannot_take_it() {
+    let mut output = Output::default();
+    let (tx, requests) = channel();
+    let worker = std::thread::spawn(|| {});
+    output.worker.replace((WorkerSender { tx, worker: worker.thread().clone() }, worker));
+    let s = Arc::new(Session::default());
+    output.follow_session(&s);
+    assert!(matches!(requests.try_recv(), Ok(Update::Session(got)) if Arc::ptr_eq(&got, &s)));
+    assert!(output.session.as_ref().is_some_and(|kept| Arc::ptr_eq(kept, &s)));
 }
 
 #[test]
@@ -623,7 +683,7 @@ fn parked_worker_shuts_down_without_a_new_audio_block() {
     output.set_routes(RouteKind::Notes, vec![("DIN".into(), 0)], true, Pulse::boxed);
     ready.recv_timeout(Duration::from_secs(3)).unwrap();
     let (audio, _callback) = channel();
-    output.send_transport(false, || audio.send(Cmd::Play { from: 0, end: None, looped: None }).is_ok());
+    output.send_transport(false, || audio.send(Cmd::Play { id: 0, from: 0, end: None, looped: None }).is_ok());
     let limit = Instant::now() + Duration::from_secs(4);
     while output.stats.pending_transition_timeouts.load(Relaxed) == 0 {
         assert!(Instant::now() < limit, "worker never entered its post-timeout wait");
@@ -922,6 +982,311 @@ fn track_note_offs_survive_a_pass_change_through_the_port() {
     assert_eq!(sent, [vec![0x90, 60, 100], vec![0x80, 60, 0]]);
 }
 
+/// MIDI Thru through the worker: a live message goes out on the track's port and channel as soon
+/// as it arrives, with no audio block published at all; a Stop and a track taken out of record
+/// end what it holds, and the key's own release then sends nothing.
+#[test]
+fn live_input_goes_out_at_once_on_the_track_output_and_stop_or_disarm_end_it() {
+    use soundcraft_model::{ChannelFormat, MidiOutput, TrackKind};
+    struct Sink(Sender<(Instant, Vec<u8>)>);
+    impl SyncPort for Sink {
+        fn send_at(&mut self, _at: Instant, b: &[u8]) -> Result<Instant, String> {
+            let now = Instant::now();
+            self.0.send((now, b.to_vec())).unwrap();
+            Ok(now)
+        }
+    }
+    let mut s = Session::new("t", soundcraft_time::SampleRate::HZ_48000);
+    let t = s.add_track(TrackKind::Midi, ChannelFormat::Stereo, None);
+    MidiOutput::store(&mut s.edit, t, Some(MidiOutput { device: "DIN", channel: 3 }));
+    s.track_mut(t).unwrap().mixer.record_arm = true;
+    let view = View::default();
+    let (tx, rx) = channel();
+    let (evt, got) = channel();
+    let stats = Arc::new(Stats::default());
+    let feed = Arc::new(MidiFeed::default());
+    let (worker_view, worker_stats, session) = (view.clone(), stats.clone(), Arc::new(s.clone()));
+    let handle =
+        std::thread::spawn(move || drive(worker_view, session, rx, Default::default(), worker_stats, move |_| Ok((Sink(evt.clone()), None))));
+    let worker = handle.thread().clone();
+    tx.send(routes(&[("DIN", 0)], false)).unwrap();
+    tx.send(Update::Feed(Some(feed.clone()))).unwrap();
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while !(feed.thru_attached() && stats.connected().contains("DIN")) && Instant::now() < deadline {
+        std::thread::sleep(Duration::from_millis(1));
+    }
+    // What thru sends, without the stand-in clip route's pulses.
+    let next = |wait: Duration| loop {
+        let (at, m) = got.recv_timeout(wait)?;
+        if m.first() != Some(&0xb0) || m.get(1) != Some(&1) {
+            return Ok::<_, std::sync::mpsc::RecvTimeoutError>((at, m));
+        }
+    };
+    let mut latency = Vec::new();
+    for key in [60u8, 61, 62] {
+        let played = Instant::now();
+        feed.receive(0, &[0x90, key, 100]);
+        let (at, m) = next(Duration::from_secs(2)).unwrap();
+        assert_eq!(m, [0x93, key, 100], "on the track's channel 4");
+        latency.push(at - played);
+    }
+    // Generous for a loaded test machine; the live test measures the real figure.
+    assert!(latency.iter().all(|l| *l < Duration::from_millis(50)), "{latency:?}");
+    // Counted after the send returns, which may be after the sink got the message.
+    let counted = Instant::now() + Duration::from_secs(2);
+    while stats.thru_sent.load(Relaxed) < 3 && Instant::now() < counted {
+        std::thread::sleep(Duration::from_millis(1));
+    }
+    assert_eq!(stats.thru_sent.load(Relaxed), 3);
+    feed.receive(0, &[0x80, 60, 0]);
+    assert_eq!(next(Duration::from_secs(2)).unwrap().1, [0x83, 60, 0]);
+    // A Stop ends keys 61 and 62. The worker keeps only the latest transport state, so the Stop
+    // is published once its MIDI Thru step has seen the transport roll: a pulse shows that the
+    // rolling block reached the worker, and the next whole iteration's step then saw it.
+    let base = Instant::now();
+    view.lock().unwrap().push(block(base, 0., 480., Duration::ZERO));
+    worker.unpark();
+    while got.recv_timeout(Duration::from_secs(2)).unwrap().1.get(..2) != Some(&[0xb0, 1][..]) {}
+    let seen = stats.iterations.load(Relaxed) + 2;
+    let deadline = Instant::now() + Duration::from_secs(2);
+    while stats.iterations.load(Relaxed) < seen && Instant::now() < deadline {
+        std::thread::sleep(Duration::from_millis(1));
+    }
+    view.lock().unwrap().push(Presentation { playing: false, ..block(base, 480., 480., Duration::ZERO) });
+    worker.unpark();
+    let mut ended = [next(Duration::from_secs(2)).unwrap().1, next(Duration::from_secs(2)).unwrap().1];
+    ended.sort();
+    assert_eq!(ended, [[0x83, 61, 0], [0x83, 62, 0]]);
+    feed.receive(0, &[0x80, 61, 0]);
+    assert!(next(Duration::from_millis(100)).is_err(), "the key's release sends nothing more");
+    // Out of record: a key held then ends.
+    feed.receive(0, &[0x90, 62, 100]);
+    assert_eq!(next(Duration::from_secs(2)).unwrap().1, [0x93, 62, 100]);
+    s.track_mut(t).unwrap().mixer.record_arm = false;
+    tx.send(Update::Session(Arc::new(s))).unwrap();
+    worker.unpark();
+    assert_eq!(next(Duration::from_secs(2)).unwrap().1, [0x83, 62, 0]);
+    feed.receive(0, &[0x90, 63, 100]);
+    assert!(next(Duration::from_millis(100)).is_err(), "nothing thrus now");
+    drop(tx);
+    worker.unpark();
+    handle.join().unwrap();
+    assert!(!feed.thru_attached(), "the worker lets go of the feed when it ends");
+}
+
+/// Windows: a device added or removed breaks every open output handle. A thru note whose release
+/// then fails must not hang: the reopened port gets the pedal up and All Notes Off on the
+/// channel thru played on.
+#[test]
+fn a_thru_release_that_fails_is_made_good_when_the_port_reopens() {
+    use soundcraft_model::{ChannelFormat, MidiOutput, TrackKind};
+    struct Link {
+        broken: Arc<std::sync::atomic::AtomicBool>,
+        wire: Sender<Vec<u8>>,
+    }
+    impl SyncPort for Link {
+        fn send_at(&mut self, _at: Instant, b: &[u8]) -> Result<Instant, String> {
+            if self.broken.load(Relaxed) {
+                return Err("MMSYSERR_NODRIVER".into());
+            }
+            self.wire.send(b.to_vec()).unwrap();
+            Ok(Instant::now())
+        }
+    }
+    let mut s = Session::new("t", soundcraft_time::SampleRate::HZ_48000);
+    let t = s.add_track(TrackKind::Midi, ChannelFormat::Stereo, None);
+    MidiOutput::store(&mut s.edit, t, Some(MidiOutput { device: "SYN", channel: 2 }));
+    s.track_mut(t).unwrap().mixer.record_arm = true;
+    let (tx, rx) = channel();
+    let (evt, got) = channel();
+    let broken = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let opens = Arc::new(AtomicUsize::new(0));
+    let stats = Arc::new(Stats::default());
+    let feed = Arc::new(MidiFeed::default());
+    let kb = feed.ports().assign("KB");
+    let (link_broken, link_opens, worker_stats) = (broken.clone(), opens.clone(), stats.clone());
+    let handle = std::thread::spawn(move || {
+        drive(View::default(), Arc::new(s), rx, Default::default(), worker_stats, move |_| {
+            link_opens.fetch_add(1, Relaxed);
+            // A new handle works again.
+            link_broken.store(false, Relaxed);
+            Ok((Link { broken: link_broken.clone(), wire: evt.clone() }, None))
+        })
+    });
+    let worker = handle.thread().clone();
+    tx.send(routes(&[("SYN", 0)], false)).unwrap();
+    tx.send(Update::Feed(Some(feed.clone()))).unwrap();
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while !(feed.thru_attached() && stats.connected().contains("SYN")) && Instant::now() < deadline {
+        std::thread::sleep(Duration::from_millis(1));
+    }
+    feed.receive(kb, &[0x90, 60, 100]);
+    feed.receive(kb, &[0xB0, 64, 127]);
+    assert_eq!(got.recv_timeout(Duration::from_secs(2)).unwrap(), [0x92, 60, 100]);
+    assert_eq!(got.recv_timeout(Duration::from_secs(2)).unwrap(), [0xB2, 64, 127]);
+    // The keyboard goes away; on Windows that breaks the output handle too, so the release fails.
+    broken.store(true, Relaxed);
+    feed.port_lost(kb);
+    worker.unpark();
+    // About a second later the port is opened again and quieted.
+    let quiet = [got.recv_timeout(Duration::from_secs(4)).unwrap(), got.recv_timeout(Duration::from_secs(1)).unwrap()];
+    assert_eq!(quiet, [vec![0xB2, 64, 0], vec![0xB2, 123, 0]]);
+    assert_eq!(opens.load(Relaxed), 2);
+    drop(tx);
+    worker.unpark();
+    handle.join().unwrap();
+}
+
+/// The quieting of a reopened port fails part way (the port breaks again): every channel it was
+/// for, the failing one and those after it, is quieted when the port opens next.
+#[test]
+fn a_reopened_port_whose_quieting_fails_is_quieted_at_the_next_open() {
+    struct Flaky {
+        fail_after: usize,
+        sent: Vec<Vec<u8>>,
+    }
+    impl SyncPort for Flaky {
+        fn send_at(&mut self, _at: Instant, b: &[u8]) -> Result<Instant, String> {
+            if self.sent.len() == self.fail_after {
+                return Err("MMSYSERR_NODRIVER".into());
+            }
+            self.sent.push(b.to_vec());
+            Ok(Instant::now())
+        }
+    }
+    let stats = Stats::default();
+    let mut live = LiveThru::default();
+    live.thru.unquieted("SYN", 1 << 0 | 1 << 2);
+    let mut port = Port {
+        link: Some(Flaky { fail_after: 1, sent: Vec::new() }),
+        retry: Instant::now(),
+        routes: std::array::from_fn(|_| None),
+        future: Vec::new(),
+        timing_epochs: [0; ROUTE_KINDS],
+        waiting_for_timing: false,
+        failure: None,
+        opened: true,
+        echo: None,
+        thru_keys: [0; 16],
+        thru_pedal: 0,
+        wire: Wire::default(),
+    };
+    live.reopened("SYN", &mut port, &stats);
+    assert!(port.link.is_none(), "the second send failed and closed the port");
+    port.link = Some(Flaky { fail_after: usize::MAX, sent: Vec::new() });
+    live.reopened("SYN", &mut port, &stats);
+    let sent = port.link.unwrap().sent;
+    assert_eq!(sent, [vec![0xb0, 64, 0], vec![0xb0, 123, 0], vec![0xb2, 64, 0], vec![0xb2, 123, 0]]);
+}
+
+/// A port that loses its last route is closed; a note or pedal MIDI Thru holds there ends first,
+/// while the port is still open, even before the session says the track plays elsewhere.
+#[test]
+fn a_port_that_loses_its_last_route_ends_what_thru_holds_there_first() {
+    use soundcraft_model::{ChannelFormat, MidiOutput, TrackKind};
+    struct Sink(Sender<Vec<u8>>);
+    impl SyncPort for Sink {
+        fn send_at(&mut self, _at: Instant, b: &[u8]) -> Result<Instant, String> {
+            self.0.send(b.to_vec()).unwrap();
+            Ok(Instant::now())
+        }
+    }
+    let mut s = Session::new("t", soundcraft_time::SampleRate::HZ_48000);
+    let t = s.add_track(TrackKind::Midi, ChannelFormat::Stereo, None);
+    MidiOutput::store(&mut s.edit, t, Some(MidiOutput { device: "DIN", channel: 3 }));
+    s.track_mut(t).unwrap().mixer.record_arm = true;
+    let (tx, rx) = channel();
+    let (evt, got) = channel();
+    let stats = Arc::new(Stats::default());
+    let feed = Arc::new(MidiFeed::default());
+    let (worker_stats, session) = (stats.clone(), Arc::new(s));
+    let handle =
+        std::thread::spawn(move || drive(View::default(), session, rx, Default::default(), worker_stats, move |_| Ok((Sink(evt.clone()), None))));
+    let worker = handle.thread().clone();
+    tx.send(routes(&[("DIN", 0)], false)).unwrap();
+    tx.send(Update::Feed(Some(feed.clone()))).unwrap();
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while !(feed.thru_attached() && stats.connected().contains("DIN")) && Instant::now() < deadline {
+        std::thread::sleep(Duration::from_millis(1));
+    }
+    let next = |wait: Duration| loop {
+        let m = got.recv_timeout(wait)?;
+        if m.first() != Some(&0xb0) || m.get(1) != Some(&1) {
+            return Ok::<_, std::sync::mpsc::RecvTimeoutError>(m);
+        }
+    };
+    feed.receive(0, &[0x90, 60, 100]);
+    feed.receive(0, &[0xB0, 64, 127]);
+    assert_eq!(next(Duration::from_secs(2)).unwrap(), [0x93, 60, 100]);
+    assert_eq!(next(Duration::from_secs(2)).unwrap(), [0xB3, 64, 127]);
+    // The routes go first; the session that routes the track elsewhere has not come yet.
+    tx.send(routes(&[], false)).unwrap();
+    assert_eq!(next(Duration::from_secs(2)).unwrap(), [0x83, 60, 0]);
+    assert_eq!(next(Duration::from_secs(2)).unwrap(), [0xB3, 64, 0]);
+    let deadline = Instant::now() + Duration::from_secs(2);
+    while stats.connected().contains("DIN") && Instant::now() < deadline {
+        std::thread::sleep(Duration::from_millis(1));
+    }
+    assert!(!stats.connected().contains("DIN"), "then the port closes");
+    drop(tx);
+    worker.unpark();
+    handle.join().unwrap();
+}
+
+/// The clips and MIDI Thru play the same key on the same port and channel: the device, which ends
+/// notes by key, hears the Note-Off only when the last of the two lets go, in either order.
+#[test]
+fn a_key_the_clips_and_thru_both_hold_ends_with_the_last_of_them() {
+    /// Clip messages handed in by the test, and whether the clips hold key 60 on channel 1.
+    struct Clips(Arc<Mutex<Vec<Vec<u8>>>>, Arc<std::sync::atomic::AtomicBool>);
+    impl SyncEncoder for Clips {
+        fn reset(&mut self) {}
+        fn update(&mut self, _: Presentation, now: Instant, _: &Session, send: &mut dyn FnMut(Instant, &[u8])) -> Option<Instant> {
+            for m in self.0.lock().unwrap().drain(..) {
+                send(now, &m);
+            }
+            None
+        }
+        fn holds(&self, channel: u8, key: u8) -> bool {
+            channel == 1 && key == 60 && self.1.load(Relaxed)
+        }
+    }
+    let now = Instant::now();
+    let view = View::default();
+    view.lock().unwrap().push(block(now, 0., 480., Duration::ZERO));
+    let (s, stats, feed) = (Session::default(), Stats::default(), MidiFeed::default());
+    let (on, off) = ([0x91, 60, 100], [0x81, 60, 0]);
+    for clips_last in [true, false] {
+        let queue = Arc::new(Mutex::new(Vec::new()));
+        let held = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let mut port = active_port(0, false);
+        port.routes[0].as_mut().unwrap().encoder = Box::new(Clips(queue.clone(), held.clone()));
+        let clip = |m: [u8; 3], holds: bool, port: &mut Port<FakePort>| {
+            held.store(holds, Relaxed);
+            queue.lock().unwrap().push(m.to_vec());
+            port.poll("DIN", now, &s, &view, &stats, &mut Vec::new());
+        };
+        clip(on, true, &mut port);
+        send_thru_on("DIN", &mut port, &on, &feed, &stats, None);
+        let sent = |port: &Port<FakePort>| port.link.as_ref().unwrap().messages.iter().map(|(_, m)| m.clone()).collect::<Vec<_>>();
+        // The second strike on the sounding key lets the first go (the retrigger Note-Off), so
+        // each Note-On has its Note-Off. The first to let go sends nothing; the last sends the
+        // key's final Note-Off.
+        let (retriggered, ended) = ([on.to_vec(), off.to_vec(), on.to_vec()], [on.to_vec(), off.to_vec(), on.to_vec(), off.to_vec()]);
+        if clips_last {
+            send_thru_on("DIN", &mut port, &off, &feed, &stats, None);
+            assert_eq!(sent(&port), retriggered, "thru let go first");
+            clip(off, false, &mut port);
+        } else {
+            clip(off, false, &mut port);
+            assert_eq!(sent(&port), retriggered, "the clips let go first");
+            send_thru_on("DIN", &mut port, &off, &feed, &stats, None);
+        }
+        let sent = sent(&port);
+        assert_eq!(sent, ended, "clips last: {clips_last}");
+    }
+}
+
 /// An encoder that holds a note: its Stop releases it, and it counts the deliveries the worker
 /// confirms ([`SyncEncoder::delivered`]).
 struct Holding(Arc<AtomicUsize>);
@@ -960,6 +1325,10 @@ fn a_port_closed_because_its_label_moved_gets_the_notes_released_first() {
         timing_epochs: [0; ROUTE_KINDS],
         waiting_for_timing: false,
         opened: true,
+        echo: None,
+        thru_keys: [0; 16],
+        thru_pedal: 0,
+        wire: Wire::default(),
     };
     let mut open = |_: &str| Ok((Link(2, wire.clone()), None));
     // "DIN" is now bound to another port: the worker closes the link to port 1 and opens port 2.
@@ -993,9 +1362,221 @@ fn the_encoders_hear_of_a_delivery_only_when_every_send_went_out() {
         timing_epochs: [0; ROUTE_KINDS],
         waiting_for_timing: false,
         opened: true,
+        echo: None,
+        thru_keys: [0; 16],
+        thru_pedal: 0,
+        wire: Wire::default(),
     };
     failing.poll("DIN", now, &Session::default(), &view, &Stats::default(), &mut Vec::new());
     assert_eq!(delivered.load(Relaxed), 1, "a failed send confirms nothing");
+}
+
+/// A clip route replaced while MIDI Thru holds a key on its channel (an offset change): the clips'
+/// notes end one by one, and no All Notes Off cuts the key the player still holds.
+#[test]
+fn replacing_a_clip_route_does_not_silence_a_key_thru_holds() {
+    struct Clips;
+    impl SyncEncoder for Clips {
+        fn reset(&mut self) {}
+        fn update(&mut self, _: Presentation, _: Instant, _: &Session, _: &mut dyn FnMut(Instant, &[u8])) -> Option<Instant> {
+            None
+        }
+        fn stop(&mut self, send: &mut dyn FnMut(&[u8])) {
+            send(&[0x81, 62, 0]);
+            send(&[0xb1, 123, 0]);
+            send(&[0xb2, 123, 0]);
+        }
+    }
+    let (stats, feed) = (Stats::default(), MidiFeed::default());
+    let mut port = active_port(0, false);
+    port.routes[0].as_mut().unwrap().encoder = Box::new(Clips);
+    send_thru_on("DIN", &mut port, &[0x91, 60, 100], &feed, &stats, None);
+    clear_route("DIN", &mut port, 0, &stats);
+    let sent: Vec<_> = port.link.unwrap().messages.into_iter().map(|(_, m)| m).collect();
+    assert_eq!(sent, [vec![0x91, 60, 100], vec![0x81, 62, 0], vec![0xb2, 123, 0]], "channel 3 holds no thru key");
+}
+
+/// A clip route replaced while MIDI Thru holds the sustain pedal on its channel: the clips' pedal
+/// up and All Notes Off would end the notes the player's pedal still holds there.
+#[test]
+fn replacing_a_clip_route_does_not_lift_the_pedal_thru_holds() {
+    struct Clips;
+    impl SyncEncoder for Clips {
+        fn reset(&mut self) {}
+        fn update(&mut self, _: Presentation, _: Instant, _: &Session, _: &mut dyn FnMut(Instant, &[u8])) -> Option<Instant> {
+            None
+        }
+        fn stop(&mut self, send: &mut dyn FnMut(&[u8])) {
+            send(&[0xb1, 64, 0]);
+            send(&[0xb1, 123, 0]);
+            send(&[0xb2, 64, 0]);
+            send(&[0xb2, 123, 0]);
+        }
+    }
+    let (stats, feed) = (Stats::default(), MidiFeed::default());
+    let mut port = active_port(0, false);
+    port.routes[0].as_mut().unwrap().encoder = Box::new(Clips);
+    send_thru_on("DIN", &mut port, &[0xb1, 64, 127], &feed, &stats, None);
+    clear_route("DIN", &mut port, 0, &stats);
+    let sent: Vec<_> = port.link.as_ref().unwrap().messages.iter().map(|(_, m)| m.clone()).collect();
+    assert_eq!(sent, [vec![0xb1, 64, 127], vec![0xb2, 64, 0], vec![0xb2, 123, 0]], "channel 3 holds no thru pedal");
+    // The player's own pedal up still goes out.
+    send_thru_on("DIN", &mut port, &[0xb1, 64, 0], &feed, &stats, None);
+    assert_eq!(port.link.unwrap().messages.last().map(|(_, m)| m.clone()), Some(vec![0xb1, 64, 0]));
+}
+
+/// The clips and MIDI Thru both hold the sustain pedal on a channel: the device hears the pedal up
+/// only when the last of them lets go, as it does a shared key's Note-Off.
+#[test]
+fn a_pedal_the_clips_and_thru_both_hold_goes_up_with_the_last_of_them() {
+    /// Clip messages handed in by the test, and whether the clips hold the pedal on channel 1.
+    struct Clips(Arc<Mutex<Vec<Vec<u8>>>>, Arc<std::sync::atomic::AtomicBool>);
+    impl SyncEncoder for Clips {
+        fn reset(&mut self) {}
+        fn update(&mut self, _: Presentation, now: Instant, _: &Session, send: &mut dyn FnMut(Instant, &[u8])) -> Option<Instant> {
+            for m in self.0.lock().unwrap().drain(..) {
+                send(now, &m);
+            }
+            None
+        }
+        fn holds_pedal(&self, channel: u8) -> bool {
+            channel == 1 && self.1.load(Relaxed)
+        }
+    }
+    let now = Instant::now();
+    let view = View::default();
+    view.lock().unwrap().push(block(now, 0., 480., Duration::ZERO));
+    let (s, stats, feed) = (Session::default(), Stats::default(), MidiFeed::default());
+    let (down, up) = ([0xb1, 64, 127], [0xb1, 64, 0]);
+    for clips_last in [true, false] {
+        let queue = Arc::new(Mutex::new(Vec::new()));
+        let held = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let mut port = active_port(0, false);
+        port.routes[0].as_mut().unwrap().encoder = Box::new(Clips(queue.clone(), held.clone()));
+        let clip = |m: [u8; 3], holds: bool, port: &mut Port<FakePort>| {
+            held.store(holds, Relaxed);
+            queue.lock().unwrap().push(m.to_vec());
+            port.poll("DIN", now, &s, &view, &stats, &mut Vec::new());
+        };
+        clip(down, true, &mut port);
+        send_thru_on("DIN", &mut port, &down, &feed, &stats, None);
+        let sent = |port: &Port<FakePort>| port.link.as_ref().unwrap().messages.iter().map(|(_, m)| m.clone()).collect::<Vec<_>>();
+        if clips_last {
+            send_thru_on("DIN", &mut port, &up, &feed, &stats, None);
+            assert_eq!(sent(&port), [down.to_vec(), down.to_vec()], "thru let go first");
+            clip(up, false, &mut port);
+        } else {
+            clip(up, false, &mut port);
+            assert_eq!(sent(&port), [down.to_vec(), down.to_vec()], "the clips let go first");
+            send_thru_on("DIN", &mut port, &up, &feed, &stats, None);
+        }
+        assert_eq!(sent(&port), [down.to_vec(), down.to_vec(), up.to_vec()], "clips last: {clips_last}");
+    }
+}
+
+/// A port opened again before any usable presentation: the clips' quieting goes out at once, so
+/// it does not end a note MIDI Thru plays on that channel before the next presentation.
+#[test]
+fn a_reopened_port_quiets_the_clip_channels_before_thru_plays_there() {
+    struct Clips(bool);
+    impl SyncEncoder for Clips {
+        fn reset(&mut self) {
+            self.0 = true;
+        }
+        fn update(&mut self, _: Presentation, _: Instant, _: &Session, send: &mut dyn FnMut(Instant, &[u8])) -> Option<Instant> {
+            let now = Instant::now();
+            self.quiet(&mut |m| send(now, m));
+            None
+        }
+        fn quiet(&mut self, send: &mut dyn FnMut(&[u8])) {
+            if std::mem::take(&mut self.0) {
+                send(&[0xb1, 123, 0]);
+            }
+        }
+    }
+    let (stats, feed) = (Stats::default(), MidiFeed::default());
+    let mut port = active_port(0, false);
+    port.routes[0].as_mut().unwrap().encoder = Box::new(Clips(true));
+    quiet_clips("DIN", &mut port, &stats);
+    send_thru_on("DIN", &mut port, &[0x91, 60, 100], &feed, &stats, None);
+    let now = Instant::now();
+    let view = View::default();
+    view.lock().unwrap().push(block(now, 0., 480., Duration::ZERO));
+    port.poll("DIN", now, &Session::default(), &view, &stats, &mut Vec::new());
+    let sent: Vec<_> = port.link.unwrap().messages.into_iter().map(|(_, m)| m).collect();
+    assert_eq!(sent, [vec![0xb1, 123, 0], vec![0x91, 60, 100]]);
+}
+
+/// A port closed because its label is bound to another port now: what MIDI Thru holds there ends
+/// on the old port first, and the key's own release then sends nothing to the new one.
+#[test]
+fn a_port_closed_because_its_label_moved_ends_what_thru_holds_there_first() {
+    use soundcraft_model::{ChannelFormat, MidiOutput, TrackKind};
+    struct Link(usize, Sender<(usize, Vec<u8>)>);
+    impl SyncPort for Link {
+        fn send_at(&mut self, _at: Instant, b: &[u8]) -> Result<Instant, String> {
+            self.1.send((self.0, b.to_vec())).unwrap();
+            Ok(Instant::now())
+        }
+    }
+    struct Moving {
+        moved: Arc<std::sync::atomic::AtomicBool>,
+        wire: Sender<(usize, Vec<u8>)>,
+        opens: usize,
+    }
+    impl ports::Connect<Link> for Moving {
+        fn open(&mut self, _: &str) -> Option<Result<(Link, Option<String>), String>> {
+            self.opens += 1;
+            Some(Ok((Link(self.opens, self.wire.clone()), None)))
+        }
+        fn lists(&self) -> bool {
+            true
+        }
+        fn listed(&mut self, labels: &BTreeSet<String>) -> Option<BTreeSet<String>> {
+            Some(if self.moved.load(Relaxed) { BTreeSet::new() } else { labels.clone() })
+        }
+    }
+    let mut s = Session::new("t", soundcraft_time::SampleRate::HZ_48000);
+    let t = s.add_track(TrackKind::Midi, ChannelFormat::Stereo, None);
+    MidiOutput::store(&mut s.edit, t, Some(MidiOutput { device: "DIN", channel: 3 }));
+    s.track_mut(t).unwrap().mixer.record_arm = true;
+    let (tx, rx) = channel();
+    let (wire, got) = channel();
+    let stats = Arc::new(Stats::default());
+    let feed = Arc::new(MidiFeed::default());
+    let moved = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let connect = Moving { moved: moved.clone(), wire, opens: 0 };
+    let (worker_stats, session) = (stats.clone(), Arc::new(s));
+    let handle = std::thread::spawn(move || drive_ports(View::default(), session, rx, Default::default(), worker_stats, connect));
+    let worker = handle.thread().clone();
+    tx.send(routes(&[("DIN", 0)], false)).unwrap();
+    tx.send(Update::Feed(Some(feed.clone()))).unwrap();
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while !(feed.thru_attached() && stats.connected().contains("DIN")) && Instant::now() < deadline {
+        std::thread::sleep(Duration::from_millis(1));
+    }
+    let next = |wait: Duration| loop {
+        let m = got.recv_timeout(wait)?;
+        if m.1.first() != Some(&0xb0) || m.1.get(1) != Some(&1) {
+            return Ok::<_, std::sync::mpsc::RecvTimeoutError>(m);
+        }
+    };
+    feed.receive(0, &[0x90, 60, 100]);
+    feed.receive(0, &[0xB0, 64, 127]);
+    assert_eq!(next(Duration::from_secs(2)).unwrap(), (1, vec![0x93, 60, 100]));
+    assert_eq!(next(Duration::from_secs(2)).unwrap(), (1, vec![0xB3, 64, 127]));
+    moved.store(true, Relaxed);
+    assert_eq!(next(Duration::from_secs(3)).unwrap(), (1, vec![0x83, 60, 0]), "released on the old port");
+    assert_eq!(next(Duration::from_secs(1)).unwrap(), (1, vec![0xB3, 64, 0]));
+    // The port the label is bound to now is quieted as a reopened one, and the key's release
+    // sends nothing more.
+    assert_eq!(next(Duration::from_secs(1)).unwrap(), (2, vec![0xB3, 64, 0]));
+    assert_eq!(next(Duration::from_secs(1)).unwrap(), (2, vec![0xB3, 123, 0]));
+    feed.receive(0, &[0x80, 60, 0]);
+    assert!(next(Duration::from_millis(200)).is_err());
+    drop(tx);
+    worker.unpark();
+    handle.join().unwrap();
 }
 
 /// After the audio device is gone, press Stop and then do `next` at once: the note that sounds ends.
@@ -1324,7 +1905,7 @@ fn the_note_ends_when_the_audio_stops_coming_before_the_app_sees_the_failure() {
         let start = Instant::now();
         for i in 0..30u32 {
             let at = start + Duration::from_millis(10) * i;
-            sleep_until(at);
+            sleep_until(at, None);
             feed.lock().unwrap().push(block(at, 480. * f64::from(i), 480., Duration::from_millis(10)));
         }
         drop(commands);
@@ -1362,7 +1943,7 @@ fn a_locate_behind_the_loop_end_is_presented_at_the_loop_start() {
     let (_, mut state, tx, _) = crate::tests::spike_session(0);
     let view = View::default();
     tx.send(crate::Cmd::Clock(Some(Publisher::new(view.clone(), Arc::default())))).unwrap();
-    tx.send(crate::Cmd::Play { from: 0, end: None, looped: Some(soundcraft_time::Range::new(0, 9_600)) }).unwrap();
+    tx.send(crate::Cmd::Play { id: 0, from: 0, end: None, looped: Some(soundcraft_time::Range::new(0, 9_600)) }).unwrap();
     let start = Instant::now();
     let frames = 256;
     state.device_timing = Some(DeviceTiming::new(start, Some(Duration::ZERO), 0));
@@ -1375,4 +1956,1044 @@ fn a_locate_behind_the_loop_end_is_presented_at_the_loop_start() {
     let block = view.lock().unwrap().read(at, true, 0).0.unwrap().current(at);
     let sample = block.sample_heard_at(at);
     assert!((0.0..frames as f64).contains(&sample), "presented at {sample}, not at the loop start");
+}
+
+/// What a test tells a clip encoder to do: the messages it sends at its next update, what it
+/// holds, and what its Stop sends.
+#[derive(Default)]
+struct Script {
+    queue: Vec<Vec<u8>>,
+    /// The key (channel 1, key 60) and the pedal (channel 1) the encoder holds.
+    key: bool,
+    pedal: bool,
+    stop: Vec<Vec<u8>>,
+}
+#[derive(Clone, Default)]
+struct Scripted(Arc<Mutex<Script>>);
+impl SyncEncoder for Scripted {
+    fn reset(&mut self) {}
+    fn update(&mut self, _: Presentation, now: Instant, _: &Session, send: &mut dyn FnMut(Instant, &[u8])) -> Option<Instant> {
+        for m in self.0.lock().unwrap().queue.drain(..) {
+            send(now, &m);
+        }
+        None
+    }
+    fn stop(&mut self, send: &mut dyn FnMut(&[u8])) {
+        for m in &self.0.lock().unwrap().stop {
+            send(m);
+        }
+    }
+    fn holds(&self, channel: u8, key: u8) -> bool {
+        channel == 1 && key == 60 && self.0.lock().unwrap().key
+    }
+    fn holds_pedal(&self, channel: u8) -> bool {
+        channel == 1 && self.0.lock().unwrap().pedal
+    }
+}
+
+/// A port "DIN" with a clip route whose encoder the test drives, and MIDI Thru through the port.
+struct Rig {
+    port: Port<FakePort>,
+    script: Scripted,
+    view: View,
+    now: Instant,
+    stats: Stats,
+}
+impl Rig {
+    fn new() -> Rig {
+        let now = Instant::now();
+        let view = View::default();
+        view.lock().unwrap().push(block(now, 0., 480., Duration::ZERO));
+        let script = Scripted::default();
+        let mut port = active_port(0, false);
+        port.routes[0].as_mut().unwrap().encoder = Box::new(script.clone());
+        Rig { port, script, view, now, stats: Stats::default() }
+    }
+    /// The clips send `m` (and hold or let go of key 60 / the pedal on channel 1 as `key` and
+    /// `pedal` say).
+    fn clip(&mut self, m: &[u8], key: bool, pedal: bool) {
+        {
+            let mut script = self.script.0.lock().unwrap();
+            script.queue.push(m.to_vec());
+            (script.key, script.pedal) = (key, pedal);
+        }
+        self.port.poll("DIN", self.now, &Session::default(), &self.view, &self.stats, &mut Vec::new());
+    }
+    fn thru(&mut self, feed: &MidiFeed, m: &[u8]) {
+        send_thru_on("DIN", &mut self.port, m, feed, &self.stats, None);
+    }
+    fn wire(&self) -> Vec<Vec<u8>> {
+        self.port.link.as_ref().unwrap().messages.iter().map(|(_, m)| m.clone()).collect()
+    }
+}
+
+/// The voices a receiver that starts one per Note-On and ends one per Note-Off still has running,
+/// by channel and key. Panics on a Note-Off with no voice to end.
+fn voices(wire: &[Vec<u8>]) -> std::collections::BTreeMap<(u8, u8), i32> {
+    let mut count = std::collections::BTreeMap::new();
+    for m in wire {
+        let n = count.entry((m[0] & 0x0f, m[1])).or_insert(0);
+        match m[0] & 0xf0 {
+            0x90 if m[2] > 0 => *n += 1,
+            0x80 | 0x90 => {
+                *n -= 1;
+                assert!(*n >= 0, "a Note-Off with no voice left to end: {wire:?}");
+            }
+            _ => {}
+        }
+    }
+    count
+}
+
+#[test]
+fn every_note_on_on_a_shared_key_has_its_note_off_whoever_struck_it() {
+    let feed = MidiFeed::default();
+    let (on, off) = ([0x91, 60, 100], [0x81, 60, 0]);
+    // The same key struck again before it is let go, as two inputs, or a repeated Note-On, do.
+    let mut rig = Rig::new();
+    for m in [on, on, off] {
+        rig.thru(&feed, &m);
+    }
+    assert!(voices(&rig.wire()).values().all(|n| *n == 0), "{:?}", rig.wire());
+    // The clips retrigger a key MIDI Thru holds: their Note-Off is held back, and the Note-On
+    // that follows it is let go of all the same. Thru lets go while the clips hold: no Note-Off.
+    let mut rig = Rig::new();
+    rig.clip(&on, true, false);
+    rig.thru(&feed, &on);
+    rig.clip(&off, true, false);
+    rig.clip(&on, true, false);
+    assert_eq!(voices(&rig.wire()).values().sum::<i32>(), 1, "one voice at a time: {:?}", rig.wire());
+    rig.thru(&feed, &off);
+    assert_eq!(voices(&rig.wire()).values().sum::<i32>(), 1, "the clips still hold it");
+    rig.clip(&off, false, false);
+    assert!(voices(&rig.wire()).values().all(|n| *n == 0), "{:?}", rig.wire());
+    // And the other way round: the clips' strike on a key Thru holds.
+    let mut rig = Rig::new();
+    rig.thru(&feed, &on);
+    rig.clip(&on, true, false);
+    rig.clip(&off, false, false);
+    assert_eq!(voices(&rig.wire()).values().sum::<i32>(), 1, "Thru still holds it");
+    rig.thru(&feed, &off);
+    assert!(voices(&rig.wire()).values().all(|n| *n == 0), "{:?}", rig.wire());
+}
+
+/// A feed that has the input "DIN", the name of the port the rig writes to, and takes thru.
+fn loopback() -> (Arc<MidiFeed>, u8) {
+    let feed = Arc::new(MidiFeed::default());
+    let din = feed.ports().assign("DIN");
+    feed.attach_thru(std::thread::current());
+    feed.set_clock(5_000_000);
+    (feed, din)
+}
+
+#[test]
+fn the_release_a_shared_key_or_pedal_ends_with_reaches_loopback_listeners_in_either_order() {
+    for sustain in [false, true] {
+        for clips_last in [false, true] {
+            let (feed, din) = loopback();
+            let mut rig = Rig::new();
+            rig.port.echo = Some(feed.clone());
+            let (down, up): ([u8; 3], [u8; 3]) = if sustain { ([0xb1, 64, 127], [0xb1, 64, 0]) } else { ([0x91, 60, 100], [0x81, 60, 0]) };
+            rig.clip(&down, true, true);
+            rig.thru(&feed, &down);
+            if clips_last {
+                rig.thru(&feed, &up);
+                rig.clip(&up, false, false);
+            } else {
+                rig.clip(&up, false, false);
+                rig.thru(&feed, &up);
+            }
+            // The device sends back what it got, on the loopback input.
+            for m in rig.wire() {
+                feed.receive(din, &m);
+            }
+            let heard: Vec<_> = std::iter::from_fn(|| feed.next()).map(|(_, e)| e).collect();
+            let released =
+                |e: &&soundcraft_mix::LiveMidi| if sustain { e.status == 0xb1 && e.data1 == 64 && e.data2 == 0 } else { e.status & 0xf0 == 0x80 };
+            let last = heard.iter().rev().find(released).unwrap_or_else(|| panic!("sustain {sustain}, clips last {clips_last}: {heard:?}"));
+            assert!(last.echo, "the listeners get the release as the clips' own: sustain {sustain}, clips last {clips_last}");
+            // Only its releases reach the worker, marked as the clips', to let go of what the
+            // input holds; nothing that could sound again.
+            for (_, e) in std::iter::from_fn(|| feed.next_thru()) {
+                let up = e.status & 0xf0 == 0x80 || (e.status & 0xf0 == 0xb0 && e.data1 == 64 && e.data2 == 0);
+                assert!(e.echo && up, "only the clips' releases are queued: sustain {sustain}, clips last {clips_last}: {e:?}");
+            }
+        }
+    }
+}
+
+#[test]
+fn a_message_the_port_refuses_leaves_no_echo_record_for_a_real_input() {
+    for path in ["thru", "clips", "now"] {
+        let (feed, din) = loopback();
+        let mut rig = Rig::new();
+        rig.port.echo = Some(feed.clone());
+        rig.port.link.as_mut().unwrap().refuse = true;
+        let msg = [0xb1, 1, 20];
+        match path {
+            "thru" => rig.thru(&feed, &msg),
+            "clips" => rig.clip(&msg, false, false),
+            _ => send_now("DIN", &mut rig.port, &msg, &rig.stats),
+        }
+        assert!(rig.port.link.is_none(), "{path}: the port was closed");
+        // The same controller from the device itself, at once.
+        feed.receive(din, &msg);
+        let (_, e) = feed.next().unwrap_or_else(|| panic!("{path}: dropped as an echo"));
+        assert!(!e.echo, "{path}");
+        assert!(feed.next_thru().is_some(), "{path}: and thru'd");
+        assert_eq!(feed.thru_echoes(), 0, "{path}");
+    }
+}
+
+/// A feed with a track that plays "Keys" (input 0) through to DIN on channel 4, and a port DIN.
+fn live_rig() -> (Arc<MidiFeed>, LiveThru, BTreeMap<String, Port<FakePort>>, Session, Stats, View) {
+    use soundcraft_model::{ChannelFormat, MidiOutput, TrackKind};
+    let mut s = Session::new("t", soundcraft_time::SampleRate::HZ_48000);
+    let t = s.add_track(TrackKind::Midi, ChannelFormat::Stereo, None);
+    MidiOutput::store(&mut s.edit, t, Some(MidiOutput { device: "DIN", channel: 3 }));
+    s.track_mut(t).unwrap().mixer.record_arm = true;
+    let feed = Arc::new(MidiFeed::default());
+    assert_eq!(feed.ports().assign("Keys"), 0);
+    let (mut live, mut ports, stats) = (LiveThru::default(), BTreeMap::new(), Stats::default());
+    ports.insert("DIN".to_string(), active_port(0, false));
+    live.set_feed(Some(feed.clone()), &mut ports, &stats);
+    (feed, live, ports, s, stats, View::default())
+}
+fn wire_of(ports: &BTreeMap<String, Port<FakePort>>) -> Vec<Vec<u8>> {
+    ports["DIN"].link.as_ref().unwrap().messages.iter().map(|(_, m)| m.clone()).filter(|m| m[0] & 0xf0 != 0xb0 || m[1] != 1).collect()
+}
+
+#[test]
+fn a_stop_ends_what_thru_holds_while_the_transport_was_never_seen_playing() {
+    let (feed, mut live, mut ports, s, stats, view) = live_rig();
+    feed.receive(0, &[0x90, 60, 100]);
+    live.service(&mut ports, &stats, &s, &view, Instant::now());
+    live.stop(Some(feed.thru_mark()), &mut ports, &stats, &view);
+    assert_eq!(wire_of(&ports), [vec![0x93, 60, 100], vec![0x83, 60, 0]]);
+    feed.receive(0, &[0x80, 60, 0]);
+    live.service(&mut ports, &stats, &s, &view, Instant::now());
+    assert_eq!(wire_of(&ports).len(), 2, "the key's own release sends nothing");
+}
+
+#[test]
+fn a_stop_that_a_play_follows_before_the_next_presentation_still_ends_what_thru_holds() {
+    let (feed, mut live, mut ports, s, stats, view) = live_rig();
+    let base = Instant::now();
+    view.lock().unwrap().push(block(base, 0., 480., Duration::ZERO));
+    feed.receive(0, &[0x90, 60, 100]);
+    live.service(&mut ports, &stats, &s, &view, base);
+    live.stop(Some(feed.thru_mark()), &mut ports, &stats, &view);
+    // The worker next sees a new pass playing: the stopped one never showed.
+    view.lock().unwrap().push(Presentation { pass: 2, ..block(base, 0., 480., Duration::ZERO) });
+    feed.receive(0, &[0x90, 61, 100]);
+    live.service(&mut ports, &stats, &s, &view, base);
+    live.service(&mut ports, &stats, &s, &view, base);
+    assert_eq!(wire_of(&ports), [vec![0x93, 60, 100], vec![0x83, 60, 0], vec![0x93, 61, 100]], "key 60 ended once, key 61 plays on");
+}
+
+#[test]
+fn a_stop_is_served_once_and_the_transport_ending_by_itself_still_ends_what_thru_holds() {
+    let (feed, mut live, mut ports, s, stats, view) = live_rig();
+    let base = Instant::now();
+    view.lock().unwrap().push(block(base, 0., 480., Duration::ZERO));
+    feed.receive(0, &[0x90, 60, 100]);
+    live.service(&mut ports, &stats, &s, &view, base);
+    live.stop(Some(feed.thru_mark()), &mut ports, &stats, &view);
+    feed.receive(0, &[0x90, 61, 100]);
+    // The step to stopped the Stop brings is not another Stop: key 61 is not cut by it.
+    view.lock().unwrap().push(Presentation { playing: false, ..block(base, 480., 480., Duration::ZERO) });
+    live.service(&mut ports, &stats, &s, &view, base);
+    assert_eq!(wire_of(&ports), [vec![0x93, 60, 100], vec![0x83, 60, 0], vec![0x93, 61, 100]]);
+    // A transport that ends by itself (no Stop was asked for) ends what is held then.
+    view.lock().unwrap().push(Presentation { pass: 2, ..block(base, 0., 480., Duration::ZERO) });
+    live.service(&mut ports, &stats, &s, &view, base);
+    view.lock().unwrap().push(Presentation { pass: 2, playing: false, ..block(base, 480., 480., Duration::ZERO) });
+    live.service(&mut ports, &stats, &s, &view, base);
+    assert_eq!(wire_of(&ports).last(), Some(&vec![0x83, 61, 0]));
+}
+
+#[test]
+fn a_stop_the_callback_already_acknowledged_does_not_cut_off_the_next_key() {
+    let (feed, mut live, mut ports, s, stats, view) = live_rig();
+    let base = Instant::now();
+    view.lock().unwrap().push(block(base, 0., 480., Duration::ZERO));
+    feed.receive(0, &[0x90, 60, 100]);
+    live.service(&mut ports, &stats, &s, &view, base);
+    // The callback published the stopped state before the worker handled the Stop.
+    view.lock().unwrap().push(Presentation { playing: false, ..block(base, 480., 480., Duration::ZERO) });
+    live.stop(Some(feed.thru_mark()), &mut ports, &stats, &view);
+    feed.receive(0, &[0x90, 61, 100]);
+    live.service(&mut ports, &stats, &s, &view, base);
+    live.service(&mut ports, &stats, &s, &view, base);
+    assert_eq!(wire_of(&ports), [vec![0x93, 60, 100], vec![0x83, 60, 0], vec![0x93, 61, 100]], "key 61 is not cut by the Stop that ended 60");
+}
+
+#[test]
+fn input_queued_before_all_midi_notes_off_does_not_sound_after_it() {
+    let (feed, mut live, mut ports, s, stats, view) = live_rig();
+    feed.receive(0, &[0x90, 60, 100]);
+    let mark = feed.thru_mark();
+    feed.receive(0, &[0x90, 61, 100]);
+    // The worker handles the command before the queue: what was queued ahead of it goes, what came after stays.
+    live.discard(Some(mark));
+    live.release_all(&mut ports, &stats);
+    live.service(&mut ports, &stats, &s, &view, Instant::now());
+    assert_eq!(wire_of(&ports), [vec![0x93, 61, 100]]);
+}
+
+#[test]
+fn a_delayed_clip_all_notes_off_does_not_silence_a_key_thru_plays_now() {
+    let (feed, _) = loopback();
+    let mut rig = Rig::new();
+    rig.thru(&feed, &[0x91, 60, 100]);
+    rig.clip(&[0xb1, 123, 0], false, false);
+    rig.clip(&[0xb2, 123, 0], false, false);
+    rig.clip(&[0xb1, 120, 0], false, false);
+    assert_eq!(rig.wire(), [vec![0x91, 60, 100], vec![0xb2, 123, 0]], "channel 2 holds no thru key");
+    // All MIDI Notes Off silences every channel.
+    send_now("DIN", &mut rig.port, &[0xb1, 123, 0], &rig.stats);
+    assert_eq!(rig.wire().last(), Some(&vec![0xb1, 123, 0]));
+}
+
+#[test]
+fn a_replaced_clip_route_lifts_its_pedal_when_the_last_live_holder_lets_go() {
+    let (feed, _) = loopback();
+    for pedal_too in [false, true] {
+        let mut rig = Rig::new();
+        rig.script.0.lock().unwrap().stop = vec![vec![0xb1, 64, 0], vec![0xb1, 123, 0]];
+        rig.clip(&[0xb1, 64, 127], false, true);
+        rig.thru(&feed, &[0x91, 60, 100]);
+        if pedal_too {
+            rig.thru(&feed, &[0xb1, 64, 127]);
+        }
+        clear_route("DIN", &mut rig.port, 0, &rig.stats);
+        let sent = rig.wire().len();
+        let lifted = |wire: &[Vec<u8>]| wire.iter().filter(|m| m[..] == [0xb1, 64, 0]).count();
+        assert_eq!(lifted(&rig.wire()), 0, "pedal {pedal_too}: the player still holds the channel");
+        rig.thru(&feed, &[0x81, 60, 0]);
+        if pedal_too {
+            assert_eq!(lifted(&rig.wire()), 0, "the player's pedal is still down");
+            rig.thru(&feed, &[0xb1, 64, 0]);
+        }
+        assert_eq!(lifted(&rig.wire()), 1, "pedal {pedal_too}: lifted once, with the last of them: {:?}", &rig.wire()[sent..]);
+        assert!(!rig.wire().contains(&vec![0xb1, 123, 0]), "no All Notes Off cut the key");
+    }
+}
+
+#[test]
+fn a_replaced_clip_route_leaves_the_pedal_to_another_clip_route_that_holds_it() {
+    let (feed, _) = loopback();
+    let mut rig = Rig::new();
+    rig.script.0.lock().unwrap().stop = vec![vec![0xb1, 64, 0]];
+    rig.clip(&[0xb1, 64, 127], false, false);
+    rig.thru(&feed, &[0x91, 60, 100]);
+    clear_route("DIN", &mut rig.port, 0, &rig.stats);
+    // Another route took the channel's pedal meanwhile.
+    let other = Scripted::default();
+    other.0.lock().unwrap().pedal = true;
+    rig.port.routes[0] = Some(Route { map: None, offset: 0, compensate: false, encoder: Box::new(other), ran_out: None });
+    rig.thru(&feed, &[0x81, 60, 0]);
+    assert!(!rig.wire().contains(&vec![0xb1, 64, 0]), "its own pedal up lifts it: {:?}", rig.wire());
+}
+
+#[test]
+fn the_thru_latency_leaves_out_the_backends_time_and_every_successful_send_counts() {
+    let feed = MidiFeed::default();
+    let mut rig = Rig::new();
+    rig.port.link.as_mut().unwrap().delay = Duration::from_millis(60);
+    let arrived = feed.clock();
+    send_thru_on("DIN", &mut rig.port, &[0x91, 60, 100], &feed, &rig.stats, Some(arrived));
+    assert_eq!(rig.stats.thru_sent.load(Relaxed), 1);
+    assert!(rig.stats.thru_max.load(Relaxed) < 30_000, "the 60 ms the backend took is not latency: {} µs", rig.stats.thru_max.load(Relaxed));
+    assert_eq!(rig.stats.thru_buckets.iter().map(|b| b.load(Relaxed)).sum::<u64>(), 1);
+    // A release thru makes on its own has no arrival: counted as sent, with no latency.
+    send_thru_on("DIN", &mut rig.port, &[0x81, 60, 0], &feed, &rig.stats, None);
+    assert_eq!(rig.stats.thru_sent.load(Relaxed), 2);
+    assert_eq!(rig.stats.thru_buckets.iter().map(|b| b.load(Relaxed)).sum::<u64>(), 1);
+    // A message the port refuses is counted nowhere.
+    rig.port.link.as_mut().unwrap().refuse = true;
+    send_thru_on("DIN", &mut rig.port, &[0x91, 61, 100], &feed, &rig.stats, Some(arrived));
+    assert_eq!(rig.stats.thru_sent.load(Relaxed), 2);
+}
+
+#[test]
+fn live_input_that_keeps_coming_is_routed_in_bounded_turns() {
+    let (feed, mut live, mut ports, s, stats, view) = live_rig();
+    let total = THRU_BATCH * 3 + 5;
+    for n in 0..total {
+        feed.receive(0, &[0xb0, 1, (n % 128) as u8]);
+    }
+    let mut turns = 0;
+    let mut routed = Vec::new();
+    loop {
+        turns += 1;
+        let more = live.service(&mut ports, &stats, &s, &view, Instant::now());
+        routed.push(ports["DIN"].link.as_ref().unwrap().messages.len());
+        if !more {
+            break;
+        }
+    }
+    assert!(turns >= 4, "{routed:?}");
+    assert!(routed.windows(2).all(|w| w[1] - w[0] <= THRU_BATCH), "no turn takes more than its share: {routed:?}");
+    assert_eq!(routed.last(), Some(&total));
+}
+
+/// MIDI Thru through a running worker whose input never stops: the clips' deadlines, All MIDI
+/// Notes Off and the end of the worker all still get their turn.
+#[test]
+fn live_input_that_never_stops_does_not_hold_up_all_midi_notes_off_or_the_end_of_the_worker() {
+    use soundcraft_model::{ChannelFormat, MidiOutput, TrackKind};
+    struct Sink(Sender<Vec<u8>>);
+    impl SyncPort for Sink {
+        fn send_at(&mut self, at: Instant, b: &[u8]) -> Result<Instant, String> {
+            let _ = self.0.send(b.to_vec());
+            Ok(at)
+        }
+    }
+    let mut s = Session::new("t", soundcraft_time::SampleRate::HZ_48000);
+    let t = s.add_track(TrackKind::Midi, ChannelFormat::Stereo, None);
+    MidiOutput::store(&mut s.edit, t, Some(MidiOutput { device: "DIN", channel: 3 }));
+    s.track_mut(t).unwrap().mixer.record_arm = true;
+    let (tx, rx) = channel();
+    let (evt, got) = channel();
+    let stats = Arc::new(Stats::default());
+    let feed = Arc::new(MidiFeed::default());
+    assert_eq!(feed.ports().assign("Keys"), 0);
+    let (worker_stats, session) = (stats.clone(), Arc::new(s));
+    let handle = std::thread::spawn(move || {
+        drive(View::default(), session, rx, Default::default(), worker_stats, move |_| Ok((Sink(evt.clone()), None)));
+    });
+    let worker = handle.thread().clone();
+    tx.send(routes(&[("DIN", 0)], false)).unwrap();
+    tx.send(Update::Feed(Some(feed.clone()))).unwrap();
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while !(feed.thru_attached() && stats.connected().contains("DIN")) && Instant::now() < deadline {
+        std::thread::sleep(Duration::from_millis(1));
+    }
+    let run = Arc::new(AtomicBool::new(true));
+    let producer = {
+        let (feed, run) = (feed.clone(), run.clone());
+        std::thread::spawn(move || {
+            let mut n = 0u8;
+            while run.load(Relaxed) {
+                feed.receive(0, &[0xb0, 1, n]);
+                n = (n + 1) % 128;
+            }
+        })
+    };
+    // Input is flowing.
+    got.recv_timeout(Duration::from_secs(5)).expect("thru is playing");
+    tx.send(Update::Panic(crate::track_midi::panic_messages, Some(feed.thru_mark()))).unwrap();
+    worker.unpark();
+    let end = Instant::now() + Duration::from_secs(5);
+    let mut panicked = false;
+    while !panicked && Instant::now() < end {
+        panicked = got.recv_timeout(Duration::from_millis(100)).is_ok_and(|m| m == [0xb5, 123, 0]);
+    }
+    assert!(panicked, "All MIDI Notes Off reached the port while input kept coming");
+    drop(tx);
+    worker.unpark();
+    let (done, finished) = channel();
+    std::thread::spawn(move || {
+        let _ = done.send(handle.join().is_ok());
+    });
+    let ended = finished.recv_timeout(Duration::from_secs(5));
+    run.store(false, Relaxed);
+    producer.join().unwrap();
+    assert_eq!(ended, Ok(true), "the worker ended while input kept coming");
+}
+
+/// On Windows the MIDI inputs close every MIDI output connection while they open again (#1890):
+/// a held worker closes its ports at once, ending what they hold, opens none while held, and
+/// opens them again, with a reset, when the hold is let go of.
+#[test]
+fn a_held_worker_closes_its_ports_until_the_hold_is_let_go_of() {
+    let _late = settled_late_tests();
+    struct Link(Sender<(usize, Vec<u8>)>, usize, Arc<AtomicUsize>);
+    impl SyncPort for Link {
+        fn send_at(&mut self, at: Instant, bytes: &[u8]) -> Result<Instant, String> {
+            let _ = self.0.send((self.1, bytes.to_vec()));
+            Ok(at)
+        }
+    }
+    impl Drop for Link {
+        fn drop(&mut self) {
+            self.2.fetch_add(1, Relaxed);
+        }
+    }
+    let view = View::default();
+    view.lock().unwrap().push(block(Instant::now(), 0., 48_000. * 600., Duration::ZERO));
+    let (tx, rx) = channel();
+    let (wire, got) = channel();
+    let (opens, closes) = (Arc::new(AtomicUsize::new(0)), Arc::new(AtomicUsize::new(0)));
+    let stats = Arc::new(Stats::default());
+    let handle = {
+        let (view, stats, opens, closes) = (view.clone(), stats.clone(), opens.clone(), closes.clone());
+        std::thread::spawn(move || {
+            drive(view, Arc::new(Session::default()), rx, Default::default(), stats, move |_| {
+                let n = opens.fetch_add(1, Relaxed) + 1;
+                Ok((Link(wire.clone(), n, closes.clone()), None))
+            })
+        })
+    };
+    let worker = WorkerSender { tx, worker: handle.thread().clone() };
+    worker.send(routes(&[("VOUT", 0)], false)).unwrap();
+    let wait = Duration::from_secs(4);
+    let on = |n: usize| loop {
+        let (link, _) = got.recv_timeout(wait).expect("a message");
+        if link == n {
+            break;
+        }
+    };
+    on(1);
+    let workers = list_of(vec![worker.clone()]);
+    let (held, all) = hold(workers, Duration::from_secs(2));
+    assert!(all, "the worker said its ports are closed");
+    assert_eq!(held.workers(), 1);
+    assert_eq!(closes.load(Relaxed), 1, "VOUT's connection is closed before the hold returns");
+    assert!(!stats.connected().contains("VOUT"));
+    // Nothing is opened while held, though the port's retry comes round, and the worker waits
+    // for the release rather than spinning.
+    let turns = stats.iterations.load(Relaxed);
+    std::thread::sleep(Duration::from_millis(1300));
+    assert_eq!(opens.load(Relaxed), 1);
+    let spun = stats.iterations.load(Relaxed) - turns;
+    assert!(spun < 50, "the held worker turned {spun} times in 1.3 s");
+    while got.try_recv().is_ok() {}
+    drop(held);
+    // Opened again: its reset encoder starts the pass from the top.
+    loop {
+        let (link, bytes) = got.recv_timeout(wait).expect("a message on the new connection");
+        if link == 2 {
+            assert_eq!(bytes, tick(0).to_vec());
+            break;
+        }
+    }
+    assert!(stats.connected().contains("VOUT"));
+    // A worker that went away is dropped from the list, and the hold still returns.
+    let (dead_tx, _) = channel::<Update>();
+    lock(workers).register(WorkerSender { tx: dead_tx, worker: std::thread::current() });
+    let (held, _) = hold(workers, Duration::from_millis(50));
+    assert_eq!(lock(workers).list.len(), 1, "the worker whose channel is closed is forgotten");
+    drop(held);
+    drop(worker);
+    lock(workers).forget(handle.thread().id());
+    handle.thread().unpark();
+}
+
+/// A list of workers of its own for a test, as `hold` takes one that lives for the process.
+fn list_of(workers: Vec<WorkerSender>) -> &'static Mutex<Workers> {
+    let list = Box::leak(Box::new(Mutex::new(Workers::new())));
+    for w in workers {
+        lock(list).register(w);
+    }
+    list
+}
+
+/// An `Output` dropped while a hold is under way (on the MIDI thread) ends its worker at once:
+/// the hold keeps no sender of its own. And a worker started during the hold is held too.
+#[test]
+fn a_hold_neither_keeps_a_dropped_worker_alive_nor_misses_a_new_one() {
+    let _late = settled_late_tests();
+    let start = |label: &'static str| {
+        let (tx, rx) = channel();
+        let (wire, got) = channel::<&'static str>();
+        let handle = std::thread::spawn(move || {
+            drive(View::default(), Arc::new(Session::default()), rx, Default::default(), Arc::default(), move |_| {
+                let _ = wire.send(label);
+                Ok((FakePort::default(), None))
+            })
+        });
+        let worker = WorkerSender { tx, worker: handle.thread().clone() };
+        worker.send(routes(&[(label, 0)], false)).unwrap();
+        assert_eq!(got.recv_timeout(Duration::from_secs(2)), Ok(label), "{label} is open");
+        (worker, handle, got)
+    };
+    let (old, old_handle, _) = start("A");
+    let workers = list_of(vec![old.clone()]);
+    let (held, all) = hold(workers, Duration::from_secs(2));
+    assert!(all);
+    // The UI drops A's `Output` meanwhile: it forgets the worker and joins it.
+    lock(workers).forget(old_handle.thread().id());
+    drop(old);
+    let (joined, done) = channel();
+    std::thread::spawn(move || {
+        let _ = old_handle.join();
+        let _ = joined.send(());
+    });
+    assert_eq!(done.recv_timeout(Duration::from_secs(2)), Ok(()), "A's worker ended while the hold is under way");
+    // B's `Output` starts its worker during the hold: B's port is not opened until the release.
+    let (tx, rx) = channel();
+    let (wire, got) = channel::<&'static str>();
+    let handle = std::thread::spawn(move || {
+        drive(View::default(), Arc::new(Session::default()), rx, Default::default(), Arc::default(), move |_| {
+            let _ = wire.send("B");
+            Ok((FakePort::default(), None))
+        })
+    });
+    let b = WorkerSender { tx, worker: handle.thread().clone() };
+    lock(workers).register(b.clone());
+    b.send(routes(&[("B", 0)], false)).unwrap();
+    assert!(got.recv_timeout(Duration::from_millis(300)).is_err(), "B waits for the release");
+    drop(held);
+    assert_eq!(got.recv_timeout(Duration::from_secs(2)), Ok("B"), "opened once let go of");
+    lock(workers).forget(handle.thread().id());
+    drop(b);
+    handle.thread().unpark();
+    let _ = handle.join();
+}
+
+/// A hold that comes while a port is being opened on an opener thread (its handle may be open
+/// already) is answered only once that open has ended and its connection is closed; the port
+/// opens again after the release.
+#[test]
+fn a_hold_waits_for_a_port_being_opened_and_closes_what_it_opened() {
+    let _late = settled_late_tests();
+    struct Link(Arc<AtomicUsize>);
+    impl SyncPort for Link {
+        fn send_at(&mut self, at: Instant, _: &[u8]) -> Result<Instant, String> {
+            Ok(at)
+        }
+    }
+    impl Drop for Link {
+        fn drop(&mut self) {
+            self.0.fetch_add(1, Relaxed);
+        }
+    }
+    let view = View::default();
+    view.lock().unwrap().push(block(Instant::now(), 0., 48_000. * 600., Duration::ZERO));
+    let (tx, rx) = channel();
+    let (release, gate) = channel::<()>();
+    let gate = Mutex::new(gate);
+    let (opens, closes) = (Arc::new(AtomicUsize::new(0)), Arc::new(AtomicUsize::new(0)));
+    let opener = {
+        let (opens, closes) = (opens.clone(), closes.clone());
+        ports::Opener::new(move |_: &str| {
+            // The first open is slow: the hold comes while it is under way.
+            if opens.fetch_add(1, Relaxed) == 0 {
+                let _ = gate.lock().unwrap().recv();
+            }
+            Ok((Link(closes.clone()), None))
+        })
+    };
+    let stats = Arc::new(Stats::default());
+    let handle = {
+        let stats = stats.clone();
+        std::thread::spawn(move || drive_ports(view, Arc::new(Session::default()), rx, Arc::default(), stats, opener))
+    };
+    let worker = WorkerSender { tx, worker: handle.thread().clone() };
+    worker.send(routes(&[("VOUT", 0)], false)).unwrap();
+    let deadline = Instant::now() + Duration::from_secs(2);
+    while opens.load(Relaxed) == 0 && Instant::now() < deadline {
+        std::thread::sleep(Duration::from_millis(2));
+    }
+    assert_eq!(opens.load(Relaxed), 1, "VOUT is being opened");
+    let workers = list_of(vec![worker.clone()]);
+    let (held, all) = hold(workers, Duration::from_millis(300));
+    assert!(!all, "not answered while the open is under way");
+    drop(held);
+    // Held again, and the open ends meanwhile: the answer comes once its connection is closed.
+    let (opened, answered) = channel();
+    let waiter = std::thread::spawn(move || {
+        let (held, all) = hold(workers, Duration::from_secs(3));
+        let _ = opened.send(all);
+        held
+    });
+    std::thread::sleep(Duration::from_millis(100));
+    release.send(()).unwrap();
+    assert_eq!(answered.recv_timeout(Duration::from_secs(4)), Ok(true));
+    assert_eq!(closes.load(Relaxed), 1, "what the slow open opened is closed, not taken");
+    assert!(!stats.connected().contains("VOUT"));
+    // Let go of: VOUT is opened again.
+    drop(waiter.join().unwrap());
+    let deadline = Instant::now() + Duration::from_secs(4);
+    while !stats.connected().contains("VOUT") && Instant::now() < deadline {
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    assert!(stats.connected().contains("VOUT"));
+    assert_eq!(opens.load(Relaxed), 2);
+    drop(worker);
+    handle.thread().unpark();
+}
+
+/// A hold that runs out while a port is being opened (the inputs stopped waiting): the worker
+/// stays held until that open has ended, closes what it opened instead of taking it, says that
+/// it settled late (so the inputs open again), and only then opens the port afresh.
+#[test]
+fn a_hold_that_ran_out_closes_the_late_open_and_says_so() {
+    struct Link(Arc<AtomicUsize>);
+    impl SyncPort for Link {
+        fn send_at(&mut self, at: Instant, _: &[u8]) -> Result<Instant, String> {
+            Ok(at)
+        }
+    }
+    impl Drop for Link {
+        fn drop(&mut self) {
+            self.0.fetch_add(1, Relaxed);
+        }
+    }
+    let view = View::default();
+    view.lock().unwrap().push(block(Instant::now(), 0., 48_000. * 600., Duration::ZERO));
+    let (tx, rx) = channel();
+    let (release, gate) = channel::<()>();
+    let gate = Mutex::new(gate);
+    let (opens, closes) = (Arc::new(AtomicUsize::new(0)), Arc::new(AtomicUsize::new(0)));
+    let opener = {
+        let (opens, closes) = (opens.clone(), closes.clone());
+        ports::Opener::new(move |_: &str| {
+            if opens.fetch_add(1, Relaxed) == 0 {
+                let _ = gate.lock().unwrap().recv();
+            }
+            Ok((Link(closes.clone()), None))
+        })
+    };
+    let stats = Arc::new(Stats::default());
+    let handle = {
+        let stats = stats.clone();
+        std::thread::spawn(move || drive_ports(view, Arc::new(Session::default()), rx, Arc::default(), stats, opener))
+    };
+    let worker = WorkerSender { tx, worker: handle.thread().clone() };
+    worker.send(routes(&[("VOUT", 0)], false)).unwrap();
+    let deadline = Instant::now() + Duration::from_secs(2);
+    while opens.load(Relaxed) == 0 && Instant::now() < deadline {
+        std::thread::sleep(Duration::from_millis(2));
+    }
+    let workers = list_of(vec![worker.clone()]);
+    let _late = settled_late_tests();
+    let _ = outputs_settled_late();
+    let (held, all) = hold(workers, Duration::from_millis(100));
+    assert!(!all, "the open is under way");
+    // The inputs stop waiting and let go; the open ends after that.
+    drop(held);
+    std::thread::sleep(Duration::from_millis(100));
+    release.send(()).unwrap();
+    let deadline = Instant::now() + Duration::from_secs(4);
+    while closes.load(Relaxed) == 0 && Instant::now() < deadline {
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    assert_eq!(closes.load(Relaxed), 1, "the late open's connection was closed, not taken");
+    std::thread::sleep(Duration::from_millis(50));
+    assert!(outputs_settled_late(), "the inputs are told to open again");
+    // Still held: VOUT is not opened before the inputs' own hold has come and gone, so a slow
+    // open does not race them again.
+    std::thread::sleep(Duration::from_millis(200));
+    assert_eq!(opens.load(Relaxed), 1);
+    // A hold comes while nothing is being opened, and has a second one queued behind it before
+    // the first is let go of: VOUT opens only after the last release.
+    let (first, all) = hold(workers, Duration::from_secs(2));
+    assert!(all, "answered at once: nothing is being opened");
+    drop(first);
+    let deadline = Instant::now() + Duration::from_secs(4);
+    while !stats.connected().contains("VOUT") && Instant::now() < deadline {
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    assert_eq!(opens.load(Relaxed), 2, "VOUT opened afresh after the inputs' hold");
+    assert!(stats.connected().contains("VOUT"));
+    lock(workers).forget(handle.thread().id());
+    drop(worker);
+    handle.thread().unpark();
+}
+
+/// Tests that hold workers (which may set what [`outputs_settled_late`] reads, for the process)
+/// one at a time.
+fn settled_late_tests() -> std::sync::MutexGuard<'static, ()> {
+    static LATE: Mutex<()> = Mutex::new(());
+    LATE.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
+}
+
+/// A link that counts its closes, and a worker opening VOUT through an opener whose first open
+/// waits for the returned sender. Returns once that open is under way.
+fn worker_with_a_slow_open() -> (WorkerSender, std::thread::JoinHandle<()>, Sender<()>, Arc<AtomicUsize>, Arc<AtomicUsize>) {
+    struct Link(Arc<AtomicUsize>);
+    impl SyncPort for Link {
+        fn send_at(&mut self, at: Instant, _: &[u8]) -> Result<Instant, String> {
+            Ok(at)
+        }
+    }
+    impl Drop for Link {
+        fn drop(&mut self) {
+            self.0.fetch_add(1, Relaxed);
+        }
+    }
+    let view = View::default();
+    view.lock().unwrap().push(block(Instant::now(), 0., 48_000. * 600., Duration::ZERO));
+    let (tx, rx) = channel();
+    let (release, gate) = channel::<()>();
+    let gate = Mutex::new(gate);
+    let (opens, closes) = (Arc::new(AtomicUsize::new(0)), Arc::new(AtomicUsize::new(0)));
+    let opener = {
+        let (opens, closes) = (opens.clone(), closes.clone());
+        ports::Opener::new(move |_: &str| {
+            if opens.fetch_add(1, Relaxed) == 0 {
+                let _ = gate.lock().unwrap().recv();
+            }
+            Ok((Link(closes.clone()), None))
+        })
+    };
+    let handle = std::thread::spawn(move || drive_ports(view, Arc::new(Session::default()), rx, Arc::default(), Arc::default(), opener));
+    let worker = WorkerSender { tx, worker: handle.thread().clone() };
+    worker.send(routes(&[("VOUT", 0)], false)).unwrap();
+    let deadline = Instant::now() + Duration::from_secs(2);
+    while opens.load(Relaxed) == 0 && Instant::now() < deadline {
+        std::thread::sleep(Duration::from_millis(2));
+    }
+    assert_eq!(opens.load(Relaxed), 1, "VOUT is being opened");
+    (worker, handle, release, opens, closes)
+}
+
+/// The `Output` of `worker` is dropped: its worker ends without waiting for an open under way.
+fn drop_output(workers: &Mutex<Workers>, worker: WorkerSender, handle: std::thread::JoinHandle<()>) {
+    lock(workers).forget(handle.thread().id());
+    drop(worker);
+    handle.thread().unpark();
+    let (ended, end) = channel();
+    std::thread::spawn(move || {
+        let _ = handle.join();
+        let _ = ended.send(());
+    });
+    assert!(end.recv_timeout(Duration::from_secs(2)).is_ok(), "the worker ends without waiting for the open");
+}
+
+/// An `Output` dropped while a hold waits for its port being opened: the hold is answered once
+/// that open has ended and its connection is closed, not when the worker ends.
+#[test]
+fn a_hold_waiting_for_an_open_of_a_dropped_output_is_answered_once_that_open_has_closed() {
+    let _late = settled_late_tests();
+    let (worker, handle, release, _, closes) = worker_with_a_slow_open();
+    let workers = list_of(vec![worker.clone()]);
+    let (answered, answer) = channel();
+    let waiter = std::thread::spawn(move || {
+        let (held, all) = hold(workers, Duration::from_secs(4));
+        let _ = answered.send(all);
+        held
+    });
+    let deadline = Instant::now() + Duration::from_secs(2);
+    while lock(workers).holds == 0 && Instant::now() < deadline {
+        std::thread::sleep(Duration::from_millis(2));
+    }
+    drop_output(workers, worker, handle);
+    assert!(answer.recv_timeout(Duration::from_millis(200)).is_err(), "not answered while the open is under way");
+    release.send(()).unwrap();
+    assert_eq!(answer.recv_timeout(Duration::from_secs(4)), Ok(true), "answered once the open has closed");
+    assert_eq!(closes.load(Relaxed), 1, "what the open opened is closed");
+    drop(waiter.join().unwrap());
+}
+
+/// An `Output` dropped after a hold stopped waiting for its port being opened: the inputs are
+/// told to open again once that open has ended and its connection is closed, not before.
+#[test]
+fn a_dropped_output_whose_open_ends_after_the_hold_ran_out_says_so_once_it_has_closed() {
+    let _late = settled_late_tests();
+    let (worker, handle, release, opens, closes) = worker_with_a_slow_open();
+    let workers = list_of(vec![worker.clone()]);
+    let _ = outputs_settled_late();
+    let (held, all) = hold(workers, Duration::from_millis(100));
+    assert!(!all, "the open is under way");
+    drop(held);
+    std::thread::sleep(Duration::from_millis(50));
+    drop_output(workers, worker, handle);
+    assert!(!outputs_settled_late(), "not told while the open's connection may be open");
+    release.send(()).unwrap();
+    let deadline = Instant::now() + Duration::from_secs(4);
+    while closes.load(Relaxed) == 0 && Instant::now() < deadline {
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    assert_eq!(closes.load(Relaxed), 1, "what the open opened is closed");
+    let deadline = Instant::now() + Duration::from_secs(2);
+    let mut told = outputs_settled_late();
+    while !told && Instant::now() < deadline {
+        std::thread::sleep(Duration::from_millis(5));
+        told = outputs_settled_late();
+    }
+    assert!(told, "the inputs are told to open again");
+    assert_eq!(opens.load(Relaxed), 1);
+}
+
+/// An `Output` dropped after a hold stopped waiting for its port being opened, while that hold
+/// is not let go of yet: the inputs are told to open again once that open has closed.
+#[test]
+fn a_dropped_output_whose_open_ends_after_a_hold_still_under_way_ran_out_says_so_once_it_has_closed() {
+    let _late = settled_late_tests();
+    let (worker, handle, release, _, closes) = worker_with_a_slow_open();
+    let workers = list_of(vec![worker.clone()]);
+    let _ = outputs_settled_late();
+    let (held, all) = hold(workers, Duration::from_millis(100));
+    assert!(!all, "the open is under way");
+    drop_output(workers, worker, handle);
+    assert!(!outputs_settled_late(), "not told while the open's connection may be open");
+    release.send(()).unwrap();
+    let deadline = Instant::now() + Duration::from_secs(4);
+    let mut told = false;
+    while !told && Instant::now() < deadline {
+        std::thread::sleep(Duration::from_millis(5));
+        told = outputs_settled_late();
+    }
+    assert!(told, "the inputs are told to open again");
+    assert_eq!(closes.load(Relaxed), 1, "what the open opened is closed");
+    drop(held);
+}
+
+/// A hold that ran out while a port was being opened, and that open ends before the hold is let
+/// go of: the worker says it settled late, and stays held after the release until the inputs'
+/// next hold has come and gone.
+#[test]
+fn an_open_that_ends_after_its_hold_ran_out_but_before_its_release_says_so() {
+    let _late = settled_late_tests();
+    let (worker, handle, release, opens, closes) = worker_with_a_slow_open();
+    let workers = list_of(vec![worker.clone()]);
+    let _ = outputs_settled_late();
+    let (held, all) = hold(workers, Duration::from_millis(100));
+    assert!(!all, "the open is under way");
+    // The inputs open again while still holding; the open ends meanwhile.
+    release.send(()).unwrap();
+    let deadline = Instant::now() + Duration::from_secs(4);
+    let mut told = false;
+    while !told && Instant::now() < deadline {
+        std::thread::sleep(Duration::from_millis(5));
+        told = outputs_settled_late();
+    }
+    assert!(told, "the inputs are told to open again");
+    assert_eq!(closes.load(Relaxed), 1, "what the late open opened is closed, not taken");
+    // Released: still parked, VOUT is not opened before the inputs' own hold has come and gone.
+    drop(held);
+    std::thread::sleep(Duration::from_millis(300));
+    assert_eq!(opens.load(Relaxed), 1);
+    let (next, all) = hold(workers, Duration::from_secs(2));
+    assert!(all, "answered at once: nothing is being opened");
+    drop(next);
+    let deadline = Instant::now() + Duration::from_secs(4);
+    while opens.load(Relaxed) < 2 && Instant::now() < deadline {
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    assert_eq!(opens.load(Relaxed), 2, "VOUT opened afresh after the inputs' hold");
+    lock(workers).forget(handle.thread().id());
+    drop(worker);
+    handle.thread().unpark();
+}
+
+/// An open that panics counts as one that failed: a hold waiting for it is answered, and the
+/// worker is not left waiting for it.
+#[test]
+fn a_hold_waiting_for_an_open_that_panics_is_answered() {
+    let _late = settled_late_tests();
+    let view = View::default();
+    view.lock().unwrap().push(block(Instant::now(), 0., 48_000. * 600., Duration::ZERO));
+    let (tx, rx) = channel();
+    let (release, gate) = channel::<()>();
+    let gate = Mutex::new(gate);
+    let opens = Arc::new(AtomicUsize::new(0));
+    let opener = {
+        let opens = opens.clone();
+        ports::Opener::new(move |_: &str| -> Result<(FakePort, Option<String>), String> {
+            opens.fetch_add(1, Relaxed);
+            let _ = gate.lock().unwrap().recv();
+            panic!("the MIDI system failed while opening");
+        })
+    };
+    let handle = std::thread::spawn(move || drive_ports(view, Arc::new(Session::default()), rx, Arc::default(), Arc::default(), opener));
+    let worker = WorkerSender { tx, worker: handle.thread().clone() };
+    worker.send(routes(&[("VOUT", 0)], false)).unwrap();
+    let deadline = Instant::now() + Duration::from_secs(2);
+    while opens.load(Relaxed) == 0 && Instant::now() < deadline {
+        std::thread::sleep(Duration::from_millis(2));
+    }
+    let workers = list_of(vec![worker.clone()]);
+    let (answered, answer) = channel();
+    let waiter = std::thread::spawn(move || {
+        let (held, all) = hold(workers, Duration::from_secs(4));
+        let _ = answered.send(all);
+        held
+    });
+    let deadline = Instant::now() + Duration::from_secs(2);
+    while lock(workers).holds == 0 && Instant::now() < deadline {
+        std::thread::sleep(Duration::from_millis(2));
+    }
+    release.send(()).unwrap();
+    assert_eq!(answer.recv_timeout(Duration::from_secs(4)), Ok(true), "answered once the open has failed");
+    drop(waiter.join().unwrap());
+    lock(workers).forget(handle.thread().id());
+    drop(worker);
+    handle.thread().unpark();
+}
+
+/// A hold released while its answer still waits for an open, then held again before that open
+/// ends: the worker stays held until the second release.
+#[test]
+fn a_second_hold_before_a_late_open_ends_keeps_the_ports_closed_until_it_is_let_go_of() {
+    let _late = settled_late_tests();
+    let view = View::default();
+    view.lock().unwrap().push(block(Instant::now(), 0., 48_000. * 600., Duration::ZERO));
+    let (tx, rx) = channel();
+    let (release, gate) = channel::<()>();
+    let gate = Mutex::new(gate);
+    let opens = Arc::new(AtomicUsize::new(0));
+    let opener = {
+        let opens = opens.clone();
+        ports::Opener::new(move |_: &str| {
+            if opens.fetch_add(1, Relaxed) == 0 {
+                let _ = gate.lock().unwrap().recv();
+            }
+            Ok((FakePort::default(), None))
+        })
+    };
+    let stats = Arc::new(Stats::default());
+    let handle = {
+        let stats = stats.clone();
+        std::thread::spawn(move || drive_ports(view, Arc::new(Session::default()), rx, Arc::default(), stats, opener))
+    };
+    let worker = WorkerSender { tx, worker: handle.thread().clone() };
+    worker.send(routes(&[("VOUT", 0)], false)).unwrap();
+    let deadline = Instant::now() + Duration::from_secs(2);
+    while opens.load(Relaxed) == 0 && Instant::now() < deadline {
+        std::thread::sleep(Duration::from_millis(2));
+    }
+    let workers = list_of(vec![worker.clone()]);
+    let (first, _) = hold(workers, Duration::from_millis(50));
+    drop(first);
+    let (second, all) = hold(workers, Duration::from_millis(50));
+    assert!(!all, "the open is still under way");
+    release.send(()).unwrap();
+    // Longer than a worker that settled late stays parked: the second hold is what holds it.
+    std::thread::sleep(PARKED + Duration::from_millis(300));
+    assert!(!stats.connected().contains("VOUT"), "held by the second hold");
+    assert_eq!(opens.load(Relaxed), 1);
+    // The second hold stopped waiting before the open ended: let go of, the worker stays parked
+    // as one that settled late, then opens VOUT.
+    drop(second);
+    let deadline = Instant::now() + PARKED + Duration::from_secs(4);
+    while !stats.connected().contains("VOUT") && Instant::now() < deadline {
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    assert!(stats.connected().contains("VOUT"), "opened once let go of and no longer parked");
+    lock(workers).forget(handle.thread().id());
+    drop(worker);
+    handle.thread().unpark();
+}
+
+/// Two holds under way at once (two scans of inputs): the ports open again only when the last
+/// one is let go of.
+#[test]
+fn overlapping_holds_keep_the_ports_closed_until_the_last_is_dropped() {
+    let _late = settled_late_tests();
+    let (tx, rx) = channel();
+    let (wire, got) = channel::<()>();
+    let handle = std::thread::spawn(move || {
+        drive(View::default(), Arc::new(Session::default()), rx, Default::default(), Arc::default(), move |_| {
+            let _ = wire.send(());
+            Ok((FakePort::default(), None))
+        })
+    });
+    let worker = WorkerSender { tx, worker: handle.thread().clone() };
+    worker.send(routes(&[("VOUT", 0)], false)).unwrap();
+    assert!(got.recv_timeout(Duration::from_secs(2)).is_ok(), "VOUT is open");
+    let workers = list_of(vec![worker.clone()]);
+    let (first, _) = hold(workers, Duration::from_secs(2));
+    let (second, _) = hold(workers, Duration::from_secs(2));
+    drop(first);
+    assert!(got.recv_timeout(Duration::from_millis(400)).is_err(), "still held by the second hold");
+    drop(second);
+    assert!(got.recv_timeout(Duration::from_secs(2)).is_ok(), "opened again after the last");
+    lock(workers).forget(handle.thread().id());
+    drop(worker);
+    handle.thread().unpark();
 }

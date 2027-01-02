@@ -1,8 +1,11 @@
-use super::automation::{auto_value, automation_id, dragged_value, lane_range};
+use super::automation::{auto_value, automation_id, dragged_value, lane_range, trim_delta};
 use super::gain_line::SLIDE;
 use super::input::{new_midi_clip, snap};
 use super::layout::{lane_rect, rect, sample_at, x_of};
-use super::{Arc, Clip, ClipId, Dialog, EditMode, Gesture, HashSet, Pos2, Range, Rect, Samples, Session, SoundApp, Spot, TrackId, json, ops, pos2};
+use super::{
+    Arc, Clip, ClipId, Dialog, EditMode, Gesture, HashSet, Pos2, Range, Rect, Samples, Session, SoundApp, Spot, Tool, Track, TrackId, json, ops, pos2,
+};
+use soundcraft_model::{AutoParam, INSTRUMENT_AUTO_SLOT, TrackPlugins};
 use std::borrow::Cow;
 use std::collections::BTreeMap;
 
@@ -67,6 +70,39 @@ pub(super) fn fade_drag_range(clip: &Clip, fade_in: bool, to: Samples) -> Option
     })
 }
 
+/// The range a crossfade pulled to `to` from the boundary between `clips` is asked for over: as far on both sides, and
+/// clear of the clips' other fades and of the clips around them, whose fades it would change.
+pub(super) fn crossfade_drag_range(track: &Track, clips: (ClipId, ClipId), to: Samples) -> Option<Range> {
+    let find = |id| track.clips().iter().find(|c| c.id == id);
+    let (a, b) = (find(clips.0)?, find(clips.1)?);
+    let boundary = a.end();
+    // A clip may be edit-locked while the drag is held.
+    if b.start != boundary || a.edit_locked || b.edit_locked {
+        return None;
+    }
+    let half = to.saturating_sub(boundary).saturating_abs();
+    let (mut lo, mut hi) = (a.start.saturating_add(a.fade_in.len.max(1)), b.end().saturating_sub(b.fade_out.len.max(1)));
+    for c in track.clips().iter().filter(|c| c.id != a.id && c.id != b.id) {
+        // Create Fades crossfades neighbours in start order: with a clip between the two it would make plain fades.
+        if (c.start, c.id.0) > (a.start, a.id.0) && (c.start, c.id.0) < (b.start, b.id.0) {
+            return None;
+        }
+        if c.start < boundary {
+            lo = lo.max(c.end());
+        } else {
+            hi = hi.min(c.start);
+        }
+    }
+    let range = Range::new(boundary.saturating_sub(half).max(lo), boundary.saturating_add(half).min(hi));
+    (range.start < boundary && boundary < range.end).then_some(range)
+}
+
+/// The overlap a crossfade drag would leave if released now, from the calculation the release runs.
+pub(super) fn crossfade_drag_span(s: &Session, track: TrackId, clips: (ClipId, ClipId), to: Samples) -> Option<Range> {
+    let range = crossfade_drag_range(s.track(track)?, clips, to)?;
+    soundcraft_engine::edit::crossfade_span(s, s.find_clip(clips.0)?.1, s.find_clip(clips.1)?.1, range)
+}
+
 pub(super) fn fade_drag_preview(clip: &Clip, fade_in: bool, to: Samples) -> Option<soundcraft_model::Fade> {
     let range = fade_drag_range(clip, fade_in, to)?;
     let original = if fade_in { clip.fade_in } else { clip.fade_out };
@@ -127,9 +163,45 @@ fn steer_released_clips(drag: &mut ClipDrag, ctx: &egui::Context, s: &Session, r
     }
 }
 
+/// What an automation trim was begun on: the lane as it is, in its document, and what it drives.
+#[derive(Debug, Clone, PartialEq)]
+pub struct TrimSource {
+    document: u64,
+    lane: Option<soundcraft_model::AutomationLane>,
+    /// Which send the slot holds and where it plays, or which plugin instance a parameter is of: one set alike that
+    /// takes its place is another.
+    drives: Option<(u64, String)>,
+    /// What the control is set to, which is the line as long as it has no breakpoints.
+    set_to: Option<f32>,
+}
+
+/// The [`TrimSource`] of `param` on `track` now, or `None` without the track.
+pub(super) fn trim_source(app: &SoundApp, track: TrackId, param: &AutoParam) -> Option<TrimSource> {
+    let t = app.engine.session().track(track)?;
+    let drives = match param {
+        AutoParam::SendLevel(slot) | AutoParam::SendPan(slot) | AutoParam::SendMute(slot) => {
+            let slot = usize::from(*slot);
+            t.mixer.sends.get(slot).and_then(Option::as_ref).map(|send| (app.engine.send_generation(track, slot), format!("{:?}", send.target)))
+        }
+        AutoParam::Plugin { slot, .. } => t.plugin_at(*slot).map(|insert| {
+            let at = if *slot == INSTRUMENT_AUTO_SLOT { soundcraft_mix::INSTRUMENT_SLOT } else { usize::from(*slot) };
+            (app.engine.state_generation(track, at), insert.plugin.clone())
+        }),
+        AutoParam::Volume | AutoParam::Pan(_) | AutoParam::Mute => None,
+    };
+    let lane = t.lane(param).filter(|lane| !lane.points.is_empty()).cloned();
+    let set_to = lane.is_none().then(|| soundcraft_engine::cmd::current_value(t, param));
+    Some(TrimSource { document: app.doc_epoch, lane, drives, set_to })
+}
+
 /// Runs before anything is painted, against the last frame's layout.
 pub(super) fn drive_drag(app: &mut SoundApp, ctx: &egui::Context) {
     if app.gesture.is_none() || matches!(app.gesture, Some(Gesture::Fader { .. } | Gesture::SendFader { .. })) {
+        return;
+    }
+    // Escape reaches a Zoom drag as an egui key or, with a framework control focused, as the window's cancel.
+    if matches!(app.gesture, Some(Gesture::ZoomBox { .. })) && (crate::framework::take_escape(ctx) || app.engine.session().edit.tool != Tool::Zoom) {
+        app.gesture = None;
         return;
     }
     let (s, tl) = (app.engine.session_arc(), rect(app.edit_layout.timeline));
@@ -140,6 +212,19 @@ pub(super) fn drive_drag(app: &mut SoundApp, ctx: &egui::Context) {
             return;
         }
     }
+    // An undo, a command or another document may put something else in the place of the lane that was pressed. Other
+    // tracks change all the time while they write automation.
+    // The line may also be gone from the window, with another view on the track or the track itself hidden.
+    if let Some(Gesture::TrimAutomation { track, param, was, .. }) = &app.gesture
+        && (was.is_none()
+            || trim_source(app, *track, param) != *was
+            || s.track(*track).and_then(super::automation::shown_automation).as_ref() != Some(param)
+            || !app.edit_layout.rows.iter().any(|(id, _)| *id == track.0))
+    {
+        app.gesture = None;
+        ctx.stop_dragging();
+        return;
+    }
     let p = ctx.pointer_latest_pos();
     // A button may be down again since the release, pressed in the same input.
     let released = released_at(ctx);
@@ -147,9 +232,11 @@ pub(super) fn drive_drag(app: &mut SoundApp, ctx: &egui::Context) {
         return;
     }
     let held = ctx.input(|i| i.pointer.any_down());
-    // A Pencil stroke is only a preview until a real release. Escape, even
+    // A Pencil stroke or an automation trim is only a preview until a real release. Escape, even
     // alongside that release, and losing the gesture without a release discard it.
-    if matches!(app.gesture, Some(Gesture::Pencil { .. })) && (crate::framework::take_escape(ctx) || released.is_none() && !held) {
+    if matches!(app.gesture, Some(Gesture::Pencil { .. } | Gesture::TrimAutomation { .. }))
+        && (crate::framework::take_escape(ctx) || released.is_none() && !held)
+    {
         app.gesture = None;
         ctx.stop_dragging();
         ctx.request_repaint();
@@ -246,6 +333,7 @@ fn follow_pointer(app: &mut SoundApp, ctx: &egui::Context, p: Pos2, held: bool) 
                 invalid_fade = true;
             }
         }
+        Some(Gesture::Crossfade { to, .. }) => *to = at,
         Some(Gesture::FadeCurve { clip, fade_in, curvature, anchor, height }) => {
             if let Some((_, c)) = s.find_clip(*clip).filter(|(_, c)| c.length > 0) {
                 let fade = if *fade_in { c.fade_in } else { c.fade_out };
@@ -298,6 +386,13 @@ fn follow_pointer(app: &mut SoundApp, ctx: &egui::Context, p: Pos2, held: bool) 
                 }
             }
         }
+        Some(Gesture::TrimAutomation { track, param, from, delta, .. }) => {
+            if let Some(t) = s.track(*track)
+                && let Some((_, row)) = rows.iter().find(|(i, _)| *i == t.id.0)
+            {
+                *delta = trim_delta(lane_rect(&s, t, rect(*row), tl), lane_range(t, param), *from - p.y);
+            }
+        }
         Some(Gesture::Pencil { track, points }) => {
             if let Some(t) = s.track(*track)
                 && let Some(param) = super::automation::shown_automation(t)
@@ -313,6 +408,10 @@ fn follow_pointer(app: &mut SoundApp, ctx: &egui::Context, p: Pos2, held: bool) 
                     ctx.request_repaint();
                 }
             }
+        }
+        Some(Gesture::ZoomBox { .. }) => {
+            app.zoom_drag.current = inside.x;
+            ctx.request_repaint();
         }
         _ => {}
     }
@@ -375,6 +474,12 @@ fn finish_drag(app: &mut SoundApp, s: &Session, tl: Rect, p: Option<Pos2>) {
                 );
             }
         }
+        Some(Gesture::Crossfade { track, clips, to }) => {
+            let to = p.map_or(to, |p| sample_at(s, tl, p.x).max(0));
+            if let Some(r) = s.track(track).and_then(|t| crossfade_drag_range(t, clips, to)) {
+                let _ = app.run("edit.fades_create", json!({"tracks": [track.0], "start": r.start, "end": r.end}));
+            }
+        }
         Some(Gesture::FadeCurve { clip, fade_in, curvature, anchor, height }) => {
             if let Some((_, c)) = s.find_clip(clip).filter(|(_, c)| c.length > 0) {
                 let fade = if fade_in { c.fade_in } else { c.fade_out };
@@ -390,23 +495,45 @@ fn finish_drag(app: &mut SoundApp, s: &Session, tl: Rect, p: Option<Pos2>) {
         Some(Gesture::TrimStart { clip, to, .. }) => trim_clip(app, clip, to, true),
         Some(Gesture::TrimEnd { clip, to, .. }) => trim_clip(app, clip, to, false),
         Some(Gesture::MidiClip { track, from, to }) => new_midi_clip(app, s, track, from, to),
+        Some(Gesture::TrimAutomation { track, param, range, delta, .. }) if delta != 0.0 => {
+            let mut p = json!({"track": track.0, "param": automation_id(&param), "delta": delta});
+            if let Some(r) = range {
+                (p["start"], p["end"]) = (json!(r.start), json!(r.end));
+            }
+            let _ = app.run("automation.trim", p);
+        }
         Some(Gesture::Pencil { track, points }) => {
             if let Some(param) = s.track(track).and_then(super::automation::shown_automation) {
                 write_stroke(app, track, &automation_id(&param), &points);
             }
         }
         Some(Gesture::ZoomBox { start }) => {
-            let Some(p) = p else { return };
-            let a = sample_at(s, tl, start.min(p.x));
-            let b = sample_at(s, tl, start.max(p.x));
-            if b > a {
-                let spp = ((b - a) as f64 / f64::from(tl.width())).max(0.25);
-                let _ = app.run("view.zoom_set", json!({"samples_per_px": spp}));
-                let _ = app.run("view.scroll", json!({"to": a}));
+            let crate::ZoomDrag { out, current, .. } = std::mem::take(&mut app.zoom_drag);
+            if out {
+                // The pressed spot stays under the pointer, as for an Alt-click.
+                let x = start.clamp(tl.min.x, tl.max.x) - tl.min.x;
+                let _ = app.run("view.zoom_by", json!({"factor": 0.5, "x": x}));
+            } else {
+                let release_x = p.map_or(current, |point| point.x.clamp(tl.min.x, tl.max.x));
+                let (a, b) = zoom_drag_samples(s, tl, start, release_x);
+                if b > a {
+                    let spp = ((b - a) as f64 / f64::from(tl.width())).max(0.25);
+                    let _ = app.run("view.zoom_set", json!({"samples_per_px": spp}));
+                    let _ = app.run("view.scroll", json!({"to": a}));
+                }
             }
+            // A box that covers no samples still ends the gesture, as a click does.
+            let _ = app.run("edit.zoom_complete", json!({}));
         }
         _ => {}
     }
+}
+
+/// Converts the clamped drag rectangle used by the preview into its committed sample range.
+pub(super) fn zoom_drag_samples(s: &Session, timeline: Rect, start_x: f32, release_x: f32) -> (Samples, Samples) {
+    let start_x = start_x.clamp(timeline.min.x, timeline.max.x);
+    let x = release_x.clamp(timeline.min.x, timeline.max.x);
+    (sample_at(s, timeline, start_x.min(x)), sample_at(s, timeline, start_x.max(x)))
 }
 
 /// The curve that a Pencil stroke leaves: where it went back over itself, only its later part.
@@ -717,6 +844,10 @@ fn grabbed_first(s: &Session, clips: &[ClipId], from: TrackId) -> Vec<ClipId> {
 }
 
 fn drop_clips(app: &mut SoundApp, drag: &ClipDrag) {
+    // Before the drop is checked: a take placed as the clips land could change where they fit, or
+    // lie where they land, where the ghost never showed it.
+    let landings: Vec<_> = ghost_landings(drag).map(|(_, track, there)| (track, there)).collect();
+    let covers_unshown = app.would_cover_unshown_take(&landings);
     let (plan, delta, from, to) = (&drag.plan, drag.delta, drag.from, drag.to);
     let s = app.engine.session();
     // Treat a structural change as a cancelled drag. The engine skips missing or locked
@@ -737,13 +868,19 @@ fn drop_clips(app: &mut SoundApp, drag: &ClipDrag) {
         // The clips around the landing may have changed too (a Shuffle slot moves with them):
         // the drop has to land where the ghost was drawn, or not at all.
         || move_landings(plan, delta, drag.copy) != move_landings(&build_plan(s, &plan.clips, false, (from, to), drag.grab_at), delta, drag.copy)
+        || covers_unshown
     {
-        refuse_drop(app, crate::localization::text("The drop was cancelled: the clips changed while you dragged them.").to_owned());
+        refuse_changed_drop(app);
         return;
     }
     let spot = Spot::clips(s, grabbed_first(s, &plan.clips, from), (to != from).then_some(to), delta)
         .map(|spot| spot.copying(drag.copy).around(plan.anchor));
     spot_or_run(app, spot);
+}
+
+/// Ends a drag or drop that would no longer do what was shown.
+pub(super) fn refuse_changed_drop(app: &mut SoundApp) {
+    refuse_drop(app, crate::localization::text("The drop was cancelled: the clips changed while you dragged them.").to_owned());
 }
 
 /// Ends a clip drop that makes no edit, saying why on the status line and to screen readers.

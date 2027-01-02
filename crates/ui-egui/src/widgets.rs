@@ -26,7 +26,7 @@ pub fn vgradient(p: &Painter, r: Rect, top: Color32, bottom: Color32) {
 }
 
 /// A rounded rectangle shaded from `top` to `bottom`, with egui's anti-aliased edges.
-pub fn rounded_vgradient(p: &Painter, r: Rect, radius: f32, top: Color32, bottom: Color32) {
+pub fn rounded_vgradient(p: &Painter, r: Rect, radius: impl Into<egui::CornerRadius>, top: Color32, bottom: Color32) {
     let options = p.ctx().tessellation_options(|o| *o);
     let mut tessellator = egui::epaint::Tessellator::new(p.pixels_per_point(), options, [1, 1], Vec::new());
     let mut mesh = Mesh::default();
@@ -46,6 +46,23 @@ pub fn raised_key(p: &Painter, r: Rect, faces: [Color32; 2], hovered: bool) -> C
     rounded_vgradient(p, r.shrink(1.0), 2.0, top, bottom);
     p.hline(r.min.x + 2.0..=r.max.x - 2.0, r.min.y + 1.5, Stroke::new(1.0, shade(top, 0.17)));
     top
+}
+
+/// The dark rim behind a button made of several segments that fill `r`, drawn before them.
+pub fn segments_rim(p: &Painter, r: Rect) {
+    p.rect_filled(r.expand(1.0), 3.0, shade(Tokens::current().slot_well, -0.3));
+}
+
+/// One segment of a button drawn like a [`raised_key`], flush with its neighbours: rounded only at the button's
+/// `first` and `last` ends, with a lit line at its left edge where it meets the segment before.
+pub fn key_segment(p: &Painter, r: Rect, faces: [Color32; 2], hovered: bool, [first, last]: [bool; 2]) {
+    let [top, bottom] = if hovered { faces.map(|c| shade(c, 0.06)) } else { faces };
+    let end = |round: bool| if round { 2 } else { 0 };
+    rounded_vgradient(p, r, egui::CornerRadius { nw: end(first), sw: end(first), ne: end(last), se: end(last) }, top, bottom);
+    p.hline(r.x_range(), r.min.y + 0.5, Stroke::new(1.0, shade(top, 0.17)));
+    if !first {
+        p.vline(r.min.x + 0.5, r.y_range(), Stroke::new(1.0, shade(top, 0.25)));
+    }
 }
 
 /// A groove across a raised key whose face starts at `top`: a dark line, then a light one.
@@ -273,10 +290,91 @@ pub fn close_button(ui: &mut Ui, label: &'static str) -> Response {
     craft_ui::buttons::IconButton::new(craft_behavior::IconId::new("close")).label(crate::localization::text(label)).show(ui).response
 }
 
+/// The rendered size of [`close_button`] in `ui`, for aligning fixed-height list rows and columns.
+pub(crate) fn close_button_size(ui: &Ui) -> egui::Vec2 {
+    use craft_ui::contract::Show as _;
+    craft_ui::buttons::IconButton::new(craft_behavior::IconId::new("close")).measure_in(ui, craft_behavior::Proposal::Ideal)
+}
+
+/// A long list in `area` that builds only the rows in sight, each `height` high. `add` draws a row and says whether the
+/// keyboard focus or a drag is in it. That row and its neighbors are built out of sight too: Tab goes on through the
+/// whole list, and scrolling doesn't take a field away while something is typed there or its value is dragged.
+pub(crate) fn long_list(ui: &mut Ui, area: egui::ScrollArea, height: f32, count: usize, mut add: impl FnMut(&mut Ui, usize) -> bool) {
+    let gap = ui.spacing().item_spacing.y;
+    area.show_viewport(ui, |ui, view| {
+        ui.set_height(((height + gap) * count as f32 - gap).max(0.0));
+        let key = ui.scope_id().with("focused_rows");
+        let first = (view.min.y / (height + gap)).floor().max(0.0) as usize;
+        let last = ((view.max.y / (height + gap)).ceil().max(0.0) as usize + 1).min(count);
+        let mut rows: Vec<usize> = (first.min(last)..last).collect();
+        // Two while the focus moves: the row that loses it is built once more, to take over what was typed.
+        for row in ui.data(|d| d.get_temp::<Vec<usize>>(key)).unwrap_or_default() {
+            rows.extend(row.saturating_sub(1)..(row + 2).min(count));
+        }
+        rows.sort_unstable();
+        rows.dedup();
+        let list = ui.max_rect();
+        let mut focused = Vec::new();
+        for row in rows {
+            let place = Rect::from_min_size(pos2(list.left(), list.top() + row as f32 * (height + gap)), vec2(list.width(), height));
+            // An id of its own: which rows are built must not change those of the others.
+            let builder = egui::UiBuilder::new().scope_id(ui.scope_id().with(row)).max_rect(place);
+            if ui.scope_builder(builder, |ui| add(ui, row)).inner {
+                focused.push(row);
+            }
+        }
+        ui.data_mut(|d| if focused.is_empty() { d.remove::<Vec<usize>>(key) } else { _ = d.insert_temp(key, focused) });
+    });
+}
+
+/// A control the keyboard moves to is scrolled into view, sideways too. Says whether it has the focus, also while
+/// another app is in front: a field in a [`long_list`] keeps what was typed until the focus moves on.
+pub(crate) fn follow_focus(resp: &Response) -> bool {
+    if resp.gained_focus() {
+        resp.scroll_to_me(None);
+    }
+    resp.ctx.memory(|m| m.has_focus(resp.id))
+}
+
 /// The button that carries out a dialog (OK, Recover): the accent, with text that reads on it.
-pub(crate) fn primary_button(label: &str) -> egui::Button<'static> {
+pub(crate) fn primary_button(label: &str) -> crate::controls::Action {
     let t = Tokens::current();
-    egui::Button::new(egui::RichText::new(label).strong().color(t.on_selection)).fill(t.accent)
+    crate::controls::Action::new(egui::RichText::new(label).strong().color(t.on_selection)).fill(t.accent)
+}
+
+/// Lay out a track name with an italic face when its signal path is inactive.
+pub(crate) fn track_name_galley(painter: &egui::Painter, name: &str, size: f32, color: Color32, inactive: bool) -> std::sync::Arc<egui::Galley> {
+    let format = egui::TextFormat { font_id: bold(size), color, italics: inactive, ..Default::default() };
+    painter.layout_job(egui::text::LayoutJob::single_section(name.to_owned(), format))
+}
+
+/// Gives a hand-painted click area the push-button role and `name`, so screen readers hear a named
+/// button instead of an unnamed object of unknown type. `name` is already translated.
+pub fn expose_button(resp: &Response, name: &str) {
+    resp.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, resp.enabled(), name));
+}
+
+/// Gives a hand-painted on/off control the toggle-button role, `name` and its pressed state.
+pub fn expose_toggle(resp: &Response, name: &str, on: bool) {
+    resp.widget_info(|| egui::WidgetInfo::selected(egui::Role::Button, resp.enabled(), on, name));
+}
+
+/// Gives a hand-painted control that opens a menu the button role, `name` and a menu popup.
+pub fn expose_menu_button(resp: &Response, name: &str) {
+    expose_button(resp, name);
+    resp.ctx.accesskit_node_builder(resp.id, |b| b.set_has_popup(egui::accesskit::HasPopup::Menu));
+}
+
+/// Reports a button that runs an action (and stays up) as a push button. The shared icon and text
+/// buttons always report a pressed state, which screen readers announce as a toggle button.
+pub fn as_push_button(resp: Response) -> Response {
+    resp.ctx.accesskit_node_builder(resp.id, |b| b.clear_toggled());
+    resp
+}
+
+/// An icon button that runs an action and has no on/off state, such as Zoom In or Rewind.
+pub fn icon_action(ui: &mut Ui, size: egui::Vec2, icon: &str, tip: &str) -> Response {
+    as_push_button(icon_button(ui, size, icon, false, tip))
 }
 
 /// Square text toggle used for S / M / I / record etc.
@@ -284,9 +382,11 @@ pub fn text_toggle(ui: &mut Ui, size: egui::Vec2, text: &str, on: bool, on_color
     let t = Tokens::current();
     let (r, resp) = ui.allocate_exact_size(size, Sense::click());
     resp.widget_info(|| egui::WidgetInfo::selected(egui::Role::Button, ui.is_enabled(), on, tip));
-    key(ui.painter(), r, &resp, if on { on_color } else { key_fill(&resp) });
-    // A see-through accent shows the panel behind the key.
-    let col = if on { t.text_on(crate::theme::composite(on_color, t.panel_bg)) } else { t.text };
+    // A see-through accent is blended with the panel colour here: the key also sits on other colours, such as the
+    // toolbar's, and its letters must read there too.
+    let lit = crate::theme::composite(on_color, t.panel_bg);
+    key(ui.painter(), r, &resp, if on { lit } else { key_fill(&resp) });
+    let col = if on { t.text_on(lit) } else { t.text };
     ui.painter().text(r.center(), Align2::CENTER_CENTER, text, bold((size.y * 0.62).clamp(8.0, 13.0)), col);
     resp.on_hover_text(tip)
 }
@@ -294,20 +394,14 @@ pub fn text_toggle(ui: &mut Ui, size: egui::Vec2, text: &str, on: bool, on_color
 /// Record-enable button (red dot); the caller owns track arming and command dispatch.
 pub fn rec_toggle(ui: &mut Ui, size: egui::Vec2, on: bool, tip: &str) -> Response {
     let t = Tokens::current();
-    let style = button_style(t.rec, Color32::from_rgb(218, 112, 106), 2);
+    let style = button_style(t.rec, t.rec_light, 2);
     let resp = IconButton::new(tip, size, &style).selected(on).single_shape_frame().show(ui, |ui, r, tint| {
         key_light(ui.painter(), r.shrink(1.0));
         let rad = size.y * 0.24;
         if on {
             ui.painter().circle_filled(r.center(), rad, tint);
         } else {
-            rounded_vgradient(
-                ui.painter(),
-                Rect::from_center_size(r.center(), Vec2::splat(2.0 * rad)),
-                2.0 * rad,
-                tint,
-                Color32::from_rgb(176, 76, 72),
-            );
+            rounded_vgradient(ui.painter(), Rect::from_center_size(r.center(), Vec2::splat(2.0 * rad)), 2.0 * rad, tint, t.rec_deep);
         }
         ui.painter().circle_stroke(r.center(), rad, Stroke::new(1.0, Color32::from_black_alpha(90)));
     });
@@ -523,12 +617,23 @@ pub(crate) fn focus_ring(p: &Painter, r: Rect) {
 /// The tones of [`focus_ring`] along the inside of `r` while `resp` has the keyboard focus. Every control that paints
 /// itself calls this: inside its own edge no neighbour paints over it, and no clip rectangle cuts it off.
 pub(crate) fn show_focus(p: &Painter, r: Rect, resp: &Response) {
+    show_focus_round(p, r, egui::CornerRadius::ZERO, resp);
+}
+
+/// [`show_focus`] for a control with round `corners`.
+pub(crate) fn show_focus_round(p: &Painter, r: Rect, corners: egui::CornerRadius, resp: &Response) {
     if !resp.has_focus() {
         return;
     }
     let [outer, inner] = focus_ring_colors(&Tokens::current());
-    p.rect_stroke(r, 0.0, Stroke::new(1.0, outer), StrokeKind::Inside);
-    p.rect_stroke(r.shrink(1.0), 0.0, Stroke::new(1.0, inner), StrokeKind::Inside);
+    p.rect_stroke(r, corners, Stroke::new(1.0, outer), StrokeKind::Inside);
+    p.rect_stroke(r.shrink(1.0), inside(corners), Stroke::new(1.0, inner), StrokeKind::Inside);
+}
+
+/// The corners of a rectangle one point inside one with these `corners`.
+pub(crate) fn inside(corners: egui::CornerRadius) -> egui::CornerRadius {
+    let egui::CornerRadius { nw, ne, sw, se } = corners;
+    egui::CornerRadius { nw: nw.saturating_sub(1), ne: ne.saturating_sub(1), sw: sw.saturating_sub(1), se: se.saturating_sub(1) }
 }
 
 /// The dB scale of a [`meter`] drawn in `r`, its numbers ending at `x`.
@@ -585,9 +690,30 @@ pub fn fader_slot(r: Rect) -> Rect {
 /// A fader: returns the new dB value when dragged. `db` in -144..12. `name` is its accessible
 /// name; it must be unique enough that a label query picks one strip's control.
 pub fn fader(ui: &mut Ui, r: Rect, db: f32, id: egui::Id, name: &str) -> Option<f32> {
+    track_fader(ui, r, db, id, name, false)
+}
+
+/// A track's volume [`fader`]; `record` draws its cap red, as a record-enabled audio track's
+/// fader is while it shows and sets the record level, marks it with an
+/// "R", and gives it the accessible description "Record level". A press holds to the level it
+/// began on: while `record` differs from what it was then, the drag or click returns nothing.
+pub fn track_fader(ui: &mut Ui, r: Rect, db: f32, id: egui::Id, name: &str, record: bool) -> Option<f32> {
     let t = Tokens::current();
     let resp = ui.interact(r, id, Sense::click_and_drag());
+    // Read before it is forgotten: a click is reported on the pass the button is already up.
+    let press_key = id.with("pressed_level");
+    let pressed_on = ui.data(|d| d.get_temp::<bool>(press_key));
+    if !resp.is_pointer_button_down_on() {
+        ui.data_mut(|d| d.remove::<bool>(press_key));
+    } else if pressed_on.is_none() {
+        ui.data_mut(|d| d.insert_temp(press_key, record));
+    }
     resp.widget_info(|| egui::WidgetInfo::slider(ui.is_enabled(), f64::from(db), name));
+    if record {
+        // The red cap is not the only sign: assistive technology reads which level the fader sets,
+        // also when the record and play levels are equal.
+        let _ = ui.ctx().accesskit_node_builder(id, |node| node.set_description(crate::localization::text("Record level")));
+    }
     let p = ui.painter();
     let slot = fader_slot(r);
     let cap_w = (r.width() * 0.4).clamp(16.0, 18.0);
@@ -611,8 +737,16 @@ pub fn fader(ui: &mut Ui, r: Rect, db: f32, id: egui::Id, name: &str) -> Option<
     let g = Color32::from_gray;
     p.rect_filled(cap, 3.0, g(34));
     let face = cap.shrink(1.0);
-    rounded_vgradient(p, face, 2.0, g(236), g(104));
-    vgradient(p, Rect::from_x_y_ranges(face.x_range(), y + 1.0..=face.max.y - 2.0), g(214), g(150));
+    let lower = Rect::from_x_y_ranges(face.x_range(), y + 1.0..=face.max.y - 2.0);
+    if record {
+        rounded_vgradient(p, face, 2.0, t.rec.lerp_to_gamma(Color32::WHITE, 0.35), t.rec.lerp_to_gamma(Color32::BLACK, 0.3));
+        p.rect_filled(lower, 0.0, t.rec);
+        // An "R" on the cap, so the mode shows without the colour.
+        p.text(pos2(face.center().x, face.min.y + 9.0), Align2::CENTER_CENTER, "R", bold(10.0), Color32::BLACK);
+    } else {
+        rounded_vgradient(p, face, 2.0, g(236), g(104));
+        vgradient(p, lower, g(214), g(150));
+    }
     p.hline(face.min.x + 2.0..=face.max.x - 2.0, face.min.y + 1.5, Stroke::new(1.0, Color32::from_white_alpha(110)));
     p.hline(face.x_range(), y, Stroke::new(2.0, g(30)));
     for (x, dx) in [(cap.min.x, 2.5), (cap.max.x, -2.5)] {
@@ -620,6 +754,10 @@ pub fn fader(ui: &mut Ui, r: Rect, db: f32, id: egui::Id, name: &str) -> Option<
     }
     if resp.has_focus() {
         focus_ring(p, cap);
+    }
+    // Arming, disarming or Link changed the level under a held button: it moves neither.
+    if pressed_on.is_some_and(|level| level != record) {
+        return None;
     }
     if resp.double_clicked() || (resp.clicked() && ui.input(|i| i.modifiers.alt)) {
         return Some(0.0);
@@ -902,9 +1040,17 @@ pub fn add_slider(ui: &mut Ui, slider: egui::Slider<'_>) -> Response {
     for state in [&mut w.inactive, &mut w.hovered, &mut w.active] {
         state.bg_fill = edge;
     }
+    // The outline of the number box beside the rail.
+    w.inactive.bg_stroke = Stroke::new(1.0, edge);
     let resp = ui.add(slider);
     ui.set_style(own);
     resp
+}
+
+/// Gives a number box or a drop-down list the outline of a text field. egui paints both as buttons, so they are told
+/// apart here. The tempo in the toolbar and the trim in the Mix window are painted by their own surroundings.
+pub fn value_box<W: egui::class::HasClasses>(widget: W) -> W {
+    widget.with_class(crate::theme::VALUE_BOX)
 }
 
 /// egui's radio button with the outline of a tick box. Every radio button goes through here.
@@ -1006,20 +1152,21 @@ pub fn surround_panner(
     }
     let to_screen = |x: f32, y: f32| pos2(c.x + x * half, c.y - y * half);
     let painter = ui.painter_at(r.expand(1.0));
-    painter.rect(r, CornerRadius::same(2), Color32::from_rgb(14, 18, 22), Stroke::new(1.0, Color32::from_rgb(70, 74, 80)), StrokeKind::Inside);
-    let grid = Stroke::new(1.0, Color32::from_rgb(38, 44, 50));
+    let colours = t.surround;
+    painter.rect(r, CornerRadius::same(2), colours.panner, Stroke::new(1.0, colours.panner_edge), StrokeKind::Inside);
+    let grid = Stroke::new(1.0, colours.panner_grid);
     painter.line_segment([to_screen(-1.0, 0.0), to_screen(1.0, 0.0)], grid);
     painter.line_segment([to_screen(0.0, -1.0), to_screen(0.0, 1.0)], grid);
     painter.rect_stroke(Rect::from_two_pos(to_screen(-1.0, -1.0), to_screen(1.0, 1.0)), 0.0, grid, StrokeKind::Middle);
     // "Front" marker.
-    painter.line_segment([pos2(c.x - 5.0, r.min.y + 2.0), pos2(c.x + 5.0, r.min.y + 2.0)], Stroke::new(2.0, Color32::from_rgb(90, 110, 130)));
+    painter.line_segment([pos2(c.x - 5.0, r.min.y + 2.0), pos2(c.x + 5.0, r.min.y + 2.0)], Stroke::new(2.0, colours.front));
     for s in speakers {
         let (x, y) = if s.height { (s.x * 0.55, s.y * 0.55) } else { (s.x, s.y) };
         let p = to_screen(x, y);
         if s.height {
-            painter.circle_stroke(p, 2.5, Stroke::new(1.0, Color32::from_rgb(150, 150, 170)));
+            painter.circle_stroke(p, 2.5, Stroke::new(1.0, colours.height_mark));
         } else {
-            painter.circle_filled(p, 3.0, Color32::from_rgb(170, 170, 176));
+            painter.circle_filled(p, 3.0, colours.speaker_mark);
         }
         if size >= 70.0 && !s.height {
             let inward = vec2(-(x.signum() * if x.abs() > 0.5 { 1.0 } else { 0.0 }), if y.abs() > 0.5 { y.signum() } else { 0.0 });
@@ -1031,9 +1178,9 @@ pub fn surround_panner(
     let pp = to_screen(px, py);
     let div = edit.divergence.unwrap_or(divergence);
     if div > 0.01 {
-        painter.circle(pp, 5.0 + div * half, Color32::from_rgba_unmultiplied(80, 160, 230, 28), Stroke::new(1.0, Color32::from_rgb(70, 130, 190)));
+        painter.circle(pp, 5.0 + div * half, colours.spread, Stroke::new(1.0, colours.spread_edge));
     }
-    painter.circle(pp, 5.0, t.counter_text, Stroke::new(1.0, Color32::BLACK));
+    painter.circle(pp, 5.0, colours.puck, Stroke::new(1.0, Color32::BLACK));
     if resp.has_focus() || depth.has_focus() {
         focus_ring(ui.painter(), r);
     }
@@ -1056,11 +1203,11 @@ pub fn surround_panner(
         }
         let track = Rect::from_min_max(pos2(sr.min.x + 16.0, sr.center().y - 2.0), pos2(sr.max.x - 2.0, sr.center().y + 2.0));
         ui.painter().text(pos2(sr.min.x + 1.0, sr.center().y), Align2::LEFT_CENTER, label, regular(8.0), t.text_dim);
-        ui.painter().rect_filled(track, 1.0, Color32::from_rgb(24, 26, 30));
+        ui.painter().rect_filled(track, 1.0, colours.rail);
         ui.painter().rect_filled(
             Rect::from_min_max(track.min, pos2(track.min.x + track.width() * v.clamp(0.0, 1.0), track.max.y)),
             1.0,
-            t.counter_text,
+            colours.puck,
         );
         let mut pointer = None;
         if sresp.double_clicked() {
@@ -1240,11 +1387,33 @@ pub fn checkbox(ui: &mut Ui, on: &mut bool, label: &str) -> Response {
     checkbox_enabled(ui, true, on, label)
 }
 
+/// A [`checkbox`] whose caption is painted in `color` when `Some`, using a scoped Craft theme so the box, hit target,
+/// keyboard focus and accessibility stay Craft's own (used for Preferences search highlights).
+pub fn checkbox_colored(ui: &mut Ui, on: &mut bool, label: &str, color: Option<Color32>) -> Response {
+    let Some(color) = color else {
+        return checkbox(ui, on, label);
+    };
+    use craft_ui::contract::{Bind, Gap, Props as _, Show as _, ShowContainer as _, ThemeScope};
+    let scope = ThemeScope::new().theme(crate::theme::theme_with_text_color(color));
+    let mut response = None;
+    let shown = craft_ui::layout_components::Row::new().gap(Gap::None).theme(scope).show(ui, |ui, _| {
+        response = Some(craft_ui::choice::Checkbox::new(Bind::bound(on)).label(label.to_owned()).show(ui).response);
+    });
+    response.unwrap_or(shown.output)
+}
+
 /// A [`checkbox`] that is disabled unless `enabled`, in the caller's own `Ui`, so a drag from its neighbours still
 /// reaches it (and passes over it without changing it while disabled).
 pub fn checkbox_enabled(ui: &mut Ui, enabled: bool, on: &mut bool, label: &str) -> Response {
     use craft_ui::contract::{Bind, Props as _, Show as _};
-    craft_ui::choice::Checkbox::new(Bind::bound(on)).label(label.to_owned()).enabled(enabled).show(ui).response
+    let check = craft_ui::choice::Checkbox::new(Bind::bound(on)).label(label.to_owned()).enabled(enabled);
+    // A menu column justifies its children. Give each checkbox a natural-width row
+    // so Craft lays out both the box and its label, including in scrolling menus.
+    if egui::containers::menu::is_in_menu(ui) && !ui.layout().main_dir().is_horizontal() {
+        ui.horizontal(|ui| check.show(ui).response).inner
+    } else {
+        check.show(ui).response
+    }
 }
 
 #[cfg(test)]
@@ -1750,6 +1919,13 @@ mod selector_visual_regressions {
     }
 }
 
+/// `text` on one line, cut with an ellipsis where it is wider than `width`.
+pub(crate) fn elided(painter: &egui::Painter, text: &str, font: egui::FontId, color: Color32, width: f32) -> std::sync::Arc<egui::Galley> {
+    let mut job = egui::text::LayoutJob::simple_singleline(text.to_owned(), font, color);
+    job.wrap = egui::text::TextWrapping::truncate_at_width(width.max(0.0));
+    painter.layout_job(job)
+}
+
 /// True while the keyboard is opening `resp`'s context menu: Shift+F10 pressed on it this frame, or a menu
 /// it opened that has not yet handed the focus to its first item. A click on `resp` then is an Enter or
 /// Space typed right behind the menu key, meant for the menu, so the control should not act on it.
@@ -1761,9 +1937,15 @@ pub fn context_menu_by_key(resp: &Response) -> bool {
 }
 
 /// `Ui::menu_button` for a menu with a text field in it: a click inside leaves the menu open, so the field can be typed
-/// in. Its items close it themselves (`Ui::close`).
+/// in. Its items close it themselves (`Ui::close`). While a Craft popup opened from that field (its right-click edit
+/// menu) is up, clicks outside this popup's rect are ignored so rows extending past its edge run without closing it.
 pub fn menu_with_a_field<R>(ui: &mut egui::Ui, label: &str, items: impl FnOnce(&mut egui::Ui) -> R) -> egui::InnerResponse<Option<R>> {
-    let stays = egui::containers::menu::MenuConfig::new().close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside);
+    let close = if crate::framework::craft_popup_open(ui.ctx()) {
+        egui::PopupCloseBehavior::IgnoreClicks
+    } else {
+        egui::PopupCloseBehavior::CloseOnClickOutside
+    };
+    let stays = egui::containers::menu::MenuConfig::new().close_behavior(close);
     let (response, menu) = egui::containers::menu::MenuButton::new(label).config(stays).ui(ui, items);
     egui::InnerResponse::new(menu.map(|menu| menu.inner), response)
 }
@@ -1775,8 +1957,17 @@ pub(crate) fn menu_field_has_keys(field: &egui::Response) {
     let pass = menu_pass(ctx);
     let drawn = ctx.data_mut(|d| d.get_temp_mut_or_default::<Option<(egui::ViewportId, u64)>>(field.id.with("drawn")).replace(pass));
     let opens = !drawn.is_some_and(|drawn| drawn_last_pass(ctx, drawn));
-    if (opens || ctx.memory(|m| m.focused()).is_none()) && !ctx.input(|i| i.key_pressed(egui::Key::Escape)) {
-        field.request_focus();
+    if opens {
+        // An Enter still down from opening the menu is not the user's Enter in the field: [`entered`] waits for its release.
+        let down = enter_is_down(ctx);
+        ctx.data_mut(|d| d.insert_temp(field.id.with("enter_held_since_open"), down));
+    }
+    // Escape closes the menu and Tab / Shift+Tab move on to its other items (`controls::Input`): neither takes the keys
+    // back to the field.
+    let leaving = ctx.input(|i| i.key_pressed(egui::Key::Escape) || i.key_pressed(egui::Key::Tab))
+        || craft_ui::runtime::keys::pass_events(ctx).iter().any(|(_, e)| matches!(e, egui::Event::Key { key: egui::Key::Tab, pressed: true, .. }));
+    if (opens || ctx.memory(|m| m.focused()).is_none()) && !leaving {
+        crate::controls::take_input_focus(field);
     }
 }
 
@@ -1784,7 +1975,29 @@ pub(crate) fn menu_field_has_keys(field: &egui::Response) {
 /// held down from opening the menu doesn't.
 pub(crate) fn entered(field: &egui::Response) -> bool {
     let enter = |e: &egui::Event| matches!(e, egui::Event::Key { key: egui::Key::Enter, pressed: true, repeat: false, .. });
-    field.lost_focus() && field.ctx.input(|i| i.events.iter().any(enter))
+    let held = enter_is_down(&field.ctx);
+    let still = held && field.ctx.data(|d| d.get_temp::<bool>(field.id.with("enter_held_since_open"))).unwrap_or(false);
+    if !held {
+        field.ctx.data_mut(|d| d.remove_temp::<bool>(field.id.with("enter_held_since_open")));
+    }
+    !still
+        && ((field.lost_focus() && field.ctx.input(|i| i.events.iter().any(enter)))
+            || (crate::controls::input_submitted(field) && fresh_press(&field.ctx, |key, _| key == egui::Key::Enter)))
+}
+
+/// Whether this pass has a press of a key `wanted` says yes to that is not a repeat: neither flagged so, nor of a key
+/// Craft's key stage saw pressed again with no release since the last press, which is how a held key arrives when the
+/// platform does not flag it. Reads the stage's record because a press it routes to a focused control is gone from the
+/// raw input.
+pub(crate) fn fresh_press(ctx: &egui::Context, wanted: impl Fn(egui::Key, egui::Modifiers) -> bool) -> bool {
+    craft_ui::runtime::keys::pass_events(ctx).iter().any(|(place, e)| {
+        matches!(e, egui::Event::Key { key, pressed: true, repeat: false, modifiers, .. } if wanted(*key, *modifiers))
+            && craft_ui::runtime::keys::key_repeat_at(ctx, *place) != Some(true)
+    })
+}
+
+fn enter_is_down(ctx: &egui::Context) -> bool {
+    ctx.input(|i| i.key_down(egui::Key::Enter)) || craft_ui::runtime::keys::key_down(ctx, craft_keymap::Key::Enter)
 }
 
 /// The pass that draws a menu with a name field in it, for [`drawn_last_pass`]. Each viewport counts its own passes.

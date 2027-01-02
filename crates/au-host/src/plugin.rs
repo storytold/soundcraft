@@ -2,27 +2,35 @@
 
 use crate::ffi::{Instance, StateLink};
 use soundcraft_dsp::plugin_activity::{Action, note};
-use soundcraft_dsp::{Plugin, PluginEditor, PluginInfo, Transport};
+use soundcraft_dsp::{MidiMoved, Plugin, PluginEditor, PluginInfo, SysExQueue, SysExSpan, Transport};
 use std::sync::Arc;
 
 /// Most MIDI events queued between two blocks (extra events are dropped).
-const EVENT_CAP: usize = 1024;
+const EVENT_CAP: usize = 8192;
 /// Most channels a host strip may ask for.
 const MAX_CHANNELS: usize = 64;
+/// How many times a block is cut where a SysEx message comes. A unit takes one only at the start of a render, so the
+/// messages after that come a little early.
+const MAX_SYSEX_CUTS: usize = 8;
 
-/// A queued MIDI channel message at a frame offset within the next `process` call.
+/// A queued MIDI message at a frame offset within the next `process` call.
 #[derive(Debug, Clone, Copy, PartialEq)]
 struct MidiEvent {
     time: u32,
-    status: u8,
-    data1: u8,
-    data2: u8,
+    message: Message,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+enum Message {
+    Channel { status: u8, data1: u8, data2: u8 },
+    SysEx(SysExSpan),
 }
 
 /// A hosted Audio Unit. Parameter ids are global-scope `AudioUnitParameterID`s as decimal
 /// strings; values are the unit's own values, with names and ranges in `info().params`.
 pub struct AuPlugin {
     inst: Instance,
+    bases: soundcraft_dsp::AutomationBases,
     info: &'static PluginInfo,
     /// Audio Unit id of each `info.params` entry (same order).
     ids: Vec<u32>,
@@ -31,9 +39,18 @@ pub struct AuPlugin {
     /// set by us). One the plugin could not report holds the reported default for display, and
     /// `param` does not pass it off as the plugin's own value.
     known: Vec<bool>,
-    /// Pending MIDI, kept sorted by time. Never grows past `EVENT_CAP`.
+    /// Whether each of `values` was set by the host since the unit was made or its state was last
+    /// loaded. The others are the unit's own, and what it shows is not always what it plays, so
+    /// they are never sent back to it, unless the unit itself changed one in `prepare`.
+    host_set: Vec<bool>,
+    /// Whether MIDI can have moved each param (same order as `ids`) since the host last set it.
+    midi_moved: MidiMoved,
+    /// Pending MIDI, sorted once before processing. Never grows past `EVENT_CAP`.
     events: Vec<MidiEvent>,
-    held: [bool; 128],
+    event_order: Vec<(u32, usize)>,
+    /// The bytes of the SysEx messages in `events`.
+    sysex: SysExQueue,
+    held: [[bool; 128]; 16],
     /// Takes audio input (effects); instruments replace the buffer contents.
     has_input: bool,
     /// Accepts MIDI (instruments and music effects).
@@ -59,12 +76,17 @@ impl AuPlugin {
         let values = read.iter().zip(info.params).map(|(r, p)| r.unwrap_or(p.default)).collect();
         AuPlugin {
             inst,
+            bases: Default::default(),
             info,
+            host_set: vec![false; ids.len()],
+            midi_moved: MidiMoved::new(ids.len()),
             ids,
             values,
             known,
             events: Vec::with_capacity(EVENT_CAP),
-            held: [false; 128],
+            event_order: vec![(0, 0); EVENT_CAP],
+            sysex: SysExQueue::default(),
+            held: [[false; 128]; 16],
             has_input,
             takes_midi,
             channels: 2,
@@ -107,27 +129,34 @@ impl AuPlugin {
             }
             *k = read.is_some();
         }
+        self.host_set.fill(false);
+        self.midi_moved.state_loaded();
     }
 
-    /// What `prepare` sends again, so a re-initialized unit matches the session: every value but
-    /// those the unit could never report. For these there is only the reported default, and
-    /// sending it would overwrite the unit's own value.
-    fn known_values(&self) -> impl Iterator<Item = (u32, f32)> + '_ {
-        self.ids.iter().zip(&self.values).zip(&self.known).filter(|&(_, &known)| known).map(|((&id, &v), _)| (id, v))
+    /// What `prepare` sends again, so a re-initialized unit matches the session: every value the
+    /// host set (see `host_set`).
+    fn host_values(&self) -> impl Iterator<Item = (u32, f32)> + '_ {
+        self.ids.iter().zip(&self.values).zip(&self.host_set).filter(|&(_, &set)| set).map(|((&id, &v), _)| (id, v))
     }
 
-    /// Inserts keeping the queue time-sorted; drops the event when the queue is full (never
+    /// Appends in arrival order; drops the event when the queue is full (never
     /// allocates on the audio thread).
-    fn push_event(&mut self, e: MidiEvent) {
-        if !self.takes_midi || self.events.len() >= self.events.capacity() {
-            return;
+    fn push_event(&mut self, e: MidiEvent) -> bool {
+        let release = matches!(e.message, Message::Channel { status, .. } if status & 0xF0 == 0x80);
+        let room = if release { self.events.capacity() } else { self.events.capacity().saturating_sub(16 * 128) };
+        if !self.takes_midi || self.events.len() >= room {
+            return false;
         }
-        let pos = self.events.iter().rposition(|q| q.time <= e.time).map_or(0, |i| i + 1);
-        self.events.insert(pos, e);
+        self.events.push(e);
+        true
     }
 }
 
 impl Plugin for AuPlugin {
+    fn automation_bases(&mut self) -> Option<&mut soundcraft_dsp::AutomationBases> {
+        Some(&mut self.bases)
+    }
+
     fn info(&self) -> &'static PluginInfo {
         self.info
     }
@@ -136,23 +165,36 @@ impl Plugin for AuPlugin {
         let _activity = note(crate::FORMAT, self.info.name, Action::SetUp);
         let sr = if sample_rate.is_finite() && sample_rate > 0.0 { f64::from(sample_rate) } else { 48_000.0 };
         self.channels = channels.clamp(1, MAX_CHANNELS);
+        let had: Vec<Option<f32>> = self.ids.iter().map(|&id| self.inst.get_param(id)).collect();
         if let Err(e) = self.inst.configure(sr, max_block, self.channels) {
             log::warn!("{}: {e}", self.info.id);
         }
         // A unit may only report its values once initialized: read the ones it could not report
-        // at creation, so the re-send below does not push reported defaults onto it.
+        // at creation.
         for (((slot, k), p), &id) in self.values.iter_mut().zip(self.known.iter_mut()).zip(self.info.params).zip(&self.ids) {
             if !*k && let Some(v) = self.inst.get_param(id) {
                 *slot = p.clamp(v);
                 *k = true;
             }
         }
-        for (id, v) in self.known_values() {
+        // A unit may lose a value of its state while it is initialized: AUPitch turns its Full
+        // Frequency switch on again. Its own readings are compared, so one that shows another value
+        // than it plays is left alone.
+        for (&id, had) in self.ids.iter().zip(had) {
+            if let Some(v) = had.filter(|_| self.inst.get_param(id) != had) {
+                self.inst.set_param(id, v);
+            }
+        }
+        for (id, v) in self.host_values() {
             self.inst.set_param(id, v);
         }
         // Asked after that: the values may set the latency and the tail.
         self.inst.refresh_latency();
         self.tail = if self.inst.is_ready() { self.inst.tail() } else { 0 };
+    }
+
+    fn is_ready(&self) -> bool {
+        self.inst.is_ready()
     }
 
     fn set_offline(&mut self, offline: bool) {
@@ -162,7 +204,8 @@ impl Plugin for AuPlugin {
 
     fn reset(&mut self) {
         self.events.clear();
-        self.held = [false; 128];
+        self.sysex.clear();
+        self.held = [[false; 128]; 16];
         self.inst.reset();
     }
 
@@ -179,7 +222,15 @@ impl Plugin for AuPlugin {
         if let Some(k) = self.known.get_mut(i) {
             *k = true;
         }
+        if let Some(h) = self.host_set.get_mut(i) {
+            *h = true;
+        }
+        self.midi_moved.host_set(i);
         true
+    }
+
+    fn moved_by_midi(&self, index: usize) -> bool {
+        self.midi_moved.get(index)
     }
 
     fn param(&self, id: &str) -> Option<f32> {
@@ -212,17 +263,27 @@ impl Plugin for AuPlugin {
                 }
             }
             self.events.clear();
+            self.sysex.clear();
             return;
         }
         let max = self.inst.max_frames();
         let au_ch = self.inst.channels();
         let last = u32::try_from(frames - 1).unwrap_or(u32::MAX);
+        soundcraft_dsp::sort_timed_events(&mut self.events, &mut self.event_order, |event| event.time);
         for e in &mut self.events {
             e.time = e.time.min(last);
         }
         let mut start = 0usize;
+        let mut cuts = 0;
         while start < frames {
-            let n = (frames - start).min(max);
+            let mut n = (frames - start).min(max);
+            let next = self.events.iter().find(|e| matches!(e.message, Message::SysEx(_)) && e.time as usize > start);
+            if cuts < MAX_SYSEX_CUTS
+                && let Some(to_next) = next.map(|e| e.time as usize - start).filter(|&to_next| to_next < n)
+            {
+                n = to_next;
+                cuts += 1;
+            }
             if self.has_input {
                 for c in 0..au_ch {
                     let src = io.get(c.min(ch - 1)).and_then(|s| s.get(start..start + n));
@@ -233,9 +294,15 @@ impl Plugin for AuPlugin {
             }
             let end = start + n;
             let k = self.events.iter().position(|e| e.time as usize >= end).unwrap_or(self.events.len());
-            for e in self.events.iter().take(k) {
-                let offset = u32::try_from((e.time as usize).saturating_sub(start)).unwrap_or(0);
-                self.inst.midi(e.status, e.data1, e.data2, offset);
+            // A SysEx message comes at the start of the part. Past the last cut, what goes before it does too, so they
+            // stay in order.
+            let early = self.events.iter().take(k).rposition(|e| matches!(e.message, Message::SysEx(_))).unwrap_or(0);
+            for (i, e) in self.events.iter().take(k).enumerate() {
+                let offset = if i < early { 0 } else { u32::try_from((e.time as usize).saturating_sub(start)).unwrap_or(0) };
+                match e.message {
+                    Message::Channel { status, data1, data2 } => self.inst.midi(status, data1, data2, offset),
+                    Message::SysEx(message) => self.inst.sysex(self.sysex.get(message)),
+                };
             }
             self.events.drain(..k);
             match self.inst.render(n) {
@@ -267,7 +334,12 @@ impl Plugin for AuPlugin {
                 }
             }
             start = end;
+            if start < frames {
+                self.inst.advance_transport(n);
+            }
         }
+        // Every event was in this block.
+        self.sysex.clear();
     }
 
     fn latency(&self) -> usize {
@@ -289,24 +361,34 @@ impl Plugin for AuPlugin {
     }
 
     fn note_on(&mut self, offset: usize, note: u8, velocity: u8) {
-        if note > 127 {
+        self.note_on_channel(offset, 0, note, velocity);
+    }
+
+    fn note_on_channel(&mut self, offset: usize, channel: u8, note: u8, velocity: u8) {
+        if channel >= 16 || note > 127 {
             return;
         }
         let time = u32::try_from(offset).unwrap_or(u32::MAX);
         // Velocity 0 would be a note-off.
-        self.push_event(MidiEvent { time, status: 0x90, data1: note, data2: velocity.clamp(1, 127) });
-        if let Some(h) = self.held.get_mut(note as usize) {
+        if self.push_event(MidiEvent { time, message: Message::Channel { status: 0x90 | channel, data1: note, data2: velocity.clamp(1, 127) } })
+            && let Some(h) = self.held.get_mut(usize::from(channel)).and_then(|keys| keys.get_mut(usize::from(note)))
+        {
             *h = true;
         }
     }
 
     fn note_off(&mut self, offset: usize, note: u8) {
-        if note > 127 {
+        self.note_off_channel(offset, 0, note);
+    }
+
+    fn note_off_channel(&mut self, offset: usize, channel: u8, note: u8) {
+        if channel >= 16 || note > 127 {
             return;
         }
         let time = u32::try_from(offset).unwrap_or(u32::MAX);
-        self.push_event(MidiEvent { time, status: 0x80, data1: note, data2: 0 });
-        if let Some(h) = self.held.get_mut(note as usize) {
+        if self.push_event(MidiEvent { time, message: Message::Channel { status: 0x80 | channel, data1: note, data2: 0 } })
+            && let Some(h) = self.held.get_mut(usize::from(channel)).and_then(|keys| keys.get_mut(usize::from(note)))
+        {
             *h = false;
         }
     }
@@ -314,18 +396,32 @@ impl Plugin for AuPlugin {
     fn midi(&mut self, offset: usize, msg: [u8; 3]) {
         let [status, data1, data2] = msg;
         if status & 0xF0 >= 0xA0 && status & 0xF0 < 0xF0 {
-            self.push_event(MidiEvent { time: u32::try_from(offset).unwrap_or(u32::MAX), status, data1: data1 & 0x7F, data2: data2 & 0x7F });
+            let time = u32::try_from(offset).unwrap_or(u32::MAX);
+            let message = Message::Channel { status, data1: data1 & 0x7F, data2: data2 & 0x7F };
+            if self.push_event(MidiEvent { time, message }) {
+                self.midi_moved.message(msg);
+            }
+        }
+    }
+
+    fn sysex(&mut self, offset: usize, message: &mut dyn Iterator<Item = &[u8]>) {
+        if self.takes_midi
+            && let Some(message) = self.sysex.push(message)
+            && self.push_event(MidiEvent { time: u32::try_from(offset).unwrap_or(u32::MAX), message: Message::SysEx(message) })
+        {
+            self.midi_moved.sysex();
         }
     }
 
     fn all_notes_off(&mut self) {
-        for k in 0..128u8 {
-            if self.held.get(k as usize).copied().unwrap_or(false) {
-                self.note_off(0, k);
+        for channel in 0..16u8 {
+            for k in 0..128u8 {
+                if self.held.get(usize::from(channel)).and_then(|keys| keys.get(usize::from(k))).copied().unwrap_or(false) {
+                    self.note_off_channel(0, channel, k);
+                }
             }
+            self.push_event(MidiEvent { time: 0, message: Message::Channel { status: 0xB0 | channel, data1: 123, data2: 0 } });
         }
-        // CC 123: All Notes Off (catches anything the unit still sustains).
-        self.push_event(MidiEvent { time: 0, status: 0xB0, data1: 123, data2: 0 });
     }
 
     fn load_state(&mut self, data: &[u8]) -> bool {
@@ -468,10 +564,10 @@ mod tests {
     use super::*;
     use soundcraft_dsp::{Category, ParamInfo, Taper, Unit};
 
-    /// A parameter the unit can't report, also once initialized, is not sent its reported default
-    /// by `prepare`; once the session sets it, it is.
+    /// `prepare` sends the values the session set, and none the unit has of its own: not one it
+    /// reports, nor the reported default of one it can't, nor one from a state it loaded.
     #[test]
-    fn prepare_sends_no_default_for_a_parameter_the_unit_cannot_report() {
+    fn prepare_sends_only_the_values_the_session_set() {
         let four = |c: &[u8; 4]| u32::from_be_bytes(*c);
         let Ok(inst) = Instance::new(four(b"aufx"), four(b"lpas"), four(b"appl"), true) else {
             eprintln!("AULowpass not installed; skipping");
@@ -503,17 +599,118 @@ mod tests {
         };
         let mut p = AuPlugin::new(inst, &INFO, true, false);
         p.prepare(48_000.0, 512, 2);
-        let sent = |p: &AuPlugin| p.known_values().map(|(id, _)| id).collect::<Vec<_>>();
-        assert_eq!(sent(&p), [0], "only the parameter the unit reports");
+        let sent = |p: &AuPlugin| p.host_values().map(|(id, _)| id).collect::<Vec<_>>();
+        assert!(sent(&p).is_empty(), "{:?}", sent(&p));
         assert!(!p.set_param("4242", 700.0));
-        assert_eq!(sent(&p), [0], "a value the unit refused is not sent again");
-        // As after a value a unit took for a parameter it doesn't report.
-        p.known = vec![true, true];
-        assert_eq!(sent(&p), [0, 4242], "a value the session set is sent again");
-        let state = p.save_state().expect("the unit saves its state");
+        assert!(sent(&p).is_empty(), "the unit doesn't take it");
+        assert!(p.set_param("0", 700.0));
+        assert_eq!(sent(&p), [0], "a value the session set is sent again");
+        let state = p.save_state().unwrap();
         assert!(p.load_state(&state));
-        assert_eq!(p.param("4242"), None, "the unit doesn't report it after the load");
+        assert!(sent(&p).is_empty(), "a loaded state replaces what was set before");
+    }
+
+    static SILENT: PluginInfo = PluginInfo {
+        id: "au:test.midi",
+        name: "Test",
+        short_name: "Test",
+        category: Category::Instrument,
+        params: &[],
+        is_instrument: true,
+        audiosuite: false,
+    };
+
+    /// A SysEx message comes at its frame, in order with the notes there, although the unit is not told a frame for one.
+    /// One that waits is gone after a reset.
+    #[test]
+    fn a_sysex_message_reaches_the_unit_at_its_frame() {
+        use crate::ffi::test_unit::{instance, take_got};
+        let mut p = AuPlugin::new(instance(), &SILENT, false, true);
         p.prepare(48_000.0, 512, 2);
-        assert_eq!(sent(&p), [0], "the value from before a state load is not sent over the state");
+        let mut io = vec![vec![0.0f32; 512]; 2];
+        let reset = [0xF0, 0x7E, 0x7F, 0x09, 0x01, 0xF7];
+        let long = [&[0xF0][..], &[1; 40_000], &[0xF7]].concat();
+        // The long messages do not fit at once, but each block makes room again.
+        for block in [0, 512] {
+            p.note_on(300, 62, 90);
+            p.sysex(0, &mut [&long[..]].into_iter());
+            p.note_on(20, 60, 90);
+            p.note_off(100, 60);
+            p.sysex(100, &mut [&reset[..1], &reset[1..]].into_iter());
+            p.note_on(100, 61, 90);
+            p.process(&mut io, 512);
+            let want = [
+                (0, long.clone()),
+                (20, vec![0x90, 60, 90]),
+                (100, vec![0x80, 60, 0]),
+                (100, reset.to_vec()),
+                (100, vec![0x90, 61, 90]),
+                (300, vec![0x90, 62, 90]),
+            ];
+            assert_eq!(take_got(), want.map(|(at, message)| (block + at, message)));
+        }
+        p.sysex(0, &mut [&reset[..]].into_iter());
+        p.reset();
+        p.process(&mut io, 512);
+        assert_eq!(take_got(), []);
+    }
+
+    /// Each part of a cut block starts where the one before it ended, on the host's clock too.
+    #[test]
+    fn the_transport_moves_on_where_a_sysex_message_cuts_a_block() {
+        use crate::ffi::test_unit::{instance, take_beats};
+        let mut p = AuPlugin::new(instance(), &SILENT, false, true);
+        p.prepare(48_000.0, 512, 2);
+        let mut io = vec![vec![0.0f32; 512]; 2];
+        for playing in [true, false] {
+            p.set_transport(&Transport { playing, tempo: 120.0, numerator: 4, denominator: 4, quarters: 2.0, samples: 48_000, ..Default::default() });
+            p.sysex(240, &mut [&[0xF0, 1, 0xF7][..]].into_iter());
+            p.process(&mut io, 512);
+            assert_eq!(take_beats(), [2.0, if playing { 2.01 } else { 2.0 }]);
+        }
+    }
+
+    /// A block is cut only so many times, and the messages after that come early rather than late or not at all.
+    #[test]
+    fn many_sysex_messages_in_a_block_all_reach_the_unit() {
+        use crate::ffi::test_unit::{instance, take_got};
+        let mut p = AuPlugin::new(instance(), &SILENT, false, true);
+        p.prepare(48_000.0, 512, 2);
+        let mut io = vec![vec![0.0f32; 512]; 2];
+        for i in 1..=40u8 {
+            p.note_on(0, i, 90);
+            p.note_off(usize::from(i) * 10, i);
+            p.sysex(usize::from(i) * 10, &mut [&[0xF0, i, 0xF7][..]].into_iter());
+        }
+        p.process(&mut io, 512);
+        let (got, notes): (Vec<_>, Vec<_>) = take_got().into_iter().partition(|(_, message)| message[0] == 0xF0);
+        for (at, off) in notes.iter().filter(|(_, message)| message[0] == 0x80) {
+            let message = got.iter().find(|(_, message)| message[1] == off[1]).unwrap();
+            assert!(*at <= message.0, "the note-off at {at} comes before the message of its frame, at {}", message.0);
+        }
+        assert_eq!(got.iter().map(|(_, message)| message[1]).collect::<Vec<_>>(), (1..=40).collect::<Vec<_>>());
+        assert!(got.iter().all(|(at, message)| *at <= u32::from(message[1]) * 10), "{got:?}");
+    }
+
+    /// A SysEx message can set any of the unit's parameters: it may hold a whole patch.
+    #[test]
+    fn a_sysex_message_can_move_any_parameter() {
+        static ONE: ParamInfo = ParamInfo {
+            id: "0",
+            name: "One",
+            min: 0.0,
+            max: 1.0,
+            default: 0.0,
+            unit: Unit::Percent,
+            taper: Taper::Linear,
+            choices: &[],
+            automatable: true,
+        };
+        static INFO: PluginInfo = PluginInfo { id: "au:test.moved", params: std::slice::from_ref(&ONE), ..SILENT };
+        let mut p = AuPlugin::new(crate::ffi::test_unit::instance(), &INFO, false, true);
+        p.prepare(48_000.0, 512, 2);
+        assert!(!p.moved_by_midi(0));
+        p.sysex(0, &mut [&[0xF0, 1, 0xF7][..]].into_iter());
+        assert!(p.moved_by_midi(0));
     }
 }

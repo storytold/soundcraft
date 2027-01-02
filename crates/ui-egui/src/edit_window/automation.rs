@@ -10,7 +10,7 @@ pub(super) fn draw_automation(
     p: &AutoParam,
     tl: Rect,
     lane: Rect,
-    stroke: Option<&[(Samples, f32)]>,
+    preview: Option<&soundcraft_model::AutomationLane>,
 ) {
     let t = Tokens::current();
     let range = lane_range(track, p);
@@ -18,8 +18,7 @@ pub(super) fn draw_automation(
     let yv = |v: f32| auto_y(lane, range, v);
     // Render the same replacement curve that will be written on release, without
     // changing the document, audio automation or Undo history during the drag.
-    let preview = stroke.filter(|points| !points.is_empty()).map(|points| preview_stroke(track, p, points));
-    let lanes = preview.as_ref().or_else(|| track.lane(p));
+    let lanes = preview.or_else(|| track.lane(p));
     let pts: Vec<(f32, f32)> = match lanes {
         Some(l) if !l.points.is_empty() => {
             let mut v: Vec<(f32, f32)> = Vec::new();
@@ -45,7 +44,7 @@ pub(super) fn draw_automation(
             }
         }
     }
-    painter.text(pos2(lane.min.x + 6.0, lane.min.y + 9.0), Align2::LEFT_CENTER, super::tracks::param_label(track, p), regular(10.0), t.text_dim);
+    painter.text(pos2(lane.min.x + 6.0, lane.min.y + 9.0), Align2::LEFT_CENTER, super::tracks::param_label(track, p), regular(10.0), t.text);
 }
 
 /// Apply the same sorted, retrace-aware stroke and range clearing as the commit path.
@@ -104,6 +103,11 @@ fn auto_y(lane: Rect, (lo, hi): (f32, f32), v: f32) -> f32 {
     lane.max.y - 4.0 - k * (lane.height() - 8.0)
 }
 
+/// How much a drag up by `up` points adds to the values of a lane that spans `lo` to `hi`.
+pub(super) fn trim_delta(lane: Rect, (lo, hi): (f32, f32), up: f32) -> f32 {
+    up * (hi - lo) / (lane.height() - 8.0).max(1.0)
+}
+
 /// The value a breakpoint gets that was `start` and is dragged up by `up` points. One that lies outside the range the
 /// lane shows is drawn at the lane's edge: it keeps its value until it is clearly dragged into the range, and then
 /// follows the pointer from that edge.
@@ -115,6 +119,12 @@ pub(super) fn dragged_value(lane: Rect, (lo, hi): (f32, f32), start: f32, up: f3
     (drawn + up * (hi - lo) / (lane.height() - 8.0)).clamp(lo, hi)
 }
 
+/// The automation view a track's lane shows and edits. A basic folder has no audio path, so none,
+/// whatever view a session file stored on it.
+pub(super) fn lane_automation(track: &Track) -> Option<AutoParam> {
+    soundcraft_model::parse_auto_param(&track.view).filter(|_| track.kind != TrackKind::BasicFolder)
+}
+
 /// Map a Pencil position to the displayed lane range.
 pub(super) fn auto_value(lane: Rect, (lo, hi): (f32, f32), y: f32) -> f32 {
     let k = ((lane.max.y - 4.0 - y) / (lane.height() - 8.0)).clamp(0.0, 1.0);
@@ -123,8 +133,7 @@ pub(super) fn auto_value(lane: Rect, (lo, hi): (f32, f32), y: f32) -> f32 {
 
 /// The automation a track's lane draws: its view's, or volume on the tracks that always show it.
 pub(super) fn shown_automation(track: &Track) -> Option<AutoParam> {
-    soundcraft_model::parse_auto_param(&track.view)
-        .or_else(|| matches!(track.kind, TrackKind::Master | TrackKind::Aux | TrackKind::Vca).then_some(AutoParam::Volume))
+    lane_automation(track).or_else(|| matches!(track.kind, TrackKind::Master | TrackKind::Aux | TrackKind::Vca).then_some(AutoParam::Volume))
 }
 
 /// The drawn breakpoint nearest `pos`, within grabbing distance.

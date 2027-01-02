@@ -248,9 +248,10 @@ fn a_group_letter_right_after_a_change_of_window_reaches_groups_opened_again_in_
     assert_eq!(drums(&h), !before);
 }
 
-/// The hyphen of a clip name is typed into the list too: it is no Nudge, and the number after it still counts.
+/// The hyphen, `+` or `=` of a clip name is typed into the list too: it is no Nudge and no step of the Grid value, and
+/// the number after it still counts.
 #[test]
-fn a_hyphen_in_a_clip_name_does_not_nudge_the_clip() {
+fn a_separator_in_a_clip_name_does_not_nudge_the_clip() {
     let mut h = harness();
     let id = {
         let s = h.state_mut().engine.session_mut();
@@ -266,21 +267,31 @@ fn a_hyphen_in_a_clip_name_does_not_nudge_the_clip() {
     h.run_steps(3);
     press(&mut h, Key::Z);
     assert_eq!(selected(&h), ["Zulu-2"]);
-    press(&mut h, Key::Minus);
-    let start = h.state().engine.session().find_clip(id).unwrap().1.start;
-    assert_eq!(start, 10_000_000, "the hyphen belongs to the name");
+    let grid = h.state().engine.session().edit.grid.label();
+    for (key, mods) in [
+        (Key::Minus, Modifiers::NONE),
+        (Key::Plus, Modifiers::NONE),
+        (Key::Equals, Modifiers::NONE),
+        (Key::Equals, Modifiers::SHIFT),
+        (Key::Plus, Modifiers::SHIFT),
+    ] {
+        h.key_press_modifiers(mods, key);
+        h.run_steps(2);
+        let s = h.state().engine.session();
+        assert_eq!((s.find_clip(id).unwrap().1.start, s.edit.grid.label()), (10_000_000, grid.clone()), "{key:?} {mods:?} belongs to the name");
+    }
     let names = |h: &mut Harness<'static, SoundApp>, name: &str| {
         let s = h.state_mut().engine.session_mut();
         let track = s.tracks.iter().position(|t| t.clips().iter().any(|c| c.id == id)).unwrap();
         s.tracks[track].playlist_mut().unwrap().clips.iter_mut().find(|c| c.id == id).unwrap().name = name.into();
         h.run_steps(3);
     };
-    names(&mut h, "Zulu-Two_3");
-    // The typing goes on from the Z and the hyphen above.
-    for key in [Key::U, Key::L, Key::U, Key::Minus, Key::T, Key::W, Key::O, Key::Minus, Key::Num3] {
+    names(&mut h, "Zulu+Two_3");
+    // The typing goes on from the Z and the separators above.
+    for key in [Key::U, Key::L, Key::U, Key::Plus, Key::T, Key::W, Key::O, Key::Minus, Key::Num3] {
         press(&mut h, key);
     }
-    assert_eq!(h.state().ui.status, "Selected Zulu-Two_3", "the last character found it again");
+    assert_eq!(h.state().ui.status, "Selected Zulu+Two_3", "the last character found it again");
 }
 
 /// Enter on the a-z button gives the Keyboard Focus back, so a letter after it in the same pass is no group key.

@@ -18,6 +18,13 @@ impl SoundApp {
         self.test_clock = Some(base.checked_add(by).unwrap_or(base));
     }
 
+    /// Waits until the autosaves already handed over are on disk. It starts none itself. Tests that read the autosave
+    /// folder wait here, as on Windows a file held open in it can make the write fail.
+    #[doc(hidden)]
+    pub fn finish_autosaves(&self) -> Result<(), String> {
+        self.autosaver.as_ref().map_or(Ok(()), |w| w.flush().map_err(|e| e.to_string()))
+    }
+
     /// The viewport geometry new captures are bound to. Raw-input geometry wins because it is
     /// refreshed on hidden logic-only ticks; the UI input is a fallback for harnesses without a
     /// raw-input hook.
@@ -134,6 +141,10 @@ impl SoundApp {
             "ui": self.ui,
             "window_size": [size.x, size.y],
             "playing": self.is_playing(),
+            "recording": self.engine.transport.recording,
+            "record_ready": self.record_ready(),
+            // The Record buttons: lit while recording, flashing in Record Ready.
+            "record_button": if self.engine.transport.recording { "lit" } else if self.record_ready() { "flashing" } else { "off" },
             "position": self.position(),
             "dialog": self.dialogs.open_name(),
             "opening": self.opening.inspect(),
@@ -147,6 +158,8 @@ impl SoundApp {
             "midi_output_error": self.player.as_ref().and_then(|p| p.midi_output_error()),
             "midi_output_status": self.player.as_ref().map(|p| p.midi_sync_status()),
             "status": self.ui.status,
+            // The AFL/PFL listen bus's peak on each channel of its path, as last taken from playback.
+            "listen_peaks": self.meter_snapshot.listen.to_vec(),
         })
     }
 }

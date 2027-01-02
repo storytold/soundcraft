@@ -5,7 +5,7 @@
 use craft_audio::AudioBuffer;
 use serde_json::json;
 use soundcraft_engine::Engine;
-use soundcraft_model::{AutoParam, ChannelFormat, Clip, SourceAudio, SourceId, TrackKind};
+use soundcraft_model::{AutoParam, AutomationLane, ChannelFormat, Clip, Insert, SourceAudio, SourceId, TrackKind};
 use soundcraft_time::Range;
 use std::path::Path;
 use std::sync::Arc;
@@ -13,7 +13,7 @@ use std::sync::Arc;
 #[path = "../../../clap-host/tests/common/install.rs"]
 mod install;
 
-fn install_fixture() {
+pub(crate) fn install_fixture() {
     static ONCE: std::sync::Once = std::sync::Once::new();
     ONCE.call_once(install_fixture_now);
 }
@@ -34,8 +34,9 @@ fn install_fixture_now() {
     let dir = Path::new(env!("CARGO_TARGET_TMPDIR")).join(format!("engine-clap-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&dir);
     std::fs::create_dir_all(&dir).unwrap();
-    install::build_and_copy(&manifest, &target, lib, &dir.join("Fixture.clap"));
-    assert_eq!(soundcraft_clap_host::add_search_dir(&dir), 11);
+    install::build_and_copy(&manifest, &target, lib, &dir.join("Fixture.clap"), &[]);
+    // The plugins it exports are checked by id below (their count belongs to the clap-host tests).
+    assert!(soundcraft_clap_host::add_search_dir(&dir) > 0);
 }
 
 #[test]
@@ -69,6 +70,42 @@ fn clap_insert_renders_through_the_mix() {
     assert!(e.session().track(t).and_then(|tr| tr.mixer.inserts[0].as_ref()).is_some_and(|ins| !ins.params.contains_key("Gain")));
     let unity = soundcraft_mix::render_range(e.session(), Range::new(0, 4800), 512)[0][2000];
     assert!((unity - dry).abs() < 1e-4, "dry {dry} unity {unity}");
+}
+
+/// The plugin gets the values inside the block at their own samples, so its sound doesn't depend on
+/// the block size, and a jump in the lane is heard where it is drawn.
+#[test]
+fn a_clap_plugin_follows_its_lane_inside_the_block() {
+    install_fixture();
+    let mut e = Engine::default();
+    let s = e.session_mut();
+    let t = s.add_track(TrackKind::Audio, ChannelFormat::Mono, None);
+    s.pool.insert(SourceId(77), Arc::new(SourceAudio::new(AudioBuffer { sample_rate: 48_000, channels: vec![vec![0.25; 4800]] })));
+    let id = s.new_clip_id();
+    s.track_mut(t).unwrap().playlist_mut().unwrap().clips.push(Clip::audio(id, "dc", SourceId(77), 0, 0, 4800));
+    e.execute("mix.insert", &json!({"track": t.0, "plugin": "clap:org.soundcraft.test.gain"})).unwrap();
+    for (at, value) in [(500, 0.5), (2_500, 1.5), (3_333, 1.5), (3_334, 0.5)] {
+        e.execute("automation.set_point", &json!({"track": t.0, "param": "plugin:a:7", "at": at, "value": value})).unwrap();
+    }
+    let render = |block| soundcraft_mix::render_range(e.session(), Range::new(0, 4800), block).swap_remove(0);
+    let whole = render(1024);
+    assert!(whole[600..2_500].windows(65).step_by(64).all(|w| w[64] > w[0]), "it rises all along the ramp");
+    // The fixture reports three samples of latency but doesn't delay its sound, so it comes out early.
+    assert!(whole[3_330] > 2.0 * whole[3_331], "{} then {}", whole[3_330], whole[3_331]);
+    for block in [64, 333] {
+        assert!(render(block).iter().zip(&whole).all(|(a, b)| (a - b).abs() < 1e-6), "block {block}");
+    }
+    // Behind a plugin that makes the sound late, the values go to the same sound.
+    let tr = e.session_mut().track_mut(t).unwrap();
+    let mut delay = Insert::new("compressor");
+    delay.params.extend([("ratio".into(), 1.0), ("lookahead".into(), 100.0 / 48.0)]);
+    tr.mixer.inserts.swap(0, 1);
+    tr.mixer.inserts[0] = Some(delay);
+    tr.automation[0].param = AutoParam::Plugin { slot: 1, param: "7".into() };
+    for block in [64, 1024] {
+        let late = soundcraft_mix::render_range(e.session(), Range::new(0, 4800), block).swap_remove(0);
+        assert!(late.iter().zip(&whole).take(4_700).all(|(a, b)| (a - b).abs() < 1e-4), "late, block {block}");
+    }
 }
 
 #[test]
@@ -205,10 +242,10 @@ fn clips_moved_to_another_track_bring_no_automation_of_a_parameter_the_plugin_th
     }
 }
 
-/// What the other track can't take stays on the old one, unless later clips close up over its time.
+/// A refused parameter stays on the old track. Clips that close up keep the level of both parameters.
 #[test]
 fn a_clip_shuffled_to_another_track_leaves_behind_what_the_plugin_there_does_not_automate() {
-    for (closes, left) in [(false, Some(1)), (true, Some(0))] {
+    for closes in [false, true] {
         let (mut e, [from, to], clip) = a_clip_with_plugin_automation_beside_the_fixture();
         if closes {
             let s = e.session_mut();
@@ -219,7 +256,12 @@ fn a_clip_shuffled_to_another_track_leaves_behind_what_the_plugin_there_does_not
         let r = e.execute("edit.move_clips", &json!({"clips": [clip.0], "track": to.0, "by": 0})).unwrap();
         assert_eq!((&r["moved"], &r["skipped_lanes"]), (&json!(1), &json!(1)), "closes up: {closes}");
         assert_eq!(mode_and_gain_points(&e, to, 0), [None, Some(1)], "closes up: {closes}");
-        assert_eq!(mode_and_gain_points(&e, from, 0), [left, Some(0)], "closes up: {closes}");
+        assert_eq!(mode_and_gain_points(&e, from, 0), [Some(1), Some(usize::from(closes))], "closes up: {closes}");
+        let source = e.session().track(from).unwrap();
+        for (id, at) in [("3", if closes { Some(0) } else { Some(500) }), ("7", closes.then_some(0))] {
+            let lane = source.lane(&AutoParam::Plugin { slot: 0, param: id.into() }).unwrap();
+            assert_eq!(lane.points.first().map(|p| (p.at, p.value)), at.map(|at| (at, 1.0)), "parameter {id}, closes up: {closes}");
+        }
     }
 }
 
@@ -261,6 +303,110 @@ fn a_track_that_is_left_and_reached_at_once_keeps_what_its_clip_could_not_take_a
     }
 }
 
+/// While a plugin is switched off nobody knows where its settings stand, so there is no value to go back to around the
+/// clip: an empty lane stays empty. A lane that has points gives its own.
+#[test]
+fn a_switched_off_plugin_gets_automation_from_another_track_only_where_it_has_some() {
+    use soundcraft_dsp::plugin_activity::{Action, Note, hold};
+    // Holds are for the whole process: a plugin no other test here uses.
+    hold(&[Note { plugin: "Fixture Wide 49 ports".into(), format: "CLAP".into(), action: Action::SetUp }]);
+    for (how, params) in [
+        ("edit.paste", json!({"at": 2000})),
+        ("edit.paste", json!({"at": 2000, "copied_with": "edit.copy_all_automation"})),
+        ("edit.move_clips", json!({"by": 0})),
+        ("edit.move_clips", json!({"by": 0, "copy": true})),
+        ("edit.move_clips_down", json!({})),
+    ] {
+        for mode in ["slip", "shuffle"] {
+            let what = format!("{how} {params} {mode}");
+            let (mut e, [from, to], clip) = a_clip_with_plugin_automation_beside_the_fixture();
+            let slot = &mut e.session_mut().track_mut(to).unwrap().mixer.inserts[0];
+            *slot = Some(soundcraft_model::Insert::new("clap:org.soundcraft.test.wide49ports"));
+            let mut lane = AutomationLane::new(AutoParam::Plugin { slot: 0, param: "7".into() });
+            lane.set_point(9000, 0.25);
+            e.session_mut().track_mut(to).unwrap().automation.push(lane);
+            e.execute("edit.mode", &json!({"mode": mode})).unwrap();
+            let mut params = params.clone();
+            if how == "edit.paste" {
+                let copy = params.as_object_mut().unwrap().remove("copied_with");
+                let copy = copy.as_ref().and_then(|c| c.as_str()).unwrap_or("edit.copy");
+                e.execute(copy, &json!({"tracks": [from.0], "start": 0, "end": 1000})).unwrap();
+                params["tracks"] = json!([to.0]);
+            } else {
+                params["clips"] = json!([clip.0]);
+                params["track"] = json!(to.0);
+            }
+            let r = e.execute(how, &params).unwrap();
+            assert_eq!(r["skipped_lanes"], 1, "{what}");
+            let [mode, gain] = mode_and_gain_points(&e, to, 0);
+            assert!(mode.unwrap_or(0) == 0 && gain > Some(1), "{what}: {mode:?}, {gain:?}");
+            assert!(e.session().find_clip(clip).is_some(), "{what}");
+            let lane = e.session().track(to).unwrap().lane(&AutoParam::Plugin { slot: 0, param: "7".into() }).unwrap();
+            assert!(lane.points.iter().all(|p| p.value == 1.0 || p.value == 0.25), "{what}: {:?}", lane.points);
+        }
+    }
+}
+
+/// Clips of two tracks go one track down each. What a clip brings must not be lost because the track it goes to gave its
+/// own automation away in the same move.
+#[test]
+fn two_clips_shuffled_down_together_lose_no_automation_to_a_switched_off_plugin() {
+    use soundcraft_dsp::plugin_activity::{Action, Note, hold};
+    // Holds are for the whole process: a plugin no other test here uses.
+    hold(&[Note { plugin: "Fixture Wide 49 ports".into(), format: "CLAP".into(), action: Action::SetUp }]);
+    let (mut e, [_, to], clip) = a_clip_with_plugin_automation_beside_the_fixture();
+    let gain = AutoParam::Plugin { slot: 0, param: "7".into() };
+    let s = e.session_mut();
+    s.edit.automation_follows_edit = true;
+    let last = s.add_track(TrackKind::Audio, ChannelFormat::Mono, Some("Last"));
+    let second = s.new_clip_id();
+    let t = s.track_mut(to).unwrap();
+    t.mixer.inserts[0] = Some(Insert::new("clap:org.soundcraft.test.wide49ports"));
+    t.playlist_mut().unwrap().clips = vec![Clip::audio(second, "dc", SourceId(77), 0, 0, 1000)];
+    t.automation.clear();
+    t.lane_mut(&gain).set_point(500, 0.25);
+    e.execute("edit.mode", &json!({"mode": "shuffle"})).unwrap();
+    let r = e.execute("edit.move_clips", &json!({"clips": [clip.0, second.0], "track": to.0, "by": 0})).unwrap();
+    assert_eq!(r["moved"], 2);
+    let values = |e: &Engine| {
+        let lanes = e.session().tracks.iter().filter_map(|t| t.lane(&gain));
+        lanes.flat_map(|l| l.points.iter().map(|p| p.value)).collect::<Vec<_>>()
+    };
+    let kept = values(&e);
+    assert!(kept.contains(&1.0) && kept.contains(&0.25), "{kept:?}: {r}");
+    assert!(e.session().track(last).unwrap().lane(&gain).is_some_and(|l| l.points.iter().any(|p| p.value == 0.25)));
+}
+
+/// A bounce, stems and a commit without a plugin that is switched off say so in their `warning`, as they do for one that
+/// could not be loaded.
+#[test]
+fn a_render_without_a_switched_off_plugin_warns() {
+    use soundcraft_dsp::plugin_activity::{Action, Note, hold};
+    install_fixture();
+    // Holds are for the whole process: a plugin no other test here uses.
+    hold(&[Note { plugin: "Fixture Reporter".into(), format: "CLAP".into(), action: Action::SetUp }]);
+    let dir = Path::new(env!("CARGO_TARGET_TMPDIR")).join(format!("left-out-warning-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let mut e = Engine::default();
+    let s = e.session_mut();
+    let t = s.add_track(TrackKind::Audio, ChannelFormat::Mono, Some("Vox"));
+    s.pool.insert(SourceId(77), Arc::new(SourceAudio::new(AudioBuffer { sample_rate: 48_000, channels: vec![vec![0.25; 4800]] })));
+    let id = s.new_clip_id();
+    s.track_mut(t).unwrap().playlist_mut().unwrap().clips.push(Clip::audio(id, "dc", SourceId(77), 0, 0, 4800));
+    s.track_mut(t).unwrap().mixer.inserts[0] = Some(Insert::new("clap:org.soundcraft.test.reporter"));
+    for (command, params) in [
+        ("file.bounce_mix", json!({"path": dir.join("Mix.wav"), "end": 4800})),
+        ("file.bounce_stems", json!({"dir": dir, "end": 4800})),
+        ("track.commit", json!({"tracks": [t.0]})),
+    ] {
+        let r = e.execute(command, &params).unwrap();
+        assert_eq!(r["left_out"], json!(["Fixture Reporter"]), "{command}: {r}");
+        assert!(r["warning"].as_str().is_some_and(|w| w.contains("Fixture Reporter, switched off after a crash")), "{command}: {r}");
+        assert!(r.get("missing_plugins").is_none(), "{command}: {r}");
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 /// Such automation can be there from before the plugin was, and it stays with the clip it is under.
 #[test]
 fn a_clip_shuffled_along_its_track_keeps_automation_of_a_parameter_the_plugin_there_does_not_automate() {
@@ -276,7 +422,7 @@ fn a_clip_shuffled_along_its_track_keeps_automation_of_a_parameter_the_plugin_th
     let track = e.session().track(track).unwrap();
     for id in ["3", "7"] {
         let points = &track.lane(&AutoParam::Plugin { slot: 0, param: id.into() }).unwrap().points;
-        assert_eq!(points.iter().map(|p| p.at).collect::<Vec<_>>(), [1500], "parameter {id}");
+        assert_eq!(points.iter().map(|p| (p.at, p.value)).collect::<Vec<_>>(), [(0, 1.0), (1500, 1.0)], "parameter {id}");
     }
 }
 
@@ -315,7 +461,7 @@ fn clap_state_is_captured_stored_and_restored_before_the_first_block() {
     let mut io = vec![vec![0.0f32; 64]];
     p.process(&mut io, 64);
     let mut reader = p.state_reader().unwrap();
-    eng.adopt(vec![soundcraft_mix::PreparedInstance { track: t, slot: 0, id: gain.into(), ch: 1, plugin: p }]);
+    eng.adopt(vec![soundcraft_mix::PreparedInstance { track: t, slot: 0, id: gain.into(), ch: 1, plugin: p, values: None }]);
     eng.ensure_synced(e.session());
     let blob = reader.save_state().unwrap();
     e.execute("mix.insert_state", &json!({"track": t.0, "slot": 0, "state": soundcraft_model::b64::encode(&blob)})).unwrap();
@@ -420,6 +566,152 @@ fn undoing_the_first_param_edit_is_heard_on_the_same_engine() {
     let restored = live_tail(&mut eng, e.session());
     assert!((restored - factory).abs() < factory.abs() * 0.05, "restored {restored} factory {factory} silenced {silenced}");
     assert!((restored - silenced).abs() > factory.abs() * 0.5, "undo left the silenced value");
+}
+
+/// A song with a hosted effect and a hosted instrument sounds the same after it is saved and opened again, in either
+/// format: the effect keeps the settings only the plugin knows (its saved state), the ones the session holds and its
+/// automation, and the instrument is heard (and, for CLAP, keeps its Volume value).
+#[test]
+fn a_song_with_hosted_plugins_sounds_the_same_after_it_is_saved_and_opened() {
+    use soundcraft_midi::{Note, Sequence};
+    install_fixture();
+    let _catalog = own_catalog();
+    let vst3 = |name| format!("vst3:{}", crate::plugin_presets::class_of(name));
+    for (format, gain, synth) in [
+        ("CLAP", "clap:org.soundcraft.test.gain".to_string(), "clap:org.soundcraft.test.synth".to_string()),
+        ("VST3", vst3("Fixture Gain"), vst3("Fixture Synth")),
+    ] {
+        const LEN: i64 = 9600;
+        let mut e = Engine::default();
+        let s = e.session_mut();
+        let vox = s.add_track(TrackKind::Audio, ChannelFormat::Stereo, None);
+        let noise: Vec<f32> = (0..LEN).map(|i| ((i * 7919) % 1000) as f32 / 4000.0 - 0.1).collect();
+        let audio = AudioBuffer { sample_rate: 48_000, channels: vec![noise.clone(), noise] };
+        let source = soundcraft_engine::io::add_source(s, "noise", audio, None, soundcraft_model::FileFormat::Wav);
+        let id = s.new_clip_id();
+        s.track_mut(vox).unwrap().playlist_mut().unwrap().clips.push(Clip::audio(id, "noise", source, 0, 0, LEN));
+        let keys = s.add_track(TrackKind::Instrument, ChannelFormat::Stereo, None);
+        let mut seq = Sequence::default();
+        seq.notes.push(Note { pitch: 60, velocity: 100, release_velocity: 64, channel: 0, start: 0, length: 480 });
+        let id = s.new_clip_id();
+        s.track_mut(keys).unwrap().playlist_mut().unwrap().clips.push(Clip::midi(id, "n", 0, LEN, seq));
+        let sound = |e: &Engine| soundcraft_mix::render_range(e.session(), Range::new(0, LEN), 512);
+        let without_instrument = sound(&e);
+        e.execute("mix.instrument", &json!({"track": keys.0, "plugin": synth})).unwrap();
+        let with_instrument = sound(&e);
+        assert_ne!(with_instrument, without_instrument, "{format}: the instrument is heard");
+        if format == "CLAP" {
+            e.execute("mix.insert_params", &json!({"track": keys.0, "slot": "instrument", "params": {"12": 0.5}})).unwrap();
+            let quieter = sound(&e);
+            assert_ne!(quieter, with_instrument, "{format}: the instrument's value is heard");
+        }
+        for slot in 0..3 {
+            e.execute("mix.insert", &json!({"track": vox.0, "slot": slot, "plugin": gain})).unwrap();
+        }
+        let plain = sound(&e);
+
+        // Slot a: turned in the plugin's own window, so only its state has it. Slot b: a lane. Slot c: a value of the session.
+        let mut live = soundcraft_mix::create_instance(&gain, None, 48_000.0, 512, 2).unwrap().plugin;
+        assert!(live.set_param("7", 1.5));
+        live.process(&mut [vec![0.0; 64], vec![0.0; 64]], 64);
+        let state = live.save_state().unwrap();
+        e.execute("mix.insert_state", &json!({"track": vox.0, "slot": 0, "state": soundcraft_model::b64::encode(&state)})).unwrap();
+        e.session_mut().track_mut(vox).unwrap().mixer.inserts[0].as_mut().unwrap().params.clear();
+        let turned = sound(&e);
+        assert_ne!(turned, plain, "{format}: the state is heard");
+        e.execute("automation.set_point", &json!({"track": vox.0, "param": "plugin:b:7", "at": 0, "value": 1.0})).unwrap();
+        e.execute("automation.set_point", &json!({"track": vox.0, "param": "plugin:b:7", "at": LEN / 2, "value": 0.25})).unwrap();
+        let automated = sound(&e);
+        assert_ne!(automated, turned, "{format}: the automation is heard");
+        e.execute("mix.insert_param", &json!({"track": vox.0, "slot": 2, "param": "7", "value": 0.4})).unwrap();
+        let before = sound(&e);
+        assert_ne!(before, automated, "{format}: the session's value is heard");
+
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("Song.scraft");
+        e.execute("session.save_as", &json!({"path": path})).unwrap();
+        let mut opened = Engine::default();
+        opened.execute("session.open", &json!({"path": path})).unwrap();
+        assert!(sound(&opened) == before, "{format}: the opened song sounds the same, to the sample");
+    }
+}
+
+/// A plugin that saves a setting another way than it takes it (the fixture's mode B) sounds the same
+/// after the session is opened again: a stored value its state already holds is not sent on top.
+/// One changed since is, and so is an automated one.
+#[test]
+fn values_a_saved_state_holds_are_not_sent_on_top_of_it() {
+    install_fixture();
+    let gain = "clap:org.soundcraft.test.gain";
+    let mut e = Engine::default();
+    let s = e.session_mut();
+    let t = s.add_track(TrackKind::Audio, ChannelFormat::Mono, None);
+    s.pool.insert(SourceId(81), Arc::new(SourceAudio::new(AudioBuffer { sample_rate: 48_000, channels: vec![vec![0.25; 4800]] })));
+    let id = s.new_clip_id();
+    s.track_mut(t).unwrap().playlist_mut().unwrap().clips.push(Clip::audio(id, "dc", SourceId(81), 0, 0, 4800));
+    let at = |s: &soundcraft_model::Session| soundcraft_mix::render_range(s, Range::new(0, 4800), 512)[0][2000];
+    let dry = at(e.session());
+    let near = |s: &soundcraft_model::Session, want: f32| {
+        let got = at(s) / dry;
+        assert!((got - want).abs() < 1e-3, "{got}, not {want}");
+    };
+    e.execute("mix.insert", &json!({"track": t.0, "plugin": gain, "params": {"7": 0.5, "3": 1.0}})).unwrap();
+    near(e.session(), 0.5);
+
+    // As the app does: a live instance plays, and its state is stored with what it said it had.
+    let mut eng = soundcraft_mix::MixEngine::new(48_000.0, 512);
+    eng.set_external_instances(true);
+    let start = |eng: &mut soundcraft_mix::MixEngine, e: &Engine| {
+        let spec = soundcraft_mix::instance_specs(e.session()).remove(0);
+        let mut made = soundcraft_mix::create_spec_instance(&spec, e.session(), 48_000.0, 512).unwrap();
+        let live = (made.plugin.state_reader().unwrap(), Arc::clone(&made.values));
+        let (plugin, values) = (made.plugin, Some(made.values));
+        eng.adopt(vec![soundcraft_mix::PreparedInstance { track: t, slot: 0, id: spec.id, ch: spec.ch, plugin, values }]);
+        live
+    };
+    let store = |e: &mut Engine, live: &mut (Box<dyn soundcraft_dsp::PluginStateReader>, Arc<soundcraft_mix::LiveValues>)| {
+        let values: serde_json::Map<_, _> = live.1.played().into_iter().map(|(id, v)| (id.to_string(), json!(v))).collect();
+        let state = soundcraft_model::b64::encode(&live.0.save_state().unwrap());
+        let generation = e.state_generation(t, 0);
+        e.execute("mix.insert_state", &json!({"track": t.0, "slot": 0, "state": state, "generation": generation, "values": values})).unwrap();
+    };
+    let edit = |e: &mut Engine, v: f32| e.execute("mix.insert_param", &json!({"track": t.0, "slot": 0, "param": "7", "value": v})).unwrap();
+    let mut live = start(&mut eng, &e);
+    live_tail(&mut eng, e.session());
+    store(&mut e, &mut live);
+    near(e.session(), 0.5);
+    let path = std::env::temp_dir().join(format!("soundcraft-settled-{}.scraft", std::process::id()));
+    std::fs::write(&path, e.session().to_json().unwrap()).unwrap();
+    let reopened = soundcraft_model::Session::from_json(&std::fs::read_to_string(&path).unwrap()).unwrap();
+    let _ = std::fs::remove_file(&path);
+    assert!(!reopened.edit.flags.is_empty());
+
+    // The instance made from the state plays on alike, and storing its state again changes nothing.
+    let mut live = start(&mut eng, &e);
+    assert!((live_tail(&mut eng, e.session()) / dry - 0.5).abs() < 1e-3);
+    store(&mut e, &mut live);
+    near(e.session(), 0.5);
+
+    // Another value changed while nothing plays brings nothing else back.
+    e.execute("mix.insert_param", &json!({"track": t.0, "slot": 0, "param": "3", "value": 0.0})).unwrap();
+    store(&mut e, &mut live);
+    assert_eq!(soundcraft_mix::settled_values(e.session(), t, 0), [("7".to_string(), 0.5)]);
+    assert!(e.undo());
+
+    // Changed while nothing plays: the state read then lacks it, so it is sent on top.
+    edit(&mut e, 0.75);
+    store(&mut e, &mut live);
+    near(e.session(), 1.5);
+    // Undone, the values are again those the state holds.
+    assert!(e.undo());
+    near(e.session(), 0.5);
+
+    // A lane is sent, whatever the state holds, and so is the stored value once it is gone.
+    let mut automated = e.session().clone();
+    let mut lane = soundcraft_model::AutomationLane::new(soundcraft_model::AutoParam::Plugin { slot: 0, param: "7".into() });
+    lane.set_point(0, 0.5);
+    automated.track_mut(t).unwrap().automation = vec![lane];
+    near(&automated, 1.0);
 }
 
 /// Automation into a hosted plugin through the commands a user runs: a lane addressed by the
@@ -640,4 +932,101 @@ fn a_mono_in_clap_plugin_makes_a_mono_aux_stereo_and_hears_both_sides() {
     assert!(out[0][2000].abs() > 0.01 && out[1][2000].abs() > 0.01, "the right side of the bus is heard: {} {}", out[0][2000], out[1][2000]);
     assert!(e.undo());
     assert_eq!(e.session().track(aux).unwrap().format, ChannelFormat::Mono);
+}
+
+/// A trim of a hosted parameter starts from what the plugin plays, or is refused: never from a default nobody chose.
+#[test]
+fn trimming_an_unstored_hosted_param_does_not_start_from_the_reported_default() {
+    install_fixture();
+    let mut e = Engine::default();
+    let s = e.session_mut();
+    let t = s.add_track(TrackKind::Audio, ChannelFormat::Mono, None);
+    s.pool.insert(SourceId(81), Arc::new(SourceAudio::new(AudioBuffer { sample_rate: 48_000, channels: vec![vec![0.25; 4800]] })));
+    let id = s.new_clip_id();
+    s.track_mut(t).unwrap().playlist_mut().unwrap().clips.push(Clip::audio(id, "dc", SourceId(81), 0, 0, 4800));
+    let at = |s: &soundcraft_model::Session| soundcraft_mix::render_range(s, Range::new(0, 4800), 512)[0][2000];
+    let dry = at(e.session());
+    e.execute("mix.insert", &json!({"track": t.0, "slot": 0, "plugin": "clap:org.soundcraft.test.gain"})).unwrap();
+    // Its own window set the gain to 0.5, which only its state holds.
+    let state: Vec<u8> = [0.5f64, 0.0].iter().flat_map(|v| v.to_le_bytes()).collect();
+    e.execute("mix.insert_state", &json!({"track": t.0, "slot": 0, "state": soundcraft_model::b64::encode(&state)})).unwrap();
+    let own = at(e.session());
+    assert!((own - 0.5 * dry).abs() < 1e-3, "own {own} dry {dry}");
+    let done = e.execute("automation.trim", &json!({"track": t.0, "param": "plugin:a:7", "delta": -0.1}));
+    let trimmed = at(e.session());
+    let still = done.is_err() && (trimmed - own).abs() < 1e-3;
+    assert!(still || (trimmed - 0.4 * dry).abs() < 1e-3, "a trim by -0.1 took the gain from {} to {}", own / dry, trimmed / dry);
+}
+
+/// Two tracks with a clip each, the first through a hosted gain and the second through a hosted plugin
+/// that only finds its latency while it runs.
+fn two_hosted_tracks(len: usize) -> (Engine, [u64; 2]) {
+    let mut e = Engine::default();
+    let s = e.session_mut();
+    let tone = (0..len).map(|i| (i as f32 * 0.03).sin() * 0.25).collect();
+    s.pool.insert(SourceId(77), Arc::new(SourceAudio::new(AudioBuffer { sample_rate: 48_000, channels: vec![tone] })));
+    let tracks = [0, 1].map(|_| {
+        let t = s.add_track(TrackKind::Audio, ChannelFormat::Mono, None);
+        let id = s.new_clip_id();
+        s.track_mut(t).unwrap().playlist_mut().unwrap().clips.push(Clip::audio(id, "tone", SourceId(77), 0, 0, len as i64));
+        t.0
+    });
+    // (Mode C is the one with the late latency)
+    for (t, mode) in tracks.into_iter().zip([0.0, 2.0]) {
+        e.execute("mix.insert", &json!({"track": t, "plugin": "clap:org.soundcraft.test.gain", "params": {"7": 2.0, "3": mode}})).unwrap();
+    }
+    (e, tracks)
+}
+
+/// Commit on a worker thread, with the hosted plugins rendered here a slice at a time, makes the same
+/// audio as at once.
+#[test]
+fn a_commit_through_hosted_plugins_runs_apart_with_its_plugins_here() {
+    install_fixture();
+    // (more blocks than may wait for the worker)
+    let (mut at_once, tracks) = two_hosted_tracks(200_000);
+    let mut e = Engine::new(at_once.session().clone());
+    let params = json!({"tracks": tracks});
+    let answer = at_once.execute("track.commit", &params).unwrap();
+
+    let mut work = e.work("track.commit", &params).unwrap();
+    let mut hosted = work.hosted().unwrap();
+    let worker = std::thread::spawn(move || work.run());
+    let mut slices = 0;
+    while !worker.is_finished() {
+        let mut blocks = 0;
+        let more = hosted.step(|| {
+            blocks += 1;
+            blocks < 8
+        });
+        slices += usize::from(more);
+        std::thread::yield_now();
+    }
+    assert!(slices > 10, "it came in {slices} slices");
+    let done = worker.join().unwrap().unwrap();
+    assert!(e.offer_work(done));
+    assert_eq!(e.execute("track.commit", &params).unwrap(), answer);
+    assert!(e.session().tracks == at_once.session().tracks && e.session().tracks.len() == 4);
+    let audio = |e: &Engine| e.session().sources.iter().map(|s| e.session().pool.get(s.id).unwrap().buffer.channels.clone()).collect::<Vec<_>>();
+    assert!(audio(&e) == audio(&at_once), "it sounds different");
+    assert!(audio(&e).iter().all(|c| c[0].iter().any(|x| x.abs() > 0.1)));
+}
+
+/// Cancel and Quit let go of the half that renders: the worker stops, and nothing comes of it.
+#[test]
+fn a_commit_stops_when_its_hosted_plugins_are_dropped() {
+    install_fixture();
+    let (e, tracks) = two_hosted_tracks(400_000);
+    for slices in [0, 1] {
+        let mut work = e.work("track.commit", &json!({"tracks": tracks})).unwrap();
+        let mut hosted = work.hosted().unwrap();
+        let worker = std::thread::spawn(move || work.run());
+        for _ in 0..slices {
+            while !hosted.step(|| false) {
+                std::thread::yield_now();
+            }
+        }
+        drop(hosted);
+        assert!(worker.join().unwrap().is_err_and(|e| e.to_string().contains("cancelled")), "after {slices} slices");
+    }
 }

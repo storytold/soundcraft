@@ -146,7 +146,9 @@ pub(super) fn translate(source: &str) -> Option<&'static str> {
         "Backup Every" => "Copia de seguridad cada",
         "Basics" => "Básico",
         "Beat Detective" => "Beat Detective",
-        "Bounced {} (peak {:.1} dBFS, {:.1} LUFS)" => "Bounce de {} terminado (pico {:.1} dBFS, {:.1} LUFS)",
+        "Bounced {} (peak {:.1} dBFS, {:.1} LUFS, true peak {:.1} dBTP)" => {
+            "Bounce de {} terminado (pico {:.1} dBFS, {:.1} LUFS, pico real {:.1} dBTP)"
+        }
         "Bouncing {} ({:.0}%)" => "Bounce de {} en curso ({:.0}%)",
         "Bus name: {name}" => "Nombre del bus: {name}",
         "C3" => "C3",
@@ -924,6 +926,14 @@ pub(super) fn translate(source: &str) -> Option<&'static str> {
         "Delay (ticks)" => "Retardo (ticks)",
         "Delay Compensation" => "Compensación de retardo",
         "Delay compensation" => "Compensación de retardo",
+        "Memory: SoundCraft {}; session audio in memory {:.1} MB; disk read-ahead {:.1} MB" => {
+            "Memoria: SoundCraft {}; audio de la sesión en memoria {:.1} MB; lectura anticipada del disco {:.1} MB"
+        }
+        "{:.0} MB" => "{:.0} MB",
+        "Disk: {} files played from disk; {} samples read late, {} reads failed" => {
+            "Disco: {} archivos reproducidos desde el disco; {} muestras leídas tarde, {} lecturas fallidas"
+        }
+        "not reported" => "no indicado",
         "Delete" => "Eliminar",
         "Delete Group" => "Eliminar grupo",
         "Delete Memory Location" => "Eliminar ubicación de memoria",
@@ -998,6 +1008,7 @@ pub(super) fn translate(source: &str) -> Option<&'static str> {
         "end bpm " => "bpm final ",
         "End to Fill Selection" => "Final hasta llenar la selección",
         "End to Insertion" => "Final hasta el punto de inserción",
+        "Czech" => "Checo",
         "English" => "Inglés",
         "EQ" => "EQ",
         "EQ 1-Band" => "EQ 1-Band",
@@ -1102,6 +1113,12 @@ pub(super) fn translate(source: &str) -> Option<&'static str> {
         "Hide" => "Ocultar",
         "Hide All Floating Windows" => "Ocultar todas las ventanas flotantes",
         "Hide automation" => "Ocultar la automatización",
+        "Hide Others" => "Ocultar otros",
+        "Hide SoundCraft" => "Ocultar SoundCraft",
+        "Quit SoundCraft" => "Salir de SoundCraft",
+        "Services" => "Servicios",
+        "Settings..." => "Ajustes...",
+        "Show All" => "Mostrar todo",
         "Hide Track" => "Ocultar pista",
         "High Freq" => "Frec agudos",
         "High Gain" => "Ganancia agudos",
@@ -1558,7 +1575,6 @@ pub(super) fn translate(source: &str) -> Option<&'static str> {
             "Vuelve a conectarlo y usa Reconectar el dispositivo de audio en Configuración › Motor de reproducción."
         }
         "Record" => "Grabar",
-        "Record (F12 or Cmd+Space)" => "Grabar (F12 o Cmd+Espacio)",
         "Record Enable" => "Habilitar grabación",
         "Record enable" => "Habilitar grabación",
         "Recorded {} clip(s)" => "{} clip(s) grabado(s)",
@@ -1689,6 +1705,7 @@ pub(super) fn translate(source: &str) -> Option<&'static str> {
         "Select All" => "Seleccionar todo",
         "Select an audio clip." => "Selecciona un clip de audio.",
         "Select an instrument track" => "Selecciona una pista de instrumento",
+        "Make the track active to use its instrument" => "Activa la pista para usar su instrumento",
         "Select Playlist" => "Seleccionar playlist",
         "Select Tracks in Group" => "Seleccionar las pistas del grupo",
         "Select/Split Notes..." => "Seleccionar/dividir notas...",
@@ -2190,7 +2207,7 @@ error_templates! {
     "`{k}` must be a whole number from 0 to {max}" => "`{k}` debe ser un número entero de 0 a {max}",
     "`{k}` must be text" => "`{k}` debe ser texto",
     "`{name}` is a hosted plugin; AudioSuite runs built-in plugins only (engine.plugins)" => "`{name}` es un plug-in alojado; AudioSuite solo ejecuta plug-ins integrados (engine.plugins)",
-    "`{path}` has no track named `{n}`" => "`{path}` no tiene ninguna pista llamada `{n}`",
+    "`{path}` has no track named `{name}`" => "`{path}` no tiene ninguna pista llamada `{name}`",
     "`{plugin}` has no parameter `{k}`" => "`{plugin}` no tiene el parámetro `{k}`",
     "`{plugin}` is not an instrument" => "`{plugin}` no es un instrumento",
     "`{name}` has more than a day of clips to scan" => "`{name}` tiene más de un día de clips que analizar",

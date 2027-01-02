@@ -4,7 +4,7 @@ use std::cell::{Cell, RefCell};
 
 use egui::accesskit::{Action, ActionRequest, NodeId, TreeId};
 use egui::{Event, Key, Modifiers, PointerButton, Pos2, RawInput, Rect, TouchPhase, ViewportCommand, ViewportId, ViewportInfo, pos2, vec2};
-use egui_kittest::Harness;
+use egui_kittest::{Harness, kittest::Queryable};
 use serde_json::json;
 use soundcraft_ui_egui::{MainWindow, Services, SoundApp, mix_window};
 
@@ -48,18 +48,22 @@ thread_local! {
     /// Whether the Mix window's last pass asked for the focus, and the comments field of Kick's strip in it.
     static MIX_ASKED: Cell<bool> = const { Cell::new(false) };
     static COMMENTS: Cell<Option<NodeId>> = const { Cell::new(None) };
+    /// Live AccessKit tree snapshot for the native Mix viewport (nodes by id, root id, focused id).
+    static MIX_TREE: RefCell<(std::collections::HashMap<NodeId, egui::accesskit::Node>, Option<NodeId>, Option<NodeId>)> =
+        RefCell::new((std::collections::HashMap::new(), None, None));
 }
 
 fn mix() -> ViewportId {
     ViewportId::from_hash_of("soundcraft.mix")
 }
 
-/// The input of `window`, with both windows as the OS shows them.
+/// The input of Edit, Mix, or a dialog in its own window.
 fn input(window: ViewportId, events: Vec<Event>) -> RawInput {
-    let info = |of| ViewportInfo { parent: (of == mix()).then_some(ViewportId::ROOT), focused: Some(of == FRONT.get()), ..Default::default() };
+    let info =
+        |of| ViewportInfo { parent: (of != ViewportId::ROOT).then_some(ViewportId::ROOT), focused: Some(of == FRONT.get()), ..Default::default() };
     RawInput {
         viewport_id: window,
-        viewports: [ViewportId::ROOT, mix()].map(|of| (of, info(of))).into_iter().collect(),
+        viewports: [ViewportId::ROOT, mix(), window].map(|of| (of, info(of))).into_iter().collect(),
         focused: window == FRONT.get(),
         screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(1600.0, 1000.0))),
         events,
@@ -76,14 +80,30 @@ fn asks_for_focus(output: &egui::FullOutput, window: ViewportId) -> bool {
 pub(crate) fn native_windows(ctx: &egui::Context) {
     ctx.set_embed_viewports(false);
     egui::Context::set_immediate_viewport_renderer(|ctx, viewport| {
-        let mut raw = input(viewport.ids.this, MIX_EVENTS.take());
+        let id = viewport.ids.this;
+        let events = if id == mix() { MIX_EVENTS.take() } else { Vec::new() };
+        let mut raw = input(id, events);
         mix_window::separate_raw_input(ctx, &mut raw);
         let mut output = ctx.run_ui(raw, viewport.viewport_ui_cb);
         output.textures_delta.clear();
         MIX_ASKED.set(MIX_ASKED.get() || asks_for_focus(&output, mix()));
-        let nodes = output.platform_output.accesskit_update.map(|update| update.nodes).unwrap_or_default();
-        let comments = nodes.iter().find(|(_, node)| node.label() == Some("Comments for Kick"));
-        COMMENTS.set(comments.map(|(id, _)| *id).or(COMMENTS.get()));
+        let update = output.platform_output.accesskit_update;
+        if let Some(update) = update {
+            let comments = update.nodes.iter().find(|(_, node)| node.label() == Some("Comments for Kick"));
+            COMMENTS.set(comments.map(|(id, _)| *id).or(COMMENTS.get()));
+            if id == mix() {
+                MIX_TREE.with(|tree| {
+                    let (nodes, root, focus) = &mut *tree.borrow_mut();
+                    if let Some(t) = update.tree {
+                        *root = Some(t.root);
+                    }
+                    *focus = Some(update.focus);
+                    for (node_id, node) in update.nodes {
+                        nodes.insert(node_id, node);
+                    }
+                });
+            }
+        }
     });
 }
 
@@ -559,11 +579,237 @@ fn the_tap_that_comes_with_the_cancel_of_a_finger_the_system_takes_back_still_mu
 fn a_finger_the_system_takes_back_in_the_mix_window_leaves_a_fader_held_in_edit() {
     use TouchPhase::{Cancel, Start};
     let kick = soundcraft_model::TrackId(0);
-    let held = |app: &mut SoundApp| app.gesture = Some(soundcraft_ui_egui::Gesture::Fader { track: kick, start_db: 0.0 });
+    let held = |app: &mut SoundApp| app.gesture = Some(soundcraft_ui_egui::Gesture::Fader { track: kick, start_db: 0.0, record: false });
     let (_, gestures) = passes(&[], &held, &|at| {
         let (mute, beside) = (at(MainWindow::Mix, "Mute for Snare"), at(MainWindow::Edit, "Hats track name"));
         let mouse = (MainWindow::Edit, vec![Event::PointerMoved(beside), button(beside, true)]);
         vec![mouse, finger(1, Start, mute), finger(1, Cancel, mute), (MainWindow::Mix, Vec::new())]
     });
     assert!(gestures[2] && gestures[3], "the cancel and the pass after it: {gestures:?}");
+}
+
+/// Without windows of its own, as in a browser, Mix floats over the main window.
+#[test]
+fn a_plugin_panel_takes_each_letter_once_while_mix_floats_over_the_main_window() {
+    let _hosts = crate::plugin_manager::stable_hosts();
+    let run = |h: &mut Harness<'_, SoundApp>, id: &str, params| h.state_mut().run(id, params).unwrap();
+    for (command, field) in [("window.plugin_browser", "Search plugins and presets"), ("window.plugins", "Search installed plugins")] {
+        let mut h = crate::plugin_browser::harness(crate::plugin_browser::app(true));
+        let typed = |h: &mut Harness<'_, SoundApp>, letter: &str| {
+            h.run_steps(3);
+            h.event(Event::Text(letter.to_owned()));
+            h.run_steps(3);
+            let app = h.state();
+            if command == "window.plugins" { app.plugin_manager.search.clone() } else { app.plugin_browser.search.clone() }
+        };
+        run(&mut h, "window.mix_separate", json!({"value": true}));
+        run(&mut h, command, json!({"value": true}));
+        assert_eq!(typed(&mut h, "a"), "a", "{command}");
+
+        let title = h.get_by_label_contains("  Mix").rect().center_top() + vec2(0.0, 12.0);
+        h.drag_at(title);
+        h.drop_at(title);
+        h.run_steps(3);
+        let app = h.state_mut();
+        if command == "window.plugins" {
+            app.plugin_manager.opened()
+        } else {
+            app.plugin_browser.opened()
+        }
+        h.run_steps(3);
+        h.get_by_label(field).click();
+        assert_eq!(typed(&mut h, "x"), "ax", "{command}: asked for again, it comes in front of Mix");
+
+        h.drag_at(title);
+        h.hover_at(title + vec2(450.0, 240.0));
+        h.drop_at(title + vec2(450.0, 240.0));
+        h.run_steps(3);
+        h.get_by_label(field).click();
+        assert_eq!(typed(&mut h, "b"), "axb", "{command}: a press on Mix covers it, and it's there again once Mix is moved aside");
+    }
+}
+
+#[test]
+fn plugin_panels_come_in_front_of_mix_when_both_are_asked_for_and_from_a_docked_panel() {
+    let _hosts = crate::plugin_manager::stable_hosts();
+    let mut h = crate::plugin_browser::harness(crate::plugin_browser::app(true));
+    for (command, params) in [
+        ("window.plugin_browser", json!({"value": true})),
+        ("window.plugins", json!({"value": true})),
+        ("ui.dock", json!({"operation": "moveFloating", "panel": "pluginBrowser", "rect": [540, 100, 800, 300]})),
+        ("ui.dock", json!({"operation": "moveFloating", "panel": "plugins", "rect": [540, 420, 500, 300]})),
+        ("ui.plugin_slot", json!({"slot": 0})),
+        ("ui.dock", json!({"operation": "move", "panel": "pluginSlot", "target": "tracks", "zone": "tab"})),
+        ("window.mix_separate", json!({"value": true})),
+    ] {
+        h.state_mut().run(command, params).unwrap();
+        h.run_steps(3);
+    }
+    let title = h.get_by_label_contains("  Mix").rect().center_top() + vec2(0.0, 12.0);
+    let mix = h.ctx.layer_id_at(title);
+    let covered = |h: &mut Harness<'_, SoundApp>| {
+        h.run_steps(3);
+        let layer = |at| h.ctx.layer_id_at(at);
+        // The docked Insert Plugin panel, at the left, has such a field too.
+        let fields = ["Search plugins and presets", "Search installed plugins"]
+            .map(|field| h.get_all_by_label(field).map(|field| field.rect().center()).max_by(|a, b| a.x.total_cmp(&b.x)).unwrap());
+        fields.map(|field| layer(field) == mix)
+    };
+    let cover = |h: &mut Harness<'_, SoundApp>| {
+        h.drag_at(title);
+        h.drop_at(title);
+        assert_eq!(covered(h), [true, true], "a press on Mix covers them");
+    };
+    cover(&mut h);
+    let app = h.state_mut();
+    app.plugin_browser.opened();
+    app.plugin_manager.opened();
+    assert_eq!(covered(&mut h), [false, false]);
+    cover(&mut h);
+    h.get_by_label("Full browser").click();
+    assert!(!covered(&mut h)[0], "asked for by a panel in the main window");
+    cover(&mut h);
+    for command in ["window.mix", "window.arrange_cascade"] {
+        h.state_mut().run(command, json!({})).unwrap();
+    }
+    h.run_steps(3);
+    for panel in &h.state().ui.docking.layout().floating {
+        // Mix, which comes under the menus, reaches their lower part.
+        assert_ne!(h.ctx.layer_id_at(panel.rect.center_bottom() - vec2(0.0, 10.0)), mix, "arranged from Mix: {panel:?}");
+    }
+}
+
+/// Live nodes reachable from the Mix viewport's AccessKit root, and its currently focused node id.
+fn mix_live_nodes() -> (Vec<(NodeId, egui::accesskit::Node)>, Option<NodeId>) {
+    MIX_TREE.with(|tree| {
+        let (nodes, root, focus) = &*tree.borrow();
+        let mut live = Vec::new();
+        let mut stack: Vec<NodeId> = (*root).into_iter().collect();
+        let mut seen = std::collections::HashSet::new();
+        while let Some(id) = stack.pop() {
+            if !seen.insert(id) {
+                continue;
+            }
+            if let Some(node) = nodes.get(&id) {
+                for &child in node.children() {
+                    stack.push(child);
+                }
+                live.push((id, node.clone()));
+            }
+        }
+        (live, *focus)
+    })
+}
+
+fn mix_node(role: egui::accesskit::Role, label: &str) -> Option<(NodeId, egui::accesskit::Node, bool)> {
+    let (live, focus) = mix_live_nodes();
+    live.into_iter().find(|(_, node)| node.role() == role && node.label() == Some(label)).map(|(id, node)| (id, node, focus == Some(id)))
+}
+
+fn mix_center(node: &egui::accesskit::Node) -> Pos2 {
+    let b = node.bounds().expect("node bounds");
+    pos2((b.x0 + b.x1) as f32 / 2.0, (b.y0 + b.y1) as f32 / 2.0)
+}
+
+/// In a separate native Mix window, the Plugin Browser's preset rename popup can open Craft's right-click edit menu
+/// on `New name`: Down + Enter runs `Select All` without closing the preset popup, and one Escape closes only the
+/// edit menu while keeping the popup and typed name intact (and a second Escape closes the preset popup).
+#[test]
+fn edit_menu_in_separate_mix_windows_plugin_browser_handles_down_enter_and_escape() {
+    use egui::accesskit::Role;
+    let _hosts = crate::plugin_manager::stable_hosts();
+    MIX_TREE.with(|tree| *tree.borrow_mut() = (std::collections::HashMap::new(), None, None));
+    let dir = tempfile::tempdir().unwrap();
+    let folder = dir.path().join(soundcraft_ui_egui::preset_folder_name("trim"));
+    std::fs::create_dir_all(&folder).unwrap();
+    std::fs::write(folder.join("Quiet.json"), br#"{"params":{}}"#).unwrap();
+
+    let mut w = Windows::new();
+    w.app.preset_dir = Some(dir.path().to_path_buf());
+    w.app.plugin_browser.side = soundcraft_ui_egui::plugin_browser::Side::All;
+    w.app.run("window.plugin_browser", json!({"value": true})).unwrap();
+    w.click(mix());
+    w.frames(4);
+
+    // Search for "trim" and select it in the Mix window's Plugin Browser so "Quiet, preset" is listed.
+    let (_, search_node, _) = mix_node(Role::TextInput, "Search plugins and presets").expect("Plugin Browser search in Mix window");
+    let search_pos = mix_center(&search_node);
+    w.frame(vec![Event::PointerMoved(search_pos)]);
+    w.frame(vec![Event::PointerButton { pos: search_pos, button: PointerButton::Primary, pressed: true, modifiers: Modifiers::NONE }]);
+    w.frame(vec![Event::PointerButton { pos: search_pos, button: PointerButton::Primary, pressed: false, modifiers: Modifiers::NONE }]);
+    w.frames(2);
+    w.frame(vec![Event::Text("trim".into())]);
+    w.frames(3);
+    w.press(Modifiers::NONE, Key::ArrowDown);
+    w.frames(4);
+
+    let right_click = |w: &mut Windows, pos: Pos2| {
+        w.frame(vec![Event::PointerMoved(pos)]);
+        w.frames(1);
+        w.frame(vec![Event::PointerButton { pos, button: PointerButton::Secondary, pressed: true, modifiers: Modifiers::NONE }]);
+        w.frames(1);
+        w.frame(vec![Event::PointerButton { pos, button: PointerButton::Secondary, pressed: false, modifiers: Modifiers::NONE }]);
+        w.frames(1);
+    };
+
+    let open_rename_and_type = |w: &mut Windows, typed: &str| {
+        let (_, preset, _) = mix_node(Role::ListBoxOption, "Quiet, preset").expect("Quiet preset row in Mix window");
+        right_click(w, mix_center(&preset));
+        let (_, field, _) = mix_node(Role::TextInput, "New name").expect("New name field in Mix window");
+        assert!(mix_center(&field).is_finite());
+        // Select all and type a new name.
+        w.press(Modifiers::COMMAND, Key::A);
+        w.frame(vec![Event::Text(typed.into())]);
+        w.frames(3);
+        let (_, field, _) = mix_node(Role::TextInput, "New name").expect("New name stays open after typing");
+        assert_eq!(field.value(), Some(typed));
+        right_click(w, mix_center(&field));
+        assert!(mix_node(Role::MenuItem, "Select All").is_some(), "EditMenu opened in Mix window");
+    };
+
+    // 1) Down to Select All + Enter runs Select All, closes EditMenu, keeps popup open, and returns focus to New name.
+    open_rename_and_type(&mut w, "DraftRename");
+    let mut reached = false;
+    for _ in 0..16 {
+        if mix_node(Role::MenuItem, "Select All").is_some_and(|(_, _, focused)| focused) {
+            reached = true;
+            break;
+        }
+        w.press(Modifiers::NONE, Key::ArrowDown);
+    }
+    assert!(reached, "ArrowDown should reach Select All in the Mix window's EditMenu");
+    w.press(Modifiers::NONE, Key::Enter);
+    w.frames(4);
+    assert!(mix_node(Role::MenuItem, "Select All").is_none(), "Enter closed EditMenu in Mix window");
+    let (_, field, focused) = mix_node(Role::TextInput, "New name").expect("preset popup stayed open after Enter on Select All");
+    assert!(focused, "focus returned to New name in Mix window");
+    assert_eq!(field.value(), Some("DraftRename"));
+    w.frame(vec![Event::Text("Bright".into())]);
+    w.frames(3);
+    assert_eq!(
+        mix_node(Role::TextInput, "New name").expect("New name still open").1.value(),
+        Some("Bright"),
+        "Select All actually ran in Mix window so typing replaced the whole draft"
+    );
+    w.press(Modifiers::NONE, Key::Escape);
+    w.frames(3);
+    assert!(mix_node(Role::TextInput, "New name").is_none(), "Escape closed preset popup before part 2");
+
+    // 2) One Escape (including held-Escape repeats) closes ONLY EditMenu and preserves the typed name; a second closes the popup.
+    open_rename_and_type(&mut w, "KeptName");
+    w.key(Modifiers::NONE, Key::Escape, true);
+    // Simulate a held Escape repeat before releasing.
+    w.frame(vec![Event::Key { key: Key::Escape, physical_key: None, pressed: true, repeat: true, modifiers: Modifiers::NONE }]);
+    w.frames(2);
+    w.key(Modifiers::NONE, Key::Escape, false);
+    w.frames(3);
+    assert!(mix_node(Role::MenuItem, "Select All").is_none(), "1st Escape closed EditMenu in Mix window");
+    let (_, field, focused) = mix_node(Role::TextInput, "New name").expect("1st Escape kept the preset popup open in Mix window");
+    assert_eq!(field.value(), Some("KeptName"), "1st Escape preserved the typed name");
+    assert!(focused, "1st Escape returned focus to New name");
+
+    // Second Escape closes the preset popup.
+    w.press(Modifiers::NONE, Key::Escape);
+    w.frames(3);
+    assert!(mix_node(Role::TextInput, "New name").is_none(), "2nd Escape closed the preset popup in Mix window");
 }

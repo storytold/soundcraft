@@ -312,7 +312,7 @@ impl SoundApp {
         self.injected_events.clear();
     }
 
-    /// Load dropped audio into the IR Reverb window or the sampler track under the drop point, place
+    /// Load dropped audio into the Convolution Reverb window or the sampler track under the drop point, place
     /// audio dropped on the Edit window's tracks where it was released, and leave everything else
     /// for the native/browser shell to open or import.
     pub(super) fn route_dropped_files(&mut self, ctx: &egui::Context, flip_snap: bool) {
@@ -320,14 +320,25 @@ impl SoundApp {
             return;
         }
         let mut claimed = false;
-        for (file, pos) in std::mem::take(&mut self.pending_drops) {
+        // The files of the response this drop loads: a true-stereo set is four, usually dropped
+        // together. Taken or refused, none of them is left to the shell, which would import it.
+        let mut response: Vec<std::path::PathBuf> = Vec::new();
+        let mut drops = std::mem::take(&mut self.pending_drops).into_iter();
+        while let Some((file, pos)) = drops.next() {
+            let in_response = |file: &std::path::Path| response.iter().any(|part| part == file);
+            // (false again with the last one)
+            self.imports.more_dropped =
+                drops.as_slice().iter().any(|(next, _)| crate::edit_window::file_drop::placeable(next.path()) && !in_response(next.path()));
+            if in_response(file.path()) {
+                continue;
+            }
             // As before, one dropped audio file goes to the window or track under the pointer;
             // the rest are left to the shell.
             // While a session is being opened, all of them are: they wait for it.
             let claim = !claimed && !self.opening.pending() && sampler_window::is_audio_name(file.path());
             let sampler = self.drop_track_in_front(pos).filter(|_| claim);
             // A response is read from its path, so a browser's drop (bytes, no path) is the shell's.
-            // Where an IR Reverb window and a sampler target are both under the pointer, the one
+            // Where a Convolution Reverb window and a sampler target are both under the pointer, the one
             // drawn in front takes the drop.
             let reverb = self
                 .drop_reverb_in_front(pos)
@@ -335,6 +346,7 @@ impl SoundApp {
             let sampler = sampler.map(|(track, _)| track);
             if let Some((track, slot, _)) = reverb {
                 claimed = true;
+                response = soundcraft_engine::cmd::impulse_files(file.path());
                 self.drop_response(track, slot, file.path());
                 continue;
             }
@@ -359,9 +371,11 @@ impl SoundApp {
                 self.sample_reads.push(sampler_window::SampleRead { track, file });
             }
         }
+        // The files placed at once were the whole batch, unless some wait in the queue or for the shell.
+        crate::import::end_batch(self);
     }
 
-    /// Makes the dropped file at `path` the response of the IR Reverb in `slot` of `track`, as one
+    /// Makes the dropped file at `path` the response of the Convolution Reverb in `slot` of `track`, as one
     /// undo step; a refusal goes to the status line.
     fn drop_response(&mut self, track: soundcraft_model::TrackId, slot: usize, path: &std::path::Path) {
         match crate::dialogs::unicode(path) {

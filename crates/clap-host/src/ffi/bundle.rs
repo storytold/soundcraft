@@ -2,10 +2,11 @@ use super::gui::{GuiInner, GuiLink};
 use super::host::{HostState, host_get_extension, host_request_callback, host_request_process, host_request_restart};
 use super::instance::Instance;
 use super::{
-    Arc, CLAP_EXT_AUDIO_PORTS, CLAP_EXT_GUI, CLAP_EXT_LATENCY, CLAP_EXT_NOTE_PORTS, CLAP_EXT_PARAMS, CLAP_EXT_STATE, CLAP_PLUGIN_FACTORY_ID,
-    CLAP_VERSION, CString, ClapError, EVENT_CAP, HashMap, MAX_FEATURES, MAX_PLUGINS_PER_FACTORY, Mutex, OnceLock, Path, PathBuf, PoisonError, c_void,
-    clap_host, clap_plugin_audio_ports, clap_plugin_entry, clap_plugin_factory, clap_plugin_gui, clap_plugin_latency, clap_plugin_note_ports,
-    clap_plugin_params, clap_plugin_state, clap_version_is_compatible, read_cstr, scan,
+    Arc, CLAP_EXT_AUDIO_PORTS, CLAP_EXT_GUI, CLAP_EXT_LATENCY, CLAP_EXT_NOTE_PORTS, CLAP_EXT_PARAMS, CLAP_EXT_STATE, CLAP_EXT_TRACK_INFO,
+    CLAP_EXT_TRACK_INFO_COMPAT, CLAP_PLUGIN_FACTORY_ID, CLAP_VERSION, CString, ClapError, EVENT_CAP, HashMap, MAX_FEATURES, MAX_PLUGINS_PER_FACTORY,
+    Mutex, OnceLock, Path, PathBuf, PoisonError, c_void, clap_host, clap_plugin_audio_ports, clap_plugin_entry, clap_plugin_factory, clap_plugin_gui,
+    clap_plugin_latency, clap_plugin_note_ports, clap_plugin_params, clap_plugin_state, clap_plugin_track_info, clap_version_is_compatible,
+    read_cstr, scan,
 };
 #[cfg(all(unix, not(target_os = "macos")))]
 use super::{CLAP_EXT_POSIX_FD_SUPPORT, CLAP_EXT_TIMER_SUPPORT, clap_plugin_posix_fd_support, clap_plugin_timer_support};
@@ -236,6 +237,10 @@ impl Bundle {
         inst.state_ext = inst.extension::<clap_plugin_state>(CLAP_EXT_STATE);
         inst.render = inst.extension::<clap_plugin_render>(CLAP_EXT_RENDER);
         let gui = inst.extension::<clap_plugin_gui>(CLAP_EXT_GUI);
+        let mut track_info = inst.extension::<clap_plugin_track_info>(CLAP_EXT_TRACK_INFO);
+        if track_info.is_null() {
+            track_info = inst.extension::<clap_plugin_track_info>(CLAP_EXT_TRACK_INFO_COMPAT);
+        }
         inst.gui = Arc::new(GuiLink {
             inner: Mutex::new(GuiInner {
                 plugin,
@@ -244,21 +249,45 @@ impl Bundle {
                 ports: inst.ports,
                 latency: inst.latency,
                 state: inst.state_ext,
+                track_info,
                 alive: true,
                 created: false,
                 visible: false,
                 window: None,
+                dock: None,
                 sizer: None,
                 closing: false,
-                title: String::new(),
+                close_asked: false,
+                calls: 0,
+                opening: false,
+                idling: false,
+                retired: Vec::new(),
+                name: String::new(),
                 #[cfg(all(unix, not(target_os = "macos")))]
                 timer: inst.extension::<clap_plugin_timer_support>(CLAP_EXT_TIMER_SUPPORT),
                 #[cfg(all(unix, not(target_os = "macos")))]
                 fd: inst.extension::<clap_plugin_posix_fd_support>(CLAP_EXT_POSIX_FD_SUPPORT),
             }),
             host: Arc::clone(&inst.state),
+            returned: std::sync::Condvar::new(),
         });
         Ok(inst)
+    }
+}
+
+#[cfg(test)]
+#[cfg(not(target_os = "macos"))]
+impl Bundle {
+    /// A bundle with no plugins over a library that is loaded anyway: for instance tests with fake plugins.
+    pub(super) fn stub() -> Arc<Bundle> {
+        static ENTRY: clap_plugin_entry = clap_plugin_entry { clap_version: CLAP_VERSION, init: None, deinit: None, get_factory: None };
+        // SAFETY: kernel32 is loaded in every Windows process; loading it again runs no
+        // initialiser.
+        #[cfg(windows)]
+        let lib = unsafe { libloading::Library::new("kernel32.dll") }.expect("kernel32");
+        #[cfg(unix)]
+        let lib = libloading::Library::from(libloading::os::unix::Library::this());
+        Arc::new(Bundle { entry: &ENTRY, factory: std::ptr::null(), _lib: lib })
     }
 }
 

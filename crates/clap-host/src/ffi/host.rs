@@ -1,7 +1,8 @@
 use super::{
-    AtomicBool, AtomicU8, AtomicU64, CLAP_EXT_GUI, CLAP_EXT_LATENCY, CLAP_EXT_LOG, CLAP_EXT_PARAMS, CLAP_EXT_STATE, CLAP_LOG_ERROR, CLAP_LOG_FATAL,
-    CLAP_LOG_WARNING, CStr, EDIT_CAP, Mutex, Ordering, c_char, c_void, clap_host, clap_host_gui, clap_host_latency, clap_host_log, clap_host_params,
-    clap_host_state, clap_id, clap_log_severity, clap_param_clear_flags, clap_param_rescan_flags, read_cstr,
+    AtomicBool, AtomicU8, AtomicU64, CLAP_EXT_GUI, CLAP_EXT_LATENCY, CLAP_EXT_LOG, CLAP_EXT_PARAMS, CLAP_EXT_STATE, CLAP_EXT_TRACK_INFO,
+    CLAP_EXT_TRACK_INFO_COMPAT, CLAP_LOG_ERROR, CLAP_LOG_FATAL, CLAP_LOG_WARNING, CLAP_TRACK_INFO_HAS_TRACK_NAME, CStr, EDIT_CAP, Mutex, Ordering,
+    PoisonError, c_char, c_void, clap_host, clap_host_gui, clap_host_latency, clap_host_log, clap_host_params, clap_host_state, clap_host_track_info,
+    clap_id, clap_log_severity, clap_param_clear_flags, clap_param_rescan_flags, clap_track_info, read_cstr, write_name,
 };
 #[cfg(all(unix, not(target_os = "macos")))]
 use super::{CLAP_EXT_POSIX_FD_SUPPORT, CLAP_EXT_TIMER_SUPPORT, clap_host_posix_fd_support, clap_host_timer_support};
@@ -16,7 +17,13 @@ pub(super) const GUI_DESTROYED: u8 = 2;
 /// Flags the plugin raises through the host callbacks (any thread).
 pub(crate) struct HostState {
     pub restart: AtomicBool,
+    /// `clap_host.request_process`. Recorded but never read: we process every block while the
+    /// transport runs and do not wake a stopped plugin (open question).
     pub process: AtomicBool,
+    /// `clap_host_params.request_flush`: `process` answers it for a plugin that is processed; for
+    /// one that is not, the audio thread calls `clap_plugin_params.flush`, at most once per
+    /// callback (`Plugin::flush`).
+    pub flush: AtomicBool,
     pub callback: AtomicBool,
     pub latency_changed: AtomicBool,
     pub params_rescan: AtomicBool,
@@ -36,6 +43,8 @@ pub(crate) struct HostState {
     pub edits: Mutex<Vec<(u32, f64)>>,
     /// How many blocks the plugin has processed.
     pub blocks: AtomicU64,
+    /// The name of the track the plugin sits on, for `clap.track-info` (`None` until it is known).
+    pub track_name: Mutex<Option<String>>,
     /// The timers and descriptors the plugin registered (`clap.timer-support`,
     /// `clap.posix-fd-support`), serviced by the editor's `idle` on the main thread.
     #[cfg(all(unix, not(target_os = "macos")))]
@@ -43,10 +52,13 @@ pub(crate) struct HostState {
 }
 
 impl Default for HostState {
+    /// All flags cleared, and an empty edit queue allocated up front with room for `EDIT_CAP` edits, so
+    /// pushing from the audio thread never grows it.
     fn default() -> Self {
         HostState {
             restart: AtomicBool::new(false),
             process: AtomicBool::new(false),
+            flush: AtomicBool::new(false),
             callback: AtomicBool::new(false),
             latency_changed: AtomicBool::new(false),
             params_rescan: AtomicBool::new(false),
@@ -58,6 +70,7 @@ impl Default for HostState {
             gui_resize: AtomicU64::new(0),
             edits: Mutex::new(Vec::with_capacity(EDIT_CAP)),
             blocks: AtomicU64::new(0),
+            track_name: Mutex::new(None),
             #[cfg(all(unix, not(target_os = "macos")))]
             run_loop: super::run_loop::RunLoop::default(),
         }
@@ -101,6 +114,17 @@ impl HostState {
             let _ = self.gui_resize.compare_exchange(size, 0, Ordering::Relaxed, Ordering::Relaxed);
         }
         answer
+    }
+
+    /// Fills in `clap.track-info` with the track's name; false while it is not known.
+    pub(super) fn track_info(&self, info: &mut clap_track_info) -> bool {
+        let name = self.track_name.lock().unwrap_or_else(PoisonError::into_inner);
+        let Some(name) = name.as_deref() else { return false };
+        info.flags = CLAP_TRACK_INFO_HAS_TRACK_NAME;
+        write_name(name, &mut info.name);
+        info.audio_channel_count = 0;
+        info.audio_port_type = std::ptr::null();
+        true
     }
 }
 
@@ -156,10 +180,14 @@ unsafe extern "C" fn host_params_rescan(host: *const clap_host, _flags: clap_par
 
 unsafe extern "C" fn host_params_clear(_host: *const clap_host, _id: clap_id, _flags: clap_param_clear_flags) {}
 
+/// `clap_host_params.request_flush`: raises `HostState::flush` for the audio thread to answer.
 unsafe extern "C" fn host_params_request_flush(host: *const clap_host) {
+    // Only raises a flag (lock-free, no allocation, never calls into the plugin), so it is safe
+    // from any thread, including from inside `process` or `params.flush`.
     // SAFETY: the plugin passes back the host pointer we gave it.
     if let Some(s) = unsafe { state(host) } {
-        s.process.store(true, Ordering::Relaxed);
+        // Release: the audio thread that takes the flag also sees the edit written before it.
+        s.flush.store(true, Ordering::Release);
     }
 }
 
@@ -219,7 +247,18 @@ unsafe extern "C" fn host_gui_closed(host: *const clap_host, was_destroyed: bool
     }
 }
 
+unsafe extern "C" fn host_track_info_get(host: *const clap_host, info: *mut clap_track_info) -> bool {
+    // SAFETY: the plugin passes back the host pointer we gave it, and its own writable struct (or
+    // null, handled).
+    match (unsafe { state(host) }, unsafe { info.as_mut() }) {
+        (Some(s), Some(info)) => s.track_info(info),
+        _ => false,
+    }
+}
+
 static HOST_STATE: clap_host_state = clap_host_state { mark_dirty: Some(host_state_mark_dirty) };
+
+static HOST_TRACK_INFO: clap_host_track_info = clap_host_track_info { get: Some(host_track_info_get) };
 
 static HOST_GUI: clap_host_gui = clap_host_gui {
     resize_hints_changed: Some(host_gui_resize_hints_changed),
@@ -252,6 +291,8 @@ pub(super) unsafe extern "C" fn host_get_extension(_host: *const clap_host, id: 
         (&HOST_STATE as *const clap_host_state).cast()
     } else if id == CLAP_EXT_GUI {
         (&HOST_GUI as *const clap_host_gui).cast()
+    } else if id == CLAP_EXT_TRACK_INFO || id == CLAP_EXT_TRACK_INFO_COMPAT {
+        (&HOST_TRACK_INFO as *const clap_host_track_info).cast()
     } else if let Some(ext) = run_loop_extension(id) {
         ext
     } else {
@@ -372,5 +413,33 @@ mod tests {
         host.request_resize(800, 600);
         assert!(!host.tell_size(800, 600, true, || false));
         assert_eq!(host.gui_resize.load(Ordering::Relaxed), packed(800, 600), "user: kept for the next idle");
+    }
+
+    /// `clap.track-info` answers only once the track's name is known, and gives it NUL-terminated,
+    /// cut to fit the plugin's buffer on a character boundary.
+    #[test]
+    fn track_info_gives_the_name_once_known_cut_to_fit() {
+        use super::super::read_name;
+        use clap_sys::string_sizes::CLAP_NAME_SIZE;
+        let host = HostState::default();
+        let mut info = clap_track_info {
+            flags: 0,
+            // Not zeroed: the answer must end the name itself.
+            name: [b'x' as c_char; CLAP_NAME_SIZE],
+            color: clap_sys::color::clap_color { alpha: 0, red: 0, green: 0, blue: 0 },
+            audio_channel_count: 0,
+            audio_port_type: std::ptr::null(),
+        };
+        assert!(!host.track_info(&mut info), "no name yet");
+        *host.track_name.lock().unwrap() = Some("Kick".into());
+        assert!(host.track_info(&mut info));
+        assert_ne!(info.flags & CLAP_TRACK_INFO_HAS_TRACK_NAME, 0);
+        assert_eq!(read_name(&info.name), "Kick");
+        // Two-byte characters: one straddles the last byte the buffer has room for.
+        let long = "é".repeat(CLAP_NAME_SIZE);
+        *host.track_name.lock().unwrap() = Some(long.clone());
+        assert!(host.track_info(&mut info));
+        let got = read_name(&info.name);
+        assert!(got.len() < CLAP_NAME_SIZE && long.starts_with(&got) && got.len() > CLAP_NAME_SIZE - 4, "{got:?}");
     }
 }

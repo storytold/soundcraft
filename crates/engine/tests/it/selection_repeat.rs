@@ -1235,11 +1235,10 @@ fn hidden_midi_events_in_a_copy_follow_the_tracks_real_time_delay() {
     }
 }
 
-/// Playback delays notes and controllers but does not schedule SysEx, and export keeps SysEx by
-/// its plain tick. At 48 kHz, 120 BPM, a SysEx event at tick 3 in a 98-sample clip exports;
+/// Playback delays SysEx, but export keeps it by its plain tick. At 48 kHz, 120 BPM, a SysEx event at tick 3 in a 98-sample clip exports;
 /// with the track delayed by +1 its copy in a 110-sample duplicate must export as well.
 #[test]
-fn sysex_in_a_copy_ignores_the_tracks_real_time_delay() {
+fn sysex_in_a_copy_is_exported_whatever_the_tracks_real_time_delay() {
     let (mut e, midi, id) = midi_fixture(48_000, 0, 98, &[]);
     e.session_mut().edit.values.insert(format!("rtp.{}.delay", midi.0), 1.0);
     let clip = e.session_mut().track_mut(midi).unwrap().playlist_mut().unwrap().clips.iter_mut().find(|c| c.id == id).unwrap();
@@ -1411,5 +1410,28 @@ fn a_sysex_event_before_tick_zero_is_refused_like_a_note_or_controller() {
         sequence.sysex.push(sysex());
         let end = if piece { 500 } else { 1000 };
         assert_refused(e, "edit.duplicate", json!({"start": 0, "end": end}));
+    }
+}
+
+/// Playback delays SysEx by the track's real-time delay: a message that the clip's end hides then must not play in a copy.
+#[test]
+fn a_sysex_event_the_delay_hides_stays_hidden_in_every_copy() {
+    for start in 0..60 {
+        let (mut e, midi, id) = midi_fixture(48_000, start, 1098, &[]);
+        let s = e.session_mut();
+        s.edit.values.insert(format!("rtp.{}.delay", midi.0), 40.0);
+        let ClipContent::Midi { sequence } = &mut s.find_clip_mut(id).unwrap().content else { panic!("not MIDI") };
+        sequence.sysex.push(soundcraft_midi::SysExEvent { tick: 3 + i64::from(start % 2 == 0), status: 0xF0, data: vec![0x7D, 1, 0xF7] });
+        let end = start + 1098;
+        let plays = |s: &Session, c: &Clip| {
+            let ClipContent::Midi { sequence } = &c.content else { panic!("not MIDI") };
+            let tick = s.tempo.samples_to_ticks(c.start, s.sample_rate) + soundcraft_mix::delayed_tick(sequence.sysex[0].tick, 40);
+            s.tempo.tick_to_samples(tick, s.sample_rate) < c.end()
+        };
+        let before = plays(e.session(), e.session().find_clip(id).unwrap().1);
+        e.execute("edit.duplicate", &json!({"start": start, "end": end})).unwrap();
+        let s = e.session();
+        let copy = s.track(midi).unwrap().clips().iter().find(|c| c.start >= end).unwrap();
+        assert!(before || !plays(s, copy), "from {start}: silent in the original, sent in the copy");
     }
 }
