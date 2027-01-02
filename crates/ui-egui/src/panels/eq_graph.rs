@@ -9,10 +9,13 @@ use craft_audio::ui::response::NodeOutput;
 use craft_behavior::{CancelReason, EditEvent, EditEvents, GestureId, Mixed};
 use craft_ui::contract::EditResponse;
 use egui::{
-    Align2, Color32, CursorIcon, Event, Id, Mesh, MouseWheelUnit, Painter, PointerButton, Pos2, Rect, Response, Sense, Shape, Stroke, Vec2, pos2,
+    Align2, Color32, CursorIcon, Event, Id, Mesh, MouseWheelUnit, Painter, PointerButton, Pos2, Rect, Response, Sense, Shape, Stroke, StrokeKind,
+    Vec2, pos2, vec2,
 };
 
-use super::{Tokens, Ui, regular};
+use super::{Tokens, Ui, bold, regular};
+use crate::skin::Skin;
+use crate::theme::is_light;
 
 /// How strongly a band's colour covers the plot: light enough that shapes laid over each other all stay readable.
 const COVER: f32 = 0.28;
@@ -21,7 +24,7 @@ const COLUMN: f32 = 1.0;
 /// The room between a band's name and the edge of its disc, and the least radius of one.
 const PAD: f32 = 4.0;
 const RADIUS: f32 = 8.0;
-/// The ring of the plot's own surface that parts a disc from the curve and from a disc beside it.
+/// The ring that parts a disc from the curve and from a disc beside it.
 const PART: f32 = 1.5;
 /// The dashes of the ring of a band that is off.
 const DASHES: usize = 8;
@@ -31,15 +34,62 @@ pub(super) struct Graph {
     area: Rect,
     hz: (f32, f32),
     gain: f32,
+    /// A narrow window's: fewer lines and numbers, and a plain disc without a name.
+    small: bool,
 }
 
 impl Graph {
     /// The axes of the plot drawn in `plot`: it leaves half a node's hit square free on every side, so a node at an end
     /// shows whole. `None` while the plot shows no nodes.
-    pub(super) fn new(plot: Rect, nodes: &[NodeOutput], hz: (f32, f32), gain: f32) -> Option<Self> {
+    pub(super) fn new(plot: Rect, nodes: &[NodeOutput], hz: (f32, f32), gain: f32, small: bool) -> Option<Self> {
         let margin = nodes.first()?.edit.response.rect.width() / 2.0;
         let area = plot.shrink(margin);
-        area.is_positive().then_some(Self { area, hz, gain })
+        area.is_positive().then_some(Self { area, hz, gain, small })
+    }
+
+    /// The plot's place in `frame`, with room beside it for its scales.
+    pub(super) fn place(frame: Rect, small: bool) -> Rect {
+        if small {
+            return Rect::from_min_max(frame.min + vec2(18.0, -2.5), frame.max - vec2(-2.0, 9.5));
+        }
+        Rect::from_min_max(frame.min + vec2(28.0, 0.0), frame.max - vec2(2.0, 12.0))
+    }
+
+    /// The sunken surface in `frame`, and the lines of the scales with their numbers beside the plot.
+    pub(super) fn scales(&self, painter: &Painter, frame: Rect, skin: Option<&Skin>) {
+        let t = Tokens::current();
+        let edge = if skin.is_some() { Stroke::NONE } else { Stroke::new(1.0, t.border) };
+        painter.rect(frame, 4.0, t.slot_bg, edge, StrokeKind::Inside);
+        let font = regular(if self.small { 10.0 } else { 10.5 });
+        let font = skin.map_or(font.clone(), |skin| skin.font(font));
+        let (levels, tones, aside): (&[f32], &[f32], f32) = if self.small {
+            (&[24.0, 12.0, 0.0, -12.0, -24.0], &[100.0, 1000.0, 10_000.0], 5.0)
+        } else {
+            (&[18.0, 12.0, 6.0, 0.0, -6.0, -12.0, -18.0], &[50.0, 100.0, 200.0, 500.0, 1000.0, 2000.0, 5000.0, 10_000.0], 7.0)
+        };
+        let grid = Stroke::new(1.0, t.text_dim.gamma_multiply(0.4));
+        for db in levels.iter().copied() {
+            let y = self.y(db);
+            painter.hline(self.area.x_range(), painter.round_to_pixel_center(y), grid);
+            if self.small && db.abs() == 12.0 {
+                continue;
+            }
+            let sign = if db > 0.0 {
+                "+"
+            } else if db < 0.0 {
+                "−"
+            } else {
+                ""
+            };
+            let number = format!("{sign}{}", db.abs());
+            painter.text(pos2(self.area.left() - aside, y), Align2::RIGHT_CENTER, number, font.clone(), t.text);
+        }
+        for hz in tones.iter().copied() {
+            let x = self.x(hz);
+            painter.vline(painter.round_to_pixel_center(x), self.area.y_range(), grid);
+            let number = if hz < 1000.0 { format!("{hz}") } else { format!("{}k", hz / 1000.0) };
+            painter.text(pos2(x, self.area.bottom() + 11.0), Align2::CENTER_CENTER, number, font.clone(), t.text);
+        }
     }
 
     fn x(&self, hz: f32) -> f32 {
@@ -92,13 +142,13 @@ impl Graph {
         }
         painter.add(mesh);
         let flat = self.gain / self.area.height();
-        Self::line(painter, &levels, |db| self.y(db), |db| db.abs() > flat && db.abs() < self.gain, Stroke::new(0.5, color));
+        Self::line(painter, &levels, |db| self.y(db), |db| db.abs() > flat && db.abs() < self.gain, Stroke::new(1.0, color));
     }
 
     /// The curve of every band together, in the text's ink: it is no one band's.
     pub(super) fn curve(&self, painter: &Painter, curve: impl Fn(f32) -> f32) {
         let levels = self.levels(curve);
-        Self::line(painter, &levels, |db| self.y(db), |db| db.abs() <= self.gain, Stroke::new(1.5, Tokens::current().text));
+        Self::line(painter, &levels, |db| self.y(db), |db| db.abs() <= self.gain, Stroke::new(2.2, Tokens::current().text));
     }
 
     /// The band's disc over its node, with its short name `name`; dashed and without its colour while the band is off, so
@@ -110,10 +160,19 @@ impl Graph {
             Some([Mixed::Same(hz), Mixed::Same(db)]) => pos2(self.x(*hz as f32), self.y(*db as f32)),
             _ => node.edit.response.rect.center(),
         };
-        let ink = color.map_or(t.text_dim, |color| t.text_on(color));
-        let words = painter.layout_no_wrap(name.to_owned(), regular(11.0), ink);
-        let radius = (words.size().max_elem() / 2.0 + PAD).max(RADIUS);
-        painter.circle_filled(center, radius + PART, t.slot_bg);
+        let ink = color.map_or(t.text, |color| t.text_on(color));
+        let name = if self.small { String::new() } else { name.to_owned() };
+        let words = painter.layout_no_wrap(name, bold(10.0), ink);
+        let radius = if self.small { 7.0 } else { (words.size().max_elem() / 2.0 + PAD).max(RADIUS) };
+        // A light rim in a light theme, a dark one in a dark theme; one that is off lets only the plot's surface through.
+        let rim = if color.is_none() {
+            t.slot_bg
+        } else if is_light() {
+            t.slot_face[0]
+        } else {
+            t.border
+        };
+        painter.circle_filled(center, radius + PART, rim);
         match color {
             Some(color) => {
                 painter.circle_filled(center, radius, color);

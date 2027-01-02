@@ -122,3 +122,48 @@ fn record_safe_is_saved_and_goes_with_copies_of_the_track() {
     assert!(safe(&other, "Kick") && !safe(&other, "Snare"));
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+fn input(e: &Engine, name: &str) -> soundcraft_model::Route {
+    e.session().track_by_name(name).unwrap().mixer.input.clone()
+}
+
+/// What a pass records is settled when it starts: a recording audio track put in Record Safe
+/// leaves record but keeps the input its take file holds, against `track.input`, Undo and Redo,
+/// also once it is released, until the next pass.
+#[test]
+fn a_recording_audio_track_put_in_record_safe_keeps_its_input_to_the_end_of_the_pass() {
+    let mut e = demo_engine();
+    run(&mut e, "track.input", json!({"tracks": ["Kick"], "input": "In 2"}));
+    let recorded = input(&e, "Kick");
+    run(&mut e, "mix.record_arm", json!({"track": "Kick", "value": true}));
+    e.begin_record_pass();
+    run(&mut e, "mix.record_safe", json!({"track": "Kick", "value": true}));
+    assert!(safe(&e, "Kick") && !armed(&e, "Kick"));
+    assert!(e.execute("track.input", &json!({"tracks": ["Kick"], "input": "In 3"})).is_err(), "its take file holds the input");
+    e.undo();
+    assert!(!safe(&e, "Kick"), "Undo released it");
+    assert_eq!(input(&e, "Kick"), recorded, "released, it is still recorded");
+    assert!(e.execute("track.input", &json!({"tracks": ["Kick"], "input": "In 3"})).is_err());
+    e.undo();
+    assert_eq!(input(&e, "Kick"), recorded, "Undo of the input change before the pass keeps it too");
+    e.transport.recording = false;
+    e.begin_record_pass();
+    run(&mut e, "track.input", json!({"tracks": ["Kick"], "input": "In 3"}));
+    assert_ne!(input(&e, "Kick"), recorded, "the next pass doesn't record it");
+}
+
+/// Redo protecting a track armed during a pass leaves its take, and so its input, as they are.
+#[test]
+fn redo_of_record_safe_during_a_pass_keeps_the_recording_audio_tracks_input() {
+    let mut e = demo_engine();
+    run(&mut e, "mix.record_safe", json!({"track": "Kick", "value": true}));
+    e.undo();
+    run(&mut e, "mix.record_arm", json!({"track": "Kick", "value": true}));
+    e.begin_record_pass();
+    e.redo();
+    assert!(safe(&e, "Kick") && !armed(&e, "Kick"));
+    assert!(e.execute("track.input", &json!({"tracks": ["Kick"], "input": "In 3"})).is_err(), "its take file holds the input");
+    assert!(e.safe_takes().contains(&track(&e, "Kick")));
+    e.transport.recording = false;
+    assert!(e.safe_takes().is_empty(), "outside a pass nothing records");
+}

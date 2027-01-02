@@ -9,6 +9,7 @@
 //! instrument's menu has the same moves (`Move to` and `Copy to`).
 
 use super::{SoundApp, Stroke, Tokens, TrackId, Ui, json};
+use crate::controls::EditorUi as _;
 use crate::{InsertDrag, InstrumentDrag};
 use egui::{Rect, Response, StrokeKind};
 use soundcraft_model::TrackKind;
@@ -88,35 +89,39 @@ pub(crate) fn drop_instrument(app: &mut SoundApp, from: InstrumentDrag, to: Trac
     let ins = app.engine.session().track(to).and_then(|t| t.instrument.clone());
     let name = ins.map(|i| super::plugin_info(&i.plugin).map_or(i.plugin.clone(), |p| p.short_name.to_string())).unwrap_or_default();
     let place = app.slot_place((to, slot));
-    app.ui.status = if copy {
+    app.ui.say(if copy {
         crate::localized_format!("Copied {name} to {place}", name = name, place = place)
     } else {
         crate::localized_format!("Moved {name} to {place}", name = name, place = place)
-    };
+    });
     if !copy {
         super::insert_drag::follow(app, (from.track, slot), (to, slot));
     }
     Ok(())
 }
 
-/// `Move to` and `Copy to` for the instrument of `id`: the other instrument and MIDI tracks the
-/// Mix window shows, the kinds `mix.instrument_transfer` accepts.
+/// The tracks the instrument of `id` can move or copy to: the other instrument and MIDI tracks the
+/// Mix window shows or its find lists, the kinds `mix.instrument_transfer` accepts.
+pub(crate) fn instrument_targets(app: &SoundApp, id: TrackId) -> Vec<(TrackId, String)> {
+    let s = app.engine.session();
+    let shown = super::find::shown(s, &app.mix_find);
+    s.tracks
+        .iter()
+        .filter(|t| matches!(t.kind, TrackKind::Instrument | TrackKind::Midi) && t.id != id && (super::in_mix(s, t) || shown.contains(&t.id)))
+        .map(|t| (t.id, t.name.clone()))
+        .collect()
+}
+
+/// `Move to` and `Copy to` for the instrument of `id`, to its [`instrument_targets`].
 pub(super) fn move_or_copy_menus(app: &mut SoundApp, ui: &mut Ui, id: TrackId) {
     let from = InstrumentDrag { track: id };
-    let targets = |s: &soundcraft_model::Session| -> Vec<(TrackId, String)> {
-        s.tracks
-            .iter()
-            .filter(|t| matches!(t.kind, TrackKind::Instrument | TrackKind::Midi) && t.id != id && super::in_mix(s, t))
-            .map(|t| (t.id, t.name.clone()))
-            .collect()
-    };
-    let any = !targets(app.engine.session()).is_empty();
+    let any = !instrument_targets(app, id).is_empty();
     for (label, copy) in [(crate::localization::text("Move to"), false), (crate::localization::text("Copy to"), true)] {
         ui.add_enabled_ui(any, |ui| {
             ui.menu_button(label, |ui| {
                 super::scrolled_menu(ui, |ui| {
-                    for (t, name) in targets(app.engine.session()) {
-                        let entry = ui.button(name.as_str());
+                    for (t, name) in instrument_targets(app, id) {
+                        let entry = ui.action(name.as_str());
                         super::keep_in_view(&entry);
                         if entry.clicked() {
                             // The refusal shows under the instrument whose menu this is: the

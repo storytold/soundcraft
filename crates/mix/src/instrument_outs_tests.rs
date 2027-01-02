@@ -87,7 +87,7 @@ fn new_kit(inst: TrackId, lag: usize, breaks_at: usize) -> PreparedInstance {
         breaks_at,
     };
     kit.prepare(48_000.0, 512, 2);
-    PreparedInstance { track: inst, slot: INSTRUMENT_SLOT, id: KIT.into(), ch: 2, plugin: Box::new(kit) }
+    PreparedInstance { track: inst, slot: INSTRUMENT_SLOT, id: KIT.into(), ch: 2, plugin: Box::new(kit), values: Default::default() }
 }
 
 /// A kit whose extra output feeds a mono track of `kind`: the engine, session, instrument and that track.
@@ -212,27 +212,34 @@ fn an_extra_output_that_breaks_goes_silent_and_is_reported() {
     assert_ne!(eng.meters[&inst].plugin_failures, PluginFailures::default());
 }
 
-/// Records two blocks of a kit `lag` frames late, with `inserts` on another track: the take.
-fn record(lag: usize, insert: Option<Insert>) -> Vec<f32> {
+/// Two blocks of what a kit `lag` frames late gives a track that records it, and how late the mixer says that is. `insert`
+/// is on another track.
+fn record(lag: usize, insert: Option<Insert>) -> (Vec<f32>, usize) {
     let (mut eng, mut s, _, to) = kit_into(TrackKind::Audio, lag);
     s.track_mut(to).unwrap().mixer.record_arm = true;
     let other = s.add_track(TrackKind::Audio, ChannelFormat::Mono, None);
     s.track_mut(other).unwrap().mixer.inserts[0] = insert;
-    let tap = TakeTap::new(1, 48_000);
-    eng.record_taps = Some(std::sync::Arc::new(TakeTaps::from([(to, std::sync::Arc::clone(&tap))])));
     eng.recording = true;
-    play(&mut eng, &s, 0, 2);
+    let input = s.track(to).unwrap().mixer.input.clone();
     let mut take = Vec::new();
-    tap.pop_all(&mut take);
-    take
+    for block in 0..2 {
+        play(&mut eng, &s, block * 512, 1);
+        let mut read = vec![vec![9.0; 512]];
+        eng.read_input(&input, ChannelFormat::Mono, 512, &mut read);
+        take.extend_from_slice(&read[0]);
+    }
+    (take, eng.input_latency(&input))
 }
 
 #[test]
-fn a_take_of_an_instrument_starts_with_its_first_frame_whatever_is_late() {
+fn a_recorder_knows_how_late_an_instrument_is() {
     let whole: Vec<f32> = (0..1024).map(ramp).collect();
-    assert_eq!(record(0, None), whole);
-    assert_eq!(record(0, Some(late_insert().0)), whole, "a plug-in on another track is late");
-    assert_eq!(record(100, None), whole[..924], "the instrument itself is late");
+    // A recorded track goes on without waiting for the others, so another track's late plug-in changes nothing.
+    for (lag, insert) in [(0, None), (100, None), (0, Some(late_insert().0))] {
+        let (take, late) = record(lag, insert);
+        assert!(late >= lag, "{late}");
+        assert_eq!(take[late..], whole[..1024 - late]);
+    }
 }
 
 #[test]

@@ -12,8 +12,12 @@ use syn::punctuated::Punctuated;
 use syn::visit::Visit;
 use syn::{Attribute, Item, Meta, Token};
 
-const ALLOWED_CRATE_OVERRIDES: &[(&str, &str)] =
-    &[("crates/au-host/Cargo.toml", "deny"), ("crates/clap-host/Cargo.toml", "deny"), ("crates/vst3-host/Cargo.toml", "deny")];
+const ALLOWED_CRATE_OVERRIDES: &[(&str, &str)] = &[
+    ("crates/au-host/Cargo.toml", "deny"),
+    ("crates/clap-host/Cargo.toml", "deny"),
+    ("crates/vst3-host/Cargo.toml", "deny"),
+    ("crates/winmm-midi/Cargo.toml", "deny"),
+];
 
 // Mirrors the crate exemptions in the current workspace policy and the per-location
 // exceptions in docs/decisions/0002-unsafe-code.md. Keep this table reviewable.
@@ -21,9 +25,13 @@ const ALLOWED_ITEM_OVERRIDES: &[(&str, &str, &str)] = &[
     ("crates/au-host/src/lib.rs", "mod", "ffi"),
     ("crates/clap-host/src/lib.rs", "mod", "ffi"),
     ("crates/vst3-host/src/lib.rs", "mod", "ffi"),
+    ("crates/winmm-midi/src/lib.rs", "mod", "ffi"),
     ("crates/clap-host/tests/editor_main_thread.rs", "fn", "hand_out_messages"),
     ("crates/vst3-host/tests/common/mod.rs", "fn", "set_fixture_activation_mode"),
     ("crates/vst3-host/tests/common/mod.rs", "fn", "set_fixture_echo_memory"),
+    ("crates/vst3-host/tests/common/mod.rs", "fn", "set_fixture_one_copy"),
+    ("crates/vst3-host/tests/common/mod.rs", "fn", "set_fixture_gain_hidden"),
+    ("crates/vst3-host/tests/common/mod.rs", "fn", "set_fixture_gain_shown_doubled"),
     ("crates/vst3-host/tests/common/mod.rs", "fn", "take_fixture_calls"),
     ("crates/vst3-host/tests/common/mod.rs", "fn", "set_fixture_messages"),
     ("crates/vst3-host/tests/common/mod.rs", "fn", "take_fixture_messages"),
@@ -139,7 +147,7 @@ fn attribute_changes_unsafe_lint(attr: &Attribute) -> bool {
 }
 
 fn allowed_ffi_file_scope(file: &str) -> bool {
-    ["crates/clap-host/src/ffi.rs", "crates/vst3-host/src/ffi.rs", "crates/au-host/src/ffi.rs"].contains(&file)
+    ["crates/clap-host/src/ffi.rs", "crates/vst3-host/src/ffi.rs", "crates/au-host/src/ffi.rs", "crates/winmm-midi/src/ffi.rs"].contains(&file)
 }
 
 fn allowed_ffi_location(file: &str) -> bool {
