@@ -119,10 +119,10 @@ pub static EQ7_VIEW: EqView = EqView { bands: &EQ7_BANDS, response: eq7_response
 const EQ1_TYPES: &[&str] = &["Peak", "Low Shelf", "High Shelf", "High Pass", "Low Pass", "Notch", "Band Pass"];
 
 /// How the filters of EQ 1-Band are made: as in its first version, which a song saved with that one keeps, or with the
-/// shape of an analog filter up to 20 kHz and a slope for the cuts.
+/// shape of an analog filter up to 20 kHz (a notch has its plain one) and a slope for the cuts.
 const EQ1_SHAPES: &[&str] = &["Original", "Analog"];
 /// A notch with a Q is this much narrower than the filter of that Q.
-const NOTCH_Q: f32 = 1.558;
+const NOTCH_Q: f32 = 1.553_774;
 
 /// The parameters from `input_gain` on came later: a session saved without them gets their defaults, which leave its sound
 /// as it was. What a new EQ starts with instead is in [`EQ1_START`].
@@ -244,15 +244,29 @@ fn design_eq1(v: &[f32], sr: f32) -> [Coeffs; EQ1_SECTIONS] {
     c
 }
 
-/// The Q a peak of this gain gets for the Q it is set to: past 6 dB it widens with the gain, less so the narrower it is set,
-/// so a strong boost or cut stays broad and the highest Q stays as narrow as it is.
+/// How much of its Q a broad peak keeps at a gain in dB, boost or cut. A stronger one stays broad.
+const PEAK_Q_KEPT: [(f32, f32); 9] =
+    [(6.0, 1.0), (6.5, 0.896), (7.0, 0.813), (8.0, 0.659), (9.0, 0.628), (10.0, 0.588), (12.0, 0.499), (15.0, 0.406), (18.0, 0.342)];
+/// How much of what [`PEAK_Q_KEPT`] takes away a narrow peak gets back at a Q: the highest Q acts as it is set.
+const PEAK_Q_BACK: [(f32, f32); 9] =
+    [(5.0, 0.0), (6.0, 0.196), (6.5, 0.297), (7.0, 0.383), (8.0, 0.577), (8.5, 0.683), (9.0, 0.770), (9.5, 0.872), (10.0, 1.0)];
+
+/// The two points around `x`, or the last two past the end, and how far along from one to the other it lies.
+fn between(points: &[(f32, f32)], x: f32) -> (f32, f32, f32) {
+    let mut around = points.windows(2).filter_map(|w| if let [a, b] = w { Some((*a, *b)) } else { None });
+    let last = around.clone().next_back();
+    let Some(((x0, y0), (x1, y1))) = around.find(|(_, b)| x <= b.0).or(last) else { return (1.0, 1.0, 0.0) };
+    (y0, y1, ((x - x0) / (x1 - x0)).max(0.0))
+}
+
+/// The Q a peak of this gain gets for the Q it is set to: past 6 dB it widens with the gain, unless it is set narrow.
 fn peak_q(q: f32, gain_db: f32) -> f32 {
-    let g = gain_db.abs();
-    if g <= 6.0 {
-        return q;
-    }
-    let wider = 10f32.powf(-g / 40.0).max(10f32.powf(-0.092 * (g - 6.0)));
-    (q * wider.max(q / 10.0)).max(0.1)
+    let (from, to, t) = between(&PEAK_Q_KEPT, gain_db.abs());
+    // Past the last gain it goes on widening at the same rate.
+    let kept = from * (to / from).powf(t);
+    let (from, to, t) = between(&PEAK_Q_BACK, q);
+    let back = (from + (to - from) * t).min(1.0);
+    (q * (kept + (1.0 - kept) * back)).max(0.1)
 }
 
 /// EQ 1-Band's filter of this kind with the shape of an analog one.
@@ -273,7 +287,7 @@ fn analog_eq1(kind: FilterType, v: &[f32], sr: f32) -> [Coeffs; EQ1_SECTIONS] {
                 _ => [one(kind, std::f32::consts::FRAC_1_SQRT_2), none],
             }
         }
-        FilterType::Notch => [one(kind, q * NOTCH_Q), none],
+        FilterType::Notch => [[Coeffs::design(kind, freq, q * NOTCH_Q, 0.0, sr), Coeffs::IDENTITY], none],
         FilterType::LowShelf | FilterType::HighShelf if gain.abs() < 1e-4 => [none; 2],
         FilterType::Peak => [one(kind, peak_q(q, gain)), none],
         _ => [one(kind, q), none],
@@ -628,6 +642,7 @@ mod tests {
         assert!(side(1.0, 12.0, 1.0) > side(0.0, 12.0, 1.0) + 1.0);
         assert!((side(1.0, 12.0, 1.0) + side(1.0, -12.0, 1.0)).abs() < 0.01);
         assert!((side(1.0, 12.0, 10.0) - side(0.0, 12.0, 10.0)).abs() < 0.1, "the highest Q stays as narrow");
+        assert!(peak_q(2.0, 24.0) < peak_q(2.0, 18.0), "the strongest boost is the widest");
         // Turning either knob never makes the filter jump or turn back.
         for g in 0..240 {
             let g = g as f32 * 0.1;
