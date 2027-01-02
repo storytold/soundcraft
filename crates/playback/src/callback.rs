@@ -3614,6 +3614,9 @@ impl Side {
             }
             heard.first_open = first_open;
             (heard.opened, heard.was_settled) = (Some(std::time::Instant::now()), false);
+        } else if first_open && let Some(heard) = self.heard.get_mut(&key) {
+            // Asked for again before the window settled: what the plugin does until then is still its own.
+            heard.first_open = !heard.was_settled;
         }
         Ok(())
     }

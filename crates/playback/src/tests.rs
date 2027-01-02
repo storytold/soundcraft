@@ -3128,6 +3128,36 @@ fn a_refused_state_stays_unopened_when_no_state_is_read_and_the_editor_was_not_c
     assert_eq!(side.capture_states(), vec![(TrackId(1), 0, b"the user's".to_vec())]);
 }
 
+/// The state is first read when the editor is asked for again. Until the window has settled, a change is the plugin's own.
+#[test]
+fn a_state_read_at_a_second_opening_is_read_again_once_the_window_settled() {
+    let k = (TrackId(1), 0);
+    for settled_before in [false, true] {
+        let mut side = Side::new(48_000.0, channel().1);
+        let state = Arc::new(Mutex::new(None));
+        let live = Arc::clone(&state);
+        side.states.insert(k, Box::new(move || live.lock().unwrap().clone()));
+        side.editors.insert(k, Box::new(Unconfirmed(Window(false), false)));
+        side.refused.insert(k, callback::Refused::Unopened(Vec::new()));
+        let settle = |side: &mut Side| {
+            side.heard.get_mut(&k).unwrap().opened = std::time::Instant::now().checked_sub(OPENING * 2);
+            side.editor_edits();
+        };
+        side.open_editor(k).unwrap();
+        if settled_before {
+            settle(&mut side);
+        }
+        *state.lock().unwrap() = Some(b"defaults".to_vec());
+        side.open_editor(k).unwrap();
+        *state.lock().unwrap() = Some(b"changed".to_vec());
+        settle(&mut side);
+        let (own, user) = (Vec::new(), vec![(TrackId(1), 0, b"changed".to_vec())]);
+        assert_eq!(side.capture_states(), if settled_before { user } else { own }, "settled before: {settled_before}");
+        *state.lock().unwrap() = Some(b"the user's".to_vec());
+        assert_eq!(side.capture_states(), vec![(TrackId(1), 0, b"the user's".to_vec())]);
+    }
+}
+
 #[test]
 fn preparing_an_inactive_track_closes_only_its_hosted_editors() {
     use soundcraft_model::{ChannelFormat, TrackKind};
