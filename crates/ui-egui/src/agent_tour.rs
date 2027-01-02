@@ -25,6 +25,10 @@ const DRAW_TIMEOUT: Duration = Duration::from_secs(8);
 /// The longest `ui.tour.state` waits for the person: the agents channel gives up on a request after 60 seconds, which began
 /// before the app got it.
 const MAX_WAIT: f64 = 50.0;
+/// How long an agent that asks nothing still counts as there: between two calls it reads, thinks and writes.
+const SILENCE: Duration = Duration::from_secs(20);
+/// The same once it has the person's answer, which can take looking things up.
+const ANSWERING: Duration = Duration::from_secs(90);
 /// How long the frame around a new element moves.
 const PULSE: f64 = 4.0;
 const STOPPED: &str = "the person stopped the tour";
@@ -142,6 +146,10 @@ pub(crate) struct Tour {
     stopped: bool,
     /// The person clicked the element.
     tried: bool,
+    /// The agent was given the answer.
+    told: bool,
+    /// When the agent last asked something of the tour, or stopped waiting for the person.
+    heard: Option<Instant>,
     waiting: Vec<Waiting>,
     /// A `ui.tour.state` that waits for an answer.
     listener: Option<(Sender<Value>, Instant)>,
@@ -179,8 +187,17 @@ impl Tour {
     fn tell(&mut self) {
         if let Some((reply, _)) = self.listener.take() {
             // (one that gave up waiting wasn't told)
-            self.stopped &= reply.send(json!({"ok": true, "result": self.state()})).is_err();
+            let told = reply.send(json!({"ok": true, "result": self.state()})).is_ok();
+            self.stopped &= !told;
+            self.told = told && self.answer.is_some();
         }
+    }
+
+    /// Until when the agent counts as there. `None`: it waits for the person now. The app can't see more of it: a
+    /// connection says nothing about whether the agent still has its turn.
+    fn there_until(&self) -> Option<Instant> {
+        let patience = if self.told { ANSWERING } else { SILENCE };
+        self.listener.is_none().then(|| self.heard.map(|at| at + patience)).flatten()
     }
 
     fn give(&mut self, answer: Answer) {
@@ -226,10 +243,12 @@ fn field(p: &Value, key: &str) -> Option<String> {
 /// Answers a `ui.tour.*` request. `None`: the reply follows, once the window was drawn or the person answered.
 pub(crate) fn handle(app: &mut SoundApp, ctx: &egui::Context, method: &str, p: &Value, reply: &Sender<Value>) -> Option<Result<Value, String>> {
     let now = app.clock_now();
+    app.tour.heard = Some(now);
     if method == "ui.tour.state" {
         let wait = p.get("wait").and_then(Value::as_f64).filter(|w| w.is_finite()).unwrap_or(0.0).clamp(0.0, MAX_WAIT);
         if wait == 0.0 || app.tour.answer.is_some() || app.tour.step.is_none() {
             app.tour.stopped = false;
+            app.tour.told = app.tour.answer.is_some();
             return Some(Ok(app.tour.state()));
         }
         app.tour.tell();
@@ -290,6 +309,7 @@ pub(crate) fn expire(app: &mut SoundApp) {
         false
     });
     if app.tour.listener.as_ref().is_some_and(|(_, until)| now >= *until) {
+        app.tour.heard = Some(now);
         app.tour.tell();
     }
 }
@@ -366,7 +386,7 @@ pub(crate) fn show(app: &mut SoundApp, ctx: &egui::Context) {
                     step.layers = layers(ctx);
                     let step_layers = step.layers.clone();
                     let tour = &mut app.tour;
-                    (tour.step, tour.answer, tour.tried) = (Some(*step), None, false);
+                    (tour.step, tour.answer, tour.tried, tour.told) = (Some(*step), None, false, false);
                     (tour.moved, tour.place) = (None, 0);
                     // (a menu that is still open is to be read; a dialog is where the agent points)
                     let menu = crate::framework::any_popup_open(ctx);
@@ -492,6 +512,13 @@ fn card(app: &mut SoundApp, ctx: &egui::Context, screen: Rect, hole: Option<Rect
         }
     }
     let waits = app.tour.answer.is_some();
+    let now = app.clock_now();
+    let there = app.tour.there_until().is_none_or(|until| {
+        ctx.request_repaint_after(until.saturating_duration_since(now));
+        now < until
+    });
+    // (a question that is being typed is not taken away)
+    let asks = there || !app.tour.draft.is_empty() || ctx.memory(|m| m.focused()) == Some(question_id());
     let mut answer = None;
     let own = RefCell::new(Vec::new());
     let mut back = false;
@@ -573,8 +600,18 @@ fn card(app: &mut SoundApp, ctx: &egui::Context, screen: Rect, hole: Option<Rect
                 // The controls below keep their ids, and with them the keyboard, when the line above comes or goes.
                 ui.skip_ahead_auto_ids(1);
             }
-            if waits {
-                say(ui, egui::RichText::new(tr("Waiting for your agent…")).color(t.text_dim).size(12.0));
+            if waits || !asks {
+                // What they chose or asked is kept: the agent gets it whenever it asks again.
+                let line = match (waits, there) {
+                    (true, true) => tr("Waiting for your agent…"),
+                    (true, false) => {
+                        tr("Your agent isn't answering. Ask it in your conversation to go on with the tour. What you chose here is kept for it.")
+                    }
+                    (false, _) => tr("Your agent isn't listening right now. You can ask your question in your conversation with it."),
+                };
+                let r = ui.add(egui::Label::new(egui::RichText::new(line).color(t.text_dim).size(12.0)).wrap());
+                keep(&r);
+                let _ = ctx.accesskit_node_builder(r.id, |node| node.set_live(Live::Polite));
             } else {
                 ui.horizontal(|ui| {
                     let width = CARD_WIDTH - 56.0;
@@ -637,6 +674,9 @@ fn card(app: &mut SoundApp, ctx: &egui::Context, screen: Rect, hole: Option<Rect
         crate::menus::invoke_menu(app, id, "");
     }
     if let Some(answer) = answer {
+        if app.tour.listener.is_some() {
+            app.tour.heard = Some(now);
+        }
         app.tour.give(answer);
         ctx.request_repaint();
     }

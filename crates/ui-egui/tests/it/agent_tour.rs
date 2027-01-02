@@ -622,3 +622,66 @@ fn the_card_is_a_group_named_tour() {
     let listed = agent_sends(&mut h, &tx, "ui.tour.targets", json!({"filter": "tour"}));
     assert_eq!(listed["result"], json!([]));
 }
+
+fn seconds_pass(h: &mut Harness<'_, SoundApp>, seconds: u64) {
+    h.state_mut().advance_test_clock(std::time::Duration::from_secs(seconds));
+    h.run_steps(4);
+}
+
+const NOT_ANSWERING: &str = "Your agent isn't answering. Ask it in your conversation to go on with the tour. What you chose here is kept for it.";
+const NOT_LISTENING: &str = "Your agent isn't listening right now. You can ask your question in your conversation with it.";
+
+/// Without an agent that listens there is nobody to ask: the field goes, and comes back with the agent.
+#[test]
+fn the_question_goes_when_the_agent_stops_listening() {
+    let (mut h, tx) = window();
+    seconds_pass(&mut h, 0);
+    shows(&mut h, &tx, "Count Off", 1);
+    let asks = |h: &Harness<'_, SoundApp>| (h.query_by_label("Ask about this…").is_some(), h.query_by_label(NOT_LISTENING).is_some());
+    seconds_pass(&mut h, 15);
+    assert_eq!(asks(&h), (true, false));
+    h.get_by_label("Next").focus();
+    h.run_steps(2);
+    seconds_pass(&mut h, 10);
+    assert_eq!(asks(&h), (false, true));
+    assert!(h.get_by_label("Next").is_focused(), "the keyboard stays where it was");
+
+    // One that waits is there, however long the person takes.
+    let (request, answered) = ControlRequest::new("ui.tour.state", json!({"wait": 45}));
+    tx.send(request).unwrap();
+    h.run_steps(4);
+    assert_eq!(asks(&h), (true, false));
+    seconds_pass(&mut h, 40);
+    assert_eq!(asks(&h), (true, false));
+    seconds_pass(&mut h, 6);
+    assert_eq!(answered.try_recv().unwrap()["result"]["answer"], Value::Null);
+    assert_eq!(asks(&h), (true, false), "it has time to ask again");
+    seconds_pass(&mut h, 21);
+    assert_eq!(asks(&h), (false, true));
+}
+
+/// A question nobody fetches is not lost, and the person hears that nobody did.
+#[test]
+fn a_question_typed_while_the_agent_left_says_so_and_is_kept() {
+    let (mut h, tx) = window();
+    seconds_pass(&mut h, 0);
+    shows(&mut h, &tx, "Count Off", 1);
+    h.get_by_label("Ask about this…").focus();
+    h.run_steps(2);
+    h.event(Event::Text("Why?".into()));
+    h.run_steps(2);
+    seconds_pass(&mut h, 30);
+    assert!(h.get_by_label("Ask about this…").is_focused(), "not taken away while they type");
+    press(&mut h, Modifiers::NONE, Key::Enter);
+    h.run_steps(2);
+    assert!(h.query_by_label(NOT_ANSWERING).is_some());
+    assert_eq!(state(&mut h, &tx)["question"], "Why?");
+    h.run_steps(2);
+    assert!(h.query_by_label("Waiting for your agent…").is_some(), "it has the question now");
+    seconds_pass(&mut h, 80);
+    assert!(h.query_by_label("Waiting for your agent…").is_some());
+    seconds_pass(&mut h, 15);
+    assert!(h.query_by_label(NOT_ANSWERING).is_some());
+    shows(&mut h, &tx, "Count Off", 1);
+    assert!(h.query_by_label("Ask about this…").is_some());
+}

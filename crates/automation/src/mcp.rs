@@ -223,7 +223,7 @@ pub fn tool_definitions() -> Vec<Value> {
         tool(
             "tour_state",
             "Read a Tour Answer",
-            "APP_ONLY. What the person did on the tour's card: `answer` is next, previous, done (Next on the last step), stop or question (with the `question`), or null; it stays until the next tour_show. `tried` says they clicked the element. With `wait` (seconds, at most 50) it returns as soon as they answer.",
+            "APP_ONLY. What the person did on the tour's card: `answer` is next, previous, done (Next on the last step), stop or question (with the `question`), or null; it stays until the next tour_show. `tried` says they clicked the element. With `wait` (seconds, at most 50) it returns as soon as they answer; call it again while `answer` is null, or the card tells them you aren't listening.",
             json!({"wait": {"type": "number"}}),
             &[],
             Effect::ReadOnly,
