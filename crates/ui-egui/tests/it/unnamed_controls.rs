@@ -211,15 +211,15 @@ fn a_plugin_window_says_whether_the_plugin_is_bypassed() {
     let (mut h, ..) = with_plugin_window("compressor");
     assert!(!on(&h, Role::Button, "Bypass"));
     press(&mut h, Role::Button, "Bypass");
-    assert!(on(&h, Role::Button, "BYPASSED"));
+    assert!(on(&h, Role::Button, "Bypass"));
 }
 
 #[test]
 fn the_presets_button_says_it_opens_a_menu() {
     let (mut h, ..) = with_plugin_window("compressor");
-    let open = |h: &Harness<'_, SoundApp>| h.get_by_role_and_label(Role::Button, "Presets").accesskit_node().data().is_expanded();
+    let open = |h: &Harness<'_, SoundApp>| h.get_by_role_and_label(Role::Button, "Factory Default, Presets").accesskit_node().data().is_expanded();
     assert_eq!(open(&h), Some(false));
-    press(&mut h, Role::Button, "Presets");
+    press(&mut h, Role::Button, "Factory Default, Presets");
     assert_eq!(open(&h), Some(true));
 }
 
@@ -256,7 +256,7 @@ fn a_clip_effect_says_its_value_with_its_unit() {
     h.state_mut().run("edit.select", json!({"clips": [clip.0]})).unwrap();
     h.state_mut().run("window.clip_effects", json!({"value": true})).unwrap();
     h.run_steps(4);
-    let threshold = soundcraft_dsp::plugin_info("compressor").unwrap().params.iter().find(|p| p.unit == soundcraft_dsp::Unit::Db).unwrap();
+    let threshold = soundcraft_dsp::CLIP_COMP_INFO.params.iter().find(|p| p.unit == soundcraft_dsp::Unit::Db).unwrap();
     assert_eq!(value(&h, Role::Slider, threshold.name), threshold.format(threshold.default));
     // The gain below them says its decibels the way the compressor's decibel values do.
     assert_eq!(value(&h, Role::Slider, "Clip effects gain (dB)"), "0.0 dB");
@@ -315,7 +315,7 @@ fn the_ruler_and_column_menus_work_from_the_keyboard() {
     let mut h = harness();
     let open = |h: &Harness<'_, SoundApp>, menu: &str| h.get_by_role_and_label(Role::ComboBox, menu).accesskit_node().data().is_expanded();
     // The first item: the main ruler's is disabled, so the one after it.
-    for (menu, first) in [("Rulers", "Min:Secs"), ("Views", "Instruments")] {
+    for (menu, first) in [("Rulers", "Min:Secs"), ("Views", "Comments")] {
         assert_eq!(open(&h, menu), Some(false), "{menu}");
         press(&mut h, Role::ComboBox, menu);
         assert_eq!(open(&h, menu), Some(true), "{menu} says it is open");

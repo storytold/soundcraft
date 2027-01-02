@@ -15,6 +15,9 @@ pub struct StripMeter {
     pub gain_reduction_db: f32,
     /// Gain reduction of each insert, dB, by slot: 0 for one that doesn't play or reports none.
     pub insert_gain_reduction_db: [f32; INSERT_SLOTS],
+    /// The least each insert took off since the reader last looked, dB, by slot; `None` before the first block. A gate
+    /// takes off the most at rest, so its highest value would hide that it opened for a short sound.
+    pub insert_least_reduction_db: Option<[f32; INSERT_SLOTS]>,
     /// What went into and came out of each insert, by slot. Measured only for the inserts named with
     /// [`MixEngine::watch_inserts`](crate::MixEngine::watch_inserts); silent for the others, and for one that
     /// doesn't play. A bypassed one shows the sound that goes past it, the same before and after.
@@ -47,6 +50,8 @@ pub(crate) struct InsertReadings {
     /// The gain reduction of the first insert that reports any, dB.
     pub(crate) first_reduction: f32,
     pub(crate) reductions: [f32; INSERT_SLOTS],
+    /// The least each took off within the block, dB.
+    pub(crate) least_reductions: [f32; INSERT_SLOTS],
     pub(crate) levels: [InsertLevels; INSERT_SLOTS],
 }
 
@@ -58,13 +63,16 @@ impl InsertReadings {
         }
     }
 
-    /// Insert `slot` just played and reports `db` of gain reduction. Slots come in the order they play.
-    pub(crate) fn note_reduction(&mut self, slot: usize, db: f32) {
+    /// Insert `slot` just played and reports `db` of gain reduction, `least` at the least. Slots come in the order they play.
+    pub(crate) fn note_reduction(&mut self, slot: usize, db: f32, least: f32) {
         if self.first_reduction == 0.0 {
             self.first_reduction = db;
         }
         if let Some(own) = self.reductions.get_mut(slot) {
             *own = db;
+        }
+        if let Some(own) = self.least_reductions.get_mut(slot) {
+            *own = least;
         }
     }
 }
@@ -92,13 +100,14 @@ impl StripMeter {
         self.peaks.clone_from(&o.peaks);
         self.gain_reduction_db = o.gain_reduction_db;
         self.insert_gain_reduction_db = o.insert_gain_reduction_db;
+        self.insert_least_reduction_db = o.insert_least_reduction_db;
         self.insert_levels = o.insert_levels;
         self.plugin_failures = o.plugin_failures;
         self.late = o.late;
     }
 
     /// Fold another (later) measurement in: per-channel peaks and the gain reduction keep their
-    /// maximum, plugin failures (the count only grows) and `late` take the later value. Allocation-free
+    /// maximum (each insert's least reduction its minimum), plugin failures (the count only grows) and `late` take the later value. Allocation-free
     /// once the channel count is stable, so it can run on the audio thread every block.
     pub fn accumulate(&mut self, o: &StripMeter) {
         if self.peaks.len() != o.peaks.len() {
@@ -117,6 +126,10 @@ impl StripMeter {
         for (own, later) in self.insert_gain_reduction_db.iter_mut().zip(o.insert_gain_reduction_db) {
             *own = max_level(*own, later);
         }
+        match (&mut self.insert_least_reduction_db, o.insert_least_reduction_db) {
+            (Some(least), Some(later)) => least.iter_mut().zip(later).for_each(|(own, later)| *own = own.min(later)),
+            (least, later) => *least = least.or(later),
+        }
         for (own, later) in self.insert_levels.iter_mut().zip(&o.insert_levels) {
             own.accumulate(later);
         }
@@ -131,6 +144,7 @@ impl StripMeter {
         self.peaks.iter_mut().for_each(|p| *p = 0.0);
         self.gain_reduction_db = 0.0;
         self.insert_gain_reduction_db = [0.0; INSERT_SLOTS];
+        self.insert_least_reduction_db = None;
         self.insert_levels = [InsertLevels::default(); INSERT_SLOTS];
     }
 
@@ -144,6 +158,7 @@ impl StripMeter {
         self.show_first_two();
         self.gain_reduction_db = inserts.first_reduction;
         self.insert_gain_reduction_db = inserts.reductions;
+        self.insert_least_reduction_db = Some(inserts.least_reductions);
         self.insert_levels = inserts.levels;
     }
 

@@ -14,7 +14,7 @@ use std::collections::HashSet;
 use std::sync::Arc;
 
 mod automation;
-mod clips;
+pub(crate) mod clips;
 mod drag;
 pub(crate) mod file_drop;
 mod folder_block;
@@ -40,12 +40,12 @@ use clips::{
     marks_pill_left, name_pill_width,
 };
 pub(crate) use clips::{draw_clip_labels, missing_pill, text_pill};
-pub use drag::ClipDrag;
 use drag::drive_drag;
 #[cfg(test)]
 use drag::fade_drag_range;
+pub use drag::{ClipDrag, TrimSource};
 pub use folder_block::BlockDrag;
-pub(crate) use header::arrow;
+pub(crate) use header::{arrow, drop_mark};
 #[cfg(test)]
 use header::{header_column, header_selector};
 pub(crate) use input::at_pointer;
@@ -65,7 +65,7 @@ pub(crate) use overlay::playhead_colour;
 pub use rulers::ruler_height;
 pub(crate) use rulers::{DEFAULT_MARKER_COLOR, marker_has_keyboard};
 #[cfg(test)]
-use rulers::{arrow_half, selection_marker_colour, selection_markers};
+use rulers::{arrow_half, locator_boxes, selection_marker_colour, selection_markers};
 use rulers::{column_titles, draw_rulers, views_button};
 #[cfg(test)]
 use scroll::{FollowFrame, ScrollFollowMode, centered_scroll, follow_mode_update, follow_update};

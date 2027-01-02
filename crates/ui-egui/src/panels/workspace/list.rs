@@ -474,7 +474,7 @@ fn row(
     } else if r.hovered() {
         t.button_hi
     } else if odd {
-        t.playlist_alt
+        t.panel_bg2
     } else {
         egui::Color32::TRANSPARENT
     };

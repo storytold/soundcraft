@@ -254,6 +254,7 @@ impl Bundle {
                 created: false,
                 visible: false,
                 window: None,
+                dock: None,
                 sizer: None,
                 closing: false,
                 close_asked: false,
@@ -271,6 +272,22 @@ impl Bundle {
             returned: std::sync::Condvar::new(),
         });
         Ok(inst)
+    }
+}
+
+#[cfg(test)]
+#[cfg(not(target_os = "macos"))]
+impl Bundle {
+    /// A bundle with no plugins over a library that is loaded anyway: for instance tests with fake plugins.
+    pub(super) fn stub() -> Arc<Bundle> {
+        static ENTRY: clap_plugin_entry = clap_plugin_entry { clap_version: CLAP_VERSION, init: None, deinit: None, get_factory: None };
+        // SAFETY: kernel32 is loaded in every Windows process; loading it again runs no
+        // initialiser.
+        #[cfg(windows)]
+        let lib = unsafe { libloading::Library::new("kernel32.dll") }.expect("kernel32");
+        #[cfg(unix)]
+        let lib = libloading::Library::from(libloading::os::unix::Library::this());
+        Arc::new(Bundle { entry: &ENTRY, factory: std::ptr::null(), _lib: lib })
     }
 }
 

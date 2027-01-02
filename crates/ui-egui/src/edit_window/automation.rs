@@ -10,7 +10,7 @@ pub(super) fn draw_automation(
     p: &AutoParam,
     tl: Rect,
     lane: Rect,
-    stroke: Option<&[(Samples, f32)]>,
+    preview: Option<&soundcraft_model::AutomationLane>,
 ) {
     let t = Tokens::current();
     let range = lane_range(track, p);
@@ -18,8 +18,7 @@ pub(super) fn draw_automation(
     let yv = |v: f32| auto_y(lane, range, v);
     // Render the same replacement curve that will be written on release, without
     // changing the document, audio automation or Undo history during the drag.
-    let preview = stroke.filter(|points| !points.is_empty()).map(|points| preview_stroke(track, p, points));
-    let lanes = preview.as_ref().or_else(|| track.lane(p));
+    let lanes = preview.or_else(|| track.lane(p));
     let pts: Vec<(f32, f32)> = match lanes {
         Some(l) if !l.points.is_empty() => {
             let mut v: Vec<(f32, f32)> = Vec::new();
@@ -45,7 +44,7 @@ pub(super) fn draw_automation(
             }
         }
     }
-    painter.text(pos2(lane.min.x + 6.0, lane.min.y + 9.0), Align2::LEFT_CENTER, super::tracks::param_label(track, p), regular(10.0), t.text_dim);
+    painter.text(pos2(lane.min.x + 6.0, lane.min.y + 9.0), Align2::LEFT_CENTER, super::tracks::param_label(track, p), regular(10.0), t.text);
 }
 
 /// Apply the same sorted, retrace-aware stroke and range clearing as the commit path.
@@ -102,6 +101,11 @@ pub(super) fn lane_range(track: &Track, p: &AutoParam) -> (f32, f32) {
 fn auto_y(lane: Rect, (lo, hi): (f32, f32), v: f32) -> f32 {
     let k = ((v.clamp(lo, hi) - lo) / (hi - lo).max(1e-6)).clamp(0.0, 1.0);
     lane.max.y - 4.0 - k * (lane.height() - 8.0)
+}
+
+/// How much a drag up by `up` points adds to the values of a lane that spans `lo` to `hi`.
+pub(super) fn trim_delta(lane: Rect, (lo, hi): (f32, f32), up: f32) -> f32 {
+    up * (hi - lo) / (lane.height() - 8.0).max(1.0)
 }
 
 /// The value a breakpoint gets that was `start` and is dragged up by `up` points. One that lies outside the range the

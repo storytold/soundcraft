@@ -8,7 +8,7 @@ pub mod aaf_export;
 pub mod level;
 
 use serde::{Deserialize, Serialize};
-use soundcraft_model::{ChannelFormat, Clip, ClipId, MAX_NAME_CHARS, Session, Source, SourceId, Track, TrackId, TrackKind};
+use soundcraft_model::{ChannelFormat, Clip, ClipId, FileFormat, MAX_NAME_CHARS, Session, Source, SourceId, Track, TrackId, TrackKind};
 use soundcraft_time::{FrameRate, MAX_POSITION, SampleRate};
 use std::collections::HashMap;
 
@@ -75,6 +75,9 @@ pub struct Media {
     /// `path` is then only where to look first, and may be empty.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub file_reference: Option<soundcraft_model::MediaIdentity>,
+    /// Remember the header seen at preview. Older plans without this field use WAV for copied audio.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub aiff: bool,
     pub key: String,
     pub name: String,
     pub path: String,
@@ -83,6 +86,10 @@ pub struct Media {
     /// then converts the audio.
     pub frames: u64,
     pub sample_rate: u32,
+    /// A linked PCM file that isn't there: `path` is where it is looked for, and the rest is what the
+    /// interchange file says of it.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub missing: bool,
 }
 impl Media {
     /// The length in frames once the audio is at `rate`, rounded to the nearest frame.
@@ -128,10 +135,14 @@ impl Plan {
     /// theirs, and those at another rate are left out.
     fn settle_rate(&mut self, session: Option<u32>) {
         let usable = |r: u32| SampleRate::new(r).is_ok();
+        // Nobody has checked the rate of a file that isn't there: it counts only when none is.
+        let known = self.sources.iter().any(|s| !s.missing);
         let linked = self.sources.iter().any(|s| s.file_reference.is_some() && usable(s.sample_rate));
         // Each rate with its first file's place and how many files have it.
         let mut votes: HashMap<u32, (usize, usize)> = HashMap::new();
-        for (i, s) in self.sources.iter().enumerate().filter(|(_, s)| usable(s.sample_rate) && (!linked || s.file_reference.is_some())) {
+        for (i, s) in
+            self.sources.iter().enumerate().filter(|(_, s)| usable(s.sample_rate) && (!linked || s.file_reference.is_some()) && !(known && s.missing))
+        {
             votes.entry(s.sample_rate).or_insert((i, 0)).1 += 1;
         }
         let edges: Vec<Rational> = self.tracks.iter().flat_map(|t| &t.clips).flat_map(|c| [c.start, c.end]).collect();
@@ -163,17 +174,28 @@ impl Plan {
         self.leave_out(&out);
     }
 
-    /// Gives each track the channels of the files its edits play, which have to agree. After
-    /// [`Plan::settle_rate`]: a file that was left out doesn't count.
+    /// After [`Plan::settle_rate`], omit linked WAV and AIFF files the host can't convert.
+    /// This includes missing files that would prevent import if they returned.
+    fn leave_out_unconverted(&mut self, converts: impl Fn(&Media, u32) -> bool) {
+        let rate = self.sample_rate;
+        let out = self.sources.iter().filter(|m| m.file_reference.is_none() && m.sample_rate != rate && !converts(m, rate));
+        let out = out.map(|m| (m.key.clone(), "it is too long to convert".to_owned())).collect();
+        self.leave_out(&out);
+    }
+
+    /// Gives each track the channels of the files its edits play, which have to agree. After the
+    /// files that can't be used were left out, there or missing: they don't count. Edits of a file
+    /// that isn't there stay only when it has the channels of those that are.
     fn settle_layouts(&mut self) -> Result<()> {
-        let channels: HashMap<&str, u16> = self.sources.iter().map(|s| (s.key.as_str(), s.channels)).collect();
+        let files: HashMap<&str, (bool, u16)> = self.sources.iter().map(|s| (s.key.as_str(), (s.missing, s.channels))).collect();
         for t in &mut self.tracks {
-            let mut of_edits = t.clips.iter().filter_map(|c| channels.get(c.source.as_str()).copied());
-            let Some(first) = of_edits.next() else { continue };
-            if of_edits.any(|n| n != first) {
+            let file = |c: &ImportClip| files.get(c.source.as_str()).copied();
+            let Some((_, channels)) = t.clips.iter().filter_map(file).min_by_key(|(missing, _)| *missing) else { continue };
+            if t.clips.iter().filter_map(file).any(|(missing, n)| !missing && n != channels) {
                 return Err(ImportError(format!("Mixed channel layouts in track: {}", t.name)));
             }
-            t.channels = first;
+            t.clips.retain(|c| file(c).is_none_or(|(_, n)| n == channels));
+            t.channels = channels;
         }
         Ok(())
     }
@@ -304,12 +326,12 @@ pub fn build_session(plan: Plan) -> Result<Imported> {
         layout(m.channels)?;
         let converted = m.sample_rate != sr.hz();
         if converted && (m.file_reference.is_some() || SampleRate::new(m.sample_rate).is_err()) {
-            return Err(invalid("only a WAV at a supported sample rate can be converted to the song's"));
+            return Err(invalid("only a WAV or AIFF at a supported sample rate can be converted to the song's"));
         }
         if m.frames == 0 || m.frames > MAX_POSITION as u64 || (m.path.is_empty() && m.file_reference.is_none()) {
             return Err(invalid("invalid media metadata"));
         }
-        if converted {
+        if converted && !m.missing {
             let (from, to) = (m.sample_rate, sr.hz());
             report.warnings.push(format!("Converted to the song's sample rate: {} is {from} Hz, the song {to} Hz", m.label()));
         }
@@ -326,7 +348,12 @@ pub fn build_session(plan: Plan) -> Result<Imported> {
             channels: m.channels,
             frames,
             sample_rate: sr.hz(),
-            format: if m.file_reference.is_some() { soundcraft_model::FileFormat::Mxf } else { soundcraft_model::FileFormat::Wav },
+            format: match (m.file_reference.is_some(), m.aiff) {
+                (true, false) => FileFormat::Mxf,
+                (false, true) => FileFormat::Aiff,
+                (false, false) => FileFormat::Wav,
+                (true, true) => return Err(invalid("an MXF recording cannot also be an AIFF")),
+            },
             media_identity: m.file_reference.clone(),
             original_media_identity: None,
             reference: Default::default(),
@@ -439,12 +466,14 @@ mod tests {
             warnings: vec![],
             sources: vec![Media {
                 file_reference: None,
+                aiff: false,
                 key: "s".into(),
                 name: "src".into(),
                 path: "a.wav".into(),
                 channels: 1,
                 frames: 480000,
                 sample_rate: 48000,
+                missing: false,
             }],
             tracks: vec![ImportTrack {
                 name: "DX".into(),
@@ -459,6 +488,24 @@ mod tests {
                 }],
             }],
         }
+    }
+    #[test]
+    fn a_wav_plan_keeps_the_old_shape_and_an_mxf_cannot_claim_both_containers() {
+        let mut p = plan();
+        p.sources[0].path = "renamed.aif".into();
+        let wire = serde_json::to_value(&p).unwrap();
+        assert!(wire["sources"][0].get("aiff").is_none());
+        let built = build_session(serde_json::from_value(wire).unwrap()).unwrap();
+        assert_eq!(built.session.sources[0].format, FileFormat::Wav);
+
+        p.sources[0].aiff = true;
+        p.sources[0].file_reference = Some(soundcraft_model::MediaIdentity::Mxf {
+            file_package_umid: [1; 32],
+            aaf_source_slot: None,
+            mxf_track_id: None,
+            material_package_umid: None,
+        });
+        assert!(build_session(p).is_err());
     }
     #[test]
     fn positions_offsets_handles_and_roundtrip() {

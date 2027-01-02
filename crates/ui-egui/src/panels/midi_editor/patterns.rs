@@ -4,6 +4,7 @@
 //! Both run the `midi.pattern_*` commands; [`report`] says what they did, whoever ran them.
 use super::{HEADER_H, SWITCH_GAP, announce, target_clip};
 use crate::SoundApp;
+use crate::controls::EditorUi as _;
 use crate::localization::text;
 use crate::theme::{Tokens, bold, regular};
 use egui::{Align, Color32, Event, EventFilter, Id, Key, Popup, Rangef, Rect, Role, Sense, Stroke, StrokeKind, Ui, WidgetInfo, pos2, vec2};
@@ -210,7 +211,7 @@ fn rows(app: &mut SoundApp, ui: &mut Ui, shown: &Shown) -> Option<(Pick, bool)> 
             }
         }
     });
-    ui.separator();
+    ui.rule();
     for (label, action) in [(text("New"), Pick::New), (text("Duplicate"), Pick::Duplicate), (text("Rename..."), Pick::Rename)] {
         let resp = row(ui, None, label, "", label);
         if resp.clicked() {
@@ -236,19 +237,21 @@ fn row(ui: &mut Ui, on: Option<bool>, name: &str, end: &str, spoken: &str) -> eg
     if !ui.is_rect_visible(r) {
         return resp;
     }
-    if resp.hovered() || resp.has_focus() {
+    let lit = resp.hovered() || resp.has_focus();
+    if lit {
         ui.painter().rect_filled(r, 3.0, t.row_selected);
     }
+    let ink = if lit { t.on_row(t.text, 4.5) } else { t.text };
     if on == Some(true) {
-        ui.painter().circle_filled(pos2(r.min.x + 10.0, r.center().y), 3.5, t.text);
+        ui.painter().circle_filled(pos2(r.min.x + 10.0, r.center().y), 3.5, ink);
     }
-    let end = line(ui, end, regular(12.0), t.text, r.width() / 2.0);
+    let end = line(ui, end, regular(12.0), ink, r.width() / 2.0);
     let at = r.max.x - 8.0 - end.size().x;
-    let name = line(ui, name, if on == Some(true) { bold(12.0) } else { regular(12.0) }, t.text, at - 8.0 - r.min.x - 20.0);
-    ui.painter().galley(pos2(r.min.x + 20.0, r.center().y - name.size().y / 2.0), name, t.text);
-    ui.painter().galley(pos2(at, r.center().y - end.size().y / 2.0), end, t.text);
+    let name = line(ui, name, if on == Some(true) { bold(12.0) } else { regular(12.0) }, ink, at - 8.0 - r.min.x - 20.0);
+    ui.painter().galley(pos2(r.min.x + 20.0, r.center().y - name.size().y / 2.0), name, ink);
+    ui.painter().galley(pos2(at, r.center().y - end.size().y / 2.0), end, ink);
     if resp.has_focus() {
-        ui.painter().rect_stroke(r.shrink(1.0), 3.0, Stroke::new(1.5, t.text), StrokeKind::Inside);
+        ui.painter().rect_stroke(r.shrink(1.0), 3.0, Stroke::new(1.5, ink), StrokeKind::Inside);
     }
     resp
 }

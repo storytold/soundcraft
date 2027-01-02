@@ -15,6 +15,9 @@ pub struct Services {
     /// Pro Tools Reference Guide p.196). Returns the name of what it opened. Absent where the system
     /// has none.
     pub open_midi_studio: Option<OpenMidiStudioFn>,
+    /// The system's name for a viewport's open window (an `HWND`, or an X11 window id), for a hosted plugin's
+    /// editor to go inside ([`soundcraft_dsp::Dock`]). Absent where one window can't go inside another.
+    pub native_window: Option<NativeWindowFn>,
     /// The app binary's last step as the app leaves, run once at the end of its `on_exit`. On
     /// macOS every quit ends the process inside AppKit's terminate, after eframe's `on_exit`, so
     /// code after `eframe::run_native` never runs there.
@@ -60,6 +63,8 @@ impl From<std::io::Error> for MidiStudioError {
     }
 }
 
+/// Finds a viewport's window ([`Services::native_window`]).
+pub type NativeWindowFn = Box<dyn Fn(egui::ViewportId) -> Option<usize>>;
 /// Runs once when the app leaves ([`Services::at_exit`]).
 pub type AtExitFn = Box<dyn FnOnce()>;
 /// The folder's templates as `session.templates` lists them, or why the folder could not be read
