@@ -6084,7 +6084,7 @@ mod tests {
         // The audio take is placed by the devices' timing (here without it: nothing is open).
         let audio = logged(|| {
             app.engine.transport.recording = true;
-            app.plan_recording(vec![soundcraft_engine::io::Take { track, path: take.clone(), channels: 1, bus: false }], None);
+            app.plan_recording(vec![soundcraft_engine::io::Take { track, path: take.clone(), channels: 1, bus: false, input_offset: 0 }], None);
             app.finish_recording(None);
         });
         assert!(placed(&audio), "the audio take is timed: {audio:?}");
