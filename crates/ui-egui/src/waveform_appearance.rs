@@ -134,6 +134,7 @@ impl Default for Values {
 
 const GRID_OPACITY: (u8, u8) = (78, 15);
 const BAR_OPACITY: (u8, u8) = (33, 65);
+const GRID_LINE_WIDTH: std::ops::RangeInclusive<f32> = 0.25..=4.0;
 
 /// Older preferences wrote numbers even for defaults. An explicit override now has its own representation.
 #[derive(Clone, Copy, Debug, serde::Serialize, serde::Deserialize)]
@@ -293,6 +294,8 @@ impl WaveformAppearance {
             }
             "grid_opacity" => v.grid_opacity.adjust(GRID_OPACITY, preset_grid, value),
             "bar_opacity" => v.bar_opacity.adjust(BAR_OPACITY, preset_grid, value),
+            "bar_line_width" => adjust_grid_width(&mut v.bar_width, defaults.bar_width, value),
+            "grid_line_width" => adjust_grid_width(&mut v.grid_width, defaults.grid_width, value),
             "pixel_coverage" => adjust_toggle(&mut v.pixel_coverage, defaults.pixel_coverage, value),
             "gpu_pixel_coverage" => adjust_toggle(&mut v.gpu_coverage, defaults.gpu_coverage, value),
             "peak_window" => {
@@ -500,9 +503,9 @@ impl Values {
     fn grid_controls(&mut self, ui: &mut Ui, preset_grid: bool) {
         egui::Grid::new("waveform_grid_values").show(ui, |ui| {
             self.bar_opacity.control(ui, "Bar Line Opacity", BAR_OPACITY, preset_grid);
-            points(ui, "Bar Line Width", &mut self.bar_width, 0.25..=4.0);
+            points(ui, "Bar Line Width", &mut self.bar_width, GRID_LINE_WIDTH);
             self.grid_opacity.control(ui, "Grid Line Opacity", GRID_OPACITY, preset_grid);
-            points(ui, "Grid Line Width", &mut self.grid_width, 0.25..=4.0);
+            points(ui, "Grid Line Width", &mut self.grid_width, GRID_LINE_WIDTH);
         });
     }
 
@@ -716,6 +719,20 @@ fn adjust_color(current: &mut [u8; 3], input: &mut String, default: [u8; 3], val
     Ok(serde_json::json!({"value": hex(*current), "custom": *current != default}))
 }
 
+fn adjust_grid_width(current: &mut f32, default: f32, value: Option<&serde_json::Value>) -> Result<serde_json::Value, String> {
+    let min = *GRID_LINE_WIDTH.start();
+    let max = *GRID_LINE_WIDTH.end();
+    if let Some(value) = value {
+        *current = if value.is_null() {
+            default
+        } else {
+            value.as_f64().filter(|width| (f64::from(min)..=f64::from(max)).contains(width)).ok_or("value must be from 0.25 to 4 points, or null")?
+                as f32
+        };
+    }
+    Ok(serde_json::json!({"value": *current, "custom": *current != default, "min": min, "max": max}))
+}
+
 fn points(ui: &mut Ui, label: &'static str, value: &mut f32, range: std::ops::RangeInclusive<f32>) {
     let label = ui.label(text(label));
     ui.add(egui::Slider::new(value, range).step_by(0.25).suffix(" pt")).labelled_by(label.id);
@@ -820,6 +837,26 @@ mod tests {
         let mut renderer_only = WaveformAppearance::default();
         renderer_only.adjust("original_rendering", Some(&json!(false)), false, craft_theme::Mode::Dark).unwrap();
         assert!(renderer_only.render_style().is_some() && renderer_only.appearance().is_none());
+    }
+
+    #[test]
+    fn grid_line_width_commands_read_set_and_reset() {
+        let mut settings = WaveformAppearance::default();
+        let mode = craft_theme::Mode::Dark;
+        let initial = json!({"value": 1.0, "custom": false, "min": 0.25, "max": 4.0});
+        for setting in ["bar_line_width", "grid_line_width"] {
+            assert_eq!(settings.adjust(setting, None, false, mode).unwrap(), initial);
+            let changed = settings.adjust(setting, Some(&json!(1.75)), false, mode).unwrap();
+            assert_eq!(changed, json!({"value": 1.75, "custom": true, "min": 0.25, "max": 4.0}));
+            for invalid in [json!(0.24), json!(4.01), json!("1.5"), json!(true)] {
+                assert!(settings.adjust(setting, Some(&invalid), false, mode).is_err());
+            }
+            assert_eq!(settings.adjust(setting, None, false, mode).unwrap(), changed);
+            let stored = serde_json::to_value(&settings).unwrap();
+            let mut stored: WaveformAppearance = serde_json::from_value(stored).unwrap();
+            assert_eq!(stored.adjust(setting, None, false, mode).unwrap(), changed);
+            assert_eq!(settings.adjust(setting, Some(&serde_json::Value::Null), false, mode).unwrap(), initial);
+        }
     }
 
     #[test]
