@@ -679,8 +679,11 @@ struct SearchSide<'a> {
 
 impl<'a> SearchSide<'a> {
     fn matches(search: &MenuSearch, instruments: bool, marks: &'a MenuMarks) -> Self {
-        let mut built_in: Vec<&soundcraft_dsp::PluginInfo> =
-            soundcraft_dsp::plugins().iter().copied().filter(|p| p.is_instrument == instruments && search.matches(p.name)).collect();
+        let mut built_in: Vec<&soundcraft_dsp::PluginInfo> = soundcraft_dsp::plugins()
+            .iter()
+            .copied()
+            .filter(|p| p.is_instrument == instruments && (search.matches(p.name) || search.matches(crate::plugin_browser::former_name(p.id))))
+            .collect();
         built_in.sort_by_cached_key(|p| p.name.to_lowercase());
         marks.arrange(&mut built_in, |p| p.id, true);
         // Matched on the menu's own lists, borrowed: nothing is copied but the matches' references.

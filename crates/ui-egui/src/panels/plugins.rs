@@ -44,6 +44,7 @@ pub(super) fn clear_of_slot_panel(ctx: &egui::Context, window: egui::Rect) -> eg
 fn drawn_window(plugin: &str) -> Option<(egui::Vec2, crate::skin::Window)> {
     match plugin {
         super::eq_panel::PLUGIN => Some((super::eq_panel::WINDOW, crate::skin::Window::Equalizer)),
+        super::impulse_window::REVERB => Some((super::convolution_panel::WINDOW, crate::skin::Window::Convolution)),
         super::eq_strip::PLUGIN => Some((super::eq_strip::WINDOW, crate::skin::Window::SingleBand)),
         super::reverb_panel::PLUGIN => Some((super::reverb_panel::WINDOW, crate::skin::Window::Reverb)),
         super::delay_panel::PLUGIN => Some((super::delay_panel::WINDOW, crate::skin::Window::ModDelay)),
@@ -151,7 +152,7 @@ pub(super) fn plugin_windows(app: &mut SoundApp, ctx: &egui::Context) {
         let look = drawn.map_or(crate::skin::Look::Stock, |_| app.ui.plugin_skins.of(&ins.plugin));
         let view = Contents { at, ins: &ins, info, role, focus_into, drawn, look, listed };
         if super::plugin_native::on(app, ctx) {
-            let size = if drawn.is_some() { size } else { egui::vec2(width + 60.0, native_height(info, &ins, instrument)) };
+            let size = if drawn.is_some() { size } else { egui::vec2(width + 60.0, native_height(info)) };
             closed.extend((!super::plugin_native::show(app, ctx, &view, &title, size, &mut popups)).then_some(at));
             continue;
         }
@@ -263,13 +264,11 @@ pub(super) fn plugin_windows(app: &mut SoundApp, ctx: &egui::Context) {
 
 /// The height a native window opens with for a plugin without a drawing of its own, rows and margins included. CleanQ's
 /// editor and a list of many parameters are taller than a window inside the main one opens.
-fn native_height(info: &soundcraft_dsp::PluginInfo, ins: &soundcraft_model::Insert, instrument: bool) -> f32 {
+fn native_height(info: &soundcraft_dsp::PluginInfo) -> f32 {
     let list = info.params.len() as f32 * 26.0;
     let body = match info.view() {
         Some(soundcraft_dsp::PluginView::CleanQ) => return super::cleanq_editor::SIZE.y + super::cleanq_editor::WINDOW_CHROME.y,
         Some(_) => 500.0,
-        // The buttons and the picture of the response above the parameters, with a folder chosen.
-        None if !instrument && ins.plugin == super::impulse_window::REVERB => list + 190.0,
         // With a row of buttons above the parameters, which some plugins have.
         None => (list + 60.0).clamp(120.0, 480.0),
     };
@@ -506,6 +505,10 @@ fn plugin_body(app: &mut SoundApp, ui: &mut Ui, body: &Body<'_>, popups: &mut Po
         }
         if super::reverb_panel::shows(&at_param) {
             super::reverb_panel::reverb_panel(app, ui, &at_param, info, &ins.params, skin.as_ref());
+            return;
+        }
+        if !instrument && ins.plugin == super::impulse_window::REVERB {
+            super::convolution_panel::convolution_panel(app, ui, &at_param, info, skin.as_ref());
             return;
         }
         if super::delay_panel::shows(&at_param) {

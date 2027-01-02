@@ -3,7 +3,9 @@
 use crate::ffi::{EVENT_CAP, Event, GuiLink, HostSet, Hosted, Instance, NotePort, PortBuffers, ProcessInput, Report, mouse_down};
 use clap_sys::ext::note_ports::{CLAP_NOTE_DIALECT_CLAP, CLAP_NOTE_DIALECT_MIDI};
 use soundcraft_dsp::plugin_activity::{Action, note};
-use soundcraft_dsp::{GestureTracker, MidiMoved, ParamAdmission, ParamGesture, Plugin, PluginEditor, PluginInfo, RawGesture, SysExQueue, Transport};
+use soundcraft_dsp::{
+    GestureTracker, MidiMoved, OutputBus, ParamAdmission, ParamGesture, Plugin, PluginEditor, PluginInfo, RawGesture, SysExQueue, Transport,
+};
 use std::sync::Arc;
 use std::sync::atomic::Ordering;
 
@@ -60,6 +62,12 @@ pub struct ClapPlugin {
     outputs: PortBuffers,
     in_main: Option<usize>,
     out_main: Option<usize>,
+    /// The outputs as the host counts them: the main one first, then the others in the plugin's order.
+    out_buses: Vec<OutputBus>,
+    /// The port of each of `out_buses`.
+    out_ports: Vec<usize>,
+    /// `outputs` holds what the last `process` played. Not after a block the plugin missed.
+    played: bool,
     notes: NoteMode,
     /// The note port takes raw MIDI (controllers, pitch bend, program changes).
     midi_in: bool,
@@ -115,6 +123,9 @@ impl ClapPlugin {
             outputs: PortBuffers::new(&[], 0),
             in_main: None,
             out_main: None,
+            out_buses: Vec::new(),
+            out_ports: Vec::new(),
+            played: false,
             notes: NoteMode::None,
             midi_in: false,
             held: [[false; 128]; 16],
@@ -351,6 +362,12 @@ fn pick_main(ports: &[crate::ffi::PortInfo]) -> Option<usize> {
     ports.iter().position(|p| p.main && p.channels > 0).or_else(|| ports.iter().position(|p| p.channels > 0))
 }
 
+/// The output ports with channels, `main` first and the others in the plugin's order.
+fn bus_ports(ports: &[crate::ffi::PortInfo], main: Option<usize>) -> Vec<usize> {
+    let others = ports.iter().enumerate().filter(|(i, p)| p.channels > 0 && Some(*i) != main).map(|(i, _)| i);
+    main.into_iter().chain(others).collect()
+}
+
 fn note_mode(p: Option<NotePort>) -> NoteMode {
     match p {
         Some(p) if p.supported & CLAP_NOTE_DIALECT_CLAP != 0 => NoteMode::Clap,
@@ -431,6 +448,7 @@ impl Plugin for ClapPlugin {
         let sr = if sample_rate.is_finite() && sample_rate > 0.0 { f64::from(sample_rate) } else { 48_000.0 };
         let mb = max_block.clamp(1, MAX_BLOCK);
         self.channels = channels.clamp(1, MAX_CHANNELS);
+        self.played = false;
         self.inst.deactivate();
         self.inst.service_callback();
         let ports = self.inst.audio_ports(true).and_then(|ins| Ok((ins, self.inst.audio_ports(false)?)));
@@ -443,6 +461,8 @@ impl Plugin for ClapPlugin {
                 self.outputs = PortBuffers::new(&[], 0);
                 self.in_main = None;
                 self.out_main = None;
+                self.out_buses.clear();
+                self.out_ports.clear();
                 self.max_block = 0;
                 self.inst.clear_latency();
                 self.latency = 0;
@@ -451,6 +471,16 @@ impl Plugin for ClapPlugin {
         };
         self.in_main = pick_main(&ins);
         self.out_main = pick_main(&outs);
+        self.out_ports = bus_ports(&outs, self.out_main);
+        self.out_buses = self
+            .out_ports
+            .iter()
+            .enumerate()
+            .map(|(bus, &port)| OutputBus {
+                name: self.inst.output_name(port).unwrap_or_else(|| format!("Out {}", bus + 1)),
+                channels: outs.get(port).map_or(0, |p| p.channels as usize),
+            })
+            .collect();
         self.inputs = PortBuffers::new(&ins.iter().map(|p| p.channels).collect::<Vec<_>>(), mb);
         self.outputs = PortBuffers::new(&outs.iter().map(|p| p.channels).collect::<Vec<_>>(), mb);
         let port = self.inst.note_port();
@@ -547,7 +577,26 @@ impl Plugin for ClapPlugin {
         value.is_finite().then(|| pi.clamp(value))
     }
 
+    fn output_buses(&self) -> &[OutputBus] {
+        &self.out_buses
+    }
+
+    // CLAP has no switch for a single output: the plugin renders all of them, read or not.
+
+    fn tap_output(&self, bus: usize, dst: &mut [Vec<f32>], frames: usize) {
+        let Some(&port) = self.out_ports.get(bus) else { return };
+        let last = self.outputs.channels(port).saturating_sub(1);
+        for (c, d) in dst.iter_mut().enumerate() {
+            let Some(d) = d.get_mut(..frames) else { continue };
+            match self.outputs.channel(port, c.min(last)).and_then(|s| s.get(..frames)).filter(|_| self.played) {
+                Some(src) => d.copy_from_slice(src),
+                None => d.fill(0.0),
+            }
+        }
+    }
+
     fn process(&mut self, io: &mut [Vec<f32>], frames: usize) {
+        self.played = false;
         if self.max_block == 0 {
             return;
         }
@@ -613,6 +662,7 @@ impl Plugin for ClapPlugin {
                 Self::finish_releases(&mut self.releasing, &self.bases);
             }
             self.steady = self.steady.saturating_add(i64::try_from(n).unwrap_or(0));
+            self.played = r.is_ok();
             match (r, self.out_main) {
                 (Ok(_), Some(p)) => {
                     read_output(&self.outputs, p, io, ch, (start, n));
@@ -1199,6 +1249,13 @@ mod tests {
         keep_releases(&mut q);
         let want: Vec<Event> = (0..4u8).map(|key| Event::NoteOff { channel: 0, time: 0, key }).collect();
         assert_eq!(q, want, "one release per key remains");
+    }
+
+    #[test]
+    fn the_main_output_is_the_first_wherever_the_plugin_has_it() {
+        let port = |channels, main| crate::ffi::PortInfo { channels, main };
+        let ports = [port(2, false), port(0, false), port(2, true), port(1, false)];
+        assert_eq!(bus_ports(&ports, pick_main(&ports)), [2, 0, 3]);
     }
 
     #[test]

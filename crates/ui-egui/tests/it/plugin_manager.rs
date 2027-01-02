@@ -268,20 +268,32 @@ fn a_search_finds_the_category_as_shown_in_the_interface_language() {
 /// reversing the sort.
 #[test]
 fn a_plugins_hide_box_keeps_its_id_when_rows_move() {
-    let mut h = opened(soundcraft_engine::Engine::default());
-    let mut reverbs: Vec<&str> =
-        soundcraft_dsp::plugins().iter().filter(|p| !p.is_instrument && p.name.to_lowercase().contains("reverb")).map(|p| p.name).collect();
-    reverbs.sort();
+    let mut reverbs: Vec<_> = soundcraft_dsp::plugins().iter().filter(|p| !p.is_instrument && p.name.to_lowercase().contains("reverb")).collect();
+    reverbs.sort_by_key(|p| p.name);
     assert!(reverbs.len() >= 2, "the test needs two built-in reverbs");
+    let mut engine = soundcraft_engine::Engine::default();
+    // Only these two rows are shown, regardless of the installed plugins.
+    for reverb in &reverbs[..2] {
+        engine.execute("plugins.set_hidden", &json!({"plugin": reverb.id, "value": true})).unwrap();
+    }
+    let mut h = opened(engine);
+    h.state_mut().plugin_manager.show = plugin_manager::Show::Hidden;
     h.state_mut().plugin_manager.search = "reverb".into();
     h.run_steps(3);
-    let label = format!("Hide {}", reverbs[0]);
-    let id = |h: &Harness<'_, SoundApp>| h.get_by_role_and_label(egui::accesskit::Role::CheckBox, &label).accesskit_node().id();
-    let before = id(&h);
+    let labels = [reverbs[0].name, reverbs[1].name].map(|name| format!("Hide {name}"));
+    let boxes = |h: &Harness<'_, SoundApp>| {
+        labels.each_ref().map(|label| {
+            let node = h.get_by_role_and_label(egui::accesskit::Role::CheckBox, label);
+            (node.accesskit_node().id(), node.rect().center().y)
+        })
+    };
+    let before = boxes(&h);
     let descending = h.state().plugin_manager.descending;
     h.state_mut().plugin_manager.descending = !descending;
     h.run_steps(3);
-    assert_eq!(id(&h), before, "the same plugin's box is the same widget in its new row");
+    let after = boxes(&h);
+    assert_eq!([after[0].0, after[1].0], [before[0].0, before[1].0], "the same plugins keep their widget IDs");
+    assert!((before[0].1 - before[1].1) * (after[0].1 - after[1].1) < 0.0, "the rows switch order");
 }
 
 /// Every scan asked for in the window ends with its result in the window's live region, also when the Plugin Browser is

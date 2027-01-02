@@ -344,6 +344,7 @@ impl SoundApp {
             frame_ms: 0.0,
             last_frame: None,
             menu_scans: Default::default(),
+            native_presets: None,
             last_meter_poll: f64::NEG_INFINITY,
             last_meter_block: f64::NEG_INFINITY,
             video: video_track::VideoPool::default(),
@@ -867,6 +868,7 @@ impl SoundApp {
         }
         let held = shortcuts::keys_from_tool_windows(self, &ctx);
         shortcuts::clipboard_keys(&ctx, &self.scripted_key_press_indices());
+        edit_window::file_drop::cancel_on_escape(self, &ctx);
         shortcuts::handle(self, &ctx);
         if let Some(keys) = held {
             ctx.input_mut(|i| i.keys_down = keys);

@@ -44,6 +44,11 @@ pub enum Side {
     Hidden,
 }
 
+/// What the built-in plugin `id` was called before, which a search still finds it by.
+pub(crate) fn former_name(id: &str) -> &'static str {
+    if id == "ir_reverb" { "IR Reverb" } else { "" }
+}
+
 /// One plugin as `plugins.list` gave it.
 #[derive(Debug, Clone, PartialEq)]
 pub(crate) struct Plugin {
@@ -55,7 +60,7 @@ pub(crate) struct Plugin {
     pub(crate) category: String,
     pub(crate) favorite: bool,
     pub(crate) hidden: bool,
-    /// Lower-cased name, maker and category, for the search.
+    /// Lower-cased name, maker, category and former name, for the search.
     pub(crate) haystack: String,
     /// The picture kept for it (`plugins.set_thumbnail`), drawn on its tile.
     pub(crate) thumbnail: Option<std::path::PathBuf>,
@@ -72,7 +77,7 @@ impl Plugin {
         let s = |k: &str| v[k].as_str().unwrap_or_default().to_string();
         let id = v["id"].as_str()?.to_string();
         let (name, vendor, category) = (s("name"), s("vendor"), s("category"));
-        let haystack = format!("{name}\n{vendor}\n{}", category_label(&category)).to_lowercase();
+        let haystack = format!("{name}\n{vendor}\n{}\n{}", category_label(&category), former_name(&id)).to_lowercase();
         Some(Self {
             id,
             name,

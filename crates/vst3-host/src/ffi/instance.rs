@@ -455,6 +455,16 @@ impl Instance {
         accepts(sv::SpeakerArr::kMono, sv::SpeakerArr::kStereo)
     }
 
+    /// The plugin's name for one audio bus ("Out 2", "Kick"…), when it gives one.
+    pub fn audio_bus_name(&self, dir: sv::BusDirections, index: i32) -> Option<String> {
+        // SAFETY: plain data; all-zero is valid.
+        let mut info: sv::BusInfo = unsafe { std::mem::zeroed() };
+        // SAFETY: valid component; index below the bus count; `info` is writable.
+        let r = unsafe { self.component.getBusInfo(sv::MediaTypes_::kAudio as sv::MediaType, dir as sv::BusDirection, index, &mut info) };
+        let name = ok(r).then(|| read_c16(&info.name))?;
+        (!name.is_empty()).then_some(name)
+    }
+
     /// Stops processing, deactivates, negotiates the bus layout (main buses mono or stereo as
     /// asked, falling back to stereo, then mono in with stereo out, then the plugin's own choice), activates the main
     /// buses, sets up 32-bit processing and activates the component. A layout beyond
@@ -499,11 +509,14 @@ impl Instance {
             outputs: (0..nout).map(|i| self.bus_channels(dout, i)).collect::<Result<_, _>>()?,
             event_input: self.bus_count(event, din) > 0,
         };
-        // Main buses on, aux buses off (VST3 still gets buffers for every bus).
+        // Main buses on, aux inputs off (VST3 still gets buffers for every bus). An instrument's aux outputs are on too,
+        // routed or not: a bus may only be switched before `setActive`, from the main thread, so not when a track picks
+        // an output while the song plays.
         for (dir, n) in [(din, nin), (dout, nout)] {
             for i in 0..n {
+                let on = i == 0 || (dir == dout && layout.event_input);
                 // SAFETY: valid component; index below the bus count.
-                unsafe { self.component.activateBus(audio as sv::MediaType, dir as sv::BusDirection, i, u8::from(i == 0)) };
+                unsafe { self.component.activateBus(audio as sv::MediaType, dir as sv::BusDirection, i, u8::from(on)) };
             }
         }
         if layout.event_input {

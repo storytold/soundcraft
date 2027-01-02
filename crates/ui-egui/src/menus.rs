@@ -149,6 +149,7 @@ pub const UI_COMMANDS: &[(&str, &str, &str, Option<&str>)] = &[
     ("ui.theme.import", "Import Look", "", None),
     ("ui.theme.look", "Choose Look", "", None),
     ("ui.plugin_skin", "Plugin Skin", "", None),
+    ("ui.reverb_advanced", "Advanced View of Convolution Reverb", "", None),
     ("ui.plugin_display", "Plugin Meter or Graph", "", None),
     ("ui.reduce_visual_effects", "Reduce Visual Effects", "", None),
     ("ui.midi_output_compensation", "Delay Compensation for External MIDI Notes", "", None),
@@ -244,6 +245,7 @@ const DIALOG_COMMANDS: &[&str] = &[
     "track.new",
     "track.duplicate",
     "track.batch_rename",
+    "clip.batch_rename",
     "file.bounce_mix",
     "session.new",
     "file.import_audio",
@@ -345,6 +347,7 @@ pub fn tree() -> Vec<MenuNode> {
     }
     insert_path(&mut roots, "Window > Reset Panel Layout");
     insert_path(&mut roots, "Track > Batch Rename Tracks");
+    insert_path(&mut roots, "Clip > Batch Rename Clips");
     // Our own windows: one looks after the plugins installed, the other picks plugins to use in the session.
     insert_path(&mut roots, "Window > Plugin Manager");
     insert_path(&mut roots, "Window > Plugin Browser");
@@ -964,6 +967,9 @@ pub fn invoke_menu(app: &mut SoundApp, id: &str, path: &str) {
         app.ui.audiosuite = p.get("process").and_then(Value::as_str).map(str::to_string);
         return;
     }
+    if track_preset_dialog(app, id) {
+        return;
+    }
     if id == "event.meter" {
         let s = app.engine.session();
         let tick = s.tempo.samples_to_ticks(s.edit.selection.start, s.sample_rate);
@@ -1118,7 +1124,27 @@ pub fn invoke_shortcut_dialog(app: &mut SoundApp, id: &str) -> bool {
         }
         return true;
     }
-    (wants_dialog(id) && app.dialogs.open_for_command(&app.engine, id)) || menu_only(app, id) || crate::dialogs::ask_to_save(app, id, &json!({}))
+    track_preset_dialog(app, id)
+        || (wants_dialog(id) && app.dialogs.open_for_command(&app.engine, id))
+        || menu_only(app, id)
+        || crate::dialogs::ask_to_save(app, id, &json!({}))
+}
+
+/// Save Track Preset... and Recall Track Preset from File... open their own dialogs, from the menu and
+/// from a key given to the command alike, rather than the plain path prompt that a command taking a
+/// path opens. True when a dialog opened; Save without a Track Presets folder (the web build) is not one.
+fn track_preset_dialog(app: &mut SoundApp, id: &str) -> bool {
+    match id {
+        "track.save_preset" => {
+            let track = app.engine.target_tracks().first().copied();
+            track.is_some_and(|track| crate::track_presets::open_save(app, track))
+        }
+        "track.load_preset" => {
+            crate::track_presets::open_recall(app);
+            true
+        }
+        _ => false,
+    }
 }
 
 /// Commands that open a dialog first: the listed ones, Score Setup, and anything that needs a path.
@@ -1594,6 +1620,14 @@ pub fn run_ui_command(app: &mut SoundApp, id: &str, p: &Value) -> Option<Result<
             json!({"mode": mode.id()})
         }
         "ui.plugin_skin" => return Some(crate::skin::command(app, p)),
+        "ui.reverb_advanced" => {
+            match p.get("value") {
+                None => {}
+                Some(Value::Bool(value)) => app.ui.reverb_advanced = *value,
+                Some(_) => return Some(Err("`value` must be true or false".to_string())),
+            }
+            json!({"value": app.ui.reverb_advanced})
+        }
         "ui.plugin_display" => return Some(crate::skin::display_command(app, p)),
         "ui.reduce_visual_effects" => {
             let Some(mode) = p.get("mode").and_then(Value::as_str) else {
