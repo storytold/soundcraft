@@ -2421,10 +2421,39 @@ impl SoundApp {
         Ok(reply)
     }
 
+    /// Holds the undo merge of an automation pass while one may write, and says whether it may.
+    pub(super) fn prepare_automation_merge(&mut self) -> bool {
+        use soundcraft_model::AutomationMode as M;
+        let may_write = self.is_playing()
+            && self.engine.session().tracks.iter().any(|t| matches!(t.mixer.automation_mode, M::Write | M::Touch | M::Latch | M::TouchLatch));
+        self.engine.hold_merge(may_write.then_some(PASS));
+        may_write
+    }
+
+    /// A send retargeted since its touch releases the latch, even if it later returns to that bus.
+    /// So does its MIDI touch: a CC that moved the send to the old bus no longer counts as held.
+    /// Run after every command and before each automation pass, so a send moved away and back
+    /// between two passes is released too.
+    ///
+    /// A send that took the slot of another one is not a retarget: what the pass held for the old one is set
+    /// aside first (see [`Self::forget_replaced_sends`]), and an empty slot keeps its touch for Undo.
+    pub(crate) fn release_retargeted_sends(&mut self) {
+        self.forget_replaced_sends();
+        let session = self.engine.session();
+        let send_route = |t, slot: usize| session.track(t).and_then(|tr| tr.mixer.sends.get(slot)?.as_ref()).map(|send| &send.target);
+        self.touched_sends.retain(|&(t, slot), route| send_route(t, slot).is_none_or(|now| now == route));
+        self.midi_moves.retain(|(target, _)| match target.parameter {
+            soundcraft_engine::midi_learn::Parameter::SendLevel { slot, bus } | soundcraft_engine::midi_learn::Parameter::SendPan { slot, bus } => {
+                send_route(target.track, slot) == Some(&soundcraft_model::Route::Bus(bus))
+            }
+            _ => true,
+        });
+    }
+
     /// While playing, record volume automation from fader positions for tracks in Write mode, and
-    /// for Touch/Latch tracks whose fader is (or, for Latch, was) being moved. Send levels follow the
-    /// same rules, per send, from its slot or its floating send window. A plugin's parameters do
-    /// too, from its own editor or its window here, except that Write starts each one where it is
+    /// for Touch/Latch tracks whose fader is (or, for Latch, was) being moved by the mouse or a
+    /// learned MIDI CC. Pan (per side) and send levels follow the same rules, sends per send from
+    /// their slot or floating send window. A plugin's parameters do too, from its own editor or its window here, except that Write starts each one where it is
     /// first moved (see [`crate::app::param_touch`]). Each point replaces the
     /// automation since the previous one, and Stop writes a last point. A pass and whatever is
     /// dragged during it, its fader included, are one undo step; a locate while playing ends that
@@ -2447,11 +2476,9 @@ impl SoundApp {
     /// was there, this pass's ride included (see [`Self::leave_pass`]). Before its first written
     /// point a lane keeps the curve, or for a lane with no points the level, it had before the pass.
     pub(crate) fn write_automation(&mut self) {
-        use soundcraft_model::AutomationMode as M;
         let playing = self.is_playing();
-        let may_write =
-            playing && self.engine.session().tracks.iter().any(|t| matches!(t.mixer.automation_mode, M::Write | M::Touch | M::Latch | M::TouchLatch));
-        self.engine.hold_merge(may_write.then_some(PASS));
+        let may_write = self.prepare_automation_merge();
+        self.release_retargeted_sends();
         if !self.pointer_down {
             self.write_pass.held_over_wrap = false;
         }
@@ -2463,6 +2490,7 @@ impl SoundApp {
         if !playing
             && self.touched.is_empty()
             && self.touched_sends.is_empty()
+            && self.touched_pans.is_empty()
             && !self.params_written()
             && !grabbed_in_pass
             && !self.write_pass.wrote
@@ -2470,6 +2498,9 @@ impl SoundApp {
             self.settle_params();
             self.last_write_at = i64::MIN;
             self.write_pass = crate::WritePass::default();
+            if self.engine.merge_key() == Some(PASS) {
+                self.engine.end_merge();
+            }
             return;
         }
         self.forget_replaced_sends();
@@ -2545,6 +2576,8 @@ impl SoundApp {
         self.engine.end_linked_moves();
         if self.touched.is_empty()
             && self.touched_sends.is_empty()
+            && self.touched_pans.is_empty()
+            && self.midi_gesture_over()
             && !self.write_pass.wrote
             // The pointer turning a knob in a plugin's own window isn't seen here.
             && !self.plugin_turn_goes_on()
@@ -2719,8 +2752,8 @@ impl SoundApp {
         if held.carried {
             pass.carried.insert(key);
         }
-        if held.touched {
-            self.touched_sends.insert((t, slot));
+        if let Some(route) = held.touched {
+            self.touched_sends.insert((t, slot), route);
         }
     }
 
@@ -2769,6 +2802,8 @@ impl SoundApp {
             let riding: Vec<TrackId> = crate::mix_window::ridden_members(self, lead, send).map(|m| m.id).collect();
             self.carried.retain(|t, _| riding.contains(t) || send.is_some() && *t == lead);
         }
+        use soundcraft_engine::midi_learn::{Parameter, Target};
+        let moved_by_midi = |track, parameter| self.midi_moves.iter().any(|(target, _)| *target == Target { track, parameter });
         let writes = |m: M, touched_now: bool, touched: bool| match m {
             M::Write => true,
             M::Touch => touched_now,
@@ -2781,7 +2816,13 @@ impl SoundApp {
             let m = t.mixer.automation_mode;
             let member = fader_group.contains(&t.id);
             // A fader on its record level sets the monitor level, not the automated play level.
-            if !self.engine.on_record_level(t) && writes(m, dragging && (fader_track == Some(t.id) || member), self.touched.contains(&t.id)) {
+            if !self.engine.on_record_level(t)
+                && writes(
+                    m,
+                    dragging && (fader_track == Some(t.id) || member) || moved_by_midi(t.id, Parameter::Volume),
+                    self.touched.contains(&t.id),
+                )
+            {
                 points.push((t.id, "volume".to_string(), t.mixer.volume_db, m));
                 self.touched.insert(t.id);
                 if member {
@@ -2794,14 +2835,46 @@ impl SoundApp {
                 let Some(s) = s else { continue };
                 let member = send_fader.is_some_and(|(_, held)| held == slot) && send_group.contains(&t.id);
                 let lead = send_fader == Some((t.id, slot));
-                if writes(m, dragging && (lead || member), self.touched_sends.contains(&(t.id, slot))) {
+                let moved = matches!(s.target, soundcraft_model::Route::Bus(bus) if moved_by_midi(t.id, Parameter::SendLevel { slot, bus }));
+                let held = self.touched_sends.get(&(t.id, slot)) == Some(&s.target);
+                if writes(m, dragging && (lead || member) || moved, held) {
                     points.push((t.id, send_lane(slot), s.level_db, m));
-                    self.touched_sends.insert((t.id, slot));
+                    self.touched_sends.insert((t.id, slot), s.target.clone());
                     if member {
                         carried.insert((t.id, send_lane(slot)));
                     } else if lead {
                         carried.remove(&(t.id, send_lane(slot)));
                     }
+                }
+            }
+        }
+        // A MIDI encoder has no touch switch. Its final CC keeps Touch active for the
+        // release interval; Latch and TouchLatch keep the individual pan side until Stop.
+        for t in self.engine.session().tracks.iter().filter(|t| t.kind != soundcraft_model::TrackKind::Vca) {
+            let m = t.mixer.automation_mode;
+            for (index, &value) in t.mixer.pan.iter().take(2).enumerate() {
+                let moved = (dragging && matches!(self.gesture, Some(Gesture::Pan { track, index: side }) if track == t.id && side == index))
+                    || moved_by_midi(t.id, Parameter::Pan(index));
+                let key = (t.id, index);
+                let write = match m {
+                    M::Touch => {
+                        // Kept for the Stop pass only; Touch writes while the pan moves.
+                        if moved {
+                            self.touched_pans.insert(key);
+                        }
+                        moved
+                    }
+                    M::Write => true,
+                    M::Latch | M::TouchLatch => {
+                        if moved {
+                            self.touched_pans.insert(key);
+                        }
+                        self.touched_pans.contains(&key)
+                    }
+                    _ => false,
+                };
+                if write {
+                    points.push((t.id, if index == 0 { "pan" } else { "pan2" }.to_owned(), value, m));
                 }
             }
         }
@@ -3132,7 +3205,7 @@ impl SoundApp {
         }
         let s = self.engine.session();
         self.touched.retain(|t| mode(s, *t) == Some(M::Write));
-        self.touched_sends.retain(|(t, _)| mode(s, *t) == Some(M::Write));
+        self.touched_sends.retain(|(t, _), _| mode(s, *t) == Some(M::Write));
         self.wrap_params();
         self.write_pass.held_over_wrap = self.pointer_down && matches!(self.gesture, Some(Gesture::Fader { .. } | Gesture::SendFader { .. }));
     }
@@ -3214,6 +3287,7 @@ impl SoundApp {
         }
         self.touched.clear();
         self.touched_sends.clear();
+        self.touched_pans.clear();
         self.settle_params();
         self.write_pass = crate::WritePass::default();
         self.engine.end_merge();
@@ -3809,6 +3883,7 @@ impl SoundApp {
                     self.gesture = None;
                     self.touched.clear();
                     self.touched_sends.clear();
+                    self.touched_pans.clear();
                     self.touched_params.clear();
                     self.editor_instrument_params.clear();
                     self.unheld_instrument_edits.clear();

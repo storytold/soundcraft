@@ -6,7 +6,8 @@ SoundCraft defaults to English and supports selecting Brazilian Portuguese, Fren
 Simplified Chinese, Finnish and Czech. The Spanish catalog covers the same fixed UI strings and engine errors as pt-BR, and the
 Finnish catalog covers most of them (missing strings show in English);
 the French catalog is partial (missing strings show in English). The Czech catalog has the same source keys as pt-BR. The pt-BR and zh-Hans catalogs
-cover all fixed UI strings found in the current source: command labels, menus, Appearance,
+cover the fixed UI strings found in the current source, except newer ones such as the MIDI Learn
+texts, which show in English until translated: command labels, menus, Appearance,
 About/Credits, Audio Health, Playback Engine, System Usage, Workspace, plugin parameter and display
 names, dialogs and buttons, tooltips (including those localized inside buttons and toggles),
 accessibility names, the Edit-window status bar, the remove-session question and formatted
@@ -34,7 +35,7 @@ when SoundCraft reads it), PR #141 (bundled multilingual font fallbacks), issue 
 | Hindi | hi | 0 (0 %) | ❌ | ❌ no Devanagari font or shaping | no | none | 8–15 | ❌ |
 | Arabic | ar | 0 (0 %) | ❌ | ❌ no RTL layout, no shaping | no | none | 15–25 | ❌ |
 | French | fr | 🟡 1,368 of ~2,210 catalog strings (≈ 62 %); engine errors not yet translated | 🟡 partial | Latin ✅ | no | partial | 1–3 | ✅ |
-| Portuguese (Brazil) | pt-BR | ✅ 100 % of fixed UI strings: menus, dialogs, buttons, tooltips, accessibility names, status bar, formatted messages and engine errors; catalog tests pass | 🟡 partial | Latin ✅ | no (native review pending) | full | 0–4 | ❌ |
+| Portuguese (Brazil) | pt-BR | ✅ ~99 % of fixed UI strings (newer ones show in English): menus, dialogs, buttons, tooltips, accessibility names, status bar, formatted messages and engine errors; catalog tests pass | 🟡 partial | Latin ✅ | no (native review pending) | full | 0–4 | ❌ |
 | Indonesian | id | 0 (0 %) | ❌ | Latin ✅ | no | none | 3–5 | ❌ |
 | Japanese | ja | 0 (0 %) | ❌ | 🟡 Han fallback draws Japanese kanji, no kana face and no IME testing | no | none | 6–10 | ✅ |
 | German | de | 0 (0 %) | ❌ | Latin ✅ | no | none | 3–5 | ✅ |

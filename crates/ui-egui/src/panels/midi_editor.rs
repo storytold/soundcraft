@@ -1313,6 +1313,7 @@ pub fn show(app: &mut SoundApp, ui: &mut Ui) {
         craft_ui::runtime::access::announce(ui.ctx(), text, craft_ui::runtime::access::Politeness::Polite);
     }
     app.midi.reference = Some(shown);
+    follow::begin_frame(&mut app.midi.follow, &app.midi.view);
     scroll_and_zoom(app, ui, full, [roll, keys, vel]);
     // A click is handled on release, even if the pointer has left the editor.
     // Keep both event frames still, including a press and release in one frame.

@@ -4,7 +4,8 @@
 //! [`MidiInputs`] (UI thread) keeps a connection to every enabled input port and follows devices
 //! being plugged in and removed ([`MidiInputs::rescan`]). Each connection's callback runs on a
 //! thread of the MIDI system and puts channel messages, stamped with their arrival time, into
-//! the [`MidiFeed`]. The audio callback takes them out without locking or allocating
+//! the [`MidiFeed`]; control changes assigned (or being learned) with MIDI Learn go to the UI
+//! thread instead. The audio callback takes them out without locking or allocating
 //! ([`crate::Player::set_midi`]), plays them through the mix engine's MIDI thru and, while
 //! recording, writes them back with their timeline position for the UI thread to collect
 //! ([`MidiFeed::take_recorded`]). System Exclusive messages are recorded too (see below).
@@ -97,6 +98,10 @@
 //!
 //! On other systems (FreeBSD, the web) there is no MIDI input: the port list stays empty.
 
+mod controls;
+
+use controls::ControlTap;
+pub use controls::{ControlChange, GESTURE_PAUSE};
 use soundcraft_mix::{LiveMidi, MAX_MIDI_PORTS, MidiPorts, midi_port_bit};
 #[cfg(any(test, target_os = "linux", target_os = "macos", target_os = "windows"))]
 use soundcraft_model::is_control_port;
@@ -575,6 +580,8 @@ pub struct MidiFeed {
     /// Ports whose last connection was closed, or is being closed ([`midi_port_bit`]).
     closed: AtomicU64,
     recorded: Ring,
+    controls: Mutex<ControlTap>,
+    control_wake: std::sync::OnceLock<Box<dyn Fn() + Send + Sync>>,
     /// Played outside a record pass while the transport ran, at the timeline position heard
     /// ([`Self::take_retro`]). Full: the newest events are dropped and counted in `retro_lost`.
     retro_played: Ring,
@@ -679,6 +686,8 @@ impl Default for MidiFeed {
             heard: AtomicU64::new(0),
             closed: AtomicU64::new(0),
             recorded: Ring::new(RECORDED),
+            controls: Mutex::default(),
+            control_wake: std::sync::OnceLock::new(),
             retro_played: Ring::new(RETRO),
             retro_lost: AtomicU32::new(0),
             #[cfg(not(target_arch = "wasm32"))]
@@ -717,8 +726,13 @@ impl Default for MidiFeed {
             sysex_arriving: AtomicU64::new(0),
             #[cfg(test)]
             test_clock: AtomicI64::new(i64::MIN),
+            // Locked once here: on macOS the first lock of a `Mutex` takes memory, which the audio thread must not.
             #[cfg(test)]
-            on_next: Mutex::new(None),
+            on_next: {
+                let lock = Mutex::new(None);
+                drop(lock.lock());
+                lock
+            },
         }
     }
 }
@@ -793,7 +807,8 @@ impl MidiFeed {
     }
 
     /// A message arrived from `port` (called on a MIDI system thread). Channel messages go on to
-    /// the audio thread; SysEx is kept while a record pass runs (see the module text); other
+    /// the audio thread, except control changes assigned (or being learned) with MIDI Learn, which
+    /// go to the UI thread; SysEx is kept while a record pass runs (see the module text); other
     /// system messages (clock, active sensing) are dropped.
     ///
     /// The bytes come from a device, real or virtual, and are not trusted: a message that does
@@ -861,6 +876,20 @@ impl MidiFeed {
             }
             let clip_echo = echo == Some(SentBy::Clips);
             let e = pack(&LiveMidi { offset: 0, port, status, data1: data(1), data2: data(2), echo: clip_echo });
+            if status & 0xf0 == 0xb0
+                && soundcraft_model::is_mixer_cc(data(1))
+                && let Some(device) = self.ports.name(port)
+            {
+                let captured = self.controls.lock().unwrap_or_else(PoisonError::into_inner).capture(device, unpack(e), self.now());
+                if let Some(wake) = captured {
+                    self.count_activity(e);
+                    drop(owed);
+                    if wake && let Some(notify) = self.control_wake.get() {
+                        notify();
+                    }
+                    return;
+                }
+            }
             let now = self.now();
             self.enqueue(&mut owed, port, e, now, None);
             // The clips' echo is never sent on by Thru, where it could loop. Only a release
@@ -1196,6 +1225,7 @@ impl MidiFeed {
         let mut st = self.sysex.lock().unwrap_or_else(PoisonError::into_inner);
         let _writers = self.writers.lock().unwrap_or_else(PoisonError::into_inner);
         open.store(false, Ordering::Release);
+        self.controls.lock().unwrap_or_else(PoisonError::into_inner).disconnect(port);
         self.closed.fetch_or(midi_port_bit(port), Ordering::Release);
         if lost {
             self.heard.fetch_and(!midi_port_bit(port), Ordering::Release);
@@ -2020,8 +2050,13 @@ pub struct MidiInputs {
 impl MidiInputs {
     /// Connects to every input port except the `disabled` ones.
     pub fn open(disabled: Vec<String>) -> MidiInputs {
+        Self::open_with_feed(disabled, Arc::new(MidiFeed::default()))
+    }
+
+    /// Install mixer routes before opening ports, including the first callback on startup.
+    pub fn open_with_feed(disabled: Vec<String>, feed: Arc<MidiFeed>) -> MidiInputs {
         let mut m = MidiInputs {
-            feed: Arc::new(MidiFeed::default()),
+            feed,
             disabled,
             ports: Vec::new(),
             error: None,

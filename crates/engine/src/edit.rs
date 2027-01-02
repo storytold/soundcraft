@@ -3605,15 +3605,26 @@ fn put_back_unmoved_automation(t: &mut Track, was: &HashSet<(ClipId, Samples, Sa
 /// The movable clips `ids` grouped by the track they land on (per `dest`): each destination and
 /// the start of its earliest clip, which Shuffle lands on a slot; the others keep their distance.
 pub fn shuffle_groups(s: &Session, ids: &[ClipId], dest: &[(TrackId, TrackId)]) -> Vec<(TrackId, Samples)> {
+    if ids.is_empty() {
+        return Vec::new();
+    }
     let ids: HashSet<ClipId> = ids.iter().copied().collect();
+    let mut destinations = HashMap::new();
+    for &(from, to) in dest {
+        // Like `lands`, use the first mapping for a source track.
+        destinations.entry(from).or_insert(to);
+    }
+    let mut group_indices = HashMap::new();
     let mut groups: Vec<(TrackId, Samples)> = Vec::new();
     for t in &s.tracks {
-        for c in t.clips().iter().filter(|c| ids.contains(&c.id) && !locked(c)) {
-            let d = lands(dest, t.id);
-            match groups.iter_mut().find(|g| g.0 == d) {
-                Some(g) => g.1 = g.1.min(c.start),
-                None => groups.push((d, c.start)),
-            }
+        let Some(first) = t.clips().iter().filter(|c| ids.contains(&c.id) && !locked(c)).map(|c| c.start).min() else { continue };
+        let d = destinations.get(&t.id).copied().unwrap_or(t.id);
+        // Keep groups in first-seen order, even if a later track contributes an earlier clip.
+        let index = *group_indices.entry(d).or_insert(groups.len());
+        if let Some(group) = groups.get_mut(index) {
+            group.1 = group.1.min(first);
+        } else {
+            groups.push((d, first));
         }
     }
     groups
