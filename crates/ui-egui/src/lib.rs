@@ -35,6 +35,7 @@ pub mod framework;
 mod freeze;
 pub mod icons;
 pub mod import;
+pub mod input_offsets;
 pub mod input_quantize;
 pub mod keymap;
 mod knob;
@@ -278,6 +279,9 @@ pub struct UiState {
     /// is placed, for a driver whose reported latency is off. Positive places takes later.
     /// Within ±[`RECORD_OFFSET_LIMIT`].
     pub record_offset: i64,
+    /// Offsets for ranges of hardware inputs (Setup › I/O), added to where a take recorded from
+    /// one of them is placed: for inputs whose delay differs from the one the driver reports.
+    pub input_offsets: Vec<input_offsets::InputOffset>,
     /// Last explicitly saved measurement, in ui.json on this machine only.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub loopback_profile: Option<soundcraft_playback::loopback::Profile>,
@@ -462,6 +466,7 @@ impl Default for UiState {
             audio: soundcraft_playback::AudioConfig::default(),
             midi_sync: Default::default(),
             record_offset: 0,
+            input_offsets: Vec::new(),
             loopback_profile: None,
             mix_separate: false,
             plugins_separate: false,
@@ -1089,6 +1094,9 @@ pub struct SoundApp {
     /// Where the takes being recorded go, autosaved with the session so a crash can't lose them.
     /// After Stop, the plan of the takes in a Media Folder it couldn't read, for recovery to place.
     take_plan: Option<soundcraft_engine::io::Recording>,
+    /// The hardware inputs of each audio take armed for this pass, in `take_plan`'s order: the plan
+    /// follows the input offsets of these while the pass records, as it follows the record offset.
+    take_inputs: Vec<Vec<usize>>,
     /// The take on the pass in `take_plan` is placed by the ASIO output's callback clock the input shares, once measured.
     record_alignment_pending: bool,
     /// When a punch aligned by it stops waiting for the rest of its capture after playback ended.

@@ -1201,7 +1201,7 @@ fn request_scroll_into_view(app: &mut SoundApp, track: TrackId) {
     }
 }
 
-/// Whether `ui.set` may take the state `ns`: its window layouts hold, and the record offset is in range.
+/// Whether `ui.set` may take the state `ns`: its window layouts hold, and the record offset and the input offsets are in range.
 fn validate_ui(ns: &crate::UiState) -> Result<(), String> {
     crate::docking::validate(&ns.docking)?;
     crate::docking::validate_mix(&ns.mix_docking)?;
@@ -1209,7 +1209,7 @@ fn validate_ui(ns: &crate::UiState) -> Result<(), String> {
     if !(-limit..=limit).contains(&ns.record_offset) {
         return Err(format!("`record_offset` must be a whole number of samples within ±{limit}"));
     }
-    Ok(())
+    crate::input_offsets::validate(&ns.input_offsets)
 }
 
 /// The commands that act on the MIDI inputs themselves.

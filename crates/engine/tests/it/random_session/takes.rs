@@ -197,7 +197,13 @@ fn audio_take(e: &mut Engine, d: &mut Dice, dir: &Path) -> Result<Option<Done>, 
             parts.push((part, from));
             from = to;
         }
-        takes.push(io::Take { track: *track, path: first.clone(), channels: inputs.channels(), bus: matches!(inputs, io::TakePlan::Bus(..)) });
+        takes.push(io::Take {
+            track: *track,
+            path: first.clone(),
+            channels: inputs.channels(),
+            bus: matches!(inputs, io::TakePlan::Bus(..)),
+            input_offset: 0,
+        });
         let stem = first.file_stem().map(|s| s.to_string_lossy().into_owned()).unwrap_or_default();
         played.push((*track, parts, stem));
     }

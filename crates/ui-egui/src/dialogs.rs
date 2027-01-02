@@ -4982,7 +4982,7 @@ mod tests {
             placement_offset: 0,
             record_offset: 0,
             rate: 48_000,
-            takes: vec![soundcraft_engine::io::Take { track, path: later, channels: 1, bus: false }],
+            takes: vec![soundcraft_engine::io::Take { track, path: later, channels: 1, bus: false, input_offset: 0 }],
             new_playlists: false,
             placed: Vec::new(),
         });
