@@ -603,13 +603,13 @@ pub(crate) fn first_open<D, C, S>(
 }
 
 /// Channels to ask of the output device. Where one device is a whole multichannel interface
-/// (Core Audio, where an interface's outputs are one device, or a direct ALSA device,
+/// (ASIO; Core Audio, where an interface's outputs are one device; or a direct ALSA device,
 /// [`devices::is_direct`], which tries [`full_width_configs`]), every channel it offers stays open,
 /// so I/O Setup paths reach their hardware outputs and edits reroute live. Elsewhere a device is
 /// often one pair of an interface (WASAPI lists "Analog (3+4)" apart) or a desktop output that may
 /// upmix, and only the main mix's width opens.
 pub(crate) fn output_width(host: &str, main_width: u16) -> u16 {
-    if host == "CoreAudio" { soundcraft_mix::MAX_HARDWARE_CHANNELS as u16 } else { main_width }
+    if matches!(host, "ASIO" | "CoreAudio") { soundcraft_mix::MAX_HARDWARE_CHANNELS as u16 } else { main_width }
 }
 
 /// The rates to open the output at, in order: the chosen rate, then the session rate (`want`). A
