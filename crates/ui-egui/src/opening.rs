@@ -84,7 +84,7 @@ impl Opening {
     }
 
     /// Whether a session is being read, or was and waits for an answer: files opened now are for that one.
-    pub(crate) fn pending(&self) -> bool {
+    pub fn pending(&self) -> bool {
         self.busy() || self.asked.is_some()
     }
 
