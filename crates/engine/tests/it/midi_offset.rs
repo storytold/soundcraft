@@ -616,3 +616,84 @@ fn the_exported_file_plays_the_pedal_after_a_gap() {
     let (song, file) = (loud(&e), loud(&file));
     assert!(file > 0.5 * song, "after the second note: song {song}, file {file}");
 }
+
+#[test]
+fn imported_midi_markers_follow_the_file_notes_and_tempo_at_an_offset() {
+    let smf = soundcraft_midi::Smf {
+        format: 1,
+        tracks: vec![soundcraft_midi::SmfTrack {
+            name: "Keys".into(),
+            sequence: soundcraft_midi::Sequence {
+                notes: vec![soundcraft_midi::Note { pitch: 60, velocity: 100, start: 0, length: 960, channel: 0, release_velocity: 64 }],
+                ..Default::default()
+            },
+        }],
+        tempos: vec![(0, 60.0), (480, 90.0)],
+        markers: vec![(0, "Start".into()), (480, "Middle".into()), (960, "Beat".into())],
+        ..Default::default()
+    };
+    let bytes = soundcraft_midi::write_smf(&smf).unwrap();
+    for import_tempo in [false, true] {
+        for at in [24_000, 24_001] {
+            let mut e = Engine::default();
+            let existing = e.session_mut().add_marker("Existing", soundcraft_model::MarkerKind::Marker, 5000, 5000);
+            let ids = soundcraft_engine::io::import_midi_bytes(&mut e, &bytes, at, import_tempo).unwrap();
+            let s = e.session();
+            let clip = &s.track(ids[0]).unwrap().clips()[0];
+            let base = s.tempo.samples_to_ticks(clip.start, s.sample_rate);
+            for (tick, name) in &smf.markers {
+                let marker = s.markers.iter().find(|m| &m.name == name).expect("MIDI marker was not imported");
+                let expected = s.tempo.tick_to_samples(base + tick, s.sample_rate).max(clip.start);
+                assert_eq!(marker.kind, soundcraft_model::MarkerKind::Marker);
+                assert_eq!(marker.start, expected);
+                assert_eq!(marker.end, marker.start);
+            }
+            assert_eq!(s.markers.iter().find(|m| m.id == existing).unwrap().start, 5000);
+            assert_eq!(s.markers.iter().find(|m| m.name == "Beat").unwrap().start, clip.end());
+            let exported = soundcraft_midi::read_smf(&soundcraft_engine::io::export_midi(&e, None).unwrap()).unwrap();
+            assert_eq!(exported.markers.len(), 4);
+            for (tick, name) in &smf.markers {
+                assert!(exported.markers.contains(&(base + tick, name.clone())));
+            }
+        }
+    }
+}
+
+#[test]
+fn midi_marker_import_limits_leave_the_session_unchanged() {
+    let mut e = Engine::default();
+    e.session_mut().add_marker("Existing", soundcraft_model::MarkerKind::Marker, 5000, 5000);
+    let before = e.session().markers.clone();
+    let track_count = e.session().tracks.len();
+    let tempos = e.session().tempo.tempos().to_vec();
+    for markers in [(0..1001).map(|tick| (tick, "Cue".into())).collect::<Vec<_>>(), vec![(200_000_000, "Too late".into())]] {
+        let smf = soundcraft_midi::Smf { format: 1, markers, tempos: vec![(0, 60.0)], ..Default::default() };
+        let bytes = soundcraft_midi::write_smf(&smf).unwrap();
+        assert!(soundcraft_engine::io::import_midi_bytes(&mut e, &bytes, 24_000, true).is_err());
+        assert_eq!(e.session().markers, before);
+        assert_eq!(e.session().tracks.len(), track_count);
+        assert_eq!(e.session().tempo.tempos(), tempos.as_slice());
+    }
+}
+
+#[test]
+fn imported_midi_markers_do_not_reuse_the_maximum_location_number() {
+    let mut e = Engine::default();
+    e.execute("markers.add", &json!({"name": "Existing", "number": u32::MAX, "at": 5000})).unwrap();
+    let existing = e.session().markers[0].clone();
+    assert_eq!(existing.number, u32::MAX);
+    let smf = soundcraft_midi::Smf { format: 1, markers: vec![(0, "First".into()), (960, "Second".into())], ..Default::default() };
+    let bytes = soundcraft_midi::write_smf(&smf).unwrap();
+    soundcraft_engine::io::import_midi_bytes(&mut e, &bytes, 24_000, false).unwrap();
+    let s = e.session();
+    assert_eq!(s.markers.iter().find(|m| m.id == existing.id).unwrap(), &existing);
+    let first = s.markers.iter().find(|m| m.name == "First").unwrap();
+    let second = s.markers.iter().find(|m| m.name == "Second").unwrap();
+    assert_ne!(first.number, existing.number, "an imported marker reused an existing location number");
+    assert_ne!(second.number, existing.number);
+    assert_ne!(first.number, second.number);
+    assert_eq!(first.start, 24_000);
+    assert!(second.start > first.start);
+    assert_eq!(first.end, first.start);
+    assert_eq!(second.end, second.start);
+}

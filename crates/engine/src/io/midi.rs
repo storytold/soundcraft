@@ -6,11 +6,13 @@ pub(super) const MAX_MIDI_METERS: usize = 10_000;
 pub(super) const MAX_MIDI_TEMPOS: usize = 10_000;
 /// Most synth tracks a MIDI file may create in the session.
 pub(super) const MAX_MIDI_TRACKS: usize = 512;
+/// Marker insertion scans and sorts existing locations, so bound the import work.
+const MAX_MIDI_MARKERS: usize = 1_000;
 
 /// Import a Standard MIDI File as MIDI tracks (one per SMF track).
 ///
 /// The file is checked in full before the session changes, so a refused file (too many tempo or
-/// meter changes or tracks, a track longer than a day) leaves the session as it was: callers that
+/// meter changes, tracks or markers, a track or marker beyond a day) leaves the session as it was: callers that
 /// keep their own undo step, like the web shell, never see a half-applied import.
 ///
 /// A sound file is read strictly. A damaged one is read leniently, as other MIDI readers do: with
@@ -54,6 +56,9 @@ pub fn import_midi_bytes(e: &mut Engine, bytes: &[u8], at: Samples, tempo_map: b
         if smf.tempos.len() > MAX_MIDI_TEMPOS {
             return Err(EngineError::Io(format!("MIDI file: more than {MAX_MIDI_TEMPOS} tempo changes")));
         }
+    }
+    if smf.markers.len() > MAX_MIDI_MARKERS {
+        return Err(EngineError::Io(format!("MIDI file: more than {MAX_MIDI_MARKERS} markers")));
     }
     let tracks_to_import =
         smf.tracks.iter().filter(|tr| !tr.sequence.notes.is_empty() || !tr.sequence.ctrls.is_empty() || !tr.sequence.sysex.is_empty()).count();
@@ -102,6 +107,17 @@ pub fn import_midi_bytes(e: &mut Engine, bytes: &[u8], at: Samples, tempo_map: b
         }
         clips.push((i, tr, len));
     }
+    // Like playback, place each event on the session's whole tick, not before the clip's start.
+    let mut markers = Vec::with_capacity(smf.markers.len());
+    for (tick, name) in &smf.markers {
+        let position = tempo.tick_to_samples(base_tick.saturating_add(*tick), s.sample_rate).max(origin);
+        if position.saturating_sub(origin) > s.sample_rate.samples(86_400.0) {
+            return Err(EngineError::Io("MIDI marker: more than 24 hours after import start".into()));
+        }
+        let mut name = name.clone();
+        soundcraft_model::truncate_chars(&mut name, soundcraft_model::MAX_NAME_CHARS);
+        markers.push((position, name));
+    }
     // Phase 2: nothing can fail from here on.
     let s = e.session_mut();
     if tempo_map {
@@ -119,6 +135,14 @@ pub fn import_midi_bytes(e: &mut Engine, bytes: &[u8], at: Samples, tempo_map: b
         let cid = s.new_clip_id();
         crate::edit::place_clip(s, id, Clip::midi(cid, name, origin, len.max(1), tr.sequence.clone()));
         out.push(id);
+    }
+    for (position, name) in markers {
+        // Unlike the model's saturating successor, the engine allocator keeps location numbers unique.
+        let number = crate::free_marker_number(s);
+        let id = s.add_marker(&name, soundcraft_model::MarkerKind::Marker, position, position);
+        if let Some(marker) = s.markers.iter_mut().find(|marker| marker.id == id) {
+            marker.number = number;
+        }
     }
     e.new_plugin_instances(&out);
     Ok(out)
