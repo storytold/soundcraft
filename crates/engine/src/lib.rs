@@ -341,6 +341,12 @@ pub struct Clipboard {
     pub cut_from: Option<Samples>,
     /// Copy Special › Automation: pasting it leaves the clips alone, in Shuffle mode too.
     pub automation_only: bool,
+    /// Cut took only the clips it was given by id: a pause between them may hold a clip that stayed, so a
+    /// paste outside Shuffle overwrites only what each pasted clip covers.
+    pub named_clips: bool,
+    /// Per track, the spans under those clips, and per lane with breakpoints the curve over them, edge values included:
+    /// what a paste outside Shuffle writes when `automation_curves` has none. Clips that overlap or touch share a span.
+    pub named_curves: Vec<(Vec<soundcraft_time::Range>, Vec<soundcraft_model::AutomationLane>)>,
     /// The Auto Rename schemes of the copied clips, keyed as in their `auto_name`.
     pub auto_names: std::collections::BTreeMap<u64, soundcraft_model::AutoName>,
     /// The audio sources of the copied clips, as the session they came from held them.

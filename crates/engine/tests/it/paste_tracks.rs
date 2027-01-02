@@ -3,7 +3,7 @@
 use serde_json::json;
 use soundcraft_engine::Engine;
 use soundcraft_engine::edit as ops;
-use soundcraft_model::{ChannelFormat, Clip, Session, SourceId, TrackId, TrackKind};
+use soundcraft_model::{AutoParam, ChannelFormat, Clip, Session, SourceId, TrackId, TrackKind};
 
 struct Rig {
     e: Engine,
@@ -609,4 +609,109 @@ fn merge_midi_over_an_edit_locked_clip_at_a_slower_tempo_is_heard() {
     e.execute("edit.copy", &json!({"tracks": [from.0], "start": 0, "end": 96_000})).unwrap();
     e.execute("edit.paste_merge_midi", &json!({"tracks": [onto.0], "at": 96_000})).unwrap();
     assert_eq!(heard(&e, onto).len(), 4, "every copied note is heard at half the tempo");
+}
+
+/// Clips cut by id leave the ones between them: pasted back, they clear only what each of them covers.
+#[test]
+fn a_paste_of_clips_cut_by_id_keeps_the_clip_between_them() {
+    let mut s = Session::default();
+    let a = s.add_track(TrackKind::Audio, ChannelFormat::Mono, Some("A"));
+    let mut ids = Vec::new();
+    for start in [1_000, 4_000, 7_000] {
+        let id = s.new_clip_id();
+        ops::place_clip(&mut s, a, Clip::audio(id, "c", SourceId(1), 0, start, 1_000));
+        ids.push(id);
+    }
+    let mut e = Engine::new(s);
+    let spans = |e: &Engine| e.session().track(a).unwrap().clips().iter().map(|c| (c.start, c.end())).collect::<Vec<_>>();
+    let whole = spans(&e);
+    e.execute("edit.cut", &json!({"clips": [ids[0].0, ids[2].0]})).unwrap();
+    assert_eq!(spans(&e), [(4_000, 5_000)]);
+    e.execute("edit.paste", &json!({"tracks": [a.0], "at": 1_000})).unwrap();
+    assert_eq!(spans(&e), whole);
+    assert!(e.undo());
+    e.execute("edit.paste_repeat_to_fill", &json!({"tracks": [a.0], "start": 1_000, "end": 8_000})).unwrap();
+    assert_eq!(spans(&e), whole);
+}
+
+/// The clip between the ones cut by id keeps its volume too, where they came from and where another clip lies between them.
+#[test]
+fn a_paste_of_clips_cut_by_id_keeps_the_volume_between_them() {
+    let mut s = Session::default();
+    let a = s.add_track(TrackKind::Audio, ChannelFormat::Mono, Some("A"));
+    let mut ids = Vec::new();
+    for start in [1_000, 4_000, 7_000, 24_000] {
+        let id = s.new_clip_id();
+        ops::place_clip(&mut s, a, Clip::audio(id, "c", SourceId(1), 0, start, 1_000));
+        ids.push(id);
+    }
+    let volume = s.track_mut(a).unwrap().lane_mut(&AutoParam::Volume);
+    for (at, db) in [(500, 0.0), (1_500, -6.0), (4_500, -12.0), (7_500, -3.0), (20_000, 0.0), (24_500, -9.0), (30_000, 0.0)] {
+        volume.set_point(at, db);
+    }
+    let mut e = Engine::new(s);
+    let heard = |e: &Engine, r: std::ops::Range<i64>| {
+        let t = e.session().track(a).unwrap();
+        r.map(|at| t.lane(&AutoParam::Volume).unwrap().value_at(at, 0.0)).collect::<Vec<_>>()
+    };
+    let same = |was: &[f32], now: &[f32]| was.iter().zip(now).all(|(a, b)| (a - b).abs() < 0.01);
+    let whole = heard(&e, 0..31_000);
+    e.execute("edit.cut", &json!({"clips": [ids[0].0, ids[2].0]})).unwrap();
+    e.execute("edit.paste", &json!({"tracks": [a.0], "at": 1_000})).unwrap();
+    assert!(same(&whole, &heard(&e, 0..31_000)), "back where they came from");
+    e.execute("edit.paste", &json!({"tracks": [a.0], "at": 21_000})).unwrap();
+    assert!(same(&whole[22_000..27_000], &heard(&e, 22_000..27_000)), "what lies between them keeps its volume");
+    assert!((heard(&e, 21_500..21_501)[0] + 6.0).abs() < 0.01, "and the pasted clips bring theirs");
+}
+
+/// Clips at `spans` on one track with the volume points `points`; cut by id, all of them. The engine, the track and its
+/// volume over the first second before the cut.
+fn all_cut_by_id(spans: &[(i64, i64)], points: &[(i64, f32)]) -> (Engine, TrackId, Vec<f32>) {
+    let mut s = Session::default();
+    let a = s.add_track(TrackKind::Audio, ChannelFormat::Mono, Some("A"));
+    let mut ids = Vec::new();
+    for &(start, end) in spans {
+        let id = s.new_clip_id();
+        s.track_mut(a).unwrap().playlist_mut().unwrap().clips.push(Clip::audio(id, "c", SourceId(1), 0, start, end - start));
+        ids.push(id.0);
+    }
+    for &(at, db) in points {
+        s.track_mut(a).unwrap().lane_mut(&AutoParam::Volume).set_point(at, db);
+    }
+    let mut e = Engine::new(s);
+    let whole = volume_heard(&e, a);
+    e.execute("edit.cut", &json!({"clips": ids})).unwrap();
+    (e, a, whole)
+}
+
+fn volume_heard(e: &Engine, track: TrackId) -> Vec<f32> {
+    let t = e.session().track(track).unwrap();
+    (0..48_000).map(|at| t.lane(&AutoParam::Volume).unwrap().value_at(at, 0.0)).collect()
+}
+
+/// The first place where `now` is not `was`, with both values.
+fn first_difference(was: &[f32], now: &[f32]) -> Option<(usize, f32, f32)> {
+    was.iter().zip(now).enumerate().find(|(_, (a, b))| (*a - *b).abs() >= 0.01).map(|(at, (a, b))| (at, *a, *b))
+}
+
+/// A crossfaded pair cut by id and pasted back has the volume it had, under the crossfade too.
+#[test]
+fn a_crossfaded_pair_cut_by_id_gets_its_volume_back() {
+    // None lies under both clips.
+    let points = [(500, 0.0), (2_000, -20.0), (7_000, -3.0), (9_000, -12.0)];
+    let (mut e, a, whole) = all_cut_by_id(&[(1_000, 6_000), (4_000, 8_000)], &points);
+    e.execute("edit.paste", &json!({"tracks": [a.0], "at": 1_000})).unwrap();
+    assert_eq!(first_difference(&whole, &volume_heard(&e, a)), None);
+}
+
+/// A clip without a volume point of its own brings its volume too: it doesn't take the points where it lands.
+#[test]
+fn a_clip_cut_by_id_without_points_brings_its_volume() {
+    let points = [(500, 0.0), (1_500, -6.0), (1_900, -9.0), (20_000, 0.0), (23_500, -30.0), (26_000, 0.0)];
+    let (mut e, a, whole) = all_cut_by_id(&[(1_000, 2_000), (4_000, 5_000)], &points);
+    e.execute("edit.paste", &json!({"tracks": [a.0], "at": 20_000})).unwrap();
+    let now = volume_heard(&e, a);
+    let there = |was: std::ops::Range<usize>, at: usize| first_difference(&whole[was.clone()], &now[at..at + was.len()]);
+    // The clip with points, the one without, and what lies between them where they land.
+    assert_eq!([there(1_000..2_000, 20_000), there(4_000..5_000, 23_000), there(21_000..23_000, 21_000)], [None; 3]);
 }

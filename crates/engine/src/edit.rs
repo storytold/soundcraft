@@ -1086,6 +1086,19 @@ pub fn clear_clips(s: &mut Session, ids: &[ClipId], range: Option<Range>, shuffl
     removed
 }
 
+/// `ranges` in order, those that overlap or touch as one.
+pub(crate) fn joined(mut ranges: Vec<Range>) -> Vec<Range> {
+    ranges.sort_by_key(|r| r.start);
+    let mut out: Vec<Range> = Vec::new();
+    for r in ranges {
+        match out.last_mut() {
+            Some(last) if r.start <= last.end => last.end = last.end.max(r.end),
+            _ => out.push(r),
+        }
+    }
+    out
+}
+
 /// The parts of `r` that none of `covers` reaches.
 pub fn uncovered(r: Range, mut covers: Vec<Range>) -> Vec<Range> {
     covers.sort_by_key(|c| c.start);
@@ -1439,6 +1452,12 @@ pub fn paste(s: &mut Session, track: TrackId, at: Samples, clips: &[Clip], lengt
     } else if let (Some(first), Some(last)) = (clips.iter().map(|c| c.start).min(), clips.iter().map(Clip::end).max()) {
         clear_range(s, track, Range::new(at + first, at + last), false);
     }
+    Ok(paste_each(s, track, at, clips))
+}
+
+/// Insert `clips` (positions relative to 0) at `at`, overwriting only what each of them covers.
+/// Returns the ids of the new clips, in the order of `clips`.
+pub fn paste_each(s: &mut Session, track: TrackId, at: Samples, clips: &[Clip]) -> Vec<ClipId> {
     let mut ids = Vec::new();
     let mut placed = Vec::new();
     for c in clips {
@@ -1450,7 +1469,7 @@ pub fn paste(s: &mut Session, track: TrackId, at: Samples, clips: &[Clip], lengt
     }
     // Clear every destination first, so pasted clips that overlap (crossfades) keep each other.
     put_clips(s, placed);
-    Ok(ids)
+    ids
 }
 
 /// Place one clip, overwriting whatever it covers except time- and edit-locked clips, which it
@@ -2939,6 +2958,26 @@ pub(crate) fn paste_curve(
         }
         write_curve_unlocked(s, track, param, there.start, len, &curve, placed);
     }
+}
+
+/// Writes the part of a copied curve that lies in `span`, which clips cut by id left, under those clips where they were
+/// pasted at `at`: `clips` as they were copied and as they lie now, both from the start of the range.
+pub(crate) fn paste_curve_under(
+    s: &mut Session,
+    track: TrackId,
+    lane: &AutomationLane,
+    at: Samples,
+    span: Range,
+    (copied, pasted): (&[Clip], &[Clip]),
+    placed: &HashSet<ClipId>,
+) {
+    let clips = || copied.iter().zip(pasted).filter(|(was, _)| was.range().overlaps(&span));
+    let Some((first, last)) = clips().min_by_key(|(was, _)| was.start).zip(clips().max_by_key(|(was, _)| was.end())) else { return };
+    let start = span.start + first.1.start - first.0.start;
+    let end = span.end + last.1.end() - last.0.end();
+    let under = lane.points.iter().filter(|p| span.contains(p.at));
+    let curve: Vec<_> = under.map(|p| AutomationPoint { at: p.at - span.start, value: p.value }).collect();
+    write_curve_unlocked(s, track, &lane.param, at.saturating_add(start), end - start, &curve, placed);
 }
 
 /// The copied breakpoints of `lane` for a Shuffle paste at `at`, which made `room`: those of a MIDI clip in `copied` stay

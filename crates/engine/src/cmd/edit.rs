@@ -481,6 +481,15 @@ fn cut_copy(e: &mut Engine, p: &Value, cut: bool, id: &str) -> Result<Value> {
         // and so is any stretch under a clip that stays.
         if parts.iter().all(|(on, r)| *r == range && stays.get(on).is_none_or(|v| !v.iter().any(|c| c.overlaps(r)))) {
             cb.automation_curves.push(lanes(&|l| if l.points.is_empty() { Vec::new() } else { ops::curve_over(l, range.start, range.end) }));
+        } else {
+            let spans = ops::joined(parts.iter().filter(|(on, _)| on == t).map(|(_, r)| *r).collect());
+            let spans: Vec<Range> = spans.into_iter().flat_map(|r| ops::uncovered(r, stays.get(t).cloned().unwrap_or_default())).collect();
+            let over = |l: &soundcraft_model::AutomationLane, r: &Range| {
+                let from = r.start - range.start;
+                ops::curve_over(l, r.start, r.end).into_iter().map(move |p| soundcraft_model::AutomationPoint { at: p.at + from, value: p.value })
+            };
+            let curves = lanes(&|l| if l.points.is_empty() { Vec::new() } else { spans.iter().flat_map(|r| over(l, r)).collect() });
+            cb.named_curves.push((spans.iter().map(|r| Range::new(r.start - range.start, r.end - range.start)).collect(), curves));
         }
     }
     cb.keep_auto_names(e.session());
@@ -526,6 +535,7 @@ fn cut_copy(e: &mut Engine, p: &Value, cut: bool, id: &str) -> Result<Value> {
         retain_existing_clip_selection(s);
         s.edit.selection = soundcraft_time::Range::point(range.start);
         cb.cut_from = Some(range.start);
+        cb.named_clips = named.is_some();
     }
     let n: usize = cb.tracks.iter().map(Vec::len).sum();
     e.clipboard = cb;
@@ -644,7 +654,11 @@ fn paste(e: &mut Engine, p: &Value) -> Result<Value> {
             };
             lengths.push(length.max(now));
         }
-        let ids = ops::paste(s, *t, at, clips, room, sh).map_err(|why| bad("edit.paste", why))?;
+        let ids = if cb.named_clips && !sh {
+            ops::paste_each(s, *t, at, clips)
+        } else {
+            ops::paste(s, *t, at, clips, room, sh).map_err(|why| bad("edit.paste", why))?
+        };
         cb.give_effects(s, clips, &ids);
         pasted += ids.len();
         let placed: std::collections::HashSet<_> = ids.into_iter().collect();
@@ -663,9 +677,10 @@ fn paste(e: &mut Engine, p: &Value) -> Result<Value> {
         }
         // Outside Shuffle, the curve over the copied range when Cut or Copy took one; a paste in
         // Shuffle writes the copied breakpoints.
-        let curve = !sh && !cb.automation_curves.is_empty();
-        let from = if curve { &cb.automation_curves } else { &cb.automation };
-        if follow && let Some(lanes) = from.get(i) {
+        let named = cb.named_curves.get(i).filter(|_| !sh);
+        let curve = !sh && (named.is_some() || !cb.automation_curves.is_empty());
+        let whole = if curve { &cb.automation_curves } else { &cb.automation };
+        if follow && let Some(lanes) = named.map(|(_, lanes)| lanes).or_else(|| whole.get(i)) {
             let mut write_lanes = |s: &mut Session| {
                 for l in lanes.iter().filter(|l| !l.points.is_empty()) {
                     if s.track(*t).is_some_and(|tr| super::takes_no_automation(tr, &l.param)) {
@@ -677,7 +692,12 @@ fn paste(e: &mut Engine, p: &Value) -> Result<Value> {
                         }
                         continue;
                     }
-                    if !curve {
+                    if let Some((spans, _)) = named {
+                        // What lies between the clips stays, and plays as it did.
+                        for span in spans {
+                            ops::paste_curve_under(s, *t, l, at, *span, (copied, clips), &placed);
+                        }
+                    } else if !curve {
                         // Shuffle made `room`, and what is behind it was pushed along with its own automation.
                         let (points, len) =
                             if sh { (ops::shuffled_points(s, *t, l, (at, room), &cb, (copied, clips)), room) } else { (l.points.clone(), cb.length) };
@@ -858,6 +878,11 @@ fn repeat_to_fill(e: &mut Engine, p: &Value) -> Result<Value> {
                         c
                     })
                     .collect();
+                if cb.named_clips {
+                    let ids = ops::paste_each(s, *t, at, &trimmed);
+                    cb.give_effects(s, &trimmed, &ids);
+                    continue;
+                }
                 if let Some(first) = trimmed.iter().map(|c| at + c.start).min() {
                     if let Some(end) = ends[i].filter(|end| *end < first) {
                         ops::clear_range(s, *t, soundcraft_time::Range::new(end, first), false);
