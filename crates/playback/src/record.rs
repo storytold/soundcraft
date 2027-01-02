@@ -25,6 +25,26 @@ use crate::drift::{Follower, FrameClock};
 /// order, and the first problem met.
 pub type Takes = (Vec<(TrackId, PathBuf)>, Option<String>);
 
+/// Keep the writer's handle until the recording plan has been retired.
+/// The name alone cannot identify the file after an autosave.
+pub struct EmptyTake {
+    file: File,
+    path: PathBuf,
+}
+
+impl EmptyTake {
+    /// Recheck ownership at cleanup, as a folder or file may have been replaced.
+    pub fn created_path(&self) -> Option<PathBuf> {
+        still_the_created_file(&self.file, &self.path).then(|| self.path.clone())
+    }
+}
+
+#[derive(Default)]
+struct TakeReport {
+    silent: Vec<usize>,
+    empty: Vec<EmptyTake>,
+}
+
 /// How big a take's files get: each holds at most `samples` samples (frames × channels), so it can
 /// be read back whole, and a take that fills one goes on in the file `part(first, n)` names, its
 /// `n`-th (2, 3, …) after `first`.
@@ -600,7 +620,7 @@ pub struct Recorder {
     buffer_range: Option<(u32, u32)>,
     buffer_running: Option<u32>,
     /// The take writer, and each track's take: the files made for it and what it holds so far.
-    writer: Option<(std::thread::JoinHandle<(Takes, Vec<usize>)>, Vec<(TrackId, MadeFiles, Arc<Mutex<LiveTake>>)>)>,
+    writer: Option<(std::thread::JoinHandle<(Takes, TakeReport)>, Vec<(TrackId, MadeFiles, Arc<Mutex<LiveTake>>)>)>,
     /// The clock of the output the next takes are played to, and its rate ([`Recorder::follow`]).
     output: Option<(Arc<FrameClock>, u32)>,
     /// The callback count last seen, and since when.
@@ -1572,9 +1592,19 @@ impl Recorder {
     }
 
     pub fn finish(&mut self) -> Takes {
+        let (done, empty) = self.finish_before_cleanup();
+        for path in empty.iter().filter_map(EmptyTake::created_path) {
+            let _ = std::fs::remove_file(path);
+        }
+        done
+    }
+
+    /// Like [`Self::finish`], but leave empty files in place and return them
+    /// separately so a shared folder can reserve names until plan retirement.
+    pub fn finish_before_cleanup(&mut self) -> (Takes, Vec<EmptyTake>) {
         self.stop_capture();
         self.shared.watch(&[]);
-        let ((takes, problem), silent) = self.writer.take().map_or_else(Default::default, |(writer, takes)| {
+        let ((takes, problem), report) = self.writer.take().map_or_else(Default::default, |(writer, takes)| {
             // Without the writer's answer, hand over every file it made for each take: their headers
             // are a second old at most. A take handed over in part would be placed, and its unused
             // file removed, as if it were whole; a file somebody else put there is no part of it.
@@ -1584,16 +1614,16 @@ impl Recorder {
                     files.extend(std::mem::take(&mut *made.lock().unwrap_or_else(PoisonError::into_inner)).into_iter().map(|path| (id, path)));
                 }
                 // It can't tell which inputs were silent either: none is called so.
-                ((files, Some("the take writer hit an internal error (see the log)".into())), Vec::new())
+                ((files, Some("the take writer hit an internal error (see the log)".into())), TakeReport::default())
             })
         });
         // `problem` says it: a failure in the last moment isn't reported a second time.
         *self.shared.failed.lock().unwrap_or_else(PoisonError::into_inner) = None;
-        self.silent_in_take = silent.into_iter().filter(|&channel| channel < self.channels).collect();
+        self.silent_in_take = report.silent.into_iter().filter(|&channel| channel < self.channels).collect();
         let lost = self.shared.dropped.swap(0, Ordering::Relaxed) / self.channels.max(1);
         let slow =
             (lost > 0).then(|| format!("{} ms of input lost: the disk was too slow", lost.saturating_mul(1000) / self.sample_rate.max(1) as usize));
-        (takes, problem.or(slow))
+        ((takes, problem.or(slow)), report.empty)
     }
 
     /// Number of samples to place a take earlier when it started on one shared ASIO clock; a
@@ -1661,10 +1691,9 @@ impl Drop for Recorder {
     }
 }
 
-/// Write the armed takes until the recording stops. Returns them, and the device channels that
-/// recorded only exact zeros into every take that records them and holds frames (sorted, each
-/// once).
-fn write_takes(shared: &Shared, mut takes: Vec<TakeWriter>, channels: usize, mut follower: Option<Follower>) -> (Takes, Vec<usize>) {
+/// Write until the recorder stops. Report the empty files separately from the takes and
+/// list each input that recorded only zeros on every nonempty take once, in channel order.
+fn write_takes(shared: &Shared, mut takes: Vec<TakeWriter>, channels: usize, mut follower: Option<Follower>) -> (Takes, TakeReport) {
     let (mut block, mut header_written, mut reported) = (Vec::new(), Instant::now(), false);
     loop {
         let stopping = !shared.armed.load(Ordering::Acquire);
@@ -1698,6 +1727,7 @@ fn write_takes(shared: &Shared, mut takes: Vec<TakeWriter>, channels: usize, mut
         let rest = f.finish();
         takes.iter_mut().for_each(|t| t.guarded(|t| t.write(rest, channels)));
     }
+    let mut empty = Vec::new();
     let (mut done, mut problem, mut silent, mut heard) = (Vec::new(), None, Vec::new(), Vec::new());
     // The files whose overviews are kept, until `done` is returned: a writer that panics before
     // that hands nobody their paths, so they are let go of here.
@@ -1712,21 +1742,15 @@ fn write_takes(shared: &Shared, mut takes: Vec<TakeWriter>, channels: usize, mut
         }
         done.extend(t.full.drain(..).map(|path| (t.id, path)));
         if t.frames == 0 {
-            // Only remove the file this take created: if the pathname now names something else
-            // (a folder above it was swapped for a link, the file was replaced), leave it alone.
-            if still_the_created_file(&t.file, &t.path) {
-                let _ = std::fs::remove_file(&t.path);
-            }
+            empty.push(EmptyTake { file: t.file, path: t.path });
         } else {
-            done.push((t.id, t.path.clone()));
-        }
-        // Closed first: on Windows only that settles when the file was last changed.
-        drop(t.file);
-        if t.frames > 0
-            && let Some(overview) = t.overview
-        {
-            unplaced.0.push(t.path.clone());
-            keep(overview, &t.path, t.rate, t.left);
+            // Closed first: on Windows only that settles when the file was last changed.
+            drop(t.file);
+            if let Some(overview) = t.overview {
+                unplaced.0.push(t.path.clone());
+                keep(overview, &t.path, t.rate, t.left);
+            }
+            done.push((t.id, t.path));
         }
         problem = problem.or(t.error);
     }
@@ -1736,7 +1760,7 @@ fn write_takes(shared: &Shared, mut takes: Vec<TakeWriter>, channels: usize, mut
     silent.retain(|channel| !heard.contains(channel));
     silent.sort_unstable();
     silent.dedup();
-    ((done, problem), silent)
+    ((done, problem), TakeReport { silent, empty })
 }
 
 /// A file's size and last change.
@@ -2064,7 +2088,9 @@ mod tests {
             let replacement = vec![0x55; std::fs::read(&path).unwrap().len()];
             std::fs::rename(&path, dir.join("aside.wav")).unwrap();
             std::fs::write(&path, &replacement).unwrap();
-            let ((done, problem), _) = write_takes(&Shared::new(CaptureRing::new(64), 1, 0), vec![moved], 1, None);
+            let ((done, problem), report) = write_takes(&Shared::new(CaptureRing::new(64), 1, 0), vec![moved], 1, None);
+            assert_eq!(report.empty.len(), 1);
+            assert!(report.empty[0].created_path().is_none());
             assert_eq!((done, problem), (Vec::new(), None));
             assert_eq!(std::fs::read(&path).unwrap(), replacement);
         }
@@ -3102,10 +3128,11 @@ mod tests {
                 input.chunks(4 * 480).for_each(|block| shared.capture(block, &mut owed));
                 shared.armed.store(false, Ordering::Release);
                 let follower = Follower::drifting(per_frame, 4, vec![0, 1, 2]);
-                let ((done, problem), named) = write_takes(&shared, takes, 4, Some(follower));
+                let ((done, problem), report) = write_takes(&shared, takes, 4, Some(follower));
                 let case = format!("{per_frame}, sound from {sound_from}");
                 assert_eq!((done.len(), problem), (2, None), "{case}");
-                assert_eq!(named, silent, "{case}");
+                assert_eq!(report.silent, silent, "{case}");
+                assert!(report.empty.is_empty(), "{case}");
                 let (pair, single) = (decode(&pair), decode(&single));
                 assert!(pair[0].iter().all(|x| *x == 0.0), "{case}: nothing leaks into the silent input");
                 assert!(pair[0].len() == pair[1].len() && pair[1].len() == single[0].len(), "{case}");

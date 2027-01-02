@@ -117,6 +117,37 @@ fn an_audio_input_is_recorded_without_a_window() {
     assert!(s.clips().is_empty(), "one Undo takes it away");
 }
 
+#[test]
+fn a_drive_lost_while_the_devices_start_does_not_become_a_local_recording_folder() {
+    let mut s = Setup::new("allocated");
+    let folder = s.dir.join("Takes");
+    let away = s.dir.join("Away");
+    std::fs::create_dir(&folder).unwrap();
+    let part = folder.join("Voice_01-2.wav");
+    std::fs::write(&part, b"earlier part").unwrap();
+    run(&mut s.e, "setup.disk_allocation", json!({"path":folder}));
+    let plan = io::plan_takes(&s.e, Path::new(""), 1).unwrap();
+    assert_eq!(plan[0].2, folder.join("Voice_02.wav"));
+
+    // The input and output start between choosing the names and opening the files.
+    std::fs::rename(&folder, &away).unwrap();
+    let mut input = Recorder::without_device(RATE, 1);
+    let result = arm(&mut s.e, &mut input, plan, false);
+    assert!(!folder.exists(), "arming recreated the missing destination");
+    assert!(result.is_err());
+    assert!(s.clips().is_empty());
+
+    std::fs::rename(&away, &folder).unwrap();
+    let plays = playing();
+    let result = record(&mut devices(1, &plays), &mut s.e, json!({"seconds": 0.1}));
+    plays.store(false, Ordering::Relaxed);
+    let reply = result.unwrap();
+    assert_eq!(s.clips().len(), 1, "{reply}");
+    assert_eq!(s.take_files(), 0);
+    assert!(folder.join("Voice_02.wav").is_file());
+    assert_eq!(std::fs::read(part).unwrap(), b"earlier part");
+}
+
 /// It is over before the input delivers its first block, which is awaited.
 #[test]
 fn a_take_shorter_than_an_input_block_is_recorded() {

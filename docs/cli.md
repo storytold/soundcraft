@@ -67,9 +67,10 @@ soundcraft-cli run --cmd 'track.new={"name":"Keys","kind":"instrument","format":
 soundcraft-cli run --in take.scraft --cmd 'transport.play={"seconds":30}'
 ```
 
-A record-enabled audio track records the default audio input the same way, from the insertion point
-or into the timeline selection. Its take goes in the `Audio Files` folder beside the session, so the
-session has to be saved first, and again after the take:
+A record-enabled audio track records the default audio input from the insertion point or into the
+timeline selection. Save the session before recording and again after the take. By default, takes go
+in `Audio Files` beside the session. [Disk allocation](recording-disk-allocation.md) can select a
+different folder for a session or track. A recording Media Folder takes precedence.
 
 ```sh
 soundcraft-cli run --cmd 'track.new={"name":"Voice","kind":"audio","format":"mono"}' \

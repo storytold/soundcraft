@@ -528,13 +528,14 @@ pub use midi_take::{
     midi_safe_take_inputs, records_midi,
 };
 pub use open::{LoadedSession, OpenProgress, OpenRequest};
+pub use record::{
+    Ended as RecordingEnd, PlacedFile, PlacedRecording, PublishedTakes, Recording, Take, TakePlan, add_loop_playlists, add_recording,
+    bytes_to_publish, delete_takes, finish_recording, finish_recording_cut_off, finish_recording_keeping, finish_recording_published, live_span,
+    live_span_placed, place_before_cleanup, place_recording, publish_takes, record_folder, refused_takes, take_file_samples, take_header,
+    take_inputs, take_into, take_part,
+};
 #[cfg(test)]
 pub(crate) use record::{FAIL_TAKE_READ_OF, FAIL_TAKE_READS, REFUSE_PUBLICATION, take_names};
-pub use record::{
-    PlacedFile, PlacedRecording, PublishedTakes, Recording, Take, TakePlan, add_loop_playlists, add_recording, bytes_to_publish, delete_takes,
-    finish_recording, finish_recording_cut_off, finish_recording_keeping, finish_recording_published, live_span, live_span_placed, place_recording,
-    publish_takes, record_folder, refused_takes, take_file_samples, take_header, take_inputs, take_into, take_part,
-};
 pub(crate) use record::{deleted_from_connected_folder, is_take, place_recording_reporting, take_file};
 pub use render::{
     FailedPlugin, MissingAudio, MissingPlugin, NAMED_MISSING_AUDIO, commit_track, consolidate, fit_name, merge_to_stereo, name_part, refuse_longer,
@@ -5199,6 +5200,12 @@ fn refuse_undeletable(file: &Path) -> std::io::Result<()> {
 #[cfg(windows)]
 struct Held((u32, u64));
 
+/// Identify the recorder's file without asking to read the growing audio.
+#[cfg(windows)]
+pub(crate) fn take_file_id(path: &Path) -> std::io::Result<(u32, u64)> {
+    Held::identity(path, winsafe::co::GENERIC::default())
+}
+
 #[cfg(windows)]
 impl Held {
     /// Which file is at `file`, a regular one with no second link, opened with `access`.
@@ -6103,6 +6110,174 @@ pub fn track_beyond_input(e: &Engine, input_channels: usize) -> Option<(String, 
         .find(|(_, needed)| *needed > input_channels)
 }
 
+pub(crate) fn validate_allocation(folder: &Path) -> Result<()> {
+    if folder.components().any(|part| matches!(part, std::path::Component::ParentDir))
+        || (!folder.is_absolute() && folder.components().any(|p| !matches!(p, std::path::Component::Normal(_) | std::path::Component::CurDir)))
+    {
+        return Err(EngineError::Io("choose an absolute folder or a folder within the session".into()));
+    }
+    Ok(())
+}
+
+/// A track can override its session. The Media Folder chosen on this computer
+/// takes priority at recording time, but recovery uses the saved allocation.
+pub(crate) fn allocation(s: &Session, track: TrackId) -> Option<PathBuf> {
+    use crate::cmd::more_util::text;
+    text(&s.edit, &format!("disk.track.{}", track.0))
+        .or_else(|| text(&s.edit, "disk.root"))
+        .filter(|p| !p.is_empty() && p != "Audio Files")
+        .map(PathBuf::from)
+}
+
+/// The destination of each first take file when the recorder armed. A later
+/// allocation edit applies to the next pass, including across Save As and Undo.
+#[derive(Clone, Debug, Default, serde::Serialize, serde::Deserialize)]
+pub(crate) struct TakeDestinations(Vec<TakeDestination>);
+
+/// The fourth field remembers temporary relative storage even after Save As.
+/// The optional fifth is the absolute destination's original mount hint;
+/// older plan records omit it and use the recovered current setting instead.
+#[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
+struct TakeDestination(TrackId, PathBuf, Option<PathBuf>, #[serde(default)] bool, #[serde(default)] Option<PathBuf>);
+
+impl TakeDestinations {
+    pub(crate) fn committed(&mut self, takes: &[Take]) {
+        self.0.retain(|d| takes.iter().any(|t| t.track == d.0 && t.path == d.1));
+    }
+
+    pub(crate) fn capture(&mut self, s: &Session, takes: &[Take], base: &Path, unsaved: bool) {
+        for t in takes {
+            if self.get(t.track, &t.path).is_some() {
+                continue;
+            }
+            let selected =
+                allocation(s, t.track).filter(|dest| validate_allocation(dest).is_ok() && t.path.parent() == Some(base.join(dest).as_path()));
+            let temporary = unsaved && selected.as_ref().is_some_and(|p| p.is_relative());
+            // Preserve the mount hint when arming, since a later selection
+            // can point at another drive before recovery (or Stop).
+            let mount = selected.as_ref().filter(|p| p.is_absolute()).and_then(|_| allocation_mount(s, t.track));
+            self.0.push(TakeDestination(t.track, t.path.clone(), selected, temporary, mount));
+        }
+    }
+    pub(crate) fn get(&self, id: TrackId, path: &Path) -> Option<&Option<PathBuf>> {
+        self.0.iter().find(|d| d.0 == id && d.1 == path).map(|d| &d.2)
+    }
+    fn temporary(&self, id: TrackId, path: &Path) -> bool {
+        self.0.iter().any(|d| d.0 == id && d.1 == path && d.3)
+    }
+    /// Only the originally recorded path is probed, not the saved mount hint.
+    pub(crate) fn original_drive_away(&self, track: TrackId, path: &Path, folder: &Path) -> bool {
+        #[cfg(unix)]
+        if let Some(expected) = self.0.iter().find(|d| d.0 == track && d.1 == path).and_then(|d| d.4.as_deref()) {
+            return mount_of(folder).as_deref() != Some(expected);
+        }
+        let _ = (track, path, folder);
+        false
+    }
+    /// The plan names the first file. A later part has another name in the same folder.
+    fn drive_away_for_part(&self, path: &Path) -> bool {
+        let Some(folder) = path.parent() else { return false };
+        self.0.iter().find(|d| d.4.is_some() && d.1.parent() == Some(folder)).is_some_and(|first| self.original_drive_away(first.0, &first.1, folder))
+    }
+    pub(crate) fn custom(&self) -> bool {
+        self.0.iter().any(|d| d.2.is_some())
+    }
+}
+
+/// Keep the exact recording destinations for placement after the recorder stops.
+pub fn bind_take_destinations(e: &mut Engine, takes: &[Take], unsaved_dir: &Path) {
+    let base = e.path.as_deref().and_then(|p| Path::new(p).parent()).unwrap_or(unsaved_dir);
+    let mut destinations = TakeDestinations::default();
+    destinations.capture(e.session(), takes, base, e.path.is_none());
+    e.take_destinations = destinations;
+}
+
+/// Whether cancellation must reserve the captured names until the plan is retired.
+pub fn has_allocated_takes(e: &Engine) -> bool {
+    e.take_destinations.custom()
+}
+
+/// The writer may recreate ordinary folders only if the whole pass is local.
+pub fn may_create_take_folder(e: &Engine, id: TrackId) -> bool {
+    !allocation(e.session(), id).is_some_and(|p| p.is_absolute())
+}
+
+fn allocation_mount(s: &Session, track: TrackId) -> Option<PathBuf> {
+    use crate::cmd::more_util::text;
+    let key = format!("disk.track.{}", track.0);
+    let key = if text(&s.edit, &key).is_some() { &key } else { "disk.root" };
+    text(&s.edit, &format!("{key}.mount")).map(PathBuf::from)
+}
+
+/// Check the drive observed when this absolute destination was selected.
+/// Never probe a path supplied by a mount hint in a session file.
+pub(crate) fn allocation_online(s: &Session, track: TrackId, folder: &Path) -> bool {
+    if !folder.is_dir() {
+        return false;
+    }
+    #[cfg(unix)]
+    {
+        if let Some(expected) = allocation_mount(s, track) {
+            return mount_of(folder).as_deref() == Some(expected.as_path());
+        }
+    }
+    #[cfg(not(unix))]
+    let _ = (s, track);
+    true
+}
+
+/// A recorded file that belongs to the current session folder, not a symlink
+/// into a shared/external folder. Keep a portable, lossless relative spelling.
+fn session_relative_take(home: &Path, file: &Path) -> Option<String> {
+    crate::file_access::check_read(home).ok()?;
+    crate::file_access::check_read(file).ok()?;
+    let relative = file.strip_prefix(home).ok()?;
+    if relative.as_os_str().is_empty() || relative.components().any(|part| !matches!(part, std::path::Component::Normal(_))) {
+        return None;
+    }
+    let mut from_home = home.to_path_buf();
+    for part in relative {
+        from_home.push(part);
+        if std::fs::symlink_metadata(&from_home).ok()?.file_type().is_symlink() {
+            return None;
+        }
+    }
+    let actual_home = std::fs::canonicalize(home).ok()?;
+    let actual_file = std::fs::canonicalize(file).ok()?;
+    if !actual_file.starts_with(&actual_home) {
+        return None;
+    }
+    let spelling: Option<Vec<_>> = relative.iter().map(OsStr::to_str).collect();
+    spelling.map(|parts| parts.join("/"))
+}
+
+/// Prepare the recording folders when there is no Media Folder. The writer uses
+/// one policy for all tracks and split parts. Only a pass with no absolute
+/// allocation may recreate a folder during recording.
+pub fn prepare_take_folders(e: &Engine, plan: &[(TrackId, TakePlan, PathBuf)]) -> Result<bool> {
+    for (track, _, path) in plan {
+        prepare_take_folder(e, *track, path)?;
+    }
+    Ok(plan.iter().all(|(id, _, _)| may_create_take_folder(e, *id)))
+}
+
+/// Create only session-relative folders. An absent absolute destination may
+/// be a disconnected drive, so neither this step nor the recorder creates it.
+pub fn prepare_take_folder(e: &Engine, track: TrackId, path: &Path) -> Result<()> {
+    let folder = path.parent().ok_or_else(|| EngineError::Io("missing recording folder".into()))?;
+    let name = e.session().track(track).map_or("Recording", |t| t.name.as_str());
+    crate::file_access::check_write(folder).map_err(|err| EngineError::Io(format!("{name}: {err}")))?;
+    if !may_create_take_folder(e, track) {
+        if !allocation_online(e.session(), track, folder) {
+            return Err(EngineError::Io(format!("{name}: recording folder is unavailable: {}", folder.display())));
+        }
+    } else {
+        let made = if e.path.is_some() { std::fs::create_dir_all(folder) } else { crate::autosave::create_folder(folder) };
+        made.map_err(|err| EngineError::Io(format!("{name}: {}: {err}", folder.display())))?;
+    }
+    Ok(())
+}
+
 /// A record-enabled track whose input names a channel the open input does not have.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct MissingInput {
@@ -6131,7 +6306,7 @@ impl std::fmt::Display for MissingInput {
 }
 
 /// The record-enabled audio tracks, each with what it records ([`take_inputs`]) and a new take file
-/// `<track>_<NN>.wav` in the `Audio Files` of the session's folder (`unsaved_dir` until it is saved).
+/// `<track>_<NN>.wav` in its allocated recording folder or the session's `Audio Files` (`unsaved_dir` until it is saved).
 /// A track whose input names a channel beyond the open input's `input_channels` is refused, never
 /// recorded from another channel.
 /// A name whose first file or any later part is already there, or is played by a source whose file
@@ -6141,15 +6316,37 @@ pub fn plan_takes(e: &Engine, unsaved_dir: &Path, input_channels: usize) -> Resu
     let dir = e.path.as_deref().and_then(|p| Path::new(p).parent()).unwrap_or(unsaved_dir);
     let s = e.session();
     let take_no = s.sources.len() + 1;
-    let mut existing: Vec<String> = std::fs::read_dir(dir.join("Audio Files"))
-        .map(|entries| entries.filter_map(|e| e.ok()?.file_name().into_string().ok()).collect())
-        .unwrap_or_default();
-    let named = named_files(e, dir);
-    existing.extend(named.iter().cloned());
+    let media = record_folder(e)?.is_some();
+    let mut destinations = std::collections::HashMap::new();
     // Names given to tracks earlier in this plan: two names can sanitize alike ("Vox?", "Vox!").
     let mut chosen: Vec<String> = Vec::new();
     let mut plan = Vec::new();
     for (t, from) in take_inputs(s, input_channels) {
+        let custom = allocation(s, t.id).filter(|_| !media);
+        let folder = if let Some(path) = &custom {
+            validate_allocation(path)?;
+            let dest = dir.join(path);
+            crate::file_access::check_write(&dest).map_err(|err| EngineError::Io(format!("{}: {err}", t.name)))?;
+            if path.is_absolute() && !allocation_online(s, t.id, &dest) {
+                return Err(EngineError::Io(format!("{}: recording folder is unavailable: {}", t.name, dest.display())));
+            }
+            dest
+        } else {
+            dir.join("Audio Files")
+        };
+        // Scan each destination once. The Media Folder gives each take a fresh identity
+        // of its own: in that case the session path supplies only the stem.
+        let (existing, named) = match destinations.entry(folder.clone()) {
+            std::collections::hash_map::Entry::Occupied(entry) => entry.into_mut(),
+            std::collections::hash_map::Entry::Vacant(entry) if media => entry.insert(Default::default()),
+            std::collections::hash_map::Entry::Vacant(entry) => {
+                let mut files = take_file_names(&folder, may_create_take_folder(e, t.id))
+                    .map_err(|err| EngineError::Io(format!("{}: cannot list recording folder {}: {err}", t.name, folder.display())))?;
+                let names = named_files_in(e, dir, &folder, true);
+                files.extend(names.iter().cloned());
+                entry.insert((files, names))
+            }
+        };
         if let TakePlan::Input(inputs) = &from {
             let missing: Vec<usize> = inputs.iter().copied().filter(|&i| i >= input_channels && i != crate::no_input::NO_INPUT_CHANNEL).collect();
             if !missing.is_empty() {
@@ -6163,18 +6360,49 @@ pub fn plan_takes(e: &Engine, unsaved_dir: &Path, input_channels: usize) -> Resu
         }
         // With room for the number of the take's later files too ([`take_part`]), so a long recording can go on.
         let name = sanitize_name(&t.name);
-        let file = |n: usize| dir.join("Audio Files").join(format!("{}_{n:02}.wav", fit_name(&name, &format!("_{n:02}-999.wav"))));
+        let file = |n: usize| folder.join(format!("{}_{n:02}.wav", fit_name(&name, &format!("_{n:02}-999.wav"))));
         // A name is free only when neither its first file nor any later part of a take by that
         // name is there: an unused first file is deleted while a part kept as a clip's source
         // stays, and the recorder can't go on into a part that exists.
         let taken = |p: &Path| p.file_name().and_then(OsStr::to_str).is_some_and(|n| chosen.contains(&fold_case(n)) || named.contains(&fold_case(n)));
-        let path = (take_no..take_no + 1_000).map(file).find(|p| !p.exists() && !has_take_parts(&existing, p) && !taken(p)).ok_or_else(|| {
-            EngineError::Io(format!("no free take file name for the track \"{}\" in {}", t.name, dir.join("Audio Files").display()))
-        })?;
+        let path = (take_no..take_no + 1_000)
+            .map(file)
+            .find(|p| (media || !p.exists()) && !taken(p) && !has_take_parts(existing, p))
+            .ok_or_else(|| EngineError::Io(format!("no free take file name for the track \"{}\" in {}", t.name, folder.display())))?;
         chosen.extend(path.file_name().and_then(OsStr::to_str).map(fold_case));
         plan.push((t.id, from, path));
     }
     Ok(plan)
+}
+
+/// An incomplete listing could miss a later part and stop the recording at the split.
+fn take_file_names(folder: &Path, create: bool) -> std::io::Result<Vec<String>> {
+    use std::io::{Error, ErrorKind};
+    crate::file_access::check_read(folder).map_err(Error::other)?;
+    let entries = match std::fs::read_dir(folder) {
+        Ok(entries) => entries,
+        Err(err) if create && err.kind() == ErrorKind::NotFound => {
+            // Only missing components beneath a directory can be made. A dangling link
+            // or a file in the way can also give NotFound.
+            let path = Path::new(".").join(folder);
+            for part in path.ancestors() {
+                match std::fs::symlink_metadata(part) {
+                    Err(e) if e.kind() == ErrorKind::NotFound => continue,
+                    Ok(_) if part != path && part.is_dir() => return Ok(Vec::new()),
+                    _ => break,
+                }
+            }
+            return Err(err);
+        }
+        Err(err) => return Err(err),
+    };
+    let mut names = Vec::new();
+    for entry in entries {
+        if let Ok(name) = entry?.file_name().into_string() {
+            names.push(name);
+        }
+    }
+    Ok(names)
 }
 
 /// The names of the files that the open session, the one last saved and those Undo and Redo can bring
@@ -6183,6 +6411,12 @@ pub fn plan_takes(e: &Engine, unsaved_dir: &Path, input_channels: usize) -> Resu
 /// place. A source whose file is in another folder (a missing one still looked for in the folder the
 /// session was saved from) keeps no name here.
 fn named_files(e: &Engine, dir: &Path) -> std::collections::HashSet<String> {
+    named_files_in(e, dir, &dir.join("Audio Files"), false)
+}
+
+/// An allocated take can also be an external link. Keep its name in the folder
+/// where it was recorded, even if the track now records somewhere else.
+fn named_files_in(e: &Engine, dir: &Path, destination: &Path, include_links: bool) -> std::collections::HashSet<String> {
     // The versions share most of their files and folders, so each path is put together once.
     let mut paths = std::collections::HashSet::new();
     let mut others: std::collections::HashMap<&Path, std::collections::HashSet<&str>> = std::collections::HashMap::new();
@@ -6192,7 +6426,7 @@ fn named_files(e: &Engine, dir: &Path) -> std::collections::HashSet<String> {
         let open = std::ptr::eq(s, e.session());
         let own = open || s.folder.as_deref() == Some(dir);
         let mut other = s.folder.as_deref().filter(|_| !own).map(|folder| others.entry(folder).or_default());
-        for src in s.sources.iter().filter(|src| !linked(src)) {
+        for src in s.sources.iter().filter(|src| include_links || !linked(src)) {
             if own || Path::new(&src.path).is_absolute() {
                 paths.insert(std::borrow::Cow::Borrowed(src.path.as_str()));
             } else if let Some(other) = &mut other {
@@ -6223,7 +6457,7 @@ fn named_files(e: &Engine, dir: &Path) -> std::collections::HashSet<String> {
         if matches!(name, "" | "." | "..") {
             return false;
         }
-        *folders.entry(folder.to_owned()).or_insert_with(|| in_audio_files(dir, &format!("{folder}probe.wav")))
+        *folders.entry(folder.to_owned()).or_insert_with(|| in_folder(dir, &format!("{folder}probe.wav"), destination))
     };
     paths.into_iter().filter(|path| here(path)).filter_map(|path| file_name(&path)).collect()
 }
@@ -6232,8 +6466,12 @@ fn named_files(e: &Engine, dir: &Path) -> std::collections::HashSet<String> {
 /// folder), is directly in the `Audio Files` folder of `dir`. The text of the paths is compared
 /// first, as [`fold_case`] gives it, after resolving `.` and `..`, with `\` separating folders on
 /// every system as when the file is opened: the folder may be gone. A path that names the folder
-/// another way ([`leads_to_audio_files`]) counts too.
+/// another way ([`leads_to_folder`]) counts too.
 fn in_audio_files(dir: &Path, file: &str) -> bool {
+    in_folder(dir, file, &dir.join("Audio Files"))
+}
+
+fn in_folder(dir: &Path, file: &str, destination: &Path) -> bool {
     let normal = |path: &Path| {
         let full = std::path::absolute(Path::new(".").join(path)).unwrap_or_else(|_| path.to_path_buf());
         let mut out = PathBuf::new();
@@ -6249,21 +6487,19 @@ fn in_audio_files(dir: &Path, file: &str) -> bool {
         fold_case(&out.to_string_lossy())
     };
     let text = normal(&dir.join(file.replace('\\', std::path::MAIN_SEPARATOR_STR)));
-    let audio_dir = normal(&dir.join("Audio Files"));
-    Path::new(&text).parent() == Some(Path::new(&audio_dir)) || leads_to_audio_files(dir, file)
+    Path::new(&text).parent() == Some(Path::new(&normal(destination))) || leads_to_folder(dir, file, destination)
 }
 
-/// Whether the stored path `file` reaches the `Audio Files` folder of `dir` under another name, such
+/// Whether the stored path `file` reaches the destination under another name, such
 /// as through a link. Only a path that opening the session would follow is looked up
 /// ([`stored_path`]), and only when none of its links leads to another computer. Where
 /// automation roots are in force and don't cover the folder, its files keep their names.
 #[cfg(not(target_arch = "wasm32"))]
-fn leads_to_audio_files(dir: &Path, file: &str) -> bool {
+fn leads_to_folder(dir: &Path, file: &str, destination: &Path) -> bool {
     let dir = std::path::absolute(Path::new(".").join(dir)).unwrap_or_else(|_| dir.to_path_buf());
     let Ok(path) = stored_path(file, &dir.join("session.scraft")) else { return false };
     let Some(folder) = path.parent() else { return false };
-    // Without the folder it can't be told whether it is `Audio Files`, and a name kept for nothing
-    // only skips a free one.
+    // A folder outside the allowed roots might be an alias. Keep its names without probing it.
     let covered = |folder: &Path| crate::file_access::check_read(folder).is_ok();
     if !covered(folder) {
         return true;
@@ -6271,14 +6507,17 @@ fn leads_to_audio_files(dir: &Path, file: &str) -> bool {
     if !may_look_up_in(folder, &[&dir]) {
         return false;
     }
-    let audio_files = folder.file_name().and_then(OsStr::to_str).is_some_and(|name| fold_case(name) == "audio files");
-    // `Audio Files` itself can be gone, or be a link to a folder of another name.
-    same_path(folder, &dir.join("Audio Files")) || audio_files && folder.parent().is_some_and(|parent| !covered(parent) || same_path(parent, &dir))
+    if same_path(folder, destination) {
+        return true;
+    }
+    // The folder itself can be gone, but its parent may still be reachable through an alias.
+    let name = |p: &Path| p.file_name().and_then(OsStr::to_str).map(fold_case);
+    name(folder) == name(destination) && folder.parent().zip(destination.parent()).is_some_and(|(a, b)| !covered(a) || same_path(a, b))
 }
 
 /// The browser has no folders.
 #[cfg(target_arch = "wasm32")]
-fn leads_to_audio_files(_: &Path, _: &str) -> bool {
+fn leads_to_folder(_: &Path, _: &str, _: &Path) -> bool {
     false
 }
 

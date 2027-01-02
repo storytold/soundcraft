@@ -103,7 +103,7 @@ pub fn specs() -> Vec<CommandSpec> {
             always,
             src_quality
         ),
-        cmd!(noundo "setup.disk_allocation", "Disk Allocation...", ["Setup"], None, "{path?, track?} — the record folder for the session, or for one track", always, disk_allocation),
+        cmd!(noundo "setup.disk_allocation", "Disk Allocation...", ["Setup"], None, "{path?: string|null, track?} — session or track recording folder, empty or null resets", always, disk_allocation),
         cmd!(noundo "setup.disk_cache", "Disk Cache", [], None, "{limit_mb?: 128..=65536, or null for the default, which goes by how much memory the computer has} — the most memory all files played from disk may keep together; kept for the app, not the session. Returns limit_mb, used_mb and, after a change, saved", always, crate::disk_cache::command),
         cmd!(noundo "setup.peripherals", "Peripherals...", ["Setup"], None, "{settings?: {name: number|bool|string}} — control surface / sync device settings", always, peripherals),
         cmd!(
@@ -339,19 +339,50 @@ fn engine_settings(e: &mut Engine, p: &Value, id: &str) -> Result<Value> {
 fn disk_allocation(e: &mut Engine, p: &Value) -> Result<Value> {
     let id = "setup.disk_allocation";
     let t = track_param(e, id, p, "track")?;
-    // The path that is checked is the path that is stored. `text_value` trims, cuts to 200
-    // characters, and trims again, which is what `set_text` keeps.
-    // An empty one clears the setting and names no folder, so it isn't checked.
-    let path = str_param(p, "path").map(text_value);
-    // Checked before `session_mut` so a refused path leaves the session untouched.
-    if let Some(path) = path.as_deref().filter(|v| !v.is_empty()) {
-        crate::file_access::check_write(path).map_err(EngineError::Io)?;
-    }
-    let s = e.session_mut();
-    if let Some(path) = path.as_deref() {
+    if let Some(value) = p.get("path") {
+        // Sessions can retain a folder for any track. Only audio tracks plan take files.
+        let path = if value.is_null() { "" } else { value.as_str().ok_or_else(|| bad(id, "path must be a string or null"))?.trim() };
+        if path.len() > 32768 || path.contains('\0') {
+            return Err(bad(id, "invalid recording folder"));
+        }
+        let mut path = path.to_owned();
+        if !path.is_empty() {
+            crate::io::validate_allocation(std::path::Path::new(&path))?;
+            // A confined command can delegate recording to a later desktop action.
+            // Bind its checked path now so Save As cannot rebase that authority.
+            if crate::file_access::current().is_some_and(|roots| !roots.is_local()) {
+                let base = e.path.as_deref().and_then(|p| std::path::Path::new(p).parent()).unwrap_or(std::path::Path::new("."));
+                let dest = base.join(&path);
+                // Older sessions trimmed at 200 characters. Refuse an ambiguous
+                // relative setting if trimming a space would expose another link.
+                if path.chars().nth(199).is_some_and(char::is_whitespace) && std::path::Path::new(&path).is_relative() {
+                    crate::file_access::check_write(base.join(text_value(&path))).map_err(EngineError::Io)?;
+                }
+                crate::file_access::check_write(&dest).map_err(EngineError::Io)?;
+                let full = std::path::absolute(dest).map_err(|err| EngineError::Io(err.to_string()))?;
+                crate::io::validate_allocation(&full)?;
+                path = full.into_os_string().into_string().map_err(|_| bad(id, "recording folder is not valid Unicode"))?;
+            }
+            crate::file_access::check_write(&path).map_err(EngineError::Io)?;
+        }
         let key = t.map_or_else(|| "disk.root".to_string(), |t| format!("disk.track.{}", t.0));
-        set_text(&mut s.edit, &key, Some(path));
+        let prefix = format!("{key}=");
+        let mount_prefix = format!("{key}.mount=");
+        let flags = &mut e.session_mut().edit.flags;
+        flags.retain(|f| !f.starts_with(&prefix) && !f.starts_with(&mount_prefix));
+        if !path.is_empty() {
+            // An unplugged drive can leave a writable directory at the same path.
+            #[cfg(unix)]
+            if Path::new(&path).is_absolute()
+                && let Some(mount) = crate::io::mount_of(Path::new(&path))
+                && let Some(mount) = mount.to_str()
+            {
+                flags.insert(format!("{mount_prefix}{mount}"));
+            }
+            flags.insert(format!("{prefix}{path}"));
+        }
     }
+    let s = e.session();
     let root = text(&s.edit, "disk.root").unwrap_or_else(|| "Audio Files".into());
     let rows: Vec<Value> = s
         .tracks

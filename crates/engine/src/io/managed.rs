@@ -471,7 +471,7 @@ impl Finder {
     }
 }
 
-fn file_digest(file: super::RegularFile) -> Result<[u8; 32]> {
+pub(super) fn file_digest(file: super::RegularFile) -> Result<[u8; 32]> {
     file_digest_until(file, &|| false)
 }
 

@@ -11,6 +11,7 @@ use crate::record::{Recorder, TakeFiles, Trouble};
 use serde_json::{Value, json};
 use soundcraft_engine::io::{self, Recording, Take, TakePlan};
 use soundcraft_engine::{Engine, EngineError, file_access};
+use soundcraft_model::TrackId;
 use soundcraft_time::{Range, Samples};
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
@@ -89,22 +90,7 @@ pub(super) fn record(devices: &Devices, e: &mut Engine, id: &str, seconds: f64) 
     let pass = Pass { from: start, end: Some(end), looped: None, punch: Some(Range::new(start, end)), seconds };
     // Before the input is armed: a slow read is no part of the take.
     cue(e, pass);
-    let takes: Vec<Take> = plan
-        .iter()
-        .map(|(track, from, path)| Take { track: *track, path: path.clone(), channels: from.channels(), bus: false, input_offset: 0 })
-        .collect();
-    let inputs = plan.into_iter().filter_map(|(track, from, path)| match from {
-        TakePlan::Input(channels) => Some((track, channels, path)),
-        TakePlan::Bus(..) => None,
-    });
-    let files = TakeFiles {
-        // The folder of a drive that went away is not made anew.
-        create_parent: media_folder.is_none(),
-        samples: io::take_file_samples(input.take_rate(), session_rate.hz()),
-        part: io::take_part,
-        header: io::take_header,
-    };
-    input.arm(inputs.collect(), files).map_err(EngineError::Io)?;
+    let takes = arm(e, &mut input, plan, media_folder.is_some())?;
     player.set_recording(true);
     player.set_punch(pass.punch);
     let dropouts = player.dropouts();
@@ -168,6 +154,28 @@ pub(super) fn record(devices: &Devices, e: &mut Engine, id: &str, seconds: f64) 
     }))
 }
 
+/// Recheck the destinations after the devices have started, just before opening the take files.
+fn arm(e: &mut Engine, input: &mut Recorder, plan: Vec<(TrackId, TakePlan, PathBuf)>, managed: bool) -> Result<Vec<Take>, EngineError> {
+    let create_parent = !managed && io::prepare_take_folders(e, &plan)?;
+    let takes: Vec<Take> = plan
+        .iter()
+        .map(|(track, from, path)| Take { track: *track, path: path.clone(), channels: from.channels(), bus: false, input_offset: 0 })
+        .collect();
+    let inputs = plan.into_iter().filter_map(|(track, from, path)| match from {
+        TakePlan::Input(channels) => Some((track, channels, path)),
+        TakePlan::Bus(..) => None,
+    });
+    let files = TakeFiles {
+        create_parent,
+        samples: io::take_file_samples(input.take_rate(), e.session().sample_rate.hz()),
+        part: io::take_part,
+        header: io::take_header,
+    };
+    input.arm(inputs.collect(), files).map_err(EngineError::Io)?;
+    io::bind_take_destinations(e, &takes, Path::new(""));
+    Ok(takes)
+}
+
 /// Why the session can't be recorded this way, before any device is opened. Else the Media Folder
 /// its takes go into, when one is set.
 fn check(e: &Engine) -> Result<Result<Option<PathBuf>, EngineError>, String> {
@@ -187,7 +195,7 @@ fn check(e: &Engine) -> Result<Result<Option<PathBuf>, EngineError>, String> {
     }
     let folder = io::record_folder(e);
     if matches!(folder, Ok(None)) && e.path.is_none() {
-        return Err("the session was never saved, and its takes go in the folder beside it: save it first (`session.save`)".into());
+        return Err("the session was never saved, so save it first (`session.save`) before recording audio".into());
     }
     Ok(folder)
 }

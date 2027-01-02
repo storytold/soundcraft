@@ -2992,11 +2992,12 @@ fn a_movie_without_sound_is_not_read_whole() {
 fn the_settings_of_a_track_that_is_left_out_or_deleted_go_with_it() {
     let keys = |e: &Engine| -> BTreeSet<String> { e.session().edit.flags.iter().chain(e.session().edit.values.keys()).cloned().collect() };
     let mut e = Engine::default();
+    let dir = tempfile::tempdir().unwrap();
     let [kept, left] = ["Keys", "Bass"].map(|name| {
         e.execute("track.new", &json!({"kind": "instrument", "name": name})).unwrap();
         let before = keys(&e);
         for (command, params) in [
-            ("setup.disk_allocation", json!({"track": name, "path": format!("/Volumes/{name}")})),
+            ("setup.disk_allocation", json!({"track": name, "path": dir.path().join(name)})),
             ("track.object", json!({"tracks": [name]})),
             ("track.playlist_new", json!({"tracks": [name]})),
             ("track.designate_target_playlist", json!({"tracks": [name]})),
@@ -3013,7 +3014,6 @@ fn the_settings_of_a_track_that_is_left_out_or_deleted_go_with_it() {
         }
         keys(&e).difference(&before).cloned().collect::<BTreeSet<_>>()
     });
-    let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("Part.scraft").to_string_lossy().into_owned();
     e.execute("file.export_selected_tracks_as_session", &json!({"path": path, "tracks": ["Keys"]})).unwrap();
     let mut part = Engine::default();

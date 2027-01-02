@@ -920,6 +920,7 @@ pub struct Unfrozen {
 
 /// Engine state: the document, history, clipboard and transport plumbing.
 pub struct Engine {
+    pub(crate) take_destinations: io::TakeDestinations,
     /// This computer's Media Folders, from its preferences.
     #[cfg(any(unix, windows))]
     pub media_catalog: managed::Settings,
@@ -1302,6 +1303,7 @@ impl Engine {
         let mut doc = Arc::new(session);
         freeze::settle(None, &mut doc);
         Engine {
+            take_destinations: Default::default(),
             #[cfg(any(unix, windows))]
             media_catalog: Default::default(),
             #[cfg(any(unix, windows))]

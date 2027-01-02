@@ -187,9 +187,10 @@ impl Setup {
         }
     }
 
-    /// The track whose record folder `name` holds.
+    /// The track whose record folder or mount hint `name` holds.
     fn track(name: &str) -> Option<TrackId> {
-        name.strip_prefix("disk.track.")?.parse().ok().map(TrackId)
+        let key = name.strip_prefix("disk.track.")?;
+        key.strip_suffix(".mount").unwrap_or(key).parse().ok().map(TrackId)
     }
 
     /// As [`Options::across`], but a track that is not in both `left` and `doc` gets the record folder

@@ -762,6 +762,14 @@ pub(crate) struct Link {
 }
 
 impl Link {
+    #[cfg(any(unix, windows))]
+    pub(super) fn allocated_take(path: &Path) -> Result<Link> {
+        crate::file_access::check_read(path).map_err(EngineError::Io)?;
+        let full = std::path::absolute(path).map_err(|err| EngineError::Io(err.to_string()))?;
+        let digest = super::managed::file_digest(super::open_regular(&full)?)?;
+        Ok(Link { path: Self::storable(&full)?.to_owned(), identity: None, digest })
+    }
+
     /// The file of a recording in a Media Folder.
     #[cfg(any(unix, windows))]
     pub(super) fn to_wave(wave: &craft_media_catalog::PublishedWave) -> Result<Link> {
