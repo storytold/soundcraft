@@ -3,7 +3,8 @@ use egui::emath::GuiRounding as _;
 
 use super::layout::{HEADER_W, METER_W, meter_channels, meter_width};
 use super::tracks::{
-    FOLDER_TAB_LIGHTEN, click_track, height_menu, height_targets, in_edit_window, own_head, strip_rect, track_context_menu, view_label, view_menu,
+    FOLDER_TAB_LIGHTEN, click_track, height_menu, height_targets, in_edit_window, legacy_name_inset, own_head, strip_rect, track_context_menu,
+    view_label, view_menu,
 };
 use super::{
     Align2, Color32, Pos2, Rect, Sense, Shape, SoundApp, Stroke, StrokeKind, Tokens, Track, TrackHeight, TrackId, TrackKind, Ui, bold, groove, json,
@@ -32,7 +33,7 @@ pub(super) fn track_header(app: &mut SoundApp, ui: &mut Ui, track: &Track, head:
     color_strip(app, ui, id, strip);
     resize_edge(app, ui, track, row_head);
     strip_buttons(app, ui, track, strip);
-    let cells = header_cells(track, head, omitted_rows);
+    let cells = header_cells(track, head, omitted_rows, strip.min.x - head.min.x);
     name_plate(app, ui, track, head, &cells, selected, head_bg);
     // A folder holds no clips, so it has no playlists to pick; leaving the menu off also keeps the
     // cut corner right of its tab in view.
@@ -132,11 +133,11 @@ const SHORT_LABEL_W: f32 = 36.0;
 /// The width of one segment where the four keys are joined into one button, inside its 1-point rim.
 const JOINED_KEY_W: f32 = 11.0;
 
-fn header_cells(track: &Track, head: Rect, omitted_rows: usize) -> HeaderCells {
+fn header_cells(track: &Track, head: Rect, omitted_rows: usize, strip_inset: f32) -> HeaderCells {
     let h = head.height();
     let at = |x: f32, y: f32, w: f32, h: f32| Rect::from_min_size(pos2(head.min.x + x, head.min.y + y), vec2(w, h));
     let rows = HeaderRows::of(h);
-    let (left, right) = (17.0, 122.0);
+    let (left, right) = (17.0 + strip_inset, 122.0);
     let is_master = track.kind == TrackKind::Master;
     // A basic folder has no audio path yet, so it has nothing to solo or mute and no view or mode to pick.
     let mixes = track.kind != TrackKind::BasicFolder;
@@ -214,12 +215,13 @@ fn header_cells(track: &Track, head: Rect, omitted_rows: usize) -> HeaderCells {
             } else if mixes {
                 cells.view = Some(at(left, 39.0, right - left, 17.0));
                 cells.freeze = freezes.then(|| at(left, 57.0, 13.0, 17.0));
-                cells.voice = (!matches!(track.kind, TrackKind::Vca | TrackKind::Folder)).then(|| at(31.0, 57.0, 31.0, 17.0));
+                cells.voice =
+                    (!matches!(track.kind, TrackKind::Vca | TrackKind::Folder)).then(|| at(31.0 + strip_inset, 57.0, 31.0 - strip_inset, 17.0));
                 cells.automation = Some(at(63.0, 57.0, 59.0, 17.0));
             }
             if h >= 94.0 {
                 cells.timebase = records.then(|| at(left, 75.0, 13.0, 17.0));
-                cells.field = has_field.then(|| at(30.0, 75.0, 92.0, 17.0));
+                cells.field = has_field.then(|| at(30.0 + strip_inset, 75.0, 92.0 - strip_inset, 17.0));
             }
         }
     }
@@ -413,10 +415,17 @@ fn name_plate(app: &mut SoundApp, ui: &mut Ui, track: &Track, head: Rect, cells:
     let at = |x: f32, y: f32, w: f32, h: f32| Rect::from_min_size(pos2(head.min.x + x, head.min.y + y), vec2(w, h));
     // A folder's name starts after its folder button.
     let button = if track.is_folder() { FOLDER_BUTTON_W } else { 0.0 };
+    let indent = if app.ui.theme_adjustments.folder_indentation_and_spacing {
+        0.0
+    } else {
+        // The short header shares this row with #4455's keys; leave a usable name plate beside them.
+        legacy_name_inset(app.engine.session(), track).min(cells.name_end - 16.0 - button - 14.0)
+    };
+    let left = 16.0 + indent;
     if track.is_folder() {
-        folder_button(app, ui, track, at(16.0, cells.name_y, FOLDER_BUTTON_W - 1.0, 15.0), head_bg);
+        folder_button(app, ui, track, at(left, cells.name_y, FOLDER_BUTTON_W - 1.0, 15.0), head_bg);
     }
-    let name_r = at(16.0 + button, cells.name_y, cells.name_end - 16.0 - button, 15.0);
+    let name_r = at(left + button, cells.name_y, cells.name_end - left - button, 15.0);
     // A folder's name sits on its tab instead of a bar.
     let bar = !track.is_folder() && t.name_bar != head_bg;
     if bar {

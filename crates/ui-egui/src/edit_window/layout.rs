@@ -239,10 +239,10 @@ pub(super) const FOLDER_GUTTER: f32 = 7.0;
 /// below each row. A gutter is [`FOLDER_GUTTER`] where an outermost folder's block starts or ends, and [`GUTTER`]
 /// between other rows, those inside one block included. Nothing goes above a first row outside folders.
 pub(super) fn gutters(s: &Session, rows: &[&Track], folder_spacing: bool) -> (f32, Vec<f32>) {
-    if !folder_spacing {
-        return (0.0, vec![GUTTER; rows.len()]);
-    }
     let parents: std::collections::HashMap<_, _> = s.tracks.iter().map(|t| (t.id, t.folder)).collect();
+    if !folder_spacing {
+        return legacy_gutters(s, rows, &parents);
+    }
     // The outermost folder a track is or sits in. Bounded by the track count, so a folder chain that loops can't hang
     // the frame.
     let block = |t: &Track| {
@@ -262,6 +262,37 @@ pub(super) fn gutters(s: &Session, rows: &[&Track], folder_spacing: bool) -> (f3
     for after in rows.iter().skip(1).map(|t| block(t)).chain([None]) {
         below.push(if this == after { GUTTER } else { FOLDER_GUTTER });
         this = after;
+    }
+    (above, below)
+}
+
+/// The pre-#4455 layout marked the entrance and exit of every folder, including nested folders.
+fn legacy_gutters(s: &Session, rows: &[&Track], parents: &std::collections::HashMap<TrackId, Option<TrackId>>) -> (f32, Vec<f32>) {
+    let folders = |t: &Track, chain: &mut Vec<TrackId>| {
+        chain.clear();
+        chain.extend(t.is_folder().then_some(t.id));
+        let mut current = t.folder;
+        while let Some(f) = current.filter(|f| chain.len() <= s.tracks.len() && parents.contains_key(f)) {
+            chain.push(f);
+            current = parents.get(&f).copied().flatten();
+        }
+    };
+    let (mut this, mut next) = (Vec::new(), Vec::new());
+    let Some(first) = rows.first() else { return (0.0, Vec::new()) };
+    folders(first, &mut this);
+    let above = if this.is_empty() { 0.0 } else { FOLDER_GUTTER };
+    let mut below = Vec::with_capacity(rows.len());
+    for after in rows.iter().skip(1).map(Some).chain([None]) {
+        below.push(match after {
+            Some(after) => {
+                folders(after, &mut next);
+                let wide = after.is_folder() || this.iter().any(|f| !next.contains(f)) || next.iter().any(|f| !this.contains(f));
+                std::mem::swap(&mut this, &mut next);
+                if wide { FOLDER_GUTTER } else { GUTTER }
+            }
+            None if this.is_empty() => GUTTER,
+            None => FOLDER_GUTTER,
+        });
     }
     (above, below)
 }

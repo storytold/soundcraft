@@ -1755,7 +1755,7 @@ fn a_nested_tracks_color_strip_shifts_right_and_still_opens_the_palette() {
 }
 
 #[test]
-fn compact_folder_layout_keeps_rows_and_strips_aligned() {
+fn legacy_folder_layout_keeps_historical_bands_and_gutters() {
     let mut h = harness(3);
     let ids = row_ids(&h);
     let e = &mut h.state_mut().engine;
@@ -1776,19 +1776,28 @@ fn compact_folder_layout_keeps_rows_and_strips_aligned() {
     let tl = timeline(&h);
     assert_eq!(row_ids(&h), order);
     assert!(tl.min.x < before_tl.min.x, "nested headers reserve no extra width in compact mode");
-    assert!((compact[0].min.y - tl.min.y).abs() < 0.1);
-    for rows in compact.windows(2) {
-        assert!((rows[1].min.y - rows[0].max.y - layout::GUTTER).abs() < 0.1);
-    }
+    assert!((compact[0].min.y - tl.min.y - layout::FOLDER_GUTTER).abs() < 0.1);
+    let nested = order.iter().position(|id| id.0 == inner).unwrap();
+    assert!(nested > 0);
+    let before_gap = before[nested].min.y - before[nested - 1].max.y;
+    let legacy_gap = compact[nested].min.y - compact[nested - 1].max.y;
+    assert!(legacy_gap > before_gap, "the inner folder starts its own historical block");
     for (id, (r, old)) in order.iter().zip(compact.iter().zip(before.iter())) {
         assert!((r.height() - old.height()).abs() < 0.1);
         let app = h.state();
         let s = app.engine.session();
         let strip = tracks::strip_rect(s, s.track(*id).unwrap(), *r, app.ui.theme_adjustments.folder_indentation_and_spacing);
-        assert_eq!(strip.min.x, r.min.x);
+        let expected_inset = if *id == ids[0] {
+            6.0
+        } else if s.track(*id).unwrap().folder.is_some() {
+            3.0
+        } else {
+            0.0
+        };
+        assert_eq!(strip.min.x - r.min.x, expected_inset);
     }
     let last = compact.last().unwrap();
-    assert!((h.state().edit_layout.content_h - (last.max.y - tl.min.y + layout::GUTTER)).abs() < 0.1);
+    assert!((h.state().edit_layout.content_h - (last.max.y - tl.min.y + layout::FOLDER_GUTTER)).abs() < 0.1);
 
     h.state_mut().run("ui.theme.adjust", json!({"setting": setting, "value": null})).unwrap();
     h.run_steps(2);
