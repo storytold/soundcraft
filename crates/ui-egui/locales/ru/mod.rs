@@ -1753,6 +1753,7 @@ fn menu_translate(source: &str) -> Option<&'static str> {
         "English" => "Английский",
         "Portuguese (Brazil)" => "Португальский (Бразилия)",
         "Russian" => "Русский",
+        "Polish" => "Польский",
         "key:Space" => "клавиша:Пробел",
         "key:Up" => "клавиша:Вверх",
         "key:Down" => "клавиша:Вниз",

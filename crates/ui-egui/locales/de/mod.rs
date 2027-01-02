@@ -1682,6 +1682,7 @@ pub(super) fn translate(source: &str) -> Option<&'static str> {
         "Enable Track Notes Dialog" => "Dialog für Spurnotizen aktivieren",
         "End tempo (BPM)" => "End-Tempo (BPM)",
         "English" => "Englisch",
+        "Polish" => "Polnisch",
         "Expanded folder. Clips are shown on their tracks." => "Ausgeklappter Ordner. Clips werden auf ihren Spuren angezeigt.",
         "Expander/Gate" => "Expander/Gate",
         "Expander/Gate Only" => "Nur Expander/Gate",

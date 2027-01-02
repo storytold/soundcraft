@@ -470,7 +470,7 @@ fallback except under a Korean interface. What remains is independent native-spe
 catalogs, the other Pro Tools languages (Spanish, French, German, Japanese, Korean, Traditional
 Chinese, Hindi/Arabic for the non-target languages), and egui's lack of complex-script shaping and
 RTL; values built at run time (file, track and device names) and engine command parameter
-documentation stay untranslated. ≈ 55–90 h plus native-speaker review.
+documentation stay untranslated. ≈ 55–90 h plus native-speaker review. Polish has a first-pass menu and selected UI catalog reviewed by the contributor, a native Polish speaker; remaining UI and engine error translations and maintainer review are still open.
 
 ### G-10. Control surfaces
 

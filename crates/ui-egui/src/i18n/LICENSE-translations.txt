@@ -20,3 +20,7 @@ Rules when editing: keep the format documented at the top of the TSV, keep every
 placeholder (and its format spec) exactly, keep a trailing `…` in menu items, and run
 `python3 docs/i18n/tools/gen_zh_hans_locale.py` followed by
 `cargo test -p soundcraft-ui-egui --lib`.
+
+The Polish (`pl`) locale in `crates/ui-egui/locales/pl/mod.rs` is likewise original wording
+from SoundCraft's English source and reference menus, AI-assisted (OpenAI ChatGPT), licensed MIT
+OR Apache-2.0, with the original 1,662 entries and the later Polish label for Russian reviewed by the contributor, a native Polish speaker (see ATTRIBUTION.md). Nine added labels and six corrected values in the follow-up are AI-assisted (OpenAI ChatGPT) and were personally reviewed by the contributor, a native Polish speaker, on 2027-01-02. The reciprocal Russian label has not received a separate native Russian-speaker review. It is intentionally a partial UI catalog.

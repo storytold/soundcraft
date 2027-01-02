@@ -1844,6 +1844,7 @@ fn menu_translate(source: &str) -> Option<&'static str> {
         "Enable Track Notes Dialog" => "Povolit dialog poznámek ke stopě",
         "Czech" => "Čeština",
         "English" => "Angličtina",
+        "Polish" => "Polština",
         "French" => "Francouzština",
         "Spanish" => "Španělština",
         "German" => "Němčina",

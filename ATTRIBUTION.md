@@ -93,6 +93,12 @@ here. The subset uses default_fonts; the parent face uses monochrome_emoji_fonts
 | `assets/app-icon/soundcraft-nightly.ico` | SoundCraft contributors | original, rendered from `icon.svg` with the Nightly badge | MIT OR Apache-2.0 |
 | `docs/images/` | SoundCraft contributors | screenshots of SoundCraft rendered from the synthesised demo session | MIT OR Apache-2.0 |
 
+## Polish interface catalog
+
+`crates/ui-egui/locales/pl/mod.rs` contains original AI-assisted translations (OpenAI ChatGPT)
+from SoundCraft's own English source and reference menu keys, under MIT OR Apache-2.0. No other
+product's translated strings or assets were consulted. @wojko6 personally reviewed the original 1,662 Polish entries and, as recorded in `c57889d`, the later Polish translation of the Russian language-selector label as a native Polish speaker. The follow-up adds nine missing display labels and corrects six existing Polish values (1,672 entries in total); these changes are AI-assisted (OpenAI ChatGPT) and were personally reviewed by @wojko6, a native Polish speaker, on 2027-01-02. The reciprocal Russian translation is AI-assisted and has not received a separate native Russian-speaker review. Maintainer review and full application testing are pending.
+
 ## Code
 
 CleanQ, the 24-band dynamic EQ (`crates/dsp/src/plugins/cleanq.rs`, `crates/dsp/src/plugins/cleanq/`,

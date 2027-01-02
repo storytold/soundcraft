@@ -1991,6 +1991,7 @@ fn menu_translate(source: &str) -> Option<&'static str> {
         "Enable Track Notes Dialog" => "Ativar o diálogo de notas da pista",
         "Czech" => "Tcheco",
         "English" => "Inglês",
+        "Polish" => "Polonês",
         "Portuguese (Brazil)" => "Português (Brasil)",
         "French" => "Francês",
         "Spanish" => "Espanhol",
