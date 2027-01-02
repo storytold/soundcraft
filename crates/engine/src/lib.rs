@@ -81,7 +81,7 @@ pub(crate) fn plugin_sources(t: &Track) -> impl Iterator<Item = soundcraft_model
 }
 
 pub use clip_effects::ClipEffects;
-pub use cmd::{CommandInfo, CommandSpec, command_specs, find_command};
+pub use cmd::{CommandInfo, CommandSpec, WAIT_FOR_NOTE, command_specs, find_command};
 pub use soundcraft_dsp::offline::SrcQuality;
 pub use soundcraft_model as model;
 pub use soundcraft_model::{LivePlugins, LiveSlot, ZoomMode};
@@ -285,6 +285,9 @@ pub struct TransportStatus {
     /// Record Ready: Record was pressed with the transport stopped, and Play starts the pass. Only
     /// while stopped; the host clears it when a pass or playback starts.
     pub record_ready: bool,
+    /// Record Ready with Wait for Note on: the first MIDI event a record-enabled MIDI or
+    /// instrument track listens to starts the pass. The host sets it.
+    pub waiting_for_note: bool,
     pub position: Samples,
     /// True after Pause: the next Play continues from `position` instead of the edit selection.
     /// It holds only while the edit selection is still the one Pause left ([`Engine::is_paused`]);
@@ -2988,7 +2991,11 @@ impl Engine {
     /// The state (recording, Record Ready, playing) once the host has run `r` from `state`.
     pub(crate) fn after_request(&self, (recording, ready, playing): (bool, bool, bool), r: &TransportRequest) -> (bool, bool, bool) {
         use TransportRequest as R;
+        let waits = self.session().edit.flag(WAIT_FOR_NOTE) && io::records_midi(self);
         match r {
+            // With Wait for Note the record keys from stop arm the transport too: the first MIDI event
+            // starts the pass. While the transport runs they record as usual.
+            R::Record(_) | R::RecordInto(..) if waits && !recording && !playing => (false, !ready, false),
             R::Record(_) | R::RecordInto(..) => (!recording, false, playing || !recording),
             // The Record buttons from stop arm or disarm; otherwise they record as Record does.
             R::RecordReady if !recording && !playing => (false, !ready, false),

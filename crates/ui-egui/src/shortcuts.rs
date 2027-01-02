@@ -1092,6 +1092,11 @@ fn fixed(app: &mut SoundApp, key: Key, m: Modifiers, mac: bool) -> bool {
             let _ = app.run(if m.alt { "view.nudge" } else { "view.grid" }, json!({"step": step}));
             true
         }
+        // Preferences › MIDI › Use F11 for Wait for Note.
+        Key::F11 if plain && app.ui.f11_wait_for_note => {
+            let _ = app.run("options.wait_for_note", json!({}));
+            true
+        }
         Key::F12 if plain && keeps_default("transport.record") => {
             let _ = app.record_from_window();
             true
