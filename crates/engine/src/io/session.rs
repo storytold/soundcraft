@@ -1904,6 +1904,9 @@ mod save_tests {
         let mut original = Engine::default();
         original.execute("track.new", &json!({"count": 1, "format": "mono", "name": "Kick"})).unwrap();
         save_session(&mut original, song.to_str().unwrap()).unwrap();
+        // The autosave can get the same file time, which recovery counts as saved since.
+        let earlier = std::time::SystemTime::now() - std::time::Duration::from_secs(1);
+        std::fs::File::options().write(true).open(&song).unwrap().set_modified(earlier).unwrap();
 
         let root = scratch.0.join("Autosave");
         let writer = Autosaver::new(root.clone());
