@@ -44,7 +44,12 @@ fn has_clip_effects_clipboard(e: &Engine) -> std::result::Result<(), String> {
 }
 
 fn has_automation_clipboard(e: &Engine) -> std::result::Result<(), String> {
-    if e.clipboard.automation.iter().flatten().any(|l| !l.points.is_empty()) { Ok(()) } else { Err("no automation has been copied".into()) }
+    let cb = &e.clipboard;
+    if cb.automation.iter().chain(&cb.automation_curves).flatten().any(|l| !l.points.is_empty()) {
+        Ok(())
+    } else {
+        Err("no automation has been copied".into())
+    }
 }
 
 pub fn specs() -> Vec<CommandSpec> {
@@ -252,7 +257,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Trim to Current",
             ["Edit", "Automation"],
             None,
-            "{tracks?, start?, end?} — edit.automation_trim_to_all for the parameter each track shows (volume if its view is no parameter)",
+            "{tracks?, start?, end?} — edit.automation_trim_to_all for the parameter each track shows (volume if its view is no parameter) → {lanes, left_out?}",
             has_range,
             |e, p| trim_glide_shown(e, p, false, "edit.automation_trim_to_current")
         ),
@@ -261,7 +266,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Glide to Current",
             ["Edit", "Automation"],
             None,
-            "{tracks?, start?, end?} — edit.automation_glide_to_all for the parameter each track shows (volume if its view is no parameter)",
+            "{tracks?, start?, end?} — edit.automation_glide_to_all for the parameter each track shows (volume if its view is no parameter) → {lanes, left_out?}",
             has_range,
             |e, p| trim_glide_shown(e, p, true, "edit.automation_glide_to_current")
         ),
@@ -270,7 +275,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Trim to All Enabled",
             ["Edit", "Automation"],
             None,
-            "{tracks?, start?, end?} — offsets every enabled lane in the selection so it starts at the current control value",
+            "{tracks?, start?, end?} — offsets every enabled lane in the selection so it starts at the current control value → {lanes, left_out?} as automation.write_to_all gives it",
             has_range,
             |e, p| trim_glide(e, p, false, false, "edit.automation_trim_to_all")
         ),
@@ -279,7 +284,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Glide to All Enabled",
             ["Edit", "Automation"],
             None,
-            "{tracks?, start?, end?} — ramps every enabled lane from its value at the start to the current value at the end",
+            "{tracks?, start?, end?} — ramps every enabled lane from its value at the start to the current value at the end → {lanes, left_out?} as automation.write_to_all gives it",
             has_range,
             |e, p| trim_glide(e, p, true, false, "edit.automation_glide_to_all")
         ),
@@ -653,7 +658,7 @@ fn paste_merge_midi(e: &mut Engine, p: &Value) -> Result<Value> {
                         h.trim_start_to(pos);
                         let cut = ops::rebase_midi_start(h, first_start, ops::TimeCtx { tempo: &tempo, sr });
                         let earlier = tempo.samples_to_ticks(first_start, sr) - tempo.samples_to_ticks(h.start, sr);
-                        crate::clip_effects::cut_swing_start(s, first, cut);
+                        crate::clip_effects::cut_step_start(s, first, cut);
                         // Restore Performance counts from the clip's start as well.
                         if let Some(kept) = s.midi_originals.get_mut(&first.0) {
                             kept.notes.iter_mut().for_each(|n| n.start = n.start.saturating_add(earlier));
@@ -720,6 +725,9 @@ fn paste_merge_midi(e: &mut Engine, p: &Value) -> Result<Value> {
                         }
                         part.id = s.new_clip_id();
                         cb.give_effects(s, std::slice::from_ref(source), &[part.id]);
+                        if range.start > pos {
+                            crate::clip_effects::drop_step_rows(s, part.id);
+                        }
                         // Only locked clips can play here, and the new clip lies over them: there is nothing to clear.
                         if let Some(pl) = s.track_mut(*t).and_then(|tr| tr.playlist_mut()) {
                             pl.clips.push(part);
@@ -786,11 +794,26 @@ fn paste_to_current_automation(e: &mut Engine, p: &Value) -> Result<Value> {
         destinations.push(super::mix::resolve_automation_lane(tr, &parsed, id)?);
     }
     let cb = e.clipboard.clone();
+    fn most(lanes: &[AutomationLane]) -> Option<&AutomationLane> {
+        lanes.iter().max_by_key(|l| l.points.len()).filter(|l| !l.points.is_empty())
+    }
+    // A plain Copy keeps the curve over its range, edges included, beside the breakpoints.
+    let source = |i: usize| -> Option<&AutomationLane> {
+        let inside = cb.automation.get(i % cb.automation.len().max(1)).and_then(|lanes| most(lanes));
+        match (inside, cb.automation_curves.get(i % cb.automation_curves.len().max(1))) {
+            (Some(src), Some(curves)) => Some(curves.iter().find(|l| l.param == src.param).unwrap_or(src)),
+            // Every curve has the same two edges then, so the count can't tell which lane is meant.
+            (None, Some(curves)) => {
+                let same = curves.iter().find(|l| destinations.get(i) == Some(&l.param) && !l.points.is_empty());
+                same.or_else(|| most(curves))
+            }
+            (inside, None) => inside,
+        }
+    };
     // Refuse a plugin parameter the plugin marks as not automatable (whether forced or taken
     // from a track's current view) before any lane is written.
     for (i, t) in tracks.iter().enumerate() {
-        let Some(lanes) = cb.automation.get(i % cb.automation.len().max(1)) else { continue };
-        if lanes.iter().all(|l| l.points.is_empty()) {
+        if source(i).is_none() {
             continue;
         }
         let Some(dst) = destinations.get(i) else { continue };
@@ -799,13 +822,9 @@ fn paste_to_current_automation(e: &mut Engine, p: &Value) -> Result<Value> {
     let s = e.session_mut();
     let mut written = 0;
     for (i, (t, dst)) in tracks.iter().zip(destinations.iter()).enumerate() {
-        let Some(lanes) = cb.automation.get(i % cb.automation.len().max(1)) else { continue };
-        let Some(src) = lanes.iter().max_by_key(|l| l.points.len()).filter(|l| !l.points.is_empty()) else { continue };
+        let Some(src) = source(i) else { continue };
         let Some(tr) = s.track_mut(*t) else { continue };
         let dst = dst.clone();
-        // A plain Copy keeps the curve over its range, edges included, beside the breakpoints.
-        let src =
-            cb.automation_curves.get(i % cb.automation_curves.len().max(1)).and_then(|c| c.iter().find(|l| l.param == src.param)).unwrap_or(src);
         let points: Vec<_> =
             src.points.iter().map(|pt| soundcraft_model::AutomationPoint { at: pt.at, value: map_value(pt.value, &src.param, &dst) }).collect();
         ops::write_curve(tr, &dst, at, cb.length, &points);
@@ -954,9 +973,7 @@ fn to_playlist(e: &mut Engine, p: &Value, dest: Dest, mv: bool, id: &str) -> Res
             Dest::New | Dest::Duplicate => {
                 let mut clips: Vec<Clip> =
                     if dest == Dest::Duplicate { s.track(*t).map(|tr| tr.clips().to_vec()).unwrap_or_default() } else { Vec::new() };
-                for c in &mut clips {
-                    c.id = crate::clip_effects::id_for_copy(s, c.id);
-                }
+                ops::renew_ids(s, &mut clips);
                 let Some(tr) = s.track_mut(*t) else { continue };
                 let name = new_playlist_name(tr);
                 tr.playlists.push(Playlist { name, clips });
@@ -973,13 +990,15 @@ fn to_playlist(e: &mut Engine, p: &Value, dest: Dest, mv: bool, id: &str) -> Res
         }
         // A move carries only what it clears from the main playlist; locked clips stay there.
         let clips = if mv { ops::take_range(s, *t, r) } else { ops::copy_range(s, *t, r) };
+        let performances = ops::copied_performances(s, *t, r, &clips);
         let main = s.track(*t).map_or(0, |tr| tr.active_playlist);
         if let Some(tr) = s.track_mut(*t) {
             tr.active_playlist = idx;
         }
         // All at once, so clips that overlap (crossfades) don't cut each other. Without Shuffle nothing refuses.
         let placed = ops::paste(s, *t, r.start, &clips, r.len(), false).unwrap_or_default();
-        crate::clip_effects::share_copy(s, clips.iter().map(|c| c.id).zip(placed), r.start);
+        crate::clip_effects::share_copy(s, clips.iter().zip(placed.iter().copied()), r.start);
+        ops::keep_performances(s, &placed, performances);
         if let Some(tr) = s.track_mut(*t) {
             tr.active_playlist = main;
         }
@@ -1223,9 +1242,14 @@ fn trim_glide_lanes(e: &mut Engine, p: &Value, glide: bool, id: &str, params: im
     // A plugin parameter the insert doesn't store has no current value to go to (see
     // `stored_current`). With no lane left the session isn't touched: no undo step, Redo stays.
     let (mut lanes, mut skipped) = (Vec::new(), 0);
+    let mut left_out = std::collections::BTreeSet::new();
     for t in &tracks {
         let Some(tr) = e.session().track(*t) else { continue };
         for param in params(tr) {
+            if let Some(name) = super::clap::held_lane(tr, &param) {
+                left_out.insert(name);
+                continue;
+            }
             match super::mix::stored_current(tr, &param) {
                 Some(cur) => lanes.push((*t, cur, param)),
                 None => skipped += 1,
@@ -1240,7 +1264,11 @@ fn trim_glide_lanes(e: &mut Engine, p: &Value, glide: bool, id: &str, params: im
             }
         }
     }
-    Ok(json!({"lanes": lanes.len(), "skipped": skipped}))
+    let mut reply = json!({"lanes": lanes.len(), "skipped": skipped});
+    if !left_out.is_empty() {
+        reply["left_out"] = json!(left_out);
+    }
+    Ok(reply)
 }
 
 fn trim_glide(e: &mut Engine, p: &Value, glide: bool, pan_only: bool, id: &str) -> Result<Value> {
@@ -1510,6 +1538,33 @@ mod tests {
         e.execute("edit.paste_to_current_automation", &json!({"at": 1000})).unwrap();
         let vol = e.session().track(t).unwrap().lane(&AutoParam::Volume).unwrap().clone();
         assert!(vol.points.iter().any(|p| p.at >= 1000 && (p.value + 6.0).abs() < 1e-2), "paste wrote nothing at -6 dB: {:?}", vol.points);
+    }
+
+    #[test]
+    fn paste_to_current_automation_of_a_range_with_no_breakpoint_inside() {
+        let (mut e, t, _) = session_with_clips(&[(0, 1000)]);
+        e.execute("automation.set_point", &json!({"track": t.0, "param": "volume", "at": 100, "value": -6.0})).unwrap();
+        e.execute("automation.set_point", &json!({"track": t.0, "param": "volume", "at": 400, "value": -6.0})).unwrap();
+        e.execute("edit.copy", &json!({"tracks": [t.0], "start": 200, "end": 300})).unwrap();
+        let pasted = e.execute("edit.paste_to_current_automation", &json!({"tracks": [t.0], "at": 600})).unwrap();
+        assert!(pasted["points"].as_u64().unwrap() > 0, "{pasted}");
+        let vol = e.session().track(t).unwrap().lane(&AutoParam::Volume).unwrap().clone();
+        assert!(vol.points.iter().any(|p| p.at >= 600 && (p.value + 6.0).abs() < 1e-2), "{:?}", vol.points);
+    }
+
+    #[test]
+    fn a_copy_between_breakpoints_pastes_the_curve_of_the_lane_it_goes_to() {
+        let (mut e, t, _) = session_with_clips(&[(0, 1000)]);
+        for (param, value) in [("volume", -6.0), ("pan", -1.0)] {
+            for at in [100, 400] {
+                e.execute("automation.set_point", &json!({"track": t.0, "param": param, "at": at, "value": value})).unwrap();
+            }
+        }
+        e.execute("edit.copy", &json!({"tracks": [t.0], "start": 200, "end": 300})).unwrap();
+        assert!(has_automation_clipboard(&e).is_ok(), "the menu item is disabled");
+        e.execute("edit.paste_to_current_automation", &json!({"tracks": [t.0], "at": 600})).unwrap();
+        let vol = e.session().track(t).unwrap().lane(&AutoParam::Volume).unwrap().clone();
+        assert!((vol.value_at(650, 0.0) + 6.0).abs() < 1e-2, "{:?}", vol.points);
     }
 
     #[test]

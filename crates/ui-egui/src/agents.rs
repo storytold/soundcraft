@@ -121,10 +121,25 @@ impl Agents {
         self.switch.allows(self.connect_agents)
     }
 
+    /// Whether the link lets agents into this window with the settings as they are.
+    fn lets_in(&self) -> bool {
+        self.link.is_some() && self.allowed() && self.settings.allow_agent_control
+    }
+
     /// Saves `settings` and the consent `connect_agents`, and applies them on the next
-    /// [`Self::sync`].
+    /// [`Self::sync`]. When they can't be saved, only what turns agents off applies.
     pub fn set(&mut self, settings: AgentSettings, connect_agents: bool) -> Result<(), String> {
-        (self.save)(&settings, connect_agents)?;
+        if let Err(e) = (self.save)(&settings, connect_agents) {
+            let before = (self.connect_agents, self.settings.allow_agent_control);
+            self.connect_agents &= connect_agents;
+            self.settings.allow_agent_control &= settings.allow_agent_control;
+            let turned_off = before != (self.connect_agents, self.settings.allow_agent_control);
+            return Err(if turned_off && !self.lets_in() {
+                format!("Agents can't use this window now, but may again after a restart, and `soundcraft-cli mcp` still reads the old setting: {e}")
+            } else {
+                e
+            });
+        }
         self.settings = settings;
         self.connect_agents = connect_agents;
         Ok(())
@@ -358,6 +373,46 @@ mod tests {
         assert!(app.agents().unwrap().settings().write_root.is_empty());
         app.run(SETTINGS_COMMAND, change).unwrap();
         assert!(!app.agents().unwrap().settings().write_root.is_empty(), "the person's change was not saved");
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn turning_agents_off_counts_at_once_when_it_cannot_be_saved() {
+        let ctx = context();
+        let host = WindowHost::of(&ctx);
+        let dir = folder("unsaved");
+        let window = |connect: bool, allow: bool| {
+            let mut settings = AgentSettings::default();
+            (settings.control_port, settings.allow_agent_control) = (0, allow);
+            let read_only: SaveFn = Box::new(|_, _| Err("read-only".into()));
+            Agents::new(
+                Some(dir.clone()),
+                "SoundCraft test".into(),
+                AgentSwitch::fixed(false, false),
+                connect,
+                settings,
+                read_only,
+                Box::new(no_folders),
+            )
+            .with_default_folder(Some(dir.join("Agents")))
+        };
+        for key in ["connectAgents", "allowAgentControl"] {
+            let mut on = window(true, true);
+            on.sync(&host);
+            assert!(on.status().port.is_some(), "{:?}", on.status());
+            let error = on.command(&json!({key: false, "writeRoot": "/elsewhere"})).unwrap_err();
+            assert!(error.contains("after a restart") && error.contains("read-only"), "{error}");
+            on.sync(&host);
+            assert!(on.status().port.is_none() && !dir.join(CONNECTION_FILE).exists(), "{key} off still serves agents");
+            assert!(on.settings().write_root.is_empty(), "a folder that wasn't saved is in force");
+            // A failed save never lets agents in again.
+            assert_eq!(on.command(&json!({key: true})).unwrap_err(), "read-only");
+            on.sync(&host);
+            assert!(on.status().port.is_none(), "{key} on let agents in without being saved");
+            // With the other one already off, this one still comes back after a restart, and the error says so.
+            let error = window(key == "connectAgents", key != "connectAgents").command(&json!({key: false})).unwrap_err();
+            assert!(error.contains("after a restart"), "{key}: {error}");
+        }
         let _ = std::fs::remove_dir_all(dir);
     }
 

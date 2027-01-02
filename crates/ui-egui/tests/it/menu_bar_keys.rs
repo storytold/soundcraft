@@ -179,7 +179,7 @@ fn rows_expose_role_name_and_state() {
     assert_eq!(node.toggled(), Some(Toggled::False), "Mix in Separate Window is a check row, off");
     assert!(!node.is_disabled());
     assert!(matches!(node.role(), Role::MenuItemCheckBox | Role::CheckBox), "check row role: {:?}", node.role());
-    let transport = h.get_by_label_contains("Transport");
+    let transport = h.get_by(|n| n.role() != Role::Button && n.label().is_some_and(|l| l.contains("Transport")));
     assert!(matches!(transport.accesskit_node().role(), Role::MenuItem | Role::MenuItemCheckBox), "{:?}", transport.accesskit_node().role());
     key(&mut h, Key::Escape, Modifiers::NONE);
     key(&mut h, Key::E, Modifiers::ALT);

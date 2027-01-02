@@ -72,9 +72,9 @@ pub(super) fn hint(engine: &Engine, media: &Media, media_dir: &Path) -> Result<S
 }
 
 /// Reads a recording of the session being built and notes where it is, or why it is offline.
-pub(super) fn load(finder: &mut Finder, src: &mut Source, rate: u32) -> Option<Arc<SourceAudio>> {
+pub(super) fn load(finder: &mut Finder, src: &mut Source, rate: u32, stopped: &dyn Fn() -> bool) -> Option<Arc<SourceAudio>> {
     src.reference.external = true;
-    match find(finder, src, rate) {
+    match find(finder, src, rate, stopped) {
         Ok((path, digest, audio)) => {
             if let Some(path) = path.to_str() {
                 src.path = path.to_owned();
@@ -91,18 +91,19 @@ pub(super) fn load(finder: &mut Finder, src: &mut Source, rate: u32) -> Option<A
 }
 
 /// An AAF doesn't say what audio a recording holds, so files that share its identity must agree.
-fn find(finder: &mut Finder, src: &Source, rate: u32) -> Result<(PathBuf, [u8; 32], Arc<SourceAudio>)> {
+fn find(finder: &mut Finder, src: &Source, rate: u32, stopped: &dyn Fn() -> bool) -> Result<(PathBuf, [u8; 32], Arc<SourceAudio>)> {
     let identity = src.media_identity.as_ref().ok_or_else(|| bad("not a recording"))?;
     let path = PathBuf::from(&src.path);
-    match finder.load_aaf(src, &path, None, rate) {
+    match finder.load_aaf(src, &path, None, rate, stopped) {
         Ok(direct) => {
-            finder.agrees(identity, &path, direct.digest)?;
+            finder.agrees(identity, &path, direct.digest, stopped)?;
             Ok((path, direct.digest, direct.audio))
         }
-        Err(why) if !finder.enabled() => Err(why),
+        Err(why) if !finder.enabled() || stopped() => Err(why),
         Err(why) => {
-            let found =
-                finder.find_instead_of(identity, &path).and_then(|(path, digest)| Ok((finder.load_aaf(src, &path, Some(digest), rate)?, path)));
+            let found = finder
+                .find_instead_of(identity, &path, stopped)
+                .and_then(|(path, digest)| Ok((finder.load_aaf(src, &path, Some(digest), rate, stopped)?, path)));
             let (loaded, path) = found.map_err(|err| bad(format!("{why}; {err}")))?;
             Ok((path, loaded.digest, loaded.audio))
         }
@@ -122,12 +123,14 @@ mod tests {
         let identity = MediaIdentity::Mxf { file_package_umid: [1; 32], aaf_source_slot: None, mxf_track_id: None, material_package_umid: None };
         let media = Media {
             file_reference: Some(identity),
+            aiff: false,
             key: "k".into(),
             name: "Dialogue".into(),
             path: "/Audio/A:take.mxf".into(),
             channels: 1,
             frames: 0,
             sample_rate: 48_000,
+            missing: false,
         };
         let got = hint(&Engine::default(), &media, &dir);
         let _ = std::fs::remove_dir_all(&dir);
@@ -154,8 +157,17 @@ mod tests {
         e.execute("media.configure", &serde_json::json!({"enabled": true, "folders": [media_dir]})).unwrap();
         let identity = MediaIdentity::Mxf { file_package_umid: [1; 32], aaf_source_slot: None, mxf_track_id: None, material_package_umid: None };
         let path = link.join("take.mxf").to_str().unwrap().to_owned();
-        let media =
-            Media { file_reference: Some(identity), key: "k".into(), name: "Dialogue".into(), path, channels: 1, frames: 0, sample_rate: 48_000 };
+        let media = Media {
+            file_reference: Some(identity),
+            aiff: false,
+            key: "k".into(),
+            name: "Dialogue".into(),
+            path,
+            channels: 1,
+            frames: 0,
+            sample_rate: 48_000,
+            missing: false,
+        };
         let started = std::time::Instant::now();
         let got = hint(&e, &media, &media_dir);
         let elapsed = started.elapsed();
@@ -180,8 +192,17 @@ mod tests {
         }
         let identity = MediaIdentity::Mxf { file_package_umid: [1; 32], aaf_source_slot: None, mxf_track_id: None, material_package_umid: None };
         let path = "/elsewhere/take.mxf".to_owned();
-        let media =
-            Media { file_reference: Some(identity), key: "k".into(), name: "Dialogue".into(), path, channels: 1, frames: 0, sample_rate: 48_000 };
+        let media = Media {
+            file_reference: Some(identity),
+            aiff: false,
+            key: "k".into(),
+            name: "Dialogue".into(),
+            path,
+            channels: 1,
+            frames: 0,
+            sample_rate: 48_000,
+            missing: false,
+        };
         let started = std::time::Instant::now();
         let got = hint(&Engine::default(), &media, &dir);
         let elapsed = started.elapsed();

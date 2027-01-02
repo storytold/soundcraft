@@ -498,6 +498,12 @@ pub(super) fn translate(source: &str) -> Option<&'static str> {
         "Hide All Floating Windows" => "Masquer toutes les fenêtres flottantes",
         "Hide automation" => "Masquer l'automation",
         "Hide Track" => "Masquer la piste",
+        "Hide Others" => "Masquer les autres",
+        "Hide SoundCraft" => "Masquer SoundCraft",
+        "Quit SoundCraft" => "Quitter SoundCraft",
+        "Services" => "Services",
+        "Settings..." => "Réglages...",
+        "Show All" => "Tout afficher",
         "High Freq" => "Fréq aiguës",
         "High Gain" => "Gain aiguës",
         "Highest Key" => "Note la plus haute",
@@ -949,7 +955,6 @@ pub(super) fn translate(source: &str) -> Option<&'static str> {
             "Reconnectez-le, puis utilisez Reconnecter le périphérique audio dans Configuration › Moteur de lecture."
         }
         "Record" => "Enregistrement",
-        "Record (F12 or Cmd+Space)" => "Enregistrement (F12 ou Cmd+Espace)",
         "Record Enable" => "Armement",
         "Record enable" => "Armement",
         "Recorded {} clip(s)" => "{} clip(s) enregistré(s)",

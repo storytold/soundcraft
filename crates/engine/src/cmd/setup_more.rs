@@ -19,11 +19,30 @@ macro_rules! option {
     };
 }
 
+/// Options › MIDI Thru: on unless the session holds [`soundcraft_mix::NO_MIDI_THRU`], so it is
+/// on by default.
+fn midi_thru(e: &mut Engine, p: &Value) -> Result<Value> {
+    let s = e.session_mut();
+    let on = p.get("value").and_then(Value::as_bool).unwrap_or(!soundcraft_mix::midi_thru_enabled(s));
+    s.edit.set_flag(soundcraft_mix::NO_MIDI_THRU, !on);
+    // The flag this option was stored as before it did anything.
+    s.edit.set_flag("options.midi_thru", false);
+    Ok(json!({"value": on}))
+}
+
 const MIDI_FILTER_KINDS: [&str; 8] = ["notes", "pitch_bend", "mono_aftertouch", "poly_aftertouch", "program", "cc", "sysex", "realtime"];
 
 pub fn specs() -> Vec<CommandSpec> {
     vec![
-        option!("options.destructive_punch", "DestructivePunch", "options.destructive_punch"),
+        cmd!(noundo "options.destructive_punch", "DestructivePunch", ["Options"], None, "{value?: bool} (toggles when omitted) — one Record mode at a time: on turns the others off", always, |e, p| {
+            // As `toggle_flag` does: only a missing `value` toggles; any other non-boolean changes nothing.
+            if p.get("value").is_some_and(|v| !v.is_boolean()) {
+                return Err(bad("options.destructive_punch", "value must be true or false, or left out to toggle"));
+            }
+            let mut r = super::options::record_mode(e, p, "destructive_punch")?;
+            r["flag"] = json!("options.destructive_punch");
+            Ok(r)
+        }),
         option!("options.transport_online", "Transport Online", "options.transport_online"),
         option!(unused "options.dynamic_transport", "Dynamic Transport", "options.dynamic_transport"),
         option!(
@@ -31,7 +50,15 @@ pub fn specs() -> Vec<CommandSpec> {
             "Marker Target Follows First Selected Track",
             "options.marker_target_follows_first_selected_track"
         ),
-        option!("options.midi_thru", "MIDI Thru", "options.midi_thru"),
+        cmd!(
+            noundo "options.midi_thru",
+            "MIDI Thru",
+            ["Options"],
+            None,
+            "{value?: bool} (toggles when omitted; on by default) — live MIDI input plays through record-enabled and input-monitored MIDI and instrument tracks: their instrument and their MIDI output. Recording does not depend on it",
+            always,
+            midi_thru
+        ),
         option!(unused "options.auto_spot_clips", "Auto-Spot Clips", "options.auto_spot_clips"),
         option!("options.keyboard_lock", "Edit/Tool Mode Keyboard Lock", "options.edit_tool_mode_keyboard_lock"),
         option!(unused "options.calibration_mode", "Calibration Mode", "options.calibration_mode"),
@@ -54,7 +81,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Hardware...",
             ["Setup"],
             None,
-            "{device?: output name, buffer_size?: 16..=8192 or null, record_offset?: whole samples within ±96000} — output device and buffer, and the record offset (desktop app only; no reopen). Applied only in the desktop app (Playback Engine window / ui.audio_device), which returns the open device, its latency and the record offset, and `pending: true` while an output that has not answered yet may still be taken up. Headless checks record_offset but keeps only the device and buffer size, and returns applied: false and record_offset: null, with a note saying so when one was given; buffer_size is null and buffer_default true when unset. Any integer in range, not rounded to the window's power-of-two sizes. Sample rate is the session's",
+            "{device?: output name, buffer_size?: 16..=8192 or null, record_offset?: whole samples within ±96000, input_offsets?: [{first, last?, samples}]} — output device and buffer, the record offset, and per-input offsets for inputs first..=last (from 1) whose takes are placed samples later, replacing every range (desktop app only; no reopen). Applied only in the desktop app (Playback Engine window / ui.audio_device), which returns the open device, its latency and both offsets, and `pending: true` while an output that has not answered yet may still be taken up. Headless checks record_offset and input_offsets as the desktop app does (refusing a bad one before changing anything) but keeps only the device and buffer size (not the offsets), and returns applied: false and record_offset and input_offsets: null, with a note saying so when an offset was given; buffer_size is null and buffer_default true when unset. Any integer in range, not rounded to the window's power-of-two sizes. Sample rate is the session's",
             always,
             |e, p| engine_settings(e, p, "setup.hardware")
         ),
@@ -63,7 +90,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Playback Engine...",
             ["Setup"],
             None,
-            "{device?: output name, buffer_size?: 16..=8192 or null, record_offset?: whole samples within ±96000, delay_compensation?: bool} — device, buffer and record offset as setup.hardware (applied only in the desktop app, or via ui.audio_device); delay_compensation is applied here too. Headless returns applied: false and does not invent a buffer",
+            "{device?: output name, buffer_size?: 16..=8192 or null, record_offset?: whole samples within ±96000, input_offsets?: [{first, last?, samples}], delay_compensation?: bool} — device, buffer, record offset and input offsets as setup.hardware (applied only in the desktop app, or via ui.audio_device); delay_compensation is applied here too. Headless returns applied: false and does not invent a buffer",
             always,
             |e, p| engine_settings(e, p, "setup.playback_engine")
         ),
@@ -241,16 +268,28 @@ fn record_offset_param(id: &str, p: &Value) -> Result<()> {
     }
 }
 
+/// `input_offsets` as the desktop app takes it ([`crate::input_offsets::parse`]): ranges of
+/// inputs 1..=1024 that don't overlap, each with whole samples within
+/// ±[`crate::RECORD_OFFSET_LIMIT`], at most 64 of them.
+fn input_offsets_param(id: &str, p: &Value) -> Result<()> {
+    match p.get("input_offsets") {
+        None => Ok(()),
+        Some(v) => crate::input_offsets::parse(v).map(|_| ()).map_err(|err| bad(id, err)),
+    }
+}
+
 /// Headless `setup.hardware` / `setup.playback_engine`. Playback never reads `engine.device` or
 /// `engine.buffer_size` (only this command does); they are kept so a later call can report the
 /// request. The result says `applied: false` and leaves `buffer_size` null until one was stored;
 /// `buffer_default` is true while none is, so the result has the desktop app's keys.
-/// A `record_offset` is checked as the desktop app checks it, but there is no recorder to place
-/// takes with it, so it is not kept and is reported as null.
+/// A `record_offset` and `input_offsets` are checked as the desktop app checks them, before
+/// anything changes, but there is no recorder to place takes with them, so they are not kept and
+/// are reported as null.
 fn engine_settings(e: &mut Engine, p: &Value, id: &str) -> Result<Value> {
     let buffer = buffer_param(id, p)?;
     let device = device_param(id, p)?;
     record_offset_param(id, p)?;
+    input_offsets_param(id, p)?;
     if id == "setup.playback_engine"
         && let Some(on) = p.get("delay_compensation").and_then(Value::as_bool)
     {
@@ -283,10 +322,16 @@ fn engine_settings(e: &mut Engine, p: &Value, id: &str) -> Result<Value> {
         "bit_depth": s.bit_depth,
         "delay_compensation": s.edit.delay_compensation,
         "record_offset": Value::Null,
+        "input_offsets": Value::Null,
     });
-    // A record offset that was asked for and is in range: say in so many words that it was not kept.
-    if p.get("record_offset").is_some() {
-        r["note"] = json!("record_offset is not stored headless: only the desktop app records, so it is the only one that places takes with it");
+    // Offsets that were asked for: say in so many words that they were not kept.
+    let given: Vec<&str> = ["record_offset", "input_offsets"].into_iter().filter(|k| p.get(*k).is_some()).collect();
+    if !given.is_empty() {
+        let (verb, them) = if given.len() == 1 { ("is", "it") } else { ("are", "them") };
+        r["note"] = json!(format!(
+            "{} {verb} not stored headless: a take recorded here (`soundcraft-cli`, headless MCP) is placed without {them}, and only the desktop app applies {them}",
+            given.join(" and ")
+        ));
     }
     Ok(r)
 }
@@ -368,6 +413,16 @@ fn unroute_bus(s: &mut Session, bid: BusId) -> Vec<(soundcraft_model::TrackId, u
 }
 
 fn io_setup(e: &mut Engine, p: &Value) -> Result<Value> {
+    let before = soundcraft_mix::listen_mode(e.session());
+    let mut out = io_setup_action(e, p)?;
+    // A path made or renamed to the name the AFL/PFL path holds can bring a stored PFL into effect.
+    if super::afl_pfl::history_brings_solos_into_pfl(e.session(), before) {
+        out["cleared"] = json!(super::afl_pfl::clear_for_pfl(e.session_mut(), before));
+    }
+    Ok(out)
+}
+
+fn io_setup_action(e: &mut Engine, p: &Value) -> Result<Value> {
     let id = "setup.io";
     let action = str_param(p, "action").unwrap_or("list");
     if action == "list" {
@@ -508,14 +563,16 @@ fn io_setup(e: &mut Engine, p: &Value) -> Result<Value> {
     Ok(state)
 }
 
-/// Whether a track output or send uses the output path `name`.
+/// Whether a track output or send uses the output path `name`, or it is the AFL/PFL path.
 fn output_in_use(s: &Session, name: &str) -> bool {
     let uses = |route: &Route| matches!(route, Route::Hardware(path) if path.eq_ignore_ascii_case(name));
-    s.tracks.iter().any(|t| uses(&t.mixer.output) || t.mixer.sends.iter().flatten().any(|send| uses(&send.target)))
+    super::afl_pfl::is_listen_path(s, name)
+        || s.tracks.iter().any(|t| uses(&t.mixer.output) || t.mixer.sends.iter().flatten().any(|send| uses(&send.target)))
 }
 
 /// Point every track output and send on the output path `old` at `new`, or at no output.
 fn rename_output_routes(s: &mut Session, old: &str, new: Option<&str>) {
+    super::afl_pfl::follow_output(s, old, new);
     for t in &mut s.tracks {
         let routes = std::iter::once(&mut t.mixer.output).chain(t.mixer.sends.iter_mut().flatten().map(|send| &mut send.target));
         for route in routes {
@@ -749,6 +806,10 @@ fn click_countoff(e: &mut Engine, p: &Value) -> Result<Value> {
         }
         if let Some(value) = countoff {
             edit.countoff = value;
+            if value {
+                // Not both: see `options::countoff`.
+                edit.set_flag(super::options::WAIT_FOR_NOTE, false);
+            }
         }
         if let Some(value) = bars {
             edit.countoff_bars = value;
@@ -900,11 +961,22 @@ fn import_groups(s: &mut Session, other: &Session, came: impl Iterator<Item = (u
 }
 
 fn import_session_data(e: &mut Engine, p: &Value) -> Result<Value> {
+    let before = soundcraft_mix::listen_mode(e.session());
+    let mut out = import_session_data_here(e, p)?;
+    // An output path brought in under the name the AFL/PFL path holds can bring a stored PFL into effect.
+    if super::afl_pfl::history_brings_solos_into_pfl(e.session(), before) {
+        out["cleared"] = json!(super::afl_pfl::clear_for_pfl(e.session_mut(), before));
+    }
+    Ok(out)
+}
+
+fn import_session_data_here(e: &mut Engine, p: &Value) -> Result<Value> {
     let id = "file.import_session_data";
     let path = str_param(p, "path").filter(|x| !x.trim().is_empty()).ok_or_else(|| bad(id, "`path` required"))?.to_string();
     let text_v = crate::io::read_session_text(&path)?;
     let mut other = Session::from_json(&text_v).map_err(|err| EngineError::Io(format!("{path}: {err}")))?;
     crate::no_input::upgrade_legacy_inputs(&mut other);
+    crate::upgrade_legacy_mod_delays(&mut other);
     let names = list_param(p, id, "tracks", "track names")?;
     let picked: Vec<soundcraft_model::Track> = match names {
         Some(ns) => {
@@ -924,13 +996,16 @@ fn import_session_data(e: &mut Engine, p: &Value) -> Result<Value> {
     let links: Vec<(TrackId, Option<TrackId>, Option<u64>)> = picked.iter().map(|t| (t.id, t.folder, t.mixer.vca)).collect();
     let mut needed: Vec<SourceId> =
         picked.iter().flat_map(|t| t.playlists.iter().flat_map(|pl| pl.clips.iter().filter_map(|c| c.source()))).collect();
-    // What a plugin plays (a Sampler's sample, an IR Reverb's impulse response) is session audio too.
+    // What a plugin plays (a Sampler's sample, a Convolution Reverb's impulse response) is session audio too.
     let samples: Vec<SourceId> = picked.iter().flat_map(crate::plugin_sources).collect();
     needed.extend(samples.iter().copied());
-    needed.sort_by_key(|x| (!samples.contains(x), x.0));
-    needed.dedup();
     let sr = e.session().sample_rate.hz();
-    let mut reader = crate::io::SourceReader::new(e, sr);
+    // What can't play from disk goes before what can, as when a session opens.
+    let may_stream = |x: SourceId| other.source(x).is_some_and(|src| crate::io::may_stream(src, sr));
+    needed.sort_by_key(|x| (!samples.contains(x), may_stream(*x), x.0));
+    needed.dedup();
+    let original = crate::io::backup_original(Path::new(&path), &other).unwrap_or_else(|| Path::new(&path).to_path_buf());
+    let mut reader = crate::io::SourceReader::new(e, sr, crate::io::DecodedAudioUse::from_session(e.session()));
     let s = e.session_mut();
     let mut map: std::collections::BTreeMap<u64, SourceId> = Default::default();
     let mut missing = Vec::new();
@@ -941,8 +1016,8 @@ fn import_session_data(e: &mut Engine, p: &Value) -> Result<Value> {
         ns.id = SourceId(s.alloc());
         // (a time stamp counts samples at the session's rate, as the clips' times do)
         ns.time_reference = crate::io::stamp_at_rate(src.time_reference, other.sample_rate.hz(), sr);
-        let read = reader.read(&mut ns, Path::new(&path), samples.contains(&src.id));
-        if let Ok(abs) = crate::io::stored_path(&src.path, Path::new(&path)) {
+        let read = reader.read(&mut ns, &original, samples.contains(&src.id));
+        if let Ok(abs) = crate::io::stored_path(&src.path, &original) {
             ns.path = abs.to_string_lossy().into_owned();
         }
         match read {
@@ -972,6 +1047,8 @@ fn import_session_data(e: &mut Engine, p: &Value) -> Result<Value> {
     for mut tr in picked {
         let donor_id = std::mem::replace(&mut tr.id, TrackId(s.alloc()));
         s.edit.values.extend(midi_settings_of_copy(&other.edit, donor_id, tr.id, rate));
+        s.edit.flags.extend(soundcraft_mix::settled_flags(&other, donor_id));
+        s.edit.flags.extend(super::key_names::key_names_of_copy(&other.edit, donor_id, tr.id));
         // The MIDI output lives in the donor's edit flags under its track id, not in the track.
         let midi_output = soundcraft_model::MidiOutput::of(&other.edit, donor_id);
         if midi_output.is_some() {
@@ -981,9 +1058,18 @@ fn import_session_data(e: &mut Engine, p: &Value) -> Result<Value> {
         tr.name = s.unique_track_name(&tr.name);
         tr.folder = None;
         tr.mixer.vca = None;
-        tr.automation.iter_mut().for_each(|lane| crate::edit::curve_at_rate(&mut lane.points, |p| &mut p.at, from, sr));
+        // The clips and automation of a ticks-based MIDI track stay on their beats at another tempo. Those of other tracks
+        // keep their time, also of a samples-based MIDI track, though its notes play at the tempo of this session.
+        let on_beats = tr.kind.is_midi() && tr.ticks_timebase && other.tempo.tempos() != s.tempo.tempos();
+        if on_beats {
+            crate::edit::midi_track_at_same_beats(&mut tr, crate::edit::TimeCtx::of(&other), crate::edit::TimeCtx::of(s));
+        } else {
+            tr.automation.iter_mut().for_each(|lane| crate::edit::curve_at_rate(&mut lane.points, |p| &mut p.at, from, sr));
+        }
         for pl in &mut tr.playlists {
-            crate::edit::drop_collapsed_at_rate(&mut pl.clips, from, sr);
+            if !on_beats {
+                crate::edit::drop_collapsed_at_rate(&mut pl.clips, from, sr);
+            }
             for c in &mut pl.clips {
                 // Stretch can round the donor length down before the two ends change rate.
                 // Once converted, a short whole recording looks exactly like an end trim.
@@ -1006,7 +1092,9 @@ fn import_session_data(e: &mut Engine, p: &Value) -> Result<Value> {
                     // A movie that the donor doesn't list gets a new id too: the old one can be that of a movie here.
                     *source = movies.get(&source.0).copied().unwrap_or_else(|| SourceId(s.alloc()));
                 }
-                crate::edit::clip_at_rate(c, from, s);
+                if !on_beats {
+                    crate::edit::clip_at_rate(c, from, s);
+                }
                 if let Some(frames) = whole
                     && c.length != crate::edit::whole_audio_length(s, c, frames)
                 {
@@ -1064,6 +1152,7 @@ fn import_session_data(e: &mut Engine, p: &Value) -> Result<Value> {
     }
     import_groups(s, &other, links.iter().zip(&out).map(|((donor, ..), id)| (donor.0, *id)));
     s.edit.selected_tracks = out.clone();
+    e.new_plugin_instances(&out);
     Ok(json!({"tracks": out, "sources": map.len() + movies.len(), "missing": missing}))
 }
 
@@ -1234,10 +1323,26 @@ mod tests {
     #[test]
     fn option_flags_toggle() {
         let mut e = Engine::default();
-        assert_eq!(e.execute("options.midi_thru", &json!({})).unwrap()["value"], true);
-        assert!(e.session().edit.flag("options.midi_thru"));
+        assert!(soundcraft_mix::midi_thru_enabled(e.session()), "MIDI Thru is on by default");
+        assert_eq!(e.execute("options.midi_thru", &json!({})).unwrap()["value"], false);
+        assert!(!soundcraft_mix::midi_thru_enabled(e.session()));
+        assert_eq!(e.execute("options.midi_thru", &json!({"value": true})).unwrap()["value"], true);
+        assert!(soundcraft_mix::midi_thru_enabled(e.session()));
+        assert_eq!(e.execute("options.midi_thru", &json!({})).unwrap()["value"], false);
+        e.execute("options.calibration_mode", &json!({})).unwrap();
+        assert!(e.session().edit.flag("options.calibration_mode"));
+    }
+
+    #[test]
+    fn undo_and_redo_keep_the_midi_thru_option() {
+        let mut e = crate::demo::demo_engine();
+        e.execute("track.new", &json!({"kind": "midi"})).unwrap();
         e.execute("options.midi_thru", &json!({"value": false})).unwrap();
-        assert!(!e.session().edit.flag("options.midi_thru"));
+        assert!(e.undo());
+        assert!(!soundcraft_mix::midi_thru_enabled(e.session()), "Undo does not switch MIDI Thru back on");
+        e.execute("options.midi_thru", &json!({"value": true})).unwrap();
+        assert!(e.redo());
+        assert!(soundcraft_mix::midi_thru_enabled(e.session()), "nor Redo off");
     }
 
     /// Renaming a bus or an output to the name it already has changes nothing, so it adds no
@@ -1880,6 +1985,31 @@ mod tests {
         assert!(r["device"].is_null());
     }
 
+    /// Headless refuses `input_offsets` the desktop app refuses, before it changes anything, as it
+    /// does a bad `record_offset`; valid ones get the note that they are not stored.
+    #[test]
+    fn headless_checks_input_offsets_as_the_app_does() {
+        let mut e = Engine::default();
+        let compensation = e.session().edit.delay_compensation;
+        for id in ["setup.hardware", "setup.playback_engine"] {
+            for wrong in [
+                json!(42),
+                json!({"first": 1, "samples": 42}),
+                json!([{"first": 0, "samples": 1}]),
+                json!([{"first": 1, "samples": crate::RECORD_OFFSET_LIMIT + 1}]),
+                json!([{"first": 1, "samples": 1.5}]),
+                json!([{"first": 1, "last": 8, "samples": 1}, {"first": 8, "samples": 2}]),
+            ] {
+                let err = e.execute(id, &json!({"input_offsets": wrong, "buffer_size": 300, "delay_compensation": !compensation})).unwrap_err();
+                assert!(err.to_string().contains("input"), "{id} {wrong}: {err}");
+                assert!(!e.session().edit.values.contains_key("engine.buffer_size"), "{id} {wrong}: a refused offset changes nothing");
+                assert_eq!(e.session().edit.delay_compensation, compensation, "{id} {wrong}");
+            }
+            let r = e.execute(id, &json!({"input_offsets": [{"first": 15, "last": 22, "samples": -crate::RECORD_OFFSET_LIMIT}]})).unwrap();
+            assert!(r["input_offsets"].is_null() && r["note"].as_str().is_some_and(|n| n.starts_with("input_offsets is not stored")), "{id}: {r}");
+        }
+    }
+
     #[test]
     fn headless_says_whether_the_buffer_is_the_device_default_as_the_app_does() {
         let mut e = Engine::default();
@@ -1911,6 +2041,12 @@ mod tests {
             assert!(r["note"].as_str().is_some_and(|n| n.contains("record_offset is not stored")), "{id}: the result says it wasn't kept: {r}");
             let r = Engine::default().execute(id, &json!({"buffer_size": 256})).unwrap();
             assert!(r.get("note").is_none(), "{id}: no note without a record offset: {r}");
+            assert!(r.get("input_offsets").is_some_and(Value::is_null), "{id}: input_offsets is always reported: {r}");
+            let r = e.execute(id, &json!({"input_offsets": [{"first": 1, "samples": 42}]})).unwrap();
+            assert!(r["input_offsets"].is_null(), "{id}: {r}");
+            assert!(r["note"].as_str().is_some_and(|n| n.starts_with("input_offsets is not stored")), "{id}: {r}");
+            let r = e.execute(id, &json!({"record_offset": 10, "input_offsets": []})).unwrap();
+            assert!(r["note"].as_str().is_some_and(|n| n.starts_with("record_offset and input_offsets are not stored")), "{id}: {r}");
         }
     }
 

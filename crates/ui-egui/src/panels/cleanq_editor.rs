@@ -9,6 +9,10 @@
 //! the arrows move it, Page Up and Page Down turn its Q, Delete removes it, D makes it dynamic and S
 //! sweeps it.
 //!
+//! In Touch, Latch and Write a hand edit of one control (a node, the wheel on it, a value field, a
+//! key, a toggle, the Out slider) is reported to the automation pass before it is sent. Adding or
+//! removing a band, A/B, the sweep and the solo are not.
+//!
 //! Not drawn here, because SoundCraft's CleanQ has no engine part for them yet: the analyser (its
 //! Pre, Post and Hold buttons and the press on its trace), the auto gain's read-out and a dynamic
 //! band's live movement (no live value reaches the window).
@@ -344,20 +348,31 @@ impl Cx<'_> {
 
 // ---------------------------------------------------------------- commands
 /// Sets the parameters in `list` that change, as one undo step, or joined to the gesture `merge`.
-fn send(app: &mut SoundApp, cx: &Cx, list: &[(&str, f32)], merge: Option<&str>) {
+/// With `by_hand`, each that changes is also reported as moved by a hand, for the automation
+/// pass, before the command runs; the solo is never reported, as it only helps to listen.
+fn send(app: &mut SoundApp, cx: &Cx, list: &[(&str, f32)], merge: Option<&str>, by_hand: bool) {
     let mut set = Map::new();
-    // Against the insert as it is now: an earlier command this frame may have changed it.
-    let session = app.engine.session();
-    let now = session.track(cx.tid).and_then(|t| t.mixer.inserts.get(cx.slot)?.as_ref()).unwrap_or(cx.ins);
-    for (id, v) in list {
-        let Some(p) = cq::CLEANQ_INFO.param(id) else { continue };
-        let v = p.clamp(*v);
-        if (pv(now, id) - v).abs() > 1e-6 {
-            set.insert((*id).to_string(), json!(v));
+    let mut moved = Vec::new();
+    {
+        // Against the insert as it is now: an earlier command this frame may have changed it.
+        let session = app.engine.session();
+        let now = session.track(cx.tid).and_then(|t| t.mixer.inserts.get(cx.slot)?.as_ref()).unwrap_or(cx.ins);
+        for (id, v) in list {
+            let Some(p) = cq::CLEANQ_INFO.param(id) else { continue };
+            let v = p.clamp(*v);
+            if (pv(now, id) - v).abs() > 1e-6 {
+                set.insert((*id).to_string(), json!(v));
+                if by_hand && *id != "solo" {
+                    moved.push((*id, v));
+                }
+            }
         }
     }
     if set.is_empty() {
         return;
+    }
+    for (id, v) in moved {
+        app.touch_panel_param(cx.tid, cx.slot, id, v);
     }
     let p = json!({"track": cx.tid.0, "slot": cx.slot, "params": Value::Object(set)});
     let r = match merge {
@@ -399,12 +414,19 @@ fn wheel_key(st: &Editor, band: usize) -> String {
     format!("wheel-{band}-{}", st.wheel_run)
 }
 
+/// An edit of a single control by hand: a lane is written for it in Touch, Latch and Write.
 fn params(app: &mut SoundApp, cx: &Cx, list: &[(&str, f32)]) {
-    send(app, cx, list, None);
+    send(app, cx, list, None, true);
 }
 
 fn params_merged(app: &mut SoundApp, cx: &Cx, list: &[(&str, f32)], key: &str) {
-    send(app, cx, list, Some(key));
+    send(app, cx, list, Some(key), true);
+}
+
+/// A change that sets several values at once or only helps to listen (a band added or removed, the
+/// A/B switch, the sweep, the solo): no lane is written for it.
+fn params_unrecorded(app: &mut SoundApp, cx: &Cx, list: &[(&str, f32)]) {
+    send(app, cx, list, None, false);
 }
 
 /// Ends the gesture in progress, so the next change is an undo step of its own.
@@ -433,7 +455,7 @@ fn add_band(app: &mut SoundApp, cx: &Cx, st: &mut Editor, kind: i32, hz: f64, ga
     ];
     let stale = choice(pv(cx.ins, "solo")) == slot as i32 + 1;
     let solo = [("solo", 0.0)];
-    params(app, cx, &[&list[..], if stale { &solo[..] } else { &[] }].concat());
+    params_unrecorded(app, cx, &[&list[..], if stale { &solo[..] } else { &[] }].concat());
     select(st, Some(slot));
     st.focus_node = Some(slot);
     Some(slot)
@@ -452,7 +474,7 @@ fn remove_band(app: &mut SoundApp, cx: &Cx, st: &mut Editor, slot: usize) {
     if let Some(sw) = st.sweeps.get(slot).filter(|sw| sw.active && cur == this) {
         solo = if sw.solo == this { 0.0 } else { sw.solo };
     }
-    params(app, cx, &[(bp(slot, cq::F_ON), q::ON_FREE as f32), ("solo", solo)]);
+    params_unrecorded(app, cx, &[(bp(slot, cq::F_ON), q::ON_FREE as f32), ("solo", solo)]);
     if let Some(s) = st.sweeps.get_mut(slot) {
         *s = Sweep::default();
     }
@@ -475,7 +497,7 @@ fn toggle_dyn(app: &mut SoundApp, cx: &Cx, slot: usize) {
 
 fn toggle_solo(app: &mut SoundApp, cx: &Cx, slot: usize) {
     let cur = choice(pv(cx.ins, "solo"));
-    params(app, cx, &[("solo", if cur == slot as i32 + 1 { 0.0 } else { (slot + 1) as f32 })]);
+    params_unrecorded(app, cx, &[("solo", if cur == slot as i32 + 1 { 0.0 } else { (slot + 1) as f32 })]);
 }
 
 /// The sweep: the first press parks a narrow +12 dB boost and solos it, to find a problem by ear;
@@ -495,14 +517,14 @@ fn toggle_sweep(app: &mut SoundApp, cx: &Cx, st: &mut Editor, slot: usize) {
     if sw.active {
         sw.active = false;
         let qv = sw.q.max(6.0);
-        params(app, cx, &[(bp(slot, cq::F_GAIN), -6.0), (bp(slot, cq::F_Q), qv), ("solo", 0.0)]);
+        params_unrecorded(app, cx, &[(bp(slot, cq::F_GAIN), -6.0), (bp(slot, cq::F_Q), qv), ("solo", 0.0)]);
     } else {
         // As the insert is now: a key earlier in this frame may have changed it.
         let now = app.engine.session().track(cx.tid).and_then(|t| t.mixer.inserts.get(cx.slot)?.as_ref()).unwrap_or(cx.ins);
         sw.active = true;
         sw.solo = pv(now, "solo");
         sw.q = pv(now, bp(slot, cq::F_Q));
-        params(app, cx, &[(bp(slot, cq::F_GAIN), SWEEP_DB), (bp(slot, cq::F_Q), SWEEP_Q), ("solo", (slot + 1) as f32)]);
+        params_unrecorded(app, cx, &[(bp(slot, cq::F_GAIN), SWEEP_DB), (bp(slot, cq::F_Q), SWEEP_Q), ("solo", (slot + 1) as f32)]);
     }
 }
 
@@ -527,7 +549,7 @@ fn snapshot(ins: &Insert) -> Vec<(&'static str, f32)> {
 /// Seconds without movement that end a run of the wheel.
 const WHEEL_PAUSE: f64 = 0.4;
 /// What the plugin window adds above and below the editor: its title, its row of buttons and its margins.
-const WINDOW_CHROME: Vec2 = vec2(20.0, 84.0);
+pub(super) const WINDOW_CHROME: Vec2 = vec2(20.0, 84.0);
 
 /// The editor in its window: whole where the screen has room, and scrolling on a screen too small for it.
 pub(super) fn show(app: &mut SoundApp, ui: &mut Ui, tid: TrackId, slot: usize, ins: &Insert) {
@@ -749,7 +771,7 @@ fn ab_buttons(app: &mut SoundApp, ui: &mut Ui, cx: &Cx, st: &mut Editor, ab: Rec
     if button(ui, ab, &c, Btn::new(label).on(true).edge(widgets::Edge::Left).name(&name).key("ab")).clicked() {
         let current = snapshot(cx.ins);
         if let Some(other) = st.ab_other.take() {
-            params(app, cx, &other);
+            params_unrecorded(app, cx, &other);
         }
         st.ab_other = Some(current);
         st.on_b = !st.on_b;
