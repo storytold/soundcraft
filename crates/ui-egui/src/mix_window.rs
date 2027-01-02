@@ -381,13 +381,14 @@ pub(crate) fn content(app: &mut SoundApp, ui: &mut Ui) {
             let session = app.engine.session_arc();
             let tracks: std::collections::HashMap<TrackId, &Track> = session.tracks.iter().map(|t| (t.id, t)).collect();
             let color = app.ui.mix_views.iter().any(|v| v == "color");
+            let pan_h = ids.iter().filter_map(|id| tracks.get(id)).filter_map(|track| panner_height(app, track)).fold(PAN_KNOBS_H, f32::max);
             let drawn: Vec<StripLayout> = ids
                 .iter()
                 .zip(&chains)
                 .zip(&sides)
                 .map(|((id, chain), frame_sides)| {
                     let bands = color.then(|| tracks.get(id).map(|track| band_colours(&tracks, track, chain))).flatten();
-                    strip(app, ui, *id, StripPlace { chain, frame_sides: *frame_sides, bands, list }, scroll_to == Some(*id), deep_top, h)
+                    strip(app, ui, *id, StripPlace { chain, frame_sides: *frame_sides, bands, list, pan_h }, scroll_to == Some(*id), deep_top, h)
                 })
                 .collect();
             // Over the strips, and over the bands that stand above them.
@@ -425,6 +426,10 @@ pub(crate) fn content(app: &mut SoundApp, ui: &mut Ui) {
         }
         strips.inner.iter().map(|d| d.column.x_range()).collect::<Vec<_>>()
     });
+    // Strips can be left out after a drag began.
+    if app.mix_find.active() {
+        crate::track_reorder::cancel(ui.ctx(), crate::track_reorder::View::Mix);
+    }
     let viewport = out.inner_rect.with_min_y(header.min.y);
     let scroll = (out.state.clamped_offset().x, (out.content_size.x - viewport.width()).max(0.0));
     let places = ids.iter().zip(&out.inner).map(|(id, x)| (*id, x.min, x.max));
@@ -888,6 +893,8 @@ struct StripPlace<'a> {
     frame_sides: (f32, f32),
     bands: Option<([Color32; BAND_ROWS], usize)>,
     list: ListRows,
+    /// The room for the pan controls, as tall on every strip, so what is under them stands level.
+    pan_h: f32,
 }
 
 struct StripLayout {
@@ -904,7 +911,7 @@ struct StripLayout {
 /// the margin; every strip is as wide, however deep it is nested. With Track Color shown, the colour band at its
 /// foot takes its height from the controls' area; the one at its top is drawn over the strips, see [`strip_header`].
 fn strip(app: &mut SoundApp, ui: &mut Ui, id: TrackId, place: StripPlace, scroll_here: bool, deep_top: f32, h: f32) -> StripLayout {
-    let StripPlace { chain, frame_sides, bands, list } = place;
+    let StripPlace { chain, frame_sides, bands, list, pan_h } = place;
     let t = Tokens::current();
     let session = app.engine.session_arc();
     let Some(track) = session.track(id) else {
@@ -968,7 +975,8 @@ fn strip(app: &mut SoundApp, ui: &mut Ui, id: TrackId, place: StripPlace, scroll
         ui.painter().set(rack_at, egui::Shape::rect_filled(sections, 0.0, rack.ground));
     }
     y = group_selector(app, ui, &cx, y);
-    y = pan_section(app, ui, &cx, y);
+    pan_section(app, ui, &cx, y);
+    y += pan_h;
     y = toggle_rows(app, ui, &cx, y);
     let needed = y - r.min.y + FADER_H + cx.foot_h() - (list.rows - list.least) as f32 * SLOT_PITCH;
     fader_and_meter(app, ui, &cx, y);
@@ -1494,19 +1502,32 @@ const PAN_BOX: f32 = 58.0;
 /// The start of the undo key of a surround panner.
 const PANNER_KEY: &str = "span:";
 
+/// The height of a strip's pan knobs with their values and the gap under them.
+const PAN_KNOBS_H: f32 = PAN_KNOB + 23.0;
+
+/// The width of a surround panner in a strip with `inner_w` for its controls, and the height of the rows under it.
+fn panner_size(inner_w: f32, out_fmt: ChannelFormat) -> (f32, f32) {
+    ((inner_w - 4.0).min(88.0), if out_fmt.has_height() { 22.0 } else { 11.0 })
+}
+
+/// The height of `track`'s surround panner and the gap under it, if its strip has one.
+fn panner_height(app: &SoundApp, track: &Track) -> Option<f32> {
+    let (size, rows) = panner_size(strip_width(app.ui.narrow_mix) - 2.0 * STRIP_MARGIN, output_format(app, track));
+    surround_panned(app, track).then_some(size + rows + 6.0)
+}
+
 /// Pan: a surround panner when the output is multichannel, else the stereo knobs.
-fn pan_section(app: &mut SoundApp, ui: &mut Ui, cx: &StripCtx<'_>, mut y: f32) -> f32 {
+fn pan_section(app: &mut SoundApp, ui: &mut Ui, cx: &StripCtx<'_>, y: f32) {
     let StripCtx { track, id, x0, inner_w, .. } = *cx;
     let t = Tokens::current();
     // Pan: a surround panner when the output is multichannel, else the stereo knobs.
     let out_fmt = output_format(app, track);
     if surround_panned(app, track) {
-        let size = (inner_w - 4.0).min(88.0);
+        let (size, rows) = panner_size(inner_w, out_fmt);
         let sp = track.mixer.surround.unwrap_or_else(|| {
             SurroundPan::from_stereo(if track.mixer.pan.len() == 1 { track.mixer.pan.first().copied().unwrap_or(0.0) } else { 0.0 })
         });
-        let rows = if out_fmt.has_height() { 2.0 } else { 1.0 };
-        let pr = Rect::from_min_size(pos2(x0 + (inner_w - size) * 0.5, y), vec2(size, size + rows * 11.0));
+        let pr = Rect::from_min_size(pos2(x0 + (inner_w - size) * 0.5, y), vec2(size, size + rows));
         let mut c = ui.new_child(egui::UiBuilder::new().max_rect(pr).layout(egui::Layout::top_down(egui::Align::Min)));
         c.spacing_mut().item_spacing.y = 1.0;
         let speakers = panner_speakers(out_fmt);
@@ -1530,9 +1551,8 @@ fn pan_section(app: &mut SoundApp, ui: &mut Ui, cx: &StripCtx<'_>, mut y: f32) -
         if gesture.clicked && app.engine.merge_key() == Some(merge.as_str()) {
             app.engine.end_merge();
         }
-        y += size + rows * 11.0 + 6.0;
     } else if !track.mixer.pan.is_empty() && track.kind != TrackKind::Vca {
-        // A master fader has nothing to pan. The room for the knobs stays, so its fader is level with the others.
+        // A master fader has nothing to pan.
         let n = if soundcraft_mix::has_pan_and_sends(track.kind) { track.mixer.pan.len().min(2) } else { 0 };
         let ks = (inner_w / 2.0 - 6.0).min(PAN_KNOB);
         let readout_y = y + PAN_KNOB + 10.0;
@@ -1585,9 +1605,7 @@ fn pan_section(app: &mut SoundApp, ui: &mut Ui, cx: &StripCtx<'_>, mut y: f32) -
                 let _ = app.engine.execute_merged("mix.pan", &json!({"track": id.0, "pan": v, "index": i}), &format!("pan:{}:{i}", id.0));
             }
         }
-        y += PAN_KNOB + 23.0;
     }
-    y
 }
 
 /// The width of a strip's Input, Record, Solo and Mute buttons, and the gap between two.
@@ -1683,16 +1701,10 @@ fn fader_and_meter(app: &mut SoundApp, ui: &mut Ui, cx: &StripCtx<'_>, y: f32) {
         meter_scale(ui.painter(), mr, mr.min.x - 1.0, colours.text);
     }
     if all_chans > 2 {
-        // One bar per channel, labelled (L R C LFE …). The last of a wider strip is for the channels left too.
-        let mut labels: Vec<String> = (0..all_chans).map(|c| strip_fmt.channel_label(c)).collect();
-        if strip_fmt.channels() > all_chans
-            && let Some(last) = labels.last_mut()
-        {
-            last.push('+');
-        }
+        // One bar per channel. The last of a wider strip is for the channels left too.
         let level = md.level.get(..all_chans).unwrap_or_default();
         let hold = md.hold.get(..all_chans).unwrap_or_default();
-        multi_meter(ui, mr, level, hold, &labels, md.clip);
+        multi_meter(ui, mr, level, hold, md.clip);
     } else if chans >= 2 {
         // The two share the line between them.
         let bar = vec2(STEREO_BAR_W, mr.height());

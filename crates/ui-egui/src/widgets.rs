@@ -1394,26 +1394,15 @@ fn slider_events(ui: &Ui, start: (f32, f32), ids: [egui::Id; 2], min: f32, keys:
     })
 }
 
-/// A bank of thin vertical peak meters, one per channel with its peak hold (`holds`, matched by
-/// index), labelled underneath (rotated text).
-pub fn multi_meter(ui: &Ui, r: Rect, levels: &[f32], holds: &[f32], labels: &[String], clip: bool) {
+/// A bank of thin vertical peak meters, one per channel with its peak hold (`holds`, matched by index).
+pub fn multi_meter(ui: &Ui, mr: Rect, levels: &[f32], holds: &[f32], clip: bool) {
     let n = levels.len().max(1);
-    let label_h = 16.0;
-    let mr = Rect::from_min_max(r.min, pos2(r.max.x, r.max.y - label_h));
     let gap = 1.0;
     let w = ((mr.width() - gap * (n as f32 - 1.0)) / n as f32).max(1.0);
     for (i, lv) in levels.iter().enumerate() {
         let x = mr.min.x + i as f32 * (w + gap);
         let br = Rect::from_min_size(pos2(x, mr.min.y), vec2(w, mr.height()));
         meter(ui, br, *lv, holds.get(i).copied().unwrap_or(*lv), clip);
-        if let Some(l) = labels.get(i) {
-            let galley = ui.painter().layout_no_wrap(l.clone(), regular(7.0), Tokens::current().text_dim);
-            let gw = galley.size().x;
-            let gh = galley.size().y;
-            // Rotated 90° anticlockwise, reading bottom-to-top, centred under the bar.
-            let pos = pos2(br.center().x - gh * 0.5, mr.max.y + 2.0 + gw.min(label_h - 2.0));
-            ui.painter().add(egui::epaint::TextShape::new(pos, galley, Tokens::current().text_dim).with_angle(-std::f32::consts::FRAC_PI_2));
-        }
     }
 }
 
@@ -1856,7 +1845,7 @@ mod selector_visual_regressions {
                             egui::Shape::Mesh(mesh) => Some(mesh.calc_bounds()),
                             _ => None,
                         })
-                        .filter(|rect| (rect.width() - crate::mix_window::strip_width(narrow)).abs() < 0.1 && rect.height() >= 560.0)
+                        .filter(|rect| (rect.width() - crate::mix_window::strip_width(narrow)).abs() < 0.1 && rect.height() >= 300.0)
                         .fold(Rect::NOTHING, Rect::union);
                     assert!(strips.is_finite());
                     std::fs::write(

@@ -28,6 +28,13 @@ pub(crate) fn begin(app: &SoundApp, response: &Response, track: TrackId, view: V
     response.dnd_set_drag_payload(TrackDrag { track, view, viewport_id: response.ctx.viewport_id(), document: app.doc_epoch, focused });
 }
 
+/// Ends a drag of `view` without moving its track.
+pub(crate) fn cancel(ctx: &Context, view: View) {
+    if DragAndDrop::payload::<TrackDrag>(ctx).is_some_and(|drag| drag.view == view && drag.viewport_id == ctx.viewport_id()) {
+        DragAndDrop::clear_payload(ctx);
+    }
+}
+
 /// The view owns the drag after its source row scrolls away. Preview folder bodies and gap markers
 /// in their respective zones, and leave the document untouched until the primary button releases.
 /// `rows` have their top and bottom, or a Mix strip its left and right, and `scroll` is the offset that way and its most.

@@ -146,3 +146,24 @@ fn a_mono_strips_pan_value_is_whole_in_every_language() {
         }
     }
 }
+
+/// Strips without pan controls, or with a surround panner, which is taller than the knobs, keep their faders level too.
+#[test]
+fn every_kind_of_strip_has_its_controls_level() {
+    let _palette = PALETTE.lock().unwrap_or_else(|e| e.into_inner());
+    let mut harness = mix(ThemeMode::Dark);
+    for new in [json!({"name": "Six", "format": "5.1"}), json!({"kind": "vca"}), json!({"kind": "midi"}), json!({"kind": "folder"})] {
+        harness.state_mut().run("track.new", new).unwrap();
+    }
+    for main in ["stereo", "5.1"] {
+        harness.state_mut().run("setup.main_format", json!({"format": main})).unwrap();
+        for narrow in [false, true] {
+            harness.state_mut().ui.narrow_mix = narrow;
+            harness.run_steps(4);
+            let mutes: Vec<f32> = texts(harness.output(), |t| t.galley.job.text == "M").map(|t| t.visual_bounding_rect().center().y).collect();
+            assert!(mutes.len() >= 10, "found {} mute keys", mutes.len());
+            let (top, bottom) = mutes.iter().fold((f32::MAX, f32::MIN), |(lo, hi), &y| (lo.min(y), hi.max(y)));
+            assert!(bottom - top < 0.5, "{main}, narrow {narrow}: mute keys span {top}..{bottom}");
+        }
+    }
+}

@@ -3336,6 +3336,7 @@ impl SoundApp {
                         p.take_meters(&mut self.meter_snapshot);
                         self.last_meter_poll = self.uptime;
                     }
+                    self.meter_snapshot.clear_levels();
                     self.meter_snapshot.tracks.clear();
                     self.meter_snapshot.loudness = soundcraft_mix::Loudness::default();
                     self.sim = None;

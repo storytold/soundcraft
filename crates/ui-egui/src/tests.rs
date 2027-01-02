@@ -1521,12 +1521,14 @@ fn a_new_sessions_strips_do_not_show_the_old_ones_peaks() {
     let mut app = SoundApp::new(engine, Some(player), Services::default());
     let kick = app.engine.session().track_by_name("Kick").unwrap().id;
     app.meter_snapshot.tracks.insert(kick, soundcraft_mix::StripMeter { peak: [0.9; 2], ..Default::default() });
+    app.meter_snapshot.main.peak = [1.2; 2];
     app.last_meter_poll = app.uptime;
     app.handle_transport(0.01);
-    assert!(app.meters[&kick].peak > 0.8);
+    assert!(app.meters[&kick].peak > 0.8 && app.main_meter.clip);
     app.engine.transport_requests.push(soundcraft_engine::TransportRequest::ResetSession);
     app.handle_transport(0.01);
     assert!(app.meters.get(&kick).is_none_or(|m| m.peak < 0.1), "the old session's peak is shown");
+    assert!(!app.main_meter.clip, "the old session's clip light is lit");
 }
 
 #[test]

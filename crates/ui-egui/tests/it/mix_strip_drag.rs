@@ -94,6 +94,19 @@ fn strips_stay_where_they_are_while_some_are_left_out() {
     assert_eq!(order(&h), before);
 }
 
+/// A control client can start Find while the button is held.
+#[test]
+fn a_held_strip_is_let_go_of_when_strips_are_left_out() {
+    let mut h = five();
+    let before = order(&h);
+    let (from, to) = (name(&h, "Channel 1").center(), name(&h, "Channel 4").center() + vec2(12.0, 0.0));
+    hold(&mut h, from, to);
+    h.state_mut().run("view.mix_find", json!({"text": "1, 2"})).unwrap();
+    h.run_steps(2);
+    button(&mut h, to, false);
+    assert_eq!(order(&h), before);
+}
+
 #[test]
 fn a_strip_held_at_the_edge_scrolls_the_mix() {
     let mut h = mix(vec2(900.0, 1500.0), 24);
