@@ -725,7 +725,7 @@ pub(crate) fn params_doc(id: &str) -> Option<&'static str> {
             "\"inserts_brightness\"|\"active_slot_brightness\"|\"ruler_brightness\"|\"tcp_background_brightness\"|\"toolbar_background_brightness\", ",
             "Additional settings: empty_slot_brightness, apply_active_brightness_to_tcp, custom_appearance, timeline_tint, timeline_hue, timeline_saturation, grid_color, grid_opacity_on_clips (0..100), ",
             "original_rendering, waveform_thickness. ",
-            "Renderer and navigation: pixel_coverage, gpu_pixel_coverage, smooth_envelope (bool), peak_window (1..6 px), ",
+            "Renderer and navigation: pixel_coverage, gpu_pixel_coverage, peak_window (1..6 px), ",
             "zoom_granularity and scroll_granularity (smooth or stepped). ",
             "value?: number|boolean|string|null} — read, set, or reset one appearance setting. Reply: {value, custom, min?, max?}"
         ),

@@ -54,7 +54,6 @@ pub(crate) struct Values {
     grid_layer: Option<LegacyGridLayer>,
     pixel_coverage: bool,
     gpu_coverage: bool,
-    smooth_envelope: bool,
     thickness_percent: u8,
     peak_window_pixels: f32,
 }
@@ -131,7 +130,6 @@ impl Default for Values {
             grid_layer: None,
             pixel_coverage: true,
             gpu_coverage: true,
-            smooth_envelope: false,
             thickness_percent: 100,
             peak_window_pixels: 2.0,
         }
@@ -294,7 +292,6 @@ impl WaveformAppearance {
             "bar_opacity" => v.bar_opacity.adjust(BAR_OPACITY, preset_grid, value),
             "pixel_coverage" => adjust_toggle(&mut v.pixel_coverage, defaults.pixel_coverage, value),
             "gpu_pixel_coverage" => adjust_toggle(&mut v.gpu_coverage, defaults.gpu_coverage, value),
-            "smooth_envelope" => adjust_toggle(&mut v.smooth_envelope, defaults.smooth_envelope, value),
             "peak_window" => {
                 if let Some(value) = value {
                     v.peak_window_pixels = if value.is_null() {
@@ -405,8 +402,7 @@ impl WaveformAppearance {
         }
         ui.add_enabled_ui(!original, |ui| {
             let values = &app.ui.waveform_appearance.values;
-            let (mut pixel, mut smooth, mut thickness, mut peak) =
-                (values.pixel_coverage, values.smooth_envelope, values.thickness_percent, values.peak_window_pixels);
+            let (mut pixel, mut thickness, mut peak) = (values.pixel_coverage, values.thickness_percent, values.peak_window_pixels);
             #[cfg(all(feature = "waveform-gpu", not(target_arch = "wasm32")))]
             let mut gpu = values.gpu_coverage;
             if ui
@@ -451,15 +447,6 @@ impl WaveformAppearance {
                 reset.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, ui.is_enabled(), name.as_str()));
                 if reset.clicked() {
                     let _ = app.run("ui.theme.adjust", json!({"setting": "peak_window", "value": null}));
-                }
-            });
-            egui::CollapsingHeader::new(text("Experimental")).show(ui, |ui| {
-                if ui
-                    .checkbox(&mut smooth, text("Smooth waveform envelope"))
-                    .on_hover_text(text("Smooth the outline at intermediate zoom levels. The effect fades out at close and distant zoom levels."))
-                    .changed()
-                {
-                    let _ = app.run("ui.theme.adjust", json!({"setting": "smooth_envelope", "value": smooth}));
                 }
             });
         });
@@ -577,7 +564,6 @@ impl Values {
             "experimental_pixel_coverage": self.pixel_coverage,
             "bar_line_width_points": self.bar_width,
             "grid_line_width_points": self.grid_width,
-            "smooth_envelope": self.smooth_envelope,
             "waveform_thickness_percent": self.thickness_percent,
             "peak_window_pixels": self.peak_window_pixels,
             "original": original,
@@ -609,7 +595,6 @@ impl Values {
         WaveformStyle {
             pixel_coverage: self.pixel_coverage,
             gpu_coverage: self.gpu_coverage,
-            smooth_envelope: self.smooth_envelope,
             thickness_scale: f32::from(self.thickness_percent.clamp(50, 250)) / 100.0,
             peak_window_pixels: self.peak_window_pixels.clamp(1.0, 6.0),
         }
@@ -710,7 +695,6 @@ pub(crate) struct GridStyle {
 pub(crate) struct WaveformStyle {
     pub pixel_coverage: bool,
     pub gpu_coverage: bool,
-    pub smooth_envelope: bool,
     pub thickness_scale: f32,
     pub peak_window_pixels: f32,
 }

@@ -341,7 +341,7 @@ fn paint_spans(canvas: Canvas<'_>, clip: &Clip, g: &Grid, spans: &[Option<(f32, 
     let Canvas { painter, s, .. } = canvas;
     let (rectified, outlines) = (s.edit.flag("waveform.rectified"), s.edit.flag("waveform.outlines"));
     let base = g.cy + g.half;
-    let mut ys: Vec<Span> = spans
+    let ys: Vec<Span> = spans
         .iter()
         .enumerate()
         .map(|(c, span)| {
@@ -354,9 +354,6 @@ fn paint_spans(canvas: Canvas<'_>, clip: &Clip, g: &Grid, spans: &[Option<(f32, 
             })
         })
         .collect();
-    if !s.edit.flag("waveform.power") && paint.style.is_some_and(|st| st.smooth_envelope) {
-        peak_smoothing::smooth_columns(&mut ys, g.step / Timing::of(clip).stretch);
-    }
     g.paint_wave(painter, &ys, outlines, rectified, paint.color, paint);
 }
 
@@ -661,8 +658,7 @@ mod tests {
         let ctx = egui::Context::default();
         let tl = Rect::from_min_max(pos2(0.0, 0.0), pos2(400.0, 50.0));
         let painter = Painter::new(ctx, egui::LayerId::background(), tl);
-        let style =
-            super::WaveformStyle { smooth_envelope: true, peak_window_pixels: 4.0, pixel_coverage: false, gpu_coverage: false, thickness_scale: 1.0 };
+        let style = super::WaveformStyle { peak_window_pixels: 4.0, pixel_coverage: false, gpu_coverage: false, thickness_scale: 1.0 };
         let before = Grid::for_wave(&painter, &s, tl, tl, Some(style)).unwrap();
         s.edit.zoom.scroll += 8;
         let after = Grid::for_wave(&painter, &s, tl, tl, Some(style)).unwrap();
@@ -677,8 +673,7 @@ mod tests {
         let ctx = egui::Context::default();
         let tl = Rect::from_min_max(pos2(0.0, 0.0), pos2(400.0, 50.0));
         let painter = Painter::new(ctx, egui::LayerId::background(), tl);
-        let style =
-            super::WaveformStyle { thickness_scale: 2.0, smooth_envelope: false, peak_window_pixels: 2.0, pixel_coverage: true, gpu_coverage: false };
+        let style = super::WaveformStyle { thickness_scale: 2.0, peak_window_pixels: 2.0, pixel_coverage: true, gpu_coverage: false };
         let original = Grid::for_wave(&painter, &session, tl, tl, None).unwrap();
         let thicker = Grid::for_wave(&painter, &session, tl, tl, Some(style)).unwrap();
         let height = |(top, bottom)| bottom - top;
