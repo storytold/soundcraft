@@ -186,13 +186,25 @@ fn draw_mark(p: &egui::Painter, r: Rect, mark: Mark, color: Color32) {
 
 /// Marks a Ui whose slots sit on the Edit window's track columns, which have a ground of their own.
 const EDIT_COLUMN: &str = "soundcraft_edit_column";
+const MIX_SLOT_BACKGROUND: &str = "soundcraft_mix_slot_background";
 
 /// The stack info of an Edit window track column; see [`empty_slot`].
 pub(crate) fn edit_column_info(tint: Option<(Color32, f32)>) -> egui::UiStackInfo {
     egui::UiStackInfo::default().with_tag_value(EDIT_COLUMN, tint)
 }
 
-fn edit_slot_tint(ui: &Ui) -> Option<(Color32, f32)> {
+pub(super) fn mix_slot_info(background: Option<Color32>) -> egui::UiStackInfo {
+    egui::UiStackInfo::default().with_tag_value(MIX_SLOT_BACKGROUND, background)
+}
+
+fn slot_tint(ui: &Ui, edit_column: bool) -> Option<(Color32, f32)> {
+    if !edit_column {
+        return ui
+            .stack()
+            .iter()
+            .find_map(|s| s.info.tags.get_downcast::<Option<Color32>>(MIX_SLOT_BACKGROUND))
+            .and_then(|background| background.map(|fill| (fill, 1.0)));
+    }
     ui.stack().iter().find_map(|s| s.info.tags.get_downcast::<Option<(Color32, f32)>>(EDIT_COLUMN)).and_then(|tint| *tint)
 }
 
@@ -203,12 +215,13 @@ pub(super) fn in_edit_column(ui: &Ui) -> bool {
 
 pub(super) fn empty_slot(ui: &Ui, r: Rect, hovered: bool, mark: Mark, brightness: i8) {
     let t = Tokens::current();
-    let (fill, plain, letter) = if in_edit_column(ui) {
+    let edit_column = in_edit_column(ui);
+    let (fill, plain, letter) = if edit_column {
         (t.column_slot, t.column_mark, t.column_text)
     } else {
         (t.slot_empty, t.slot_mark, t.slot_mark.lerp_to_gamma(t.text, 0.55))
     };
-    let tint = edit_slot_tint(ui);
+    let tint = slot_tint(ui, edit_column);
     let fill = crate::look::insert_send_surface(fill, tint, brightness);
     let fill = if hovered { shade(fill, 0.06) } else { fill };
     let ink = if matches!(mark, Mark::Send { letter: Some(_), .. }) { letter } else { plain };
