@@ -187,18 +187,23 @@ fn basic_settings(app: &mut SoundApp, ui: &mut egui::Ui) {
     egui::Grid::new("basic_track_tint").num_columns(3).max_col_width(184.0).spacing(vec2(12.0, 6.0)).show(ui, |ui| {
         adjustment_row(app, ui, "custom_appearance", "Customize timeline and clips");
         adjustment_row(app, ui, "timeline_tint", "Timeline tint");
-        adjustment_row(app, ui, "grid_opacity_on_clips", "Grid opacity on clips");
     });
     let customize = app.ui.waveform_appearance.appearance().is_some();
     ui.add_enabled_ui(customize, |ui| {
         egui::Grid::new("basic_timeline").num_columns(3).max_col_width(184.0).spacing(vec2(12.0, 6.0)).show(ui, |ui| {
-            adjustment_row(app, ui, "grid_opacity", "Grid line visibility");
-            adjustment_row(app, ui, "bar_opacity", "Bar line visibility");
+            adjustment_row(app, ui, "folder_timeline_tint", "Use folder colors only");
             adjustment_row(app, ui, "timeline_color", "Timeline overlay color");
             adjustment_row(app, ui, "timeline_mix", "Timeline overlay strength");
-            adjustment_row(app, ui, "folder_timeline_tint", "Use folder colors only");
             adjustment_row(app, ui, "timeline_brightness", "Timeline background brightness");
+            adjustment_row(app, ui, "grid_opacity", "Grid line visibility");
+            adjustment_row(app, ui, "bar_opacity", "Bar line visibility");
         });
+    });
+    egui::Grid::new("basic_grid_color").num_columns(3).max_col_width(184.0).spacing(vec2(12.0, 6.0)).show(ui, |ui| {
+        adjustment_row(app, ui, "grid_color", "Grid color");
+        adjustment_row(app, ui, "grid_opacity_on_clips", "Grid opacity on clips");
+    });
+    ui.add_enabled_ui(customize, |ui| {
         ui.separator();
         ui.heading(text("Clips"));
         egui::Grid::new("basic_clips").num_columns(3).max_col_width(184.0).spacing(vec2(12.0, 6.0)).show(ui, |ui| {
@@ -914,6 +919,8 @@ mod tests {
         assert_eq!(opened["section"], "basics");
         app.run("ui.theme.adjust", json!({"setting": "custom_appearance", "value": true})).unwrap();
         let default_grid = app.run("ui.theme.adjust", json!({"setting": "grid_opacity"})).unwrap();
+        let default_color = app.run("ui.theme.adjust", json!({"setting": "grid_color"})).unwrap();
+        app.run("ui.theme.adjust", json!({"setting": "grid_color", "value": "#1294c0"})).unwrap();
         for (setting, value) in [("grid_opacity", 12), ("timeline_mix", 34)] {
             app.run("ui.theme.adjust", json!({"setting": setting, "value": value})).unwrap();
         }
@@ -922,6 +929,17 @@ mod tests {
         let mut h = customization_window(app);
         h.get_by_label("Basic adjustments").click();
         h.run_steps(3);
+        let tint = h.get_by_role_and_label(Role::Slider, "Timeline tint").rect();
+        let folder_only = h.get_by_role_and_label(Role::CheckBox, "Use folder colors only").rect();
+        let overlay = h.get_by_role_and_label(Role::ColorWell, "Timeline overlay color").rect();
+        assert!(tint.center().y < folder_only.center().y && folder_only.center().y < overlay.center().y);
+        let grid_color = h.get_by_role_and_label(Role::ColorWell, "Grid color").rect();
+        let bars = h.get_by_role_and_label(Role::Slider, "Bar line visibility").rect();
+        assert!(grid_color.center().y > bars.center().y);
+        h.get_by_role_and_label(Role::Button, "Reset, Grid color").click();
+        h.run_steps(3);
+        assert_eq!(h.state_mut().run("ui.theme.adjust", json!({"setting": "grid_color"})).unwrap(), default_color);
+        assert_eq!(h.state_mut().run("ui.theme.adjust", json!({"setting": "grid_opacity"})).unwrap()["value"], 12);
         h.get_by_role_and_label(Role::Button, "Reset, Grid line visibility").click();
         h.run_steps(3);
         let app = h.state_mut();
