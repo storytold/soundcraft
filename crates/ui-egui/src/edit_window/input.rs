@@ -165,7 +165,17 @@ fn lane_menu_and_drops(app: &mut SoundApp, ui: &mut Ui, track: &Track, lane: Rec
     // is over the popup, the lane has no hover position, and the rest of this function bails out.
     // The clip is remembered at the right-click so the menu keeps its target while it is used.
     let menu_clip_id = id.with("menu_clip");
-    if resp.secondary_clicked() {
+    let suppress_ctx_id = id.with("suppress_ctx");
+    // On macOS, craft-ui normalizes Control + left-click to Secondary; keep that for timeline
+    // Control-click actions (Scrub, Snap to Insertion) instead of opening the clip context menu,
+    // even if Control is released before the mouse button.
+    let mac_ctrl = ui.ctx().os().is_mac() && ui.input(|i| i.modifiers.ctrl);
+    if ui.input(|i| i.pointer.secondary_pressed()) {
+        ui.ctx().data_mut(|d| d.insert_temp(suppress_ctx_id, mac_ctrl));
+    }
+    let suppressed = ui.ctx().data(|d| d.get_temp::<bool>(suppress_ctx_id).unwrap_or(false));
+    let menu_open = resp.secondary_clicked() && !mac_ctrl && !suppressed;
+    if menu_open {
         let clip = resp.interact_pointer_pos().and_then(|p| {
             let s = app.engine.session();
             clip_at(track, sample_at(s, tl, p.x).max(0)).map(|c| c.id)
@@ -174,7 +184,16 @@ fn lane_menu_and_drops(app: &mut SoundApp, ui: &mut Ui, track: &Track, lane: Rec
     }
     // The clip may have been removed or moved since the right-click; only use it if it still exists.
     let menu_clip = ui.ctx().data(|d| d.get_temp::<Option<ClipId>>(menu_clip_id)).flatten().filter(|c| track.clips().iter().any(|x| x.id == *c));
-    resp.context_menu(|ui| clip_context_menu(app, ui, menu_clip));
+    egui::Popup::menu(&resp)
+        .open_memory(if menu_open {
+            Some(egui::SetOpenCommand::Bool(true))
+        } else if resp.clicked() {
+            Some(egui::SetOpenCommand::Bool(false))
+        } else {
+            None
+        })
+        .at_pointer_fixed()
+        .show(|ui| clip_context_menu(app, ui, menu_clip));
     // Audio files dropped from the Clip List.
     if egui::DragAndDrop::has_payload_of_type::<crate::DragSource>(ui.ctx())
         && let Some(src) = resp.dnd_release_payload::<crate::DragSource>()
@@ -421,6 +440,9 @@ fn gain_hit_at(inp: &LaneInput<'_>, hits: &LaneHits<'_>, blocked: bool, command:
 
 /// Start the gesture a press begins: a breakpoint, clip gain, a fade or the tool's own.
 fn start_gesture(app: &mut SoundApp, ui: &mut Ui, c: &LaneCtx<'_>, resp: &egui::Response, gain_drag: Option<Clip>) {
+    if matches!(app.gesture, Some(Gesture::Scrub { .. })) {
+        return;
+    }
     let LaneCtx { inp, hits, mods, p, at, eff, fade_corner, crossfade, .. } = c;
     let (track, lane, s, origin, at_origin, auto_view) = (inp.track, inp.lane, inp.s, inp.origin, inp.at_origin, &inp.auto_view);
     let (point_hit, curve_handle, hit) = (&hits.point_hit, hits.curve_handle, &hits.hit);
@@ -496,7 +518,11 @@ fn start_gesture(app: &mut SoundApp, ui: &mut Ui, c: &LaneCtx<'_>, resp: &egui::
                     Gesture::TrimEnd { clip: c.id, track: track.id, to: c.end() }
                 }
             }),
-            Tool::Scrubber => Some(Gesture::Scrub { last: at }),
+            Tool::Scrubber => (!app.engine.transport.recording && !app.scrub_press_cancelled).then(|| Gesture::Scrub {
+                track: track.id,
+                last: at,
+                shuttle_origin_x: mods.alt.then_some(origin.x),
+            }),
             Tool::Pencil if auto_view.is_none() && track.kind.is_midi() => {
                 hit.is_none().then_some(Gesture::MidiClip { track: track.id, from: at_origin, to: at_origin })
             }
@@ -617,6 +643,7 @@ fn lane_click(app: &mut SoundApp, ui: &mut Ui, c: &LaneCtx<'_>, resp: &egui::Res
                     }
                 }
             }
+            Tool::Scrubber => {}
             _ if !selector_press => place_insertion(app, ui, s, track.id, at, mods.shift),
             _ => {}
         }
@@ -679,6 +706,59 @@ fn gain_reset_release(ui: &Ui, lane_id: egui::Id, epoch: u64, icon_at: impl Fn(P
     released
 }
 
+/// True when macOS Control + left-click (or Control + Option for Shuttle) should temporarily act as
+/// the Scrubber tool on this lane: on the top half of a clip (or empty lane) in Smart tool, or anywhere in Selector tool.
+fn is_ctrl_scrub(ctx: &egui::Context, mods: egui::Modifiers, inp: &LaneInput<'_>, hits: &LaneHits<'_>) -> bool {
+    ctx.os().is_mac()
+        && mods.ctrl
+        && !mods.command
+        && !mods.shift
+        && inp.auto_view.is_none()
+        && matches!(inp.tool, Tool::Selector | Tool::Smart)
+        && (inp.tool == Tool::Selector || hits.hit.is_none() || inp.origin.y < inp.lane.center().y)
+}
+
+struct LaneHover {
+    track: TrackId,
+    p: Pos2,
+    eff: Tool,
+    zoom_out: bool,
+    trim_icon: Option<egui::CursorIcon>,
+    fade_corner: bool,
+    vertical_resize: bool,
+    crossfade: Option<(ClipId, ClipId)>,
+}
+
+fn set_lane_hover_cursor(app: &SoundApp, ui: &Ui, s: &Session, hover: LaneHover) {
+    let icon = match hover.eff {
+        Tool::Trim => hover.trim_icon.unwrap_or(egui::CursorIcon::ResizeHorizontal),
+        Tool::Scrubber => egui::CursorIcon::ResizeHorizontal,
+        Tool::Grabber => egui::CursorIcon::Grab,
+        Tool::Selector => egui::CursorIcon::Text,
+        // A running Zoom gesture keeps the cursor of the gesture chosen when the drag started.
+        Tool::Zoom => match app.gesture {
+            Some(Gesture::ZoomBox { .. }) if app.zoom_drag.out => egui::CursorIcon::ZoomOut,
+            Some(Gesture::ZoomBox { .. }) => egui::CursorIcon::ZoomIn,
+            _ if hover.zoom_out => egui::CursorIcon::ZoomOut,
+            _ => egui::CursorIcon::ZoomIn,
+        },
+        Tool::Pencil => egui::CursorIcon::Crosshair,
+        _ => egui::CursorIcon::Default,
+    };
+    ui.ctx().set_cursor_icon(icon);
+    if hover.fade_corner {
+        ui.ctx().set_cursor_icon(egui::CursorIcon::ResizeNwSe);
+    }
+    if hover.vertical_resize {
+        ui.ctx().set_cursor_icon(egui::CursorIcon::ResizeVertical);
+    }
+    if let Some(clips) = hover.crossfade
+        && app.gesture.is_none()
+    {
+        crossfade_cursor(ui, s, hover.track, clips, hover.p);
+    }
+}
+
 /// Handle one track lane: clip context menus, drag-and-drop sources, sampler drops, and the active tool's selection,
 /// trim, fade, automation and clip editing.
 pub(super) fn lane_interaction(app: &mut SoundApp, ui: &mut Ui, track: &Track, lane: Rect, tl: Rect) {
@@ -713,48 +793,39 @@ pub(super) fn lane_interaction(app: &mut SoundApp, ui: &mut Ui, track: &Track, l
     // Command changes a click's target, while a drag retains the active tool's normal hits.
     let command_click = mods.command && !resp.drag_started() && !resp.dragged();
     let hits = hit_test(&inp, command_click);
-    let fade_corner = fade_corner_at(&inp, &hits);
+    let ctrl_scrub = is_ctrl_scrub(ui.ctx(), mods, &inp, &hits);
+    let fade_corner = if ctrl_scrub { None } else { fade_corner_at(&inp, &hits) };
     // A Smart-tool trim edge keeps its press too, so neither a drag nor a Ctrl/Cmd-click there edits the gain line.
     let trim_edge = inp.tool == Tool::Smart && hits.hit.as_ref().is_some_and(|c| near_edge(&inp, c).is_some());
-    let trim_auto = offered_trim(app, track.id, &inp, &hits, mods, trim_edge || fade_corner.is_some());
-    let crossfade = crossfade_at(&inp, &hits).filter(|_| gain_icon_at(origin).is_none());
-    let gain_blocked = fade_corner.is_some() || trim_edge || gain_icon_at(origin).is_some();
+    let trim_auto = if ctrl_scrub { None } else { offered_trim(app, track.id, &inp, &hits, mods, trim_edge || fade_corner.is_some()) };
+    let crossfade = if ctrl_scrub { None } else { crossfade_at(&inp, &hits).filter(|_| gain_icon_at(origin).is_none()) };
+    let gain_blocked = ctrl_scrub || fade_corner.is_some() || trim_edge || gain_icon_at(origin).is_some();
     let gain = gain_hit_at(&inp, &hits, gain_blocked, command_click);
-    let eff = if gain.is_some() { Tool::Grabber } else { effective_tool(&inp, &hits) };
+    let eff = if ctrl_scrub {
+        Tool::Scrubber
+    } else if gain.is_some() {
+        Tool::Grabber
+    } else {
+        effective_tool(&inp, &hits)
+    };
     let trim = if resp.hovered() && !resp.dragged() && eff == Tool::Trim {
         hits.hit.as_ref().and_then(|clip| trim_feedback(&s, clip, trim_at_start(&inp, clip)))
     } else {
         None
     };
+    let curve_handle = if ctrl_scrub { None } else { hits.curve_handle };
     if resp.hovered() {
-        let icon = match eff {
-            Tool::Trim => trim.map_or(egui::CursorIcon::ResizeHorizontal, |(icon, _)| icon),
-            Tool::Grabber => egui::CursorIcon::Grab,
-            Tool::Selector => egui::CursorIcon::Text,
-            // A running Zoom gesture keeps the cursor of the gesture chosen when the drag started.
-            Tool::Zoom => match app.gesture {
-                Some(Gesture::ZoomBox { .. }) if app.zoom_drag.out => egui::CursorIcon::ZoomOut,
-                Some(Gesture::ZoomBox { .. }) => egui::CursorIcon::ZoomIn,
-                _ if mods.alt => egui::CursorIcon::ZoomOut,
-                _ => egui::CursorIcon::ZoomIn,
-            },
-            Tool::Pencil => egui::CursorIcon::Crosshair,
-            _ => egui::CursorIcon::Default,
+        let hover = LaneHover {
+            track: track.id,
+            p,
+            eff,
+            zoom_out: mods.alt,
+            trim_icon: trim.map(|(icon, _)| icon),
+            fade_corner: fade_corner.is_some(),
+            vertical_resize: curve_handle.is_some() || matches!(gain, Some(GainHit::Line { .. })) || gain_icon_at(p).is_some() || trim_auto.is_some(),
+            crossfade,
         };
-        ui.ctx().set_cursor_icon(icon);
-    }
-    let curve_handle = hits.curve_handle;
-    if fade_corner.is_some() && resp.hovered() {
-        ui.ctx().set_cursor_icon(egui::CursorIcon::ResizeNwSe);
-    }
-    if (curve_handle.is_some() || matches!(gain, Some(GainHit::Line { .. })) || gain_icon_at(p).is_some()) && resp.hovered() {
-        ui.ctx().set_cursor_icon(egui::CursorIcon::ResizeVertical);
-    }
-    if let Some(clips) = crossfade
-        && resp.hovered()
-        && app.gesture.is_none()
-    {
-        crossfade_cursor(ui, &s, track.id, clips, p);
+        set_lane_hover_cursor(app, ui, &s, hover);
     }
     // Ctrl/Cmd-click on a clip in the Clip Gain view adds a gain breakpoint, unless a clip control is there.
     let gain_lane = GainLane { s: &then, track, tl, lane };
@@ -766,18 +837,27 @@ pub(super) fn lane_interaction(app: &mut SoundApp, ui: &mut Ui, track: &Track, l
         && fade_corner.is_none()
         && curve_handle.is_none()
         && gain_icon_at(p).is_none();
-    if trim_auto.is_some() && resp.hovered() {
-        ui.ctx().set_cursor_icon(egui::CursorIcon::ResizeVertical);
-    }
     // The press leaves the selection alone where a drag trims it; a click still places the insertion point.
     let selector_press =
         trim_auto.is_none() && eff == Tool::Selector && fade_corner.is_none() && curve_handle.is_none() && gain_icon_at(origin).is_none();
+    let primary_pressed = resp.is_pointer_button_down_on() && ui.input(|i| i.pointer.primary_pressed());
+    let scrub_pressed =
+        primary_pressed || (ctrl_scrub && (resp.is_pointer_button_down_on() || resp.hovered()) && ui.input(|i| i.pointer.secondary_pressed()));
+    if ui.input(|i| i.pointer.any_pressed()) || !ui.input(|i| i.pointer.any_down()) {
+        app.scrub_press_cancelled = false;
+    }
+    if eff == Tool::Scrubber && scrub_pressed && !app.engine.transport.recording {
+        let shuttle_origin_x = mods.alt.then_some(p.x);
+        app.gesture = Some(Gesture::Scrub { track: track.id, last: at, shuttle_origin_x });
+        if shuttle_origin_x.is_some() {
+            let _ = app.start_shuttle(track.id, at);
+        } else {
+            app.scrub(track.id, at);
+        }
+        let _ = app.engine.execute("transport.locate", &json!({"at": at}));
+    }
     // A Command-click keeps the prior selection; real drags still start their normal selection gesture.
-    if selector_press
-        && (!mods.command || (shown_automation(track).is_none() && !gain_add))
-        && resp.is_pointer_button_down_on()
-        && ui.input(|i| i.pointer.primary_pressed())
-    {
+    if selector_press && (!mods.command || (shown_automation(track).is_none() && !gain_add)) && primary_pressed {
         place_insertion(app, ui, &s, track.id, at, mods.shift);
     }
     let gain_drag = if resp.drag_started() { gain_icon_at(origin) } else { None };

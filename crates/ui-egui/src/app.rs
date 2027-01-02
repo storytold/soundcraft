@@ -241,6 +241,8 @@ impl SoundApp {
             injected_at: 0,
             host_keys_down: None,
             pointer_down: false,
+            mac_ctrl_primary_down: false,
+            scrub_press_cancelled: false,
             edit_volume_press: false,
             wants_keyboard: false,
             sample_drop_targets: Vec::new(),
@@ -508,6 +510,28 @@ impl SoundApp {
         }
     }
 
+    fn cancel_hidden_gestures(&mut self, ctx: &egui::Context, hidden: bool) {
+        if hidden {
+            self.pointer_down = false;
+            self.mac_ctrl_primary_down = false;
+            self.scrub_press_cancelled = false;
+            self.wants_keyboard = false;
+            if matches!(self.gesture, Some(Gesture::Scrub { .. })) {
+                self.end_scrub();
+                self.gesture = None;
+            } else if matches!(self.gesture, Some(Gesture::Fader { .. } | Gesture::SendFader { .. } | Gesture::Pan { .. })) {
+                self.gesture = None;
+            }
+            // Nor hold a MIDI Keyboard window note: its release would only be seen by a UI pass.
+            crate::panels::windows::release_midi_keyboard(self, ctx);
+        }
+        let edit_shown = self.ui.mix_separate || matches!(self.ui.window, MainWindow::Edit);
+        if !edit_shown && matches!(self.gesture, Some(Gesture::Scrub { .. })) {
+            self.end_scrub();
+            self.gesture = None;
+        }
+    }
+
     /// Per-frame logic: control channel, transport, document sync.
     ///
     /// eframe calls this once per layout pass and also on logic-only ticks while hidden. Consumed
@@ -559,15 +583,7 @@ impl SoundApp {
         let plugin_seen = |i: &egui::InputState| i.raw.viewports.iter().any(|(id, w)| self.native_plugins.has(*id) && w.visible() != Some(false));
         let hidden = ctx.input(|i| i.viewport().visible() == Some(false) && !mix_seen(i) && !plugin_seen(i));
         self.window_hidden = hidden;
-        if hidden {
-            self.pointer_down = false;
-            self.wants_keyboard = false;
-            if matches!(self.gesture, Some(Gesture::Fader { .. } | Gesture::SendFader { .. } | Gesture::Pan { .. })) {
-                self.gesture = None;
-            }
-            // Nor hold a MIDI Keyboard window note: its release would only be seen by a UI pass.
-            crate::panels::windows::release_midi_keyboard(self, ctx);
-        }
+        self.cancel_hidden_gestures(ctx, hidden);
         // UI input time is stale on logic-only ticks and identical across passes of one frame.
         // Frame pacing and the transport simulation use a monotonic host clock instead.
         let dt = self.tick_dt();

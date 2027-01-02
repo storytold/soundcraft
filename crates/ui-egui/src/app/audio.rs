@@ -222,10 +222,12 @@ impl SoundApp {
         self.input_width.get_or_probe(&self.ui.audio, self.input_width.driver.layout).unwrap_or(0)
     }
 
-    /// Whether the meters are live: while playing, and while inputs are heard ([`soundcraft_mix::monitors_audio_input`]).
+    /// Whether the meters are live: while playing, scrubbing/shuttling, and while inputs are heard ([`soundcraft_mix::monitors_audio_input`]).
     pub(crate) fn meters_live(&self) -> bool {
         let s = self.engine.session();
         self.engine.transport.playing
+            || matches!(self.gesture, Some(crate::Gesture::Scrub { .. }))
+            || self.player.as_ref().is_some_and(Player::is_scrubbing)
             || soundcraft_mix::monitors_audio_input(s, self.recorder.is_some())
             || (self.midi_connected() && s.tracks.iter().any(|t| t.kind.is_midi() && soundcraft_mix::midi_thru(s, t)))
     }
@@ -680,8 +682,16 @@ impl SoundApp {
                 (cause, then)
             }
         };
+        let scrubbing = matches!(self.gesture, Some(crate::Gesture::Scrub { .. })) || self.player.as_ref().is_some_and(Player::is_scrubbing);
         if recording || playing {
             self.stop_play_unasked();
+        } else if scrubbing {
+            if matches!(self.gesture, Some(crate::Gesture::Scrub { .. })) {
+                self.gesture = None;
+            }
+            if let Some(p) = &self.player {
+                p.stop();
+            }
         }
         // The callback no longer renders or publishes, so a Stop (this one, or one pressed just
         // before the failure was seen) never comes back to the MIDI output worker as a stopped

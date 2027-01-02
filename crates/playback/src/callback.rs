@@ -98,6 +98,11 @@ impl Fault {
         self.failed.load(Ordering::Relaxed) || self.gone.load(Ordering::Relaxed) || self.stalled.load(Ordering::Relaxed)
     }
 
+    /// Whether the audio output has stopped permanently (stream lost or callback panicked).
+    pub(crate) fn is_dead(&self) -> bool {
+        self.gone.load(Ordering::Relaxed) || self.failed.load(Ordering::Relaxed)
+    }
+
     /// The stream was lost; `reset` when it asked to be rebuilt on a present device. The first
     /// lost-stream error classifies the loss, as on the input (`record.rs`): a device that went
     /// away and then reports an invalidated stream stays a lost device, not a reset to reopen.
@@ -253,6 +258,7 @@ pub(crate) fn guarded_block(fault: &Fault, shared: &Shared, out: &mut [f32], fil
     if fault.failed.load(Ordering::Relaxed) || std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| fill(out))).is_err() {
         fault.failed.store(true, Ordering::Relaxed);
         shared.playing.store(false, Ordering::Relaxed);
+        shared.scrubbing.store(false, Ordering::Relaxed);
         out.fill(0.0);
     }
 }
@@ -380,6 +386,20 @@ fn new_meters(s: &Session, known: &HashSet<TrackId>, maker: &PartsMaker) -> [Has
         meters.extend(new().map(|t| (t.id, StripMeter::with_channels(maker.channels(t.id)))));
         meters
     })
+}
+
+/// Realtime tape-style scrub and shuttle state owned by the audio callback.
+#[derive(Default)]
+struct ScrubState {
+    active: bool,
+    ending: bool,
+    shuttle: bool,
+    shuttle_speed: f64,
+    track: Option<TrackId>,
+    pos: f64,
+    target: f64,
+    vel: f64,
+    gain: f32,
 }
 
 /// State owned by the audio callback.
@@ -619,6 +639,10 @@ pub(crate) struct AudioState {
     forget_shared: Vec<TrackId>,
     /// Installed while the UI held the snapshot: their tracks still have to go in and out of it, oldest first.
     meters_due: Vec<Arc<PublicationSlot>>,
+    /// Active single-track scrub audition state.
+    scrub: ScrubState,
+    /// Pre-allocated visited-bus scratch buffer for cycle-safe scrub routing checks.
+    scrub_visited: Vec<soundcraft_model::BusId>,
 }
 
 /// Live MIDI events the engine is handed in one block, within what every instrument's own event
@@ -676,6 +700,9 @@ impl AudioState {
     ) -> Self {
         let sr = session.sample_rate.as_f64() as f32;
         let nch = main_channels(&session);
+        let mut unsent = MeterSnapshot::with_room();
+        ensure_meter_tracks(&mut unsent, &session);
+        let bus_cap = session.busses.len();
         AudioState {
             #[cfg(test)]
             garbage: _garbage,
@@ -776,10 +803,12 @@ impl AudioState {
             before_commands: None,
             #[cfg(test)]
             before_capture: None,
-            unsent: MeterSnapshot::with_room(),
+            unsent,
             #[cfg(test)]
             forget_shared: Vec::new(),
             meters_due: Vec::with_capacity(soundcraft_mix::MAX_OFFERS),
+            scrub: ScrubState::default(),
+            scrub_visited: Vec::with_capacity(bus_cap.max(8)),
         }
     }
 
@@ -932,6 +961,9 @@ impl AudioState {
                         self.line = line::Line::new(nch);
                         self.drop_waiting();
                     }
+                    if self.scrub_visited.capacity() < s.busses.len() {
+                        self.scrub_visited.reserve(s.busses.len() - self.scrub_visited.capacity());
+                    }
                     self.fold = fold_gains(&s);
                     let old = std::mem::replace(&mut self.session, PreparedSendSession::owned_with_budget(s, 0)).into_source();
                     if let Some(tx) = &self.old_sessions {
@@ -1009,6 +1041,7 @@ impl AudioState {
                         self.latch_record_before_jump(speed);
                     }
                     self.break_heard();
+                    self.scrub = ScrubState::default();
                     self.started_now = self.recording;
                     self.pos = from;
                     #[cfg(any(target_os = "linux", target_os = "macos", target_os = "windows"))]
@@ -1049,6 +1082,7 @@ impl AudioState {
                     }
                     rolling = false;
                     self.break_heard();
+                    self.scrub = ScrubState::default();
                     self.midi_stopped = (self.playing && self.recording).then(|| self.midi.as_ref().map_or(i64::MAX, |f| f.clock()));
                     self.midi_stopped_loop = self.looped;
                     self.midi_stopped_end = self.pass_end();
@@ -1087,6 +1121,13 @@ impl AudioState {
                     self.rendered_since_reset = false;
                     self.mix.reset();
                 }
+                Cmd::Scrub { track, at } => self.apply_scrub(track, at),
+                Cmd::Shuttle { track, start, speed } => self.apply_shuttle(track, start, speed),
+                Cmd::ScrubEnd => {
+                    if self.scrub.active {
+                        self.scrub.ending = true;
+                    }
+                }
             }
         }
         #[cfg(test)]
@@ -1094,6 +1135,7 @@ impl AudioState {
             // Place adopted instances now (not only once playback starts), so editors see them;
             // `sync` creates no third-party plugins here.
             self.mix.ensure_synced(&self.session);
+            ensure_meter_tracks(&mut self.unsent, &self.session);
             // `render` sends an insert's values only when it processes it. With the transport
             // stopped, or for a bypassed or inactive insert, an Undo (or a control) reaches a
             // hosted plugin here; else a value its own editor moved would stay. Built-ins are not
@@ -1110,6 +1152,7 @@ impl AudioState {
                 taken.fetch_add(answered, Ordering::Release);
             }
         }
+        self.shared.scrubbing.store(self.scrub.active, Ordering::Relaxed);
     }
 
     /// The counts a playback keeps from its Play on: whether the loop went round, where it
@@ -2225,6 +2268,16 @@ impl AudioState {
         }
         self.finish_publication_sync();
         let next = self.next_heard(speed);
+        if self.scrub.active {
+            self.drop_midi();
+            if let Some(ring) = &self.input {
+                ring.clear();
+            }
+            self.input_unread = true;
+            self.mix.forget_live_input();
+            self.fill_scrub(out, channels);
+            return;
+        }
         // A command may have installed a session at another sample rate: the audio is rendered
         // at the rate that is there now, at the same speed.
         let step = self.step(speed);
@@ -2403,6 +2456,147 @@ impl AudioState {
         block.system_delay_samples = self.system_delay();
         clock.publish(block);
     }
+
+    fn apply_scrub(&mut self, track: TrackId, at: Samples) {
+        if self.recording {
+            return;
+        }
+        self.playing = false;
+        self.pending_len = 0;
+        self.read = 0.0;
+        self.end = None;
+        self.looped = None;
+        let target = at.max(0) as f64;
+        if !self.scrub.active || self.scrub.track != Some(track) {
+            self.scrub = ScrubState {
+                active: true,
+                ending: false,
+                shuttle: false,
+                shuttle_speed: 0.0,
+                track: Some(track),
+                pos: target,
+                target,
+                vel: 0.0,
+                gain: 0.0,
+            };
+        } else {
+            self.scrub.shuttle = false;
+            self.scrub.target = target;
+            self.scrub.ending = false;
+        }
+    }
+
+    fn apply_shuttle(&mut self, track: TrackId, start: Option<(Samples, u64)>, speed: f32) {
+        if self.recording {
+            if let Some((_, seq)) = start {
+                let _ = self.shared.shuttle_pending_seq.compare_exchange(seq, 0, Ordering::AcqRel, Ordering::Relaxed);
+            }
+            return;
+        }
+        self.playing = false;
+        self.pending_len = 0;
+        self.read = 0.0;
+        self.end = None;
+        self.looped = None;
+        let speed = f64::from(speed).clamp(-4.0, 4.0);
+        if !self.scrub.active || self.scrub.track != Some(track) {
+            let pos = start.map_or(self.scrub.pos, |(at, _)| at.max(0) as f64);
+            self.scrub = ScrubState {
+                active: true,
+                ending: false,
+                shuttle: true,
+                shuttle_speed: speed,
+                track: Some(track),
+                pos,
+                target: pos,
+                vel: 0.0,
+                gain: 0.0,
+            };
+        } else {
+            if let Some((at, _)) = start {
+                self.scrub.pos = at.max(0) as f64;
+                self.scrub.target = self.scrub.pos;
+                self.scrub.vel = 0.0;
+            }
+            self.scrub.shuttle = true;
+            self.scrub.shuttle_speed = speed;
+            self.scrub.ending = false;
+        }
+        if let Some((at, seq)) = start {
+            self.shared.position.store(at.max(0), Ordering::Release);
+            let _ = self.shared.shuttle_pending_seq.compare_exchange(seq, 0, Ordering::AcqRel, Ordering::Relaxed);
+        }
+    }
+
+    /// Render tape-style forward/backward audition-solo scrub directly into `out`.
+    fn fill_scrub(&mut self, out: &mut [f32], channels: usize) {
+        let Some(track) = self.scrub.track else {
+            self.scrub.active = false;
+            self.shared.scrubbing.store(false, Ordering::Relaxed);
+            out.fill(0.0);
+            return;
+        };
+        let dev_sr = self.device_rate.max(1.0);
+        let rate_ratio = (self.session.sample_rate.as_f64() / dev_sr).max(0.01);
+        let max_vel = 4.0 * rate_ratio;
+        let chase_frames = 0.040 * dev_sr;
+        let vel_alpha = 1.0 - (-1.0 / (0.005 * dev_sr)).exp();
+        let attack = 1.0 / (0.004 * dev_sr as f32).max(1.0);
+        let release = 1.0 / (0.010 * dev_sr as f32).max(1.0);
+        let max_pos = soundcraft_time::MAX_POSITION as f64;
+        let (mut peak_l, mut peak_r) = (0.0f32, 0.0f32);
+
+        soundcraft_mix::next_scrub_round();
+        let reaches_main = soundcraft_mix::scrub_track_reaches_main(&self.session, track, self.scrub.pos.floor() as Samples, &mut self.scrub_visited);
+        for frame in out.chunks_mut(channels) {
+            let (want_vel, moving) = if self.scrub.ending {
+                (0.0, false)
+            } else if self.scrub.shuttle {
+                let want = (self.scrub.shuttle_speed * rate_ratio).clamp(-max_vel, max_vel);
+                (want, self.scrub.shuttle_speed.abs() > 0.01 || self.scrub.vel.abs() > 0.02)
+            } else {
+                let err = self.scrub.target - self.scrub.pos;
+                let want = (err / chase_frames).clamp(-max_vel, max_vel);
+                (want, err.abs() > 1.0 || self.scrub.vel.abs() > 0.02)
+            };
+            self.scrub.vel += (want_vel - self.scrub.vel) * vel_alpha;
+            if moving {
+                self.scrub.gain = (self.scrub.gain + attack).min(1.0);
+            } else {
+                self.scrub.gain = (self.scrub.gain - release).max(0.0);
+            }
+            self.scrub.pos = (self.scrub.pos + self.scrub.vel).clamp(0.0, max_pos);
+            let (l, r) = if reaches_main && self.scrub.gain > 1e-5 {
+                let (sl, sr) = soundcraft_mix::scrub_track_stereo_checked(&self.session, track, self.scrub.pos);
+                (sl * self.scrub.gain, sr * self.scrub.gain)
+            } else {
+                (0.0, 0.0)
+            };
+            peak_l = peak_l.max(l.abs());
+            peak_r = peak_r.max(r.abs());
+            write_scrub_frame(frame, l, r);
+        }
+
+        self.shared.position.store(self.scrub.pos.round() as i64, Ordering::Relaxed);
+        self.publish_scrub_meters(track, peak_l, peak_r);
+        if self.scrub.ending && self.scrub.gain <= 1e-5 {
+            self.scrub = ScrubState::default();
+            self.shared.scrubbing.store(false, Ordering::Relaxed);
+        }
+    }
+
+    fn publish_scrub_meters(&mut self, track: TrackId, peak_l: f32, peak_r: f32) {
+        accumulate_stereo_peak(&mut self.unsent.main, peak_l, peak_r);
+        if let Some(m) = self.unsent.tracks.get_mut(&track) {
+            accumulate_stereo_peak(m, peak_l, peak_r);
+        }
+        self.unsent.fresh = true;
+        self.forget_meters();
+        if let Ok(mut m) = self.shared.meters.try_lock() {
+            m.accumulate(&self.unsent.main, &self.unsent.tracks);
+            self.unsent.reset_levels();
+        }
+    }
 }
 
 /// `x`, or the whole number it stands for when it is off by no more than what adding up fractional
@@ -2411,6 +2605,24 @@ impl AudioState {
 fn whole(x: f64) -> f64 {
     let n = x.round();
     if (n - x).abs() < 1e-6 { n } else { x }
+}
+
+/// Pre-populate per-track and main meter storage on session load/change so steady-state scrub
+/// callbacks can publish track meters without allocating even before ordinary playback has run.
+fn ensure_meter_tracks(unsent: &mut MeterSnapshot, session: &Session) {
+    let main_ch = main_channels(session);
+    if unsent.main.peaks.len() != main_ch {
+        unsent.main.peaks.resize(main_ch, 0.0);
+        unsent.main.reset_levels();
+    }
+    for t in &session.tracks {
+        let m = unsent.tracks.entry(t.id).or_default();
+        let ch = soundcraft_mix::strip_processing_format(t, main_ch).channels().clamp(1, MAX_CHANNELS);
+        if m.peaks.len() != ch {
+            m.peaks.resize(ch, 0.0);
+            m.reset_levels();
+        }
+    }
 }
 
 /// Outside a pass, while the transport runs, `e` (that arrived at `stamp`, `age` ago) is kept for
@@ -2424,6 +2636,44 @@ fn keep_retro(feed: &midi::MidiFeed, take: &TakeWriter<'_>, pass: &Pass, retro_l
         if feed.retro(at, e, wraps, pass.looped.map_or(at, |l| l.end)) {
             *retro_lap = (*retro_lap).max(lap);
         }
+    }
+}
+
+fn accumulate_stereo_peak(m: &mut soundcraft_mix::StripMeter, peak_l: f32, peak_r: f32) {
+    if m.peaks.len() == 1 {
+        let mono = peak_l.max(peak_r);
+        m.peak[0] = m.peak[0].max(mono);
+        m.peak[1] = m.peak[1].max(mono);
+        if let Some(p) = m.peaks.first_mut() {
+            *p = p.max(mono);
+        }
+    } else {
+        m.peak[0] = m.peak[0].max(peak_l);
+        m.peak[1] = m.peak[1].max(peak_r);
+        if let Some(p) = m.peaks.first_mut() {
+            *p = p.max(peak_l);
+        }
+        if let Some(p) = m.peaks.get_mut(1) {
+            *p = p.max(peak_r);
+        }
+    }
+}
+
+fn write_scrub_frame(frame: &mut [f32], l: f32, r: f32) {
+    if frame.len() == 1 {
+        if let Some(o) = frame.first_mut() {
+            *o = ((l + r) * 0.5).clamp(-1.0, 1.0);
+        }
+        return;
+    }
+    if let Some(o) = frame.first_mut() {
+        *o = l.clamp(-1.0, 1.0);
+    }
+    if let Some(o) = frame.get_mut(1) {
+        *o = r.clamp(-1.0, 1.0);
+    }
+    for o in frame.iter_mut().skip(2) {
+        *o = 0.0;
     }
 }
 
@@ -4449,4 +4699,153 @@ fn fold_gains(s: &Session) -> [(f32, f32); MAX_MAIN_CHANNELS] {
         g[0] = (std::f32::consts::FRAC_1_SQRT_2, std::f32::consts::FRAC_1_SQRT_2);
     }
     g
+}
+
+#[cfg(test)]
+mod scrub_tests {
+    use super::*;
+    use craft_audio::AudioBuffer;
+    use soundcraft_model::{ChannelFormat, Clip, ClipId, SourceAudio, SourceId};
+
+    #[test]
+    fn scrub_plays_soloed_track_forward_and_backward_and_fades_out() {
+        let mut s = Session::default();
+        // Track 1: 440 Hz tone; Track 2: loud constant 1.0 (must remain silent when scrubbing Track 1).
+        let tone: Vec<f32> = (0..48_000).map(|i| (i as f32 * 440.0 * std::f32::consts::TAU / 48_000.0).sin() * 0.5).collect();
+        s.pool.insert(SourceId(1), Arc::new(SourceAudio::new(AudioBuffer { channels: vec![tone], sample_rate: 48_000 })));
+        s.pool.insert(SourceId(2), Arc::new(SourceAudio::new(AudioBuffer { channels: vec![vec![1.0; 48_000]], sample_rate: 48_000 })));
+
+        let t1 = s.add_track(TrackKind::Audio, ChannelFormat::Mono, Some("VO"));
+        s.track_mut(t1).unwrap().playlist_mut().unwrap().clips.push(Clip::audio(ClipId(1), "vo", SourceId(1), 0, 0, 48_000));
+        let t2 = s.add_track(TrackKind::Audio, ChannelFormat::Mono, Some("Music"));
+        s.track_mut(t2).unwrap().playlist_mut().unwrap().clips.push(Clip::audio(ClipId(2), "mus", SourceId(2), 0, 0, 48_000));
+
+        let (tx, rx) = std::sync::mpsc::channel();
+        let (gtx, _grx) = crate::queue::channel();
+        let shared = Shared::new();
+        let mut audio = AudioState::new(rx, Arc::clone(&shared), Arc::new(s), 48_000.0, gtx);
+        let mut out = vec![0.0f32; 512 * 2];
+
+        // Start scrubbing Track 1 at 10_000 and move forward to 12_000.
+        tx.send(Cmd::Scrub { track: t1, at: 10_000 }).unwrap();
+        audio.fill(&mut out, 2);
+        tx.send(Cmd::Scrub { track: t1, at: 12_000 }).unwrap();
+        audio.fill(&mut out, 2);
+        let fwd_peak = out.iter().map(|v| v.abs()).fold(0.0f32, f32::max);
+        assert!(fwd_peak > 0.05 && fwd_peak < 0.6, "forward scrub should hear VO only, peak={fwd_peak}");
+        let pos_after_fwd = shared.position.load(Ordering::Relaxed);
+        assert!(pos_after_fwd > 10_000, "playhead should advance forward: {pos_after_fwd}");
+
+        // Move backward to 8_000.
+        tx.send(Cmd::Scrub { track: t1, at: 8_000 }).unwrap();
+        for _ in 0..3 {
+            audio.fill(&mut out, 2);
+        }
+        let rev_peak = out.iter().map(|v| v.abs()).fold(0.0f32, f32::max);
+        assert!(rev_peak > 0.05, "reverse scrub should remain audible, peak={rev_peak}");
+        assert!(shared.position.load(Ordering::Relaxed) < pos_after_fwd, "playhead should move backward");
+
+        // End scrub: should fade cleanly to silence.
+        tx.send(Cmd::ScrubEnd).unwrap();
+        for _ in 0..4 {
+            audio.fill(&mut out, 2);
+        }
+        let end_peak = out.iter().map(|v| v.abs()).fold(0.0f32, f32::max);
+        assert!(end_peak < 1e-4, "scrub end should fade to silence, peak={end_peak}");
+
+        // Shuttle forward then backward continuously at variable speed.
+        tx.send(Cmd::Shuttle { track: t1, start: Some((10_000, 1)), speed: 1.5 }).unwrap();
+        for _ in 0..3 {
+            audio.fill(&mut out, 2);
+        }
+        let shuttle_fwd_pos = shared.position.load(Ordering::Relaxed);
+        let shuttle_fwd_peak = out.iter().map(|v| v.abs()).fold(0.0f32, f32::max);
+        assert!(shuttle_fwd_pos > 11_000, "shuttle forward should advance continuously: {shuttle_fwd_pos}");
+        assert!(shuttle_fwd_peak > 0.05 && shuttle_fwd_peak < 0.6, "shuttle should hear VO only, peak={shuttle_fwd_peak}");
+
+        tx.send(Cmd::Shuttle { track: t1, start: None, speed: -2.0 }).unwrap();
+        for _ in 0..4 {
+            audio.fill(&mut out, 2);
+        }
+        assert!(shared.position.load(Ordering::Relaxed) < shuttle_fwd_pos, "shuttle reverse should move backward");
+
+        // Restarting a same-track shuttle during the release tail jumps to the new requested start.
+        tx.send(Cmd::ScrubEnd).unwrap();
+        audio.fill(&mut out, 2);
+        tx.send(Cmd::Shuttle { track: t1, start: Some((25_000, 2)), speed: 1.0 }).unwrap();
+        audio.fill(&mut out, 2);
+        let restarted_pos = shared.position.load(Ordering::Relaxed);
+        assert!(restarted_pos >= 25_000, "shuttle restarted during release tail should start from 25_000, got {restarted_pos}");
+
+        // Direct Scrub/Shuttle commands arriving while recording is active are ignored.
+        tx.send(Cmd::Play { id: 0, from: 0, end: None, looped: None }).unwrap();
+        tx.send(Cmd::Recording(true, 0)).unwrap();
+        audio.fill(&mut out, 2);
+        tx.send(Cmd::Scrub { track: t1, at: 5_000 }).unwrap();
+        tx.send(Cmd::Shuttle { track: t1, start: Some((5_000, 3)), speed: 1.0 }).unwrap();
+        audio.fill(&mut out, 2);
+        assert!(shared.playing.load(Ordering::Relaxed), "scrub/shuttle during recording must not interrupt playback/take");
+        assert!(!shared.scrubbing.load(Ordering::Relaxed), "scrubbing must stay inactive while recording");
+    }
+
+    #[test]
+    fn scrub_publishes_track_meters_before_playback_and_retains_peaks_under_lock_contention() {
+        let mut s = Session::default();
+        // Constant 0.8 signal from 0..10_000, silence from 10_000..20_000.
+        let mut samples = vec![0.8f32; 10_000];
+        samples.extend(vec![0.0f32; 10_000]);
+        s.pool.insert(SourceId(1), Arc::new(SourceAudio::new(AudioBuffer { channels: vec![samples], sample_rate: 48_000 })));
+        let t1 = s.add_track(TrackKind::Audio, ChannelFormat::Mono, Some("VO"));
+        s.track_mut(t1).unwrap().mixer.pan = vec![1.0]; // hard right: mono track meter must still populate peak[0]
+        s.track_mut(t1).unwrap().playlist_mut().unwrap().clips.push(Clip::audio(ClipId(1), "vo", SourceId(1), 0, 0, 20_000));
+
+        let (tx, rx) = std::sync::mpsc::channel();
+        let (gtx, _grx) = crate::queue::channel();
+        let shared = Shared::new();
+        let mut audio = AudioState::new(rx, Arc::clone(&shared), Arc::new(s), 48_000.0, gtx);
+        let ring = record::InputRing::new(1, 48_000);
+        ring.push(&vec![0.5f32; 2048]);
+        tx.send(Cmd::Input(Arc::clone(&ring), false)).unwrap();
+        let mut out = vec![0.0f32; 512 * 2];
+
+        // Scrubbing before any normal playback publishes both main and track meters, marks scrubbing active,
+        // and discards suppressed live monitoring input so it does not build up stale latency.
+        tx.send(Cmd::Scrub { track: t1, at: 1_000 }).unwrap();
+        audio.fill(&mut out, 2);
+        let mut mon = vec![vec![0.0f32; 64]];
+        ring.pop_into(&mut mon, 64, 64, 48_000);
+        assert!(mon[0].iter().all(|v| *v == 0.0), "monitored InputRing should be discarded during scrub");
+
+        tx.send(Cmd::Scrub { track: t1, at: 3_000 }).unwrap();
+        audio.fill(&mut out, 2);
+        assert!(shared.scrubbing.load(Ordering::Relaxed), "scrubbing should be live while active");
+
+        let mut ui = MeterSnapshot::default();
+        assert!(take_meter_snapshot(&mut shared.meters.lock().unwrap(), &mut ui));
+        assert!(ui.main.peak[1] > 0.1, "main meter should register hard-right scrub peak: {:?}", ui.main);
+        assert!(
+            ui.tracks.get(&t1).is_some_and(|m| m.peak[0] > 0.1 && m.peak[1] > 0.1),
+            "hard-right mono track meter should repeat mono peak in both compatibility channels: {:?}",
+            ui.tracks
+        );
+
+        // Hold the shared meters lock during a loud scrub callback so try_lock fails, then release before a quiet callback.
+        {
+            let _guard = shared.meters.lock().unwrap();
+            tx.send(Cmd::Scrub { track: t1, at: 5_000 }).unwrap();
+            audio.fill(&mut out, 2);
+        }
+        // Jump into the silent half via shuttle; the retained loud peak must still be delivered.
+        tx.send(Cmd::Shuttle { track: t1, start: Some((15_000, 1)), speed: 1.0 }).unwrap();
+        audio.fill(&mut out, 2);
+        assert!(take_meter_snapshot(&mut shared.meters.lock().unwrap(), &mut ui));
+        assert!(ui.tracks.get(&t1).is_some_and(|m| m.peak[0] > 0.1), "unpublished scrub peak must survive try_lock contention: {:?}", ui.tracks);
+
+        // Ending scrub clears `shared.scrubbing` once the fade-out tail completes.
+        tx.send(Cmd::ScrubEnd).unwrap();
+        for _ in 0..4 {
+            audio.fill(&mut out, 2);
+        }
+        assert!(!shared.scrubbing.load(Ordering::Relaxed), "scrubbing should clear after fade-out completes");
+    }
 }

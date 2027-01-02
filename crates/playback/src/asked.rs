@@ -79,6 +79,11 @@ mod tests {
             let shared = Arc::new(Shared {
                 position: AtomicI64::new(0),
                 playing: AtomicBool::new(false),
+                recording: AtomicBool::new(false),
+                scrubbing: AtomicBool::new(false),
+                shuttle_seq: AtomicU64::new(0),
+                shuttle_pending_seq: AtomicU64::new(0),
+                shuttle_pending_pos: AtomicI64::new(0),
                 speed: AtomicU32::new(1000),
                 meters: Mutex::default(),
                 event_start: AtomicI64::new(i64::MIN),

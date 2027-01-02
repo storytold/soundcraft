@@ -92,6 +92,7 @@ pub use path_pdc::PreparedPathPdc;
 #[cfg(target_os = "linux")]
 mod priority;
 mod routing;
+mod scrub;
 mod send_automation;
 mod settled;
 pub use send_automation::PreparedSendSession;
@@ -151,6 +152,7 @@ pub use routing::{
     can_play_bus, feeds_itself, hears_audio_input, live_input_start, midi_output_muted, midi_output_muted_fixed, plays_its_bus, plays_live_input,
     reads_bus, returns_behind, solo_mutes,
 };
+pub use scrub::{next_scrub_round, scrub_track_reaches_main, scrub_track_stereo, scrub_track_stereo_checked};
 pub use settled::{LiveValues, SETTLED_FLAG, note_settled, settled_flag, settled_flags, settled_values};
 pub use stream::disk_trouble;
 pub use stream::playback_reading;

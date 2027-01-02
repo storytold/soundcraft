@@ -381,6 +381,20 @@ enum Cmd {
     /// Auditions queued before this place in the audition queue never sound
     /// ([`audition::AuditionQueue::cut`]): sent just ahead of a Play, Stop or Locate, which cancels them.
     CutAuditions(usize),
+    /// Realtime audition-solo scrub of one track toward timeline position `at`.
+    Scrub {
+        track: TrackId,
+        at: Samples,
+    },
+    /// Realtime audition-solo shuttle of one track at variable speed (`-4.0..=4.0`, 0 pauses).
+    /// `start` is `Some((at, seq))` when starting a new shuttle gesture, and `None` for ongoing updates.
+    Shuttle {
+        track: TrackId,
+        start: Option<(Samples, u64)>,
+        speed: f32,
+    },
+    /// Smoothly fade out and stop active scrubbing or shuttling.
+    ScrubEnd,
     #[cfg(test)]
     Forget(Vec<TrackId>),
     /// Bands held soloed for listening, outside the session (see [`soundcraft_mix::BandAudition`]).
@@ -400,6 +414,12 @@ struct Shared {
     /// asked for since is in [`Player::asked`].
     position: AtomicI64,
     playing: AtomicBool,
+    recording: AtomicBool,
+    scrubbing: AtomicBool,
+    /// Generation counter for pending shuttle starts (non-zero when pending).
+    shuttle_seq: AtomicU64,
+    shuttle_pending_seq: AtomicU64,
+    shuttle_pending_pos: AtomicI64,
     /// Speed × 1000.
     speed: AtomicU32,
     meters: Mutex<MeterSnapshot>,
@@ -435,6 +455,11 @@ impl Shared {
         Arc::new(Shared {
             position: AtomicI64::new(0),
             playing: AtomicBool::new(false),
+            recording: AtomicBool::new(false),
+            scrubbing: AtomicBool::new(false),
+            shuttle_seq: AtomicU64::new(0),
+            shuttle_pending_seq: AtomicU64::new(0),
+            shuttle_pending_pos: AtomicI64::new(0),
             speed: AtomicU32::new(1000),
             meters: Mutex::new(MeterSnapshot::with_room()),
             event_start: AtomicI64::new(i64::MIN),
@@ -2104,6 +2129,7 @@ impl Player {
     /// Switch recording on or off. A record pass begun here gets its record stamp from the first
     /// output callback that plays after it (see [`Player::record_start_heard`]).
     pub fn set_recording(&self, on: bool) {
+        self.shared.recording.store(on, Ordering::Relaxed);
         if on {
             self.shared.heard.begin_record();
         }
@@ -2126,6 +2152,7 @@ impl Player {
     /// audio thread answers on the feed once the MIDI played up to here is written down
     /// ([`midi::MidiFeed::captured`]).
     pub fn end_recording(&self, pass: u64) {
+        self.shared.recording.store(false, Ordering::Relaxed);
         let mut side = self.side();
         side.seal_publication();
         let _ = self.tx.send(Cmd::Recording(false, pass));
@@ -2160,6 +2187,8 @@ impl Player {
     /// Stop. Auditions sent before this never sound after it, even when they reach the audio
     /// thread in the same callback as the Stop. A preview ends too.
     pub fn stop(&self) {
+        self.shared.shuttle_pending_seq.store(0, Ordering::Release);
+        self.shared.scrubbing.store(false, Ordering::Relaxed);
         self.stop_preview();
         let mut side = self.side();
         side.seal_publication();
@@ -2204,6 +2233,7 @@ impl Player {
 
     /// Move to `at`. Like [`Player::stop`], it cancels the auditions sent before it.
     pub fn locate(&self, at: Samples) {
+        self.shared.shuttle_pending_seq.store(0, Ordering::Release);
         let mut side = self.side();
         side.seal_publication();
         let _ = self.tx.send(Cmd::CutAuditions(self.shared.audition.cut()));
@@ -2215,6 +2245,49 @@ impl Player {
     /// they were asked for, and they are not to sound.
     pub fn audition_cuts(&self) -> u64 {
         self.shared.audition.cuts()
+    }
+
+    /// Audition-solo `track` by scrubbing smoothly toward `at` (forward or backward).
+    /// Ignored while recording is active or the audio stream has died.
+    pub fn scrub(&self, track: TrackId, at: Samples) {
+        if self.shared.recording.load(Ordering::Relaxed) || self.fault.is_dead() {
+            return;
+        }
+        self.shared.shuttle_pending_seq.store(0, Ordering::Release);
+        self.shared.playing.store(false, Ordering::Relaxed);
+        self.shared.scrubbing.store(true, Ordering::Relaxed);
+        let _ = self.tx.send(Cmd::Scrub { track, at });
+    }
+
+    /// Audition-solo `track` by shuttling continuously at `speed` (`-4.0..=4.0`, 0 pauses).
+    /// Pass `start = Some(at)` when starting a new shuttle gesture so `position()` immediately
+    /// reflects `at` until the callback processes the command, and `None` for ongoing updates.
+    /// Ignored while recording is active or the audio stream has died.
+    pub fn shuttle(&self, track: TrackId, start: Option<Samples>, speed: f32) {
+        if self.shared.recording.load(Ordering::Relaxed) || self.fault.is_dead() {
+            return;
+        }
+        self.shared.playing.store(false, Ordering::Relaxed);
+        self.shared.scrubbing.store(true, Ordering::Relaxed);
+        let speed = if speed.is_finite() { speed.clamp(-4.0, 4.0) } else { 0.0 };
+        let start = start.map(|at| {
+            let at = at.max(0);
+            let seq = self.shared.shuttle_seq.fetch_add(1, Ordering::Relaxed).wrapping_add(1).max(1);
+            self.shared.shuttle_pending_pos.store(at, Ordering::Release);
+            self.shared.shuttle_pending_seq.store(seq, Ordering::Release);
+            (at, seq)
+        });
+        let _ = self.tx.send(Cmd::Shuttle { track, start, speed });
+    }
+
+    /// Fade out and end an active scrub or shuttle gesture.
+    pub fn scrub_end(&self) {
+        let _ = self.tx.send(Cmd::ScrubEnd);
+    }
+
+    /// Whether realtime scrub/shuttle auditioning (including its fade-out tail) is active.
+    pub fn is_scrubbing(&self) -> bool {
+        self.shared.scrubbing.load(Ordering::Relaxed)
     }
 
     pub fn set_speed(&self, speed: f32) {
@@ -2231,6 +2304,13 @@ impl Player {
 
     /// Where the playhead is: where it was asked to go, until the audio callback has taken that.
     pub fn position(&self) -> Samples {
+        let seq = self.shared.shuttle_pending_seq.load(Ordering::Acquire);
+        if seq != 0 {
+            let pos = self.shared.shuttle_pending_pos.load(Ordering::Acquire);
+            if self.shared.shuttle_pending_seq.load(Ordering::Acquire) == seq {
+                return pos;
+            }
+        }
         self.asked.position().unwrap_or_else(|| self.shared.position.load(Ordering::Relaxed))
     }
 
