@@ -663,3 +663,55 @@ fn a_paste_of_clips_cut_by_id_keeps_the_volume_between_them() {
     assert!(same(&whole[22_000..27_000], &heard(&e, 22_000..27_000)), "what lies between them keeps its volume");
     assert!((heard(&e, 21_500..21_501)[0] + 6.0).abs() < 0.01, "and the pasted clips bring theirs");
 }
+
+/// Clips at `spans` on one track with the volume points `points`; cut by id, all of them. The engine, the track and its
+/// volume over the first second before the cut.
+fn all_cut_by_id(spans: &[(i64, i64)], points: &[(i64, f32)]) -> (Engine, TrackId, Vec<f32>) {
+    let mut s = Session::default();
+    let a = s.add_track(TrackKind::Audio, ChannelFormat::Mono, Some("A"));
+    let mut ids = Vec::new();
+    for &(start, end) in spans {
+        let id = s.new_clip_id();
+        s.track_mut(a).unwrap().playlist_mut().unwrap().clips.push(Clip::audio(id, "c", SourceId(1), 0, start, end - start));
+        ids.push(id.0);
+    }
+    for &(at, db) in points {
+        s.track_mut(a).unwrap().lane_mut(&AutoParam::Volume).set_point(at, db);
+    }
+    let mut e = Engine::new(s);
+    let whole = volume_heard(&e, a);
+    e.execute("edit.cut", &json!({"clips": ids})).unwrap();
+    (e, a, whole)
+}
+
+fn volume_heard(e: &Engine, track: TrackId) -> Vec<f32> {
+    let t = e.session().track(track).unwrap();
+    (0..48_000).map(|at| t.lane(&AutoParam::Volume).unwrap().value_at(at, 0.0)).collect()
+}
+
+/// The first place where `now` is not `was`, with both values.
+fn first_difference(was: &[f32], now: &[f32]) -> Option<(usize, f32, f32)> {
+    was.iter().zip(now).enumerate().find(|(_, (a, b))| (*a - *b).abs() >= 0.01).map(|(at, (a, b))| (at, *a, *b))
+}
+
+/// A crossfaded pair cut by id and pasted back has the volume it had, under the crossfade too.
+#[test]
+fn a_crossfaded_pair_cut_by_id_gets_its_volume_back() {
+    // None lies under both clips.
+    let points = [(500, 0.0), (2_000, -20.0), (7_000, -3.0), (9_000, -12.0)];
+    let (mut e, a, whole) = all_cut_by_id(&[(1_000, 6_000), (4_000, 8_000)], &points);
+    e.execute("edit.paste", &json!({"tracks": [a.0], "at": 1_000})).unwrap();
+    assert_eq!(first_difference(&whole, &volume_heard(&e, a)), None);
+}
+
+/// A clip without a volume point of its own brings its volume too: it doesn't take the points where it lands.
+#[test]
+fn a_clip_cut_by_id_without_points_brings_its_volume() {
+    let points = [(500, 0.0), (1_500, -6.0), (1_900, -9.0), (20_000, 0.0), (23_500, -30.0), (26_000, 0.0)];
+    let (mut e, a, whole) = all_cut_by_id(&[(1_000, 2_000), (4_000, 5_000)], &points);
+    e.execute("edit.paste", &json!({"tracks": [a.0], "at": 20_000})).unwrap();
+    let now = volume_heard(&e, a);
+    let there = |was: std::ops::Range<usize>, at: usize| first_difference(&whole[was.clone()], &now[at..at + was.len()]);
+    // The clip with points, the one without, and what lies between them where they land.
+    assert_eq!([there(1_000..2_000, 20_000), there(4_000..5_000, 23_000), there(21_000..23_000, 21_000)], [None; 3]);
+}
