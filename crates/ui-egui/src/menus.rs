@@ -154,6 +154,7 @@ pub const UI_COMMANDS: &[(&str, &str, &str, Option<&str>)] = &[
     ("ui.insert_slots", "Insert Slots Layout", "", None),
     ("ui.undo_levels", "Levels of Undo", "", None),
     ("ui.sends_default", "Sends Default to", "", None),
+    ("ui.f11_wait_for_note", "Use F11 for Wait for Note", "", None),
     ("ui.link_record_play_faders", "Link Record and Play Faders", "", None),
     ("ui.src_quality", "Sample Rate Conversion Quality", "", None),
     ("ui.loop_record_new_playlists", "Create New Playlists when Loop Recording", "", None),
@@ -1628,6 +1629,15 @@ pub fn run_ui_command(app: &mut SoundApp, id: &str, p: &Value) -> Option<Result<
             };
             app.ui.sends_default = level;
             json!({"level": level.id()})
+        }
+        "ui.f11_wait_for_note" => {
+            // No `value` reads the setting back.
+            match p.get("value") {
+                None => {}
+                Some(Value::Bool(on)) => app.ui.f11_wait_for_note = *on,
+                Some(other) => return Some(Err(format!("value must be true or false, not {other}"))),
+            }
+            json!({"value": app.ui.f11_wait_for_note})
         }
         "ui.link_record_play_faders" => return Some(link_record_play_faders(app, p)),
         "ui.loop_record_new_playlists" => {

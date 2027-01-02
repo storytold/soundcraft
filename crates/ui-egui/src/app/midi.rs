@@ -333,9 +333,11 @@ impl SoundApp {
         // From here on what is played belongs to the pass, also what the audio engine takes in
         // before it hears of the pass or has started the transport for it.
         if let Some(m) = &self.midi_inputs {
-            match start {
-                Some(at) => m.feed().begin_pass_from(at),
-                None => m.feed().begin_pass(),
+            // Wait for Note: the pass begins with the event that started it.
+            match (self.note_start, start) {
+                (Some(at), _) => m.feed().begin_pass_on_event(at),
+                (None, Some(at)) => m.feed().begin_pass_from(at),
+                (None, None) => m.feed().begin_pass(),
             }
         }
     }
@@ -2060,6 +2062,122 @@ mod tests {
             let r = app.run("event.retrospective_record", json!({})).unwrap();
             assert_eq!(r["recorded"], 0);
             assert!(clips(&app, keys).is_empty());
+        }
+
+        /// Wait for Note: the transport stands still while it waits, so the last playback stays
+        /// for Retrospective Record, also through a wait that Stop cancels. The pass that a note
+        /// starts is a record pass: it lets that playback go, as a Record from stop does.
+        #[test]
+        fn the_last_playback_stays_through_a_wait_for_note_until_a_note_starts_the_pass() {
+            let (mut app, keys, _) = app();
+            app.midi_inputs = Some(soundcraft_playback::midi::MidiInputs::with_port_names(Vec::new(), vec!["Keys".into()]));
+            app.run("options.wait_for_note", json!({"value": true})).unwrap();
+            let ctx = egui::Context::default();
+            let arm = |app: &mut SoundApp| {
+                app.run("transport.record_ready", json!({})).unwrap();
+                app.handle_transport(0.0);
+                app.service_wait_for_note(&ctx);
+                assert!(app.waiting_for_note(), "{}", app.ui.status);
+            };
+            app.retro.begin(0, None);
+            app.retro.keep(&[ev(24_000, 0x90, 60, 100), ev(36_000, 0x80, 60, 0)]);
+            app.retro.end(48_000);
+            arm(&mut app);
+            app.run("transport.stop", json!({})).unwrap();
+            app.handle_transport(0.0);
+            app.service_wait_for_note(&ctx);
+            assert!(!app.record_ready() && !app.retro.is_empty(), "Stop while waiting leaves the last playback");
+            arm(&mut app);
+            let feed = std::sync::Arc::clone(app.midi_inputs.as_ref().unwrap().feed());
+            feed.receive(feed.ports().assign("Keys"), &[0x90, 62, 100]);
+            app.service_wait_for_note(&ctx);
+            assert!(app.engine.transport.recording, "the note starts the pass: {}", app.ui.status);
+            assert!(app.retro.is_empty(), "a record pass lets the last playback go");
+            app.run("transport.stop", json!({})).unwrap();
+            app.handle_transport(0.0);
+            let clips_before = clips(&app, keys).len();
+            let r = app.run("event.retrospective_record", json!({})).unwrap();
+            assert_eq!(r["recorded"], 0, "{r}");
+            assert_eq!(clips(&app, keys).len(), clips_before, "no clip of the earlier playback");
+        }
+
+        /// A punch-out while the transport plays on starts Retrospective Record over from there,
+        /// the same whether Record or a note (Wait for Note) started the pass: in a line, the clip
+        /// made after Stop spans the punch-out to Stop; round a Loop Record loop, it is the loop,
+        /// from the loop start (the take punched out of it is held in it).
+        #[test]
+        fn after_a_punch_out_the_clip_starts_at_the_punch_out_also_in_a_pass_a_note_started() {
+            for (by_note, selected) in [(false, false), (true, false), (false, true), (true, true)] {
+                let engine = soundcraft_engine::Engine::default();
+                let player = soundcraft_playback::Player::new(engine.session_arc());
+                let mut app = SoundApp::new(engine, Some(player), Services::default());
+                let keys = TrackId(app.run("track.new", json!({"kind": "instrument", "name": "Keys"})).unwrap()["tracks"][0].as_u64().unwrap());
+                app.run("mix.record_arm", json!({"tracks": [keys.0], "value": true})).unwrap();
+                app.run("track.output", json!({"tracks": [keys.0], "output": "none"})).unwrap();
+                app.midi_inputs = Some(soundcraft_playback::midi::MidiInputs::with_port_names(Vec::new(), vec!["Keys".into()]));
+                app.attach_midi(app.player.as_ref().unwrap());
+                app.run("transport.locate", json!({"at": 48_000})).unwrap();
+                if selected {
+                    // A selection played round a loop before (Loop Playback stays on).
+                    app.run("edit.select", json!({"start": 48_000, "end": 144_000})).unwrap();
+                    app.run("options.loop_playback", json!({"value": true})).unwrap();
+                    app.run("options.loop_record", json!({"value": true})).unwrap();
+                }
+                app.handle_transport(0.0);
+                let ctx = egui::Context::default();
+                let feed = std::sync::Arc::clone(app.midi_inputs.as_ref().unwrap().feed());
+                let port = feed.ports().assign("Keys");
+                let frames = |app: &mut SoundApp, ms: u64| {
+                    let until = std::time::Instant::now() + std::time::Duration::from_millis(ms);
+                    while std::time::Instant::now() < until {
+                        std::thread::sleep(std::time::Duration::from_millis(5));
+                        app.handle_transport(0.005);
+                        app.service_midi(0.005);
+                        app.service_wait_for_note(&ctx);
+                    }
+                };
+                if by_note {
+                    app.run("options.wait_for_note", json!({"value": true})).unwrap();
+                    app.run("transport.record_ready", json!({})).unwrap();
+                    frames(&mut app, 50);
+                    assert!(app.waiting_for_note(), "{}", app.ui.status);
+                    feed.receive(port, &[0x90, 50, 100]);
+                } else {
+                    app.run("transport.record", json!({})).unwrap();
+                    frames(&mut app, 30);
+                    feed.receive(port, &[0x90, 50, 100]);
+                }
+                frames(&mut app, 300);
+                assert!(app.engine.transport.recording, "by note {by_note}: {}", app.ui.status);
+                app.run("transport.record", json!({})).unwrap();
+                frames(&mut app, 20);
+                assert!(app.is_playing() && !app.engine.transport.recording, "by note {by_note}");
+                let punched_out = app.retro.pass.map(|(from, _)| from);
+                // The key played in the pass is let go after the punch-out.
+                feed.receive(port, &[0x80, 50, 0]);
+                frames(&mut app, 30);
+                for n in [53u8, 55, 57] {
+                    feed.receive(port, &[0x90, n, 100]);
+                    frames(&mut app, 60);
+                    feed.receive(port, &[0x80, n, 0]);
+                    frames(&mut app, 60);
+                }
+                app.run("transport.stop", json!({})).unwrap();
+                frames(&mut app, 50);
+                let r = app.run("event.retrospective_record", json!({})).unwrap();
+                let c = clips(&app, keys);
+                let what = format!("by note {by_note}, loop {selected}: punched out at {punched_out:?}, {r}, clips {c:?}");
+                assert!(r["recorded"].as_u64().is_some_and(|n| n >= 3), "{what}");
+                let last = c.last().expect("a clip");
+                if selected {
+                    assert_eq!((last.0, last.1), (48_000, 96_000), "the loop: {what}");
+                } else {
+                    // From the punch-out, or a note heard just before it.
+                    let out = punched_out.expect("the buffer starts over at the punch-out");
+                    assert!((out - 2_400..=out).contains(&last.0), "{what}");
+                    assert!(last.2.len() >= 3, "{what}");
+                }
+            }
         }
 
         #[test]

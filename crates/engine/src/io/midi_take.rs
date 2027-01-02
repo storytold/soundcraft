@@ -514,9 +514,15 @@ impl MidiRecordInput {
         self.track
     }
 
-    /// The input it records from.
+    /// The MIDI input the track records from.
     pub fn route(&self) -> &Route {
         &self.route
+    }
+
+    /// Whether the pass records a message with this `status` byte: the Input Filter, as it was
+    /// when the pass started, lets its kind through.
+    pub fn records(&self, status: u8) -> bool {
+        !self.filter[usize::from(status >> 4)]
     }
 }
 

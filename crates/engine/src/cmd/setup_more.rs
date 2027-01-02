@@ -806,6 +806,10 @@ fn click_countoff(e: &mut Engine, p: &Value) -> Result<Value> {
         }
         if let Some(value) = countoff {
             edit.countoff = value;
+            if value {
+                // Not both: see `options::countoff`.
+                edit.set_flag(super::options::WAIT_FOR_NOTE, false);
+            }
         }
         if let Some(value) = bars {
             edit.countoff_bars = value;

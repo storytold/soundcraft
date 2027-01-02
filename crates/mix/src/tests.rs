@@ -5695,6 +5695,18 @@ fn surround_upmix_and_downmix_between_layouts() {
     assert!((e_ls - x(4).powi(2)).abs() < 1e-5, "Ls energy is preserved");
 }
 
+/// A send mixed straight onto a bus can follow another contribution in the same buffer.
+#[test]
+fn a_wide_send_adds_to_every_channel_only_inside_its_span() {
+    let format = ChannelFormat::Ambisonics(7);
+    let input: Vec<_> = (1..=64).map(|c| vec![c as f32 / 64.0; 3]).collect();
+    let mut bus = vec![vec![0.25; 3]; 64];
+    assert!(add_matching_send(&input, format, &mut bus, format, 1..2, 0.5));
+    for (c, channel) in bus.iter().enumerate() {
+        assert_eq!(channel.as_slice(), [0.25, 0.25 + (c + 1) as f32 / 128.0, 0.25], "channel {}", c + 1);
+    }
+}
+
 #[test]
 fn every_channel_of_a_higher_order_ambisonics_track_reaches_its_bus() {
     for order in 1..=7 {
@@ -8694,6 +8706,31 @@ fn a_lost_ports_controllers_are_reset_and_the_other_ports_kept() {
     // A port that set no controller changes nothing; neither does the same port again.
     eng.midi_lost = midi_port_bit(5) | midi_port_bit(0);
     render_block(&mut eng, &s, 1024);
+    assert!(heard.lock().unwrap().is_empty());
+}
+
+/// A start that keeps what is played live ([`MixEngine::start_at`]) resets the instrument's
+/// controllers to the clips' values, then sends the live ones again: a bend held while the
+/// transport starts is not undone.
+#[test]
+fn a_start_that_keeps_live_input_sends_its_controllers_again() {
+    let (s, _, mut eng, heard) = ears_session();
+    let ev = |status, data1, data2| LiveMidi { offset: 0, port: 0, status, data1, data2, echo: false };
+    // Stopped: a bend, then the mod wheel.
+    eng.monitor_only = true;
+    eng.midi.extend([ev(0xE0, 0, 0x7F), ev(0xB0, 1, 90)]);
+    render_block(&mut eng, &s, 0);
+    eng.midi.clear();
+    heard.lock().unwrap().clear();
+    // The transport starts at the same place.
+    eng.monitor_only = false;
+    eng.start_at(0);
+    render_block(&mut eng, &s, 0);
+    let resets = (0..16u8).map(|channel| (0, [0xB0 | channel, 121, 0]));
+    let expected: Vec<_> = resets.chain([(0, [0xE0, 0, 0x7F]), (0, [0xB0, 1, 90])]).collect();
+    assert_eq!(std::mem::take(&mut *heard.lock().unwrap()), expected);
+    // Only the first block of the pass sends them.
+    render_block(&mut eng, &s, 512);
     assert!(heard.lock().unwrap().is_empty());
 }
 

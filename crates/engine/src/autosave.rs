@@ -4933,7 +4933,9 @@ mod midi_log {
             return Pass { take: None, tracks: MidiTakeTracks::default(), sysex: Vec::new(), lost: 0, loss };
         };
         let on_timeline = |at: &Samples| (-MAX_POSITION..=MAX_POSITION).contains(at);
-        if ![Some(plan.start), plan.punch.map(|r| r.start), plan.punch.map(|r| r.end), plan.looped.map(|r| r.start), plan.looped.map(|r| r.end)]
+        // The punch after a pre-roll to an insertion point has no end.
+        let punch_end = plan.punch.map(|r| r.end).filter(|&end| end != Samples::MAX);
+        if ![Some(plan.start), plan.punch.map(|r| r.start), punch_end, plan.looped.map(|r| r.start), plan.looped.map(|r| r.end)]
             .iter()
             .flatten()
             .all(on_timeline)
@@ -7536,6 +7538,19 @@ mod tests {
         let mut e = Engine::default();
         recover_held(&mut e, &left());
         assert_eq!(played(&e), [(0, 96_000, 60_000, 72_000)]);
+    }
+
+    /// With a pre-roll and no range selected, the pass is a punch from the insertion point on, without an end.
+    #[test]
+    fn recovery_brings_back_midi_recorded_after_a_pre_roll_to_an_insertion_point() {
+        let dir = Gone(folder("autosave-midi-pre-roll"));
+        let (w, left, plan) = midi_autosave(&dir.0);
+        w.begin_midi(MidiRecording { punch: Some(soundcraft_time::Range::new(48_000, Samples::MAX)), ..plan });
+        w.midi_played(vec![key(60_000, 0x90), key(72_000, 0x80)], Vec::new(), 96_000);
+        w.flush().unwrap();
+        let mut e = Engine::default();
+        let got = recover_held(&mut e, &left());
+        assert_eq!((played(&e), got.midi_unread.len()), (vec![(48_000, 96_000, 60_000, 72_000)], 0));
     }
 
     /// What a recovery after a crash now would bring back from the folder `dir`, which its writer still holds.
