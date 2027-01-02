@@ -2280,7 +2280,6 @@ error_templates! {
     "`{name}` has more than a day of clips to scan" => "`{name}` hat mehr als einen Tag an Clips zu durchsuchen",
     "`{name}` has no parameter `{param}`" => "`{name}` hat keinen Parameter `{param}`",
     "`{name}` has no parameter(s): {list}" => "`{name}` hat diese Parameter nicht: {list}",
-    "`{name}` is a hosted plugin; AudioSuite runs built-in plugins only (engine.plugins)" => "`{name}` ist ein externes Plug-in; AudioSuite führt nur eingebaute Plug-ins aus (engine.plugins)",
     "`{name}` is not a Video track" => "`{name}` ist keine Videospur",
     "`{name}` is not a built-in instrument" => "`{name}` ist kein eingebautes Instrument",
     "`{name}` is used by {n} clip{plural} on the timeline; pass `with_clips: true` to remove them too" => "`{name}` wird von {n} Clip{plural} in der Zeitleiste verwendet; mit `with_clips: true` werden sie mitentfernt",

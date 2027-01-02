@@ -2163,7 +2163,6 @@ error_templates! {
 "`{k}` must be a number" => "`{k}` on oltava luku",
 "`{k}` must be a whole number from 0 to {max}" => "`{k}` on oltava kokonaisluku väliltä 0–{max}",
 "`{k}` must be text" => "`{k}` on oltava tekstiä",
-"`{name}` is a hosted plugin; AudioSuite runs built-in plugins only (engine.plugins)" => "`{name}` on isännöity laajennus; AudioSuite ajaa vain sisäisiä laajennuksia (engine.plugins)",
 "`{path}` has no track named `{n}`" => "tiedostossa `{path}` ei ole raitaa nimeltä `{n}`",
 "`{plugin}` has no parameter `{k}`" => "laajennuksella `{plugin}` ei ole parametria `{k}`",
 "`{plugin}` is not an instrument" => "`{plugin}` ei ole soitin",
