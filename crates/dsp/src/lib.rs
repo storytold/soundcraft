@@ -761,6 +761,11 @@ pub trait PluginStateReader: Send {
     fn save_base_state(&mut self) -> Option<Vec<u8>> {
         self.save_state()
     }
+    /// The plugin's own values of the parameters the mixer holds under such a lane, by id: what they return to. Costs
+    /// nothing and sends the plugin nothing. Empty for a reader that can't tell.
+    fn held_bases(&mut self) -> Vec<(&'static str, f32)> {
+        Vec::new()
+    }
 }
 
 impl<F: FnMut() -> Option<Vec<u8>> + Send> PluginStateReader for F {

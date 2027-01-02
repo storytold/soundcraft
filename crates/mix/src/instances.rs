@@ -191,10 +191,13 @@ pub struct NewInstance {
 }
 
 impl NewInstance {
-    /// For one made from another state than the one stored: that state holds these stored values.
-    pub fn has(&mut self, values: &[(&'static str, f32)]) {
+    /// For one made from another state than the one stored: that state holds these stored values, and `own` are the
+    /// plugin's own ones it holds a lane's value for.
+    pub fn has(&mut self, values: &[(&'static str, f32)], own: &[(&'static str, f32)]) {
         let values = values.iter().map(|(id, v)| ((*id).to_string(), *v)).collect();
-        self.values = Arc::new(LiveValues::new(self.plugin.info().params, values));
+        let mut values = LiveValues::new(self.plugin.info().params, values);
+        values.take_own(|id| own.iter().find(|(own, _)| *own == id).map(|(_, v)| v));
+        self.values = Arc::new(values);
     }
 
     /// Notes the plugin's own values, which it gets back when the session no longer stores one. For a
@@ -220,7 +223,11 @@ impl NewInstance {
     /// there, which it was made from.
     pub(crate) fn settle(&mut self, s: &Session, track: TrackId, slot: usize) {
         if !self.refused_state {
-            self.values = Arc::new(LiveValues::new(self.plugin.info().params, settled_values(s, track, slot)));
+            let mut values = LiveValues::new(self.plugin.info().params, settled_values(s, track, slot));
+            if let Some(ins) = s.track(track).and_then(|t| insert(t, slot)) {
+                values.take_own(|id| ins.own_params.get(id));
+            }
+            self.values = Arc::new(values);
         }
     }
 }

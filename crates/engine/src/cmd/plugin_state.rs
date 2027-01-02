@@ -15,7 +15,7 @@ pub fn specs() -> Vec<CommandSpec> {
         label: "Store Plugin State",
         menu: &[],
         shortcut: None,
-        params: "{track, slot: index from 0 | letter from \"a\" | \"instrument\", state: base64 | null, generation?: n, edited?: bool = true, values?: {id: number}, params?: {id: number}} → {bytes, stored}. With `generation` (the live instance's, as the player reports it) the state is what that instance holds, and neither it nor `params` is stored if the slot has since been given another state; without it the state replaces the slot's and the player loads it into a new instance. `edited: false` (with `generation`) says nobody changed the plugin since its state was last read, so it only wrote the same settings differently: a frozen track stays frozen. `values`, used only with `generation`, are the stored values that instance had played with when its state was read (as the player reports them): the session notes that the state holds those that are still stored, and an instance made from it later is not sent them again. `params` keys are parameter ids as strings (a numeric hosted id is written as its decimal text); unknown ids and non-finite values are errors, values are clamped and rounded like mix.insert_params. Unlike mix.insert_params, a key is only the exact id and a value only a number, never a name or text: this is the app's capture path, which has both; names and text go through mix.insert_params. The state is not undoable and not journaled (states can be large). `params`, when a value changes, is stored in that same edit as one undo step and is not journaled.",
+        params: "{track, slot: index from 0 | letter from \"a\" | \"instrument\", state: base64 | null, generation?: n, edited?: bool = true, values?: {id: number}, own?: {id: number}, params?: {id: number}} → {bytes, stored}. With `generation` (the live instance's, as the player reports it) the state is what that instance holds, and neither it nor `params` is stored if the slot has since been given another state; without it the state replaces the slot's and the player loads it into a new instance. `edited: false` (with `generation`) says nobody changed the plugin since its state was last read, so it only wrote the same settings differently: a frozen track stays frozen. `values`, used only with `generation`, are the stored values that instance had played with when its state was read (as the player reports them): the session notes that the state holds those that are still stored, and an instance made from it later is not sent them again. `own` are the plugin's own values of parameters that automation drove when the state was read: the state can hold the automation's values for those, and the parameter goes back to its own once no automation drives it. One the insert stores a value for is left out. Without `own`, those kept with the state before go. `params` keys are parameter ids as strings (a numeric hosted id is written as its decimal text); unknown ids and non-finite values are errors, values are clamped and rounded like mix.insert_params. Unlike mix.insert_params, a key is only the exact id and a value only a number, never a name or text: this is the app's capture path, which has both; names and text go through mix.insert_params. The state is not undoable and not journaled (states can be large). `params`, when a value changes, is stored in that same edit as one undo step and is not journaled.",
         enabled: has_tracks,
         run: CommandRun::Immediate(insert_state),
         journal: false,
@@ -85,6 +85,12 @@ impl Engine {
     }
 }
 
+/// `own` as the insert keeps it next to a state: the plugin's own values of parameters a lane drives. One the insert
+/// stores a value for returns to that.
+pub(crate) fn own_values<'a>(ins: &soundcraft_model::Insert, own: impl Iterator<Item = (&'a str, f32)>) -> std::collections::BTreeMap<String, f32> {
+    own.filter(|(id, v)| v.is_finite() && !ins.params.contains_key(*id)).map(|(id, v)| (id.to_owned(), v)).collect()
+}
+
 fn state_matches(ins: &soundcraft_model::Insert, state: Option<&[u8]>) -> bool {
     ins.state_bytes().as_deref() == state.filter(|b| !b.is_empty())
 }
@@ -151,19 +157,28 @@ fn insert_state(e: &mut Engine, p: &Value) -> Result<Value> {
         Some(Value::Object(v)) => (echo.is_some() && state.is_some()).then_some(v),
         Some(_) => return Err(bad(CMD, "`values` must be an object")),
     };
+    let writes = param_writes(e, t, slot, p)?;
+    let own = match p.get("own") {
+        None | Some(Value::Null) => Default::default(),
+        Some(Value::Object(own)) => {
+            let Some(stored) = stored_insert(e, t, slot) else { return Err(bad(CMD, "empty slot")) };
+            let own = own.iter().filter(|_| state.as_ref().is_some_and(|s| !s.is_empty()));
+            own_values(stored, own.filter(|(k, _)| writes.iter().all(|(w, _)| w != *k)).filter_map(|(k, v)| Some((k.as_str(), v.as_f64()? as f32))))
+        }
+        Some(_) => return Err(bad(CMD, "`own` must be an object")),
+    };
     // The note that the state holds them, once it is stored.
     let settled = |s: &soundcraft_model::Session| {
         let values = values?;
         soundcraft_mix::settled_flag(s, t, key.1, |id| values.get(id)?.as_f64().map(|v| v as f32))
     };
-    let writes = param_writes(e, t, slot, p)?;
     // Plugins report changes that leave their state as it was: don't modify the session for those.
     // A held parameter that actually moved is part of the same edit, so it does not publish a
     // second revision on its own.
     let (unchanged, params_changed) = {
         let Some(stored) = stored_insert(e, t, slot) else { return Err(bad(CMD, "empty slot")) };
         let params_changed = writes.iter().any(|(k, v)| stored.params.get(k).copied() != Some(*v));
-        (state_matches(stored, state.as_deref()) && !params_changed, params_changed)
+        (state_matches(stored, state.as_deref()) && stored.own_params == own && !params_changed, params_changed)
     };
     let edited = p.get("edited").and_then(Value::as_bool).unwrap_or(true);
     let same_sound = echo.is_some_and(|generation| {
@@ -171,7 +186,7 @@ fn insert_state(e: &mut Engine, p: &Value) -> Result<Value> {
         e.same_plugin_state(key, generation, stored.as_ref(), state.as_deref(), edited)
     }) && !(edited && params_changed);
     if echo.is_some() {
-        e.store_state_in_undone_steps(key, state.as_deref(), same_sound, settled);
+        e.store_state_in_undone_steps(key, state.as_deref(), &own, same_sound, settled);
     }
     if unchanged {
         if let Some(flag) = settled(e.session()) {
@@ -203,6 +218,7 @@ fn insert_state(e: &mut Engine, p: &Value) -> Result<Value> {
             Some(bytes) => ins.set_state_bytes(bytes),
             None => ins.set_state_bytes(&[]),
         }
+        ins.own_params.clone_from(&own);
         settled(s).inspect(|flag| soundcraft_mix::note_settled(s, flag))
     };
     if let Some(mut before) = undo {
@@ -218,6 +234,7 @@ fn insert_state(e: &mut Engine, p: &Value) -> Result<Value> {
                     Some(bytes) => ins.set_state_bytes(bytes),
                     None => ins.set_state_bytes(&[]),
                 }
+                ins.own_params.clone_from(&own);
             }
             if let Some(flag) = &settled {
                 soundcraft_mix::note_settled(std::sync::Arc::make_mut(doc), flag);
@@ -263,6 +280,37 @@ mod tests {
         assert_eq!(live.1, [("7".to_string(), 0.5)]);
         e.execute("edit.redo", &json!({})).unwrap();
         assert_eq!(held(&e), live);
+    }
+
+    /// The plugin's own values belong to the state they were read with: another state takes them away, and Redo has
+    /// those of the state it brings back.
+    #[test]
+    fn a_plugins_own_values_go_with_the_state_they_were_read_with() {
+        let mut e = Engine::default();
+        e.execute("track.new", &json!({"name": "A", "format": "stereo"})).unwrap();
+        let t = e.session().tracks[0].id;
+        let mut ins = soundcraft_model::Insert::new("clap:test.effect");
+        ins.params.insert("7".into(), 0.5);
+        e.session_mut().track_mut(t).unwrap().mixer.inserts[0] = Some(ins);
+        let store = |e: &mut Engine, state: &[u8], own: serde_json::Value| {
+            let p = json!({"track": t.0, "slot": 0, "state": b64::encode(state), "generation": e.state_generation(t, 0), "own": own});
+            e.execute("mix.insert_state", &p).unwrap();
+        };
+        let own = |e: &Engine| e.session().tracks[0].mixer.inserts[0].as_ref().unwrap().own_params.clone().into_iter().collect::<Vec<_>>();
+        store(&mut e, b"one", json!({"7": 1.0, "8": 0.25}));
+        assert_eq!(own(&e), [("8".to_string(), 0.25)], "the insert stores the other one");
+        store(&mut e, b"one", json!({"8": 0.75}));
+        assert_eq!(own(&e), [("8".to_string(), 0.75)], "the same state, read under another lane");
+        e.execute("mix.volume", &json!({"track": "A", "db": -3.0})).unwrap();
+        e.execute("edit.undo", &json!({})).unwrap();
+        store(&mut e, b"two", json!({"9": 2.0}));
+        e.execute("edit.redo", &json!({})).unwrap();
+        assert_eq!(own(&e), [("9".to_string(), 2.0)]);
+        store(&mut e, b"two", json!({}));
+        assert!(own(&e).is_empty(), "no lane drives it any more");
+        store(&mut e, b"two", json!({"9": 2.0}));
+        e.execute("mix.insert_state", &json!({"track": t.0, "slot": 0, "state": b64::encode(b"preset")})).unwrap();
+        assert!(own(&e).is_empty());
     }
 
     #[test]

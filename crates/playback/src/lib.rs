@@ -1585,6 +1585,12 @@ impl Player {
         self.side().captured_values((track, slot))
     }
 
+    /// The own values this slot's instance had for the parameters automation drove when its state was last read, where
+    /// the insert stores none. That state can hold the automation's values for them (`mix.insert_state`'s `own`).
+    pub fn captured_own(&self, track: TrackId, slot: usize) -> Vec<(&'static str, f32)> {
+        self.side().captured_own((track, slot))
+    }
+
     /// The plugins that said their state changed since the last call, so the session can keep
     /// changes made only in plugin editors.
     pub fn changed_states(&self) -> Vec<(TrackId, usize)> {

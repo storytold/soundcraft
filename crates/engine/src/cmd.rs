@@ -145,7 +145,7 @@ pub use edit::{locator_values, locators};
 pub(crate) use mix::{LinkedMoves, linked_inserts};
 pub use mix::{output_routes_to_track, route_to_track_destinations, route_to_track_refusal};
 pub use options::WAIT_FOR_NOTE;
-pub(crate) use plugin_state::insert_mut;
+pub(crate) use plugin_state::{insert_mut, own_values};
 pub use strip_silence::strip_silence_scan;
 pub use tab::tab_stop_ahead;
 pub use track::{can_merge_to_stereo, duplicate_group_name, group_show_only_available, group_show_only_changes, groups_suspended};

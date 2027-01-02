@@ -2971,7 +2971,7 @@ impl PluginStateReader for BaseReader {
 
     fn save_base_state(&mut self) -> Option<Vec<u8>> {
         let (info, bases) = (self.info, &self.bases);
-        let held_values = || info.params.iter().enumerate().filter_map(|(i, p)| Some((p.id, bases.get(i)?))).collect::<Vec<_>>();
+        let held_values = || held_bases(info, bases);
         // A hold can end while the plugin writes the bytes, or begin before it finishes, and one can do both in
         // between with nothing held on either side: the bytes may hold a lane's value that nothing here would put back.
         let (changes, held) = (bases.changes(), held_values());
@@ -2984,6 +2984,14 @@ impl PluginStateReader for BaseReader {
         }
         put_bases_back(info, self.rate, self.ch, data, held)
     }
+
+    fn held_bases(&mut self) -> Vec<(&'static str, f32)> {
+        held_bases(self.info, &self.bases)
+    }
+}
+
+fn held_bases(info: &'static soundcraft_dsp::PluginInfo, bases: &soundcraft_dsp::AutomationBases) -> Vec<(&'static str, f32)> {
+    info.params.iter().enumerate().filter_map(|(i, p)| Some((p.id, bases.get(i)?))).collect()
 }
 
 /// Keep the live state when copying is unsupported. Once a copy accepts targets,
@@ -3092,7 +3100,7 @@ pub(crate) struct Side {
     /// Which stored values the live instances have.
     pub(crate) values: HashMap<(TrackId, usize), Arc<soundcraft_mix::LiveValues>>,
     /// What each of those said right before its state was last read.
-    captured: HashMap<(TrackId, usize), Vec<(&'static str, f32)>>,
+    captured: HashMap<(TrackId, usize), Captured>,
     /// The values of instances that went, until the audio thread let go of them too: it must not
     /// be the one to free them.
     old_values: Vec<Arc<soundcraft_mix::LiveValues>>,
@@ -3493,19 +3501,32 @@ pub(crate) fn copy_meter_snapshot(source: &MeterSnapshot, out: &mut MeterSnapsho
     out.loudness = source.shown_loudness();
 }
 
+/// What was known of a plugin when its state was last read.
+#[derive(Debug, Clone, Default)]
+pub(crate) struct Captured {
+    /// The stored values the state holds.
+    values: Vec<(&'static str, f32)>,
+    /// The plugin's own values of parameters a lane drives, which the state holds the lane's value of.
+    own: Vec<(&'static str, f32)>,
+}
+
 /// Reads a plugin's state, and into `captured` the stored values it holds: those the plugin had
-/// played with before and still has after, as it may be given others meanwhile.
+/// played with before and still has after, as it may be given others meanwhile. Also the plugin's own values of what
+/// lanes drove before or after: the state can hold a lane's value for either, and is right with its own one too.
 fn read_state(
     r: &mut dyn PluginStateReader,
     values: Option<&Arc<soundcraft_mix::LiveValues>>,
-    captured: &mut Vec<(&'static str, f32)>,
+    captured: &mut Captured,
     base: bool,
 ) -> Option<Vec<u8>> {
     let played = || values.map(|v| v.played()).unwrap_or_default();
-    *captured = played();
+    *captured = Captured { values: played(), own: r.held_bases() };
     let data = if base { r.save_base_state() } else { r.save_state() };
     let after: HashMap<_, _> = played().into_iter().collect();
-    captured.retain(|(id, v)| after.get(id) == Some(v));
+    captured.values.retain(|(id, v)| after.get(id) == Some(v));
+    let own = r.held_bases();
+    captured.own.retain(|(id, _)| own.iter().all(|(now, _)| now != id));
+    captured.own.extend(own);
     data
 }
 
@@ -3709,7 +3730,11 @@ impl Side {
     }
 
     pub(crate) fn captured_values(&self, key: (TrackId, usize)) -> Vec<(&'static str, f32)> {
-        self.captured.get(&key).cloned().unwrap_or_default()
+        self.captured.get(&key).map(|c| c.values.clone()).unwrap_or_default()
+    }
+
+    pub(crate) fn captured_own(&self, key: (TrackId, usize)) -> Vec<(&'static str, f32)> {
+        self.captured.get(&key).map(|c| c.own.clone()).unwrap_or_default()
     }
 
     pub(crate) fn changed_states(&mut self) -> Vec<(TrackId, usize)> {
@@ -4206,7 +4231,7 @@ impl Side {
         let mut stored = HashMap::new();
         for spec in &mut specs {
             let key = (spec.track, spec.slot);
-            let mut has = Vec::new();
+            let mut has = Captured::default();
             let rewidened = self.shadow.get(&key).is_some_and(|(id, ch, _)| *id == spec.id && *ch != spec.ch)
                 && self.made_for.get(&key).copied().unwrap_or(0) == gens.get(&key).copied().unwrap_or(0);
             if rewidened
@@ -4280,7 +4305,7 @@ impl Side {
             if let (Some(m), Some(was)) = (&mut made, from_now)
                 && !m.refused_state
             {
-                m.has(&was.has);
+                m.has(&was.has.values, &was.has.own);
             }
             if made.as_ref().is_some_and(|m| m.refused_state)
                 && let Some(was) = from_now
@@ -4339,6 +4364,13 @@ impl Side {
                 }
                 slot.editor = plugin.editor();
                 slot.state = capture_reader(plugin.as_mut(), rate, spec.ch);
+                // The state it was made from holds a lane's value for these. A save can come before the mixer runs.
+                let insert = s.track(spec.track).and_then(|t| t.plugin_at(u8::try_from(spec.slot).unwrap_or(soundcraft_model::INSTRUMENT_AUTO_SLOT)));
+                for (i, p) in plugin.info().params.iter().enumerate() {
+                    if let Some(own) = values.own_before(p.id).filter(|_| insert.is_some_and(|ins| !ins.params.contains_key(p.id))) {
+                        plugin.publish_automation_base(i, Some(own));
+                    }
+                }
                 if !refused_state
                     && plan.frozen.contains(&spec.track)
                     && plan.plays_input.contains(&spec.track)
@@ -4405,8 +4437,8 @@ impl Side {
 struct Replaced {
     /// The state stored for the slot.
     state: Option<Vec<u8>>,
-    /// The stored values that are in the settings of now.
-    has: Vec<(&'static str, f32)>,
+    /// The stored values that are in the settings of now, and the plugin's own ones of what lanes drive.
+    has: Captured,
 }
 
 struct PreparedSlots {
