@@ -124,6 +124,7 @@ impl SoundApp {
             auditioning: false,
             lost_shown: 0,
             take_plan: None,
+            take_inputs: Vec::new(),
             record_alignment_pending: false,
             punch_tail_deadline: None,
             pass_dropouts: 0,
@@ -204,8 +205,10 @@ impl SoundApp {
             palette: palette::PaletteState::default(),
             preferences: preferences::PreferencesState::default(),
             forward: None,
+            escape_for_main: false,
             text_focused_in_other_window: false,
             video_window: video_window::SeparateState::default(),
+            native_plugins: Default::default(),
             pending_send_pre_fader: HashMap::new(),
             song_start_warning_doc: None,
             edit_scroll_into_view: None,
@@ -505,6 +508,7 @@ impl SoundApp {
         // Saved preferences are read as they are: a record offset out of range would place every
         // take that far off, and a punch would wait that long for it.
         self.ui.record_offset = self.ui.record_offset.clamp(-crate::RECORD_OFFSET_LIMIT, crate::RECORD_OFFSET_LIMIT);
+        self.ui.input_offsets = crate::input_offsets::sanitized(&self.ui.input_offsets);
         self.follow_record_offset();
         // A saved state (a hand-edited `ui.json`) can hold more than the menu keeps: keep the newest
         // (the list is newest first) and have the host save the corrected list.
@@ -535,7 +539,8 @@ impl SoundApp {
         let mix_seen = |i: &egui::InputState| {
             self.ui.mix_separate && i.raw.viewports.get(&crate::mix_window::separate_viewport()).is_some_and(|mix| mix.visible() != Some(false))
         };
-        let hidden = ctx.input(|i| i.viewport().visible() == Some(false) && !mix_seen(i));
+        let plugin_seen = |i: &egui::InputState| i.raw.viewports.iter().any(|(id, w)| self.native_plugins.has(*id) && w.visible() != Some(false));
+        let hidden = ctx.input(|i| i.viewport().visible() == Some(false) && !mix_seen(i) && !plugin_seen(i));
         self.window_hidden = hidden;
         if hidden {
             self.pointer_down = false;
@@ -653,7 +658,7 @@ impl SoundApp {
         self.await_output();
         self.say_unasked_settings();
         // While hidden the pointer state is stale (see above): a held audition ends.
-        self.follow_auditions(!hidden && ctx.input(|i| i.pointer.any_down()));
+        self.follow_auditions(!hidden && (ctx.input(|i| i.pointer.any_down()) || self.native_plugins.pointer_down(ctx)));
         // Auditions go after the session that has their track.
         self.forward_auditions_in_frame();
         self.open_inserted();
@@ -1033,6 +1038,12 @@ impl SoundApp {
                 p.set_auditions(self.engine.auditions());
             }
         }
+    }
+
+    /// Whether a text field has the keyboard in a window other than the main one, which the macOS menu bar leaves the
+    /// editing keys to.
+    pub fn types_in_other_window(&self) -> bool {
+        self.ui.mix_separate && self.text_focused_in_other_window || self.native_plugins.text_focused()
     }
 
     /// Ends the open undo step when this pass of a window (the main window, Mix or a tool, each with its own

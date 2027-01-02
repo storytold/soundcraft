@@ -3259,7 +3259,7 @@ fn stop_a_take(app: &mut SoundApp, media: &std::path::Path, track: TrackId, name
         placement_offset: 0,
         record_offset: 0,
         rate: 48_000,
-        takes: vec![Take { track, path, channels: 1, bus: false }],
+        takes: vec![Take { track, path, channels: 1, bus: false, input_offset: 0 }],
         new_playlists: false,
         placed: Vec::new(),
     });
