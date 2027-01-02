@@ -127,6 +127,7 @@ pub mod loopback;
 pub mod midi;
 pub mod record;
 mod record_clock;
+mod ring_out;
 
 #[cfg(not(target_arch = "wasm32"))]
 pub mod headless;
@@ -377,6 +378,8 @@ enum Cmd {
         at: i64,
     },
     Stop,
+    /// Cut what rings on after a Stop.
+    CutTails,
     Locate(Samples),
     /// Auditions queued before this place in the audition queue never sound
     /// ([`audition::AuditionQueue::cut`]): sent just ahead of a Play, Stop or Locate, which cancels them.
@@ -400,6 +403,8 @@ struct Shared {
     /// asked for since is in [`Player::asked`].
     position: AtomicI64,
     playing: AtomicBool,
+    /// Whether a tail rings out after a stop.
+    ringing: AtomicBool,
     /// Speed × 1000.
     speed: AtomicU32,
     meters: Mutex<MeterSnapshot>,
@@ -435,6 +440,7 @@ impl Shared {
         Arc::new(Shared {
             position: AtomicI64::new(0),
             playing: AtomicBool::new(false),
+            ringing: AtomicBool::new(false),
             speed: AtomicU32::new(1000),
             meters: Mutex::new(MeterSnapshot::with_room()),
             event_start: AtomicI64::new(i64::MIN),
@@ -2157,7 +2163,19 @@ impl Player {
         self.side().give_busses(&self.tx, taps);
     }
 
-    /// Stop. Auditions sent before this never sound after it, even when they reach the audio
+    /// Cut what still rings on after a Stop: what is played next is another programme.
+    pub fn cut_tails(&self) {
+        let mut side = self.side();
+        side.seal_publication();
+        let _ = self.tx.send(Cmd::CutTails);
+    }
+
+    /// Whether what played before the last stop still rings out.
+    pub fn tail_rings(&self) -> bool {
+        self.shared.ringing.load(Ordering::Relaxed)
+    }
+
+    /// Stop. Reverbs, delays and released notes ring out; another Stop cuts them. Auditions sent before this never sound after it, even when they reach the audio
     /// thread in the same callback as the Stop. A preview ends too.
     pub fn stop(&self) {
         self.stop_preview();

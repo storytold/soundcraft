@@ -1,3 +1,4 @@
+use super::ring_out::RingOut;
 use super::{
     Arc, AtomicBool, AtomicU32, Auditions, BLOCK, BTreeMap, Cmd, HashMap, HashSet, MAX_MAIN_CHANNELS, MeterSnapshot, MixEngine, Ordering,
     OutputTrouble, Plugin, PluginEditor, PluginStateReader, PluginStates, PreparedInstance, PreparedPathPdc, Range, ReadState, Receiver, Samples,
@@ -412,6 +413,10 @@ pub(crate) struct AudioState {
     /// Whether the render has gone round the loop since Play or Locate.
     wrapped: bool,
     playing: bool,
+    /// What sounded when the transport stopped, while it still rings.
+    ring: Option<RingOut>,
+    /// A tail was ended while something was heard live, which auxes, folders and masters may still hold some of.
+    tail_left: bool,
     rendered_since_reset: bool,
     path_transfer: Option<(PathTransfer, Arc<PublicationSlot>)>,
     end: Option<Samples>,
@@ -465,6 +470,8 @@ pub(crate) struct AudioState {
     /// holds is from before anyone listened, so the first callback that reads it again drops it
     /// ([`record::InputRing::clear`]).
     input_unread: bool,
+    /// Something but playback and its tail is heard: a monitored input, a keyboard, an audition.
+    live: bool,
     recording: bool,
     /// This block is the first of a play that started with recording on.
     pub(crate) started_now: bool,
@@ -704,6 +711,8 @@ impl AudioState {
             rounds_ahead: 0,
             wrapped: false,
             playing: false,
+            ring: None,
+            tail_left: false,
             rendered_since_reset: false,
             path_transfer: None,
             end: None,
@@ -734,6 +743,7 @@ impl AudioState {
             input: None,
             one_interface: false,
             input_unread: false,
+            live: false,
             recording: false,
             started_now: false,
             midi_only: false,
@@ -1028,6 +1038,7 @@ impl AudioState {
                     self.midi_stopped = None;
                     self.midi_waiting = None;
                     self.playing = true;
+                    self.ring = None;
                     self.drop_waiting();
                     self.rendered_since_reset = false;
                     self.mix.reset();
@@ -1053,13 +1064,20 @@ impl AudioState {
                     self.midi_stopped_loop = self.looped;
                     self.midi_stopped_end = self.pass_end();
                     self.midi_waiting = None;
-                    self.playing = false;
+                    let stopped = std::mem::replace(&mut self.playing, false);
                     self.pos = self.shown();
                     self.end = None;
                     self.looped = None;
-                    self.drop_waiting();
-                    self.rendered_since_reset = false;
-                    self.mix.reset();
+                    self.ring_out(stopped);
+                }
+                Cmd::CutTails => {
+                    // Also what is left where something is heard live, past the longest tail.
+                    let left = std::mem::take(&mut self.tail_left) && !self.playing;
+                    if self.ring.take().is_some() || left {
+                        self.drop_waiting();
+                        self.rendered_since_reset = false;
+                        self.mix.reset();
+                    }
                 }
                 Cmd::Locate(at) => {
                     self.midi_held.clear();
@@ -1083,9 +1101,15 @@ impl AudioState {
                     self.heard_from = at;
                     self.wrapped = false;
                     self.started = (at, self.laps);
-                    self.drop_waiting();
-                    self.rendered_since_reset = false;
-                    self.mix.reset();
+                    if self.ring.is_some() {
+                        // Stopped: the tail rings on wherever the playhead goes.
+                        self.next = at;
+                        self.mix.release_auditions();
+                    } else {
+                        self.drop_waiting();
+                        self.rendered_since_reset = false;
+                        self.mix.reset();
+                    }
                 }
             }
         }
@@ -1108,6 +1132,39 @@ impl AudioState {
             if let Some(taken) = &self.taken {
                 // Last: once the app sees this count, it goes by what is stored above.
                 taken.fetch_add(answered, Ordering::Release);
+            }
+        }
+    }
+
+    /// A Stop: when it ended playback (`stopped`), what sounded goes on as a tail. Otherwise it cuts a tail that rings.
+    fn ring_out(&mut self, stopped: bool) {
+        // The Stop that follows playback's own end leaves the tail; any other that comes while it rings cuts it.
+        let same = self.ring.as_mut().is_some_and(|r| std::mem::take(&mut r.stop_to_come));
+        if same {
+            self.next = self.pos;
+            self.mix.release_auditions();
+        } else {
+            // What waits for the rate filter is the start of the tail, which jumps without it. Not when
+            // something is recorded or heard live: that would come late.
+            let mut at = self.next;
+            if !stopped || self.live || self.recording {
+                self.drop_waiting();
+                at = self.pos;
+            }
+            self.next = self.pos;
+            self.rounds_ahead = 0;
+            if stopped {
+                self.ring = Some(RingOut::new(at, false));
+                self.mix.release_auditions();
+                // The meters go on with the tail, not with the last peak before it.
+                self.unsent.silence();
+                if let Ok(mut m) = self.shared.meters.try_lock() {
+                    m.silence();
+                }
+            } else {
+                self.ring = None;
+                self.rendered_since_reset = false;
+                self.mix.reset();
             }
         }
     }
@@ -1267,7 +1324,7 @@ impl AudioState {
         let old = match transfer {
             PathTransfer::Pending(change) => {
                 let old = self.mix.replace_path_pdc(change.0);
-                if self.playing && self.rendered_since_reset {
+                if (self.playing || self.ring.is_some()) && self.rendered_since_reset {
                     self.mix.warm_path_pdc_on_edit();
                 }
                 let Some(old) = old else { return };
@@ -1742,10 +1799,11 @@ impl AudioState {
     fn render_ahead(&mut self, step: f64, ahead: usize, left: usize, demand: usize, monitoring: bool) -> bool {
         let mut rendered = false;
         while self.read as usize + ahead >= self.pending_len {
-            // The frames before the end are all played before the transport stops. The filter reads
-            // silence after them.
-            let waits = (self.read as usize) < self.pending_len;
-            if (!self.playing && !monitoring) || (waits && self.at_end()) {
+            // While something is recorded or heard live, the frames before the end are all played before the
+            // transport stops, and the filter reads silence after them. Otherwise it reads the start of the tail.
+            let waits = (self.read as usize) < self.pending_len && (self.live || self.recording);
+            // Playback may have ended in this very fill, and its tail begun.
+            if (!self.playing && !monitoring && self.ring.is_none()) || (waits && self.at_end()) {
                 break;
             }
             let last = (self.read + step * left as f64) as usize;
@@ -1874,7 +1932,8 @@ impl AudioState {
                     self.midi_stopped_loop = None;
                     self.midi_stopped_end = self.end;
                 }
-                self.move_playhead();
+                // At the end, also when the last frames before it still wait to be played.
+                self.pos = e;
                 if self.playing {
                     self.read_before_mark();
                     if let Some(feed) = &self.midi {
@@ -1883,9 +1942,10 @@ impl AudioState {
                 }
                 self.playing = false;
                 self.pos = self.shown();
+                self.shared.position.store(self.pos, Ordering::Relaxed);
                 self.end = None;
                 self.shared.playing.store(false, Ordering::Relaxed);
-                n = 0;
+                self.ring = Some(RingOut::new(e, true));
             } else {
                 n = n.min(usize::try_from(e - self.next).unwrap_or(BLOCK));
             }
@@ -1914,9 +1974,19 @@ impl AudioState {
         // Loop Record needs the punch only for pre-roll. After a wrap a late bus still holds the end of the last round.
         self.mix.punch = self.punch.filter(|p| !self.wrapped || self.looped != Some(*p));
         self.install_render_path();
-        self.mix.render_prepared(&self.session, self.next, n, &mut self.pending);
+        self.mix.ringing = self.ring.is_some();
+        self.mix.hush_generators = self.ring.is_some() && !self.live;
+        // What is heard live goes by the automation where the playhead is.
+        let at = self.ring.as_ref().filter(|_| !self.live).map_or(self.next, |r| r.at);
+        self.mix.render_prepared(&self.session, at, n, &mut self.pending);
+        if let Some(ring) = &mut self.ring
+            && let Some((from, to)) = ring.rendered(self.mix.output_peak(n), n, self.session.sample_rate.as_f64(), self.live)
+        {
+            soundcraft_mix::fade(&mut self.pending, from, to, n);
+            self.mix.fade_hardware_output(from, to, n);
+        }
         self.record_busses(n);
-        self.rendered_since_reset = self.playing;
+        self.rendered_since_reset = self.playing || self.ring.is_some();
         // The block played the auditions.
         self.mix.audition.clear();
         self.mix.audition_lost = false;
@@ -2250,7 +2320,19 @@ impl AudioState {
             // Reading it again: what is queued is from before anyone listened.
             ring.clear();
         }
-        let monitoring = midi_live || auditioning || audio_monitoring;
+        self.live = midi_live || auditioning || audio_monitoring;
+        if self.ring.as_ref().is_some_and(|r| r.over) {
+            self.ring = None;
+            if self.live {
+                // A reset would cut what else is heard.
+                self.mix.end_tail(&self.session);
+                self.tail_left = true;
+            } else {
+                self.mix.reset();
+            }
+        }
+        self.shared.ringing.store(self.ring.is_some(), Ordering::Relaxed);
+        let monitoring = self.live || self.ring.is_some();
         if !self.playing && !monitoring {
             // Plugins whose editor changed a parameter (CLAP `request_flush`) apply it without
             // processing audio. Nothing is rendered here, so every plugin that asked is flushed.
@@ -2265,6 +2347,9 @@ impl AudioState {
             // Tracks that were hearing their input drop what their delay compensation still
             // holds of it, so monitoring that starts again does not replay it; others keep theirs.
             self.mix.forget_live_input();
+            if std::mem::take(&mut self.tail_left) {
+                self.mix.reset();
+            }
             // Rendered frames not yet played are stale too: monitoring that starts again begins fresh.
             self.drop_waiting();
             out.iter_mut().for_each(|x| *x = 0.0);
@@ -2298,7 +2383,7 @@ impl AudioState {
         for (i, frame) in out.chunks_mut(channels).enumerate() {
             rendered |= self.render_ahead(step, ahead, callback_frames.saturating_sub(i + 1), demand, monitoring);
             first_latency.get_or_insert(self.waiting_latency());
-            let sounding = self.playing || monitoring;
+            let sounding = self.playing || monitoring || self.ring.is_some();
             if sounding {
                 self.line.aim(self.read, step, ahead);
                 self.read += step;

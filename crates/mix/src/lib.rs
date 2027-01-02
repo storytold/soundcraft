@@ -442,6 +442,11 @@ pub struct MixEngine {
     pub audition_lost: bool,
     /// Transport stopped: only monitored inputs sound (no clips).
     pub monitor_only: bool,
+    /// The transport stopped a moment ago and what sounded rings out: with `monitor_only`, every
+    /// instrument renders too, so the notes it was told to let go of are heard to their end.
+    pub ringing: bool,
+    /// Signal generators on tracks make no sound: a stopped transport only rings out.
+    pub hush_generators: bool,
     /// Recording: plug-ins see a recording transport. Input-monitored tracks hear their input;
     /// record-armed tracks do too with Options > Monitor Input on Record-Enabled Tracks, and are
     /// silent where they record with it off (see `punch`), except the audio tracks of a
@@ -529,6 +534,14 @@ fn moves_hosted_knobs(t: &Track, first: bool) -> bool {
     };
     let controllers = |c: &Clip| matches!(&c.content, ClipContent::Midi { sequence } if !sequence.ctrls.is_empty());
     t.automation.iter().any(lane) || instrument && t.clips().iter().any(controllers)
+}
+
+/// Take `channels` from gain `from` to `to` over their first `frames` frames.
+pub fn fade(channels: &mut [Vec<f32>], from: f32, to: f32, frames: usize) {
+    let step = (to - from) / frames.max(1) as f32;
+    for c in channels {
+        c.iter_mut().take(frames).enumerate().for_each(|(i, x)| *x *= from + step * i as f32);
+    }
 }
 
 /// A solo mutes some tracks: one is on, in Solo In Place. In AFL and PFL nothing is muted by it, so a
@@ -654,6 +667,8 @@ impl MixEngine {
             audition: Vec::new(),
             audition_lost: false,
             monitor_only: false,
+            ringing: false,
+            hush_generators: false,
             recording: false,
             midi_only: false,
             punch: None,
@@ -847,6 +862,44 @@ impl MixEngine {
         }
     }
 
+    /// Take the output paths' channels from gain `from` to `to` over the block just rendered.
+    pub fn fade_hardware_output(&mut self, from: f32, to: f32, frames: usize) {
+        fade(&mut self.physical, from, to, frames);
+    }
+
+    /// The loudest sample of the block just rendered, in the main mix or on an output path.
+    pub fn output_peak(&self, frames: usize) -> f32 {
+        strip::loudest(&self.main, frames).max(strip::loudest(&self.physical, frames))
+    }
+
+    /// Let go of the notes the editor auditions, and leave everything else sounding. Never allocates.
+    pub fn release_auditions(&mut self) {
+        for st in self.strips.values_mut().filter(|st| st.live.auditioning()) {
+            match &mut st.instrument {
+                Some(i) => st.live.release_auditions(i.plugin.as_mut()),
+                None => _ = st.live.drop_auditions(None),
+            }
+        }
+    }
+
+    /// The tail that rings out is over, but something is heard live: reset the tracks that have no part in that, so
+    /// that nothing of the tail goes on in them. Auxes, folders and masters may carry both, and are left as they are.
+    /// Never allocates.
+    pub fn end_tail(&mut self, s: &Session) {
+        let armed_heard = monitors_armed_input(s);
+        let heard = |t: &soundcraft_model::Track| match t.kind {
+            TrackKind::Aux | TrackKind::Folder | TrackKind::Master => true,
+            // Record-enable alone doesn't make an input heard.
+            TrackKind::Audio => !t.inactive && (t.mixer.input_monitor || (t.mixer.record_arm && armed_heard)),
+            _ => midi_thru(t),
+        };
+        for t in s.tracks.iter().filter(|t| !heard(t)) {
+            if let Some(st) = self.strips.get_mut(&t.id).filter(|st| !st.listening && !st.live.auditioning()) {
+                st.reset();
+            }
+        }
+    }
+
     /// Format of the main mix as of the last sync.
     pub fn main_format(&self) -> ChannelFormat {
         self.main_fmt
@@ -885,39 +938,7 @@ impl MixEngine {
         if let Some(path) = &mut self.path_pdc {
             path.reset();
         }
-        for s in self.strips.values_mut() {
-            for p in s.plugins.iter_mut().flatten() {
-                p.plugin.reset();
-                p.starting = true;
-                if p.failed && !p.retried {
-                    p.failed = false;
-                    p.retried = true;
-                }
-            }
-            if let Some(i) = &mut s.instrument {
-                i.plugin.all_notes_off();
-                i.plugin.reset();
-                i.starting = true;
-                if i.failed && !i.retried {
-                    i.failed = false;
-                    i.retried = true;
-                }
-            }
-            s.held.clear();
-            s.chase = true;
-            s.forget_faders();
-            s.live.clear();
-            (s.running, s.joins_frozen, s.held_latency) = (false, false, 0);
-            // A solo changed while nothing played is in place in the next block, not faded into.
-            (s.solo_ramp, s.solo_drain) = (None, 0);
-            s.forget_listen();
-            s.forget_all_delay();
-            s.lfe.reset();
-            s.started = false;
-            for fx in s.clip_fx.values_mut() {
-                fx.reset();
-            }
-        }
+        self.strips.values_mut().for_each(|s| s.reset());
         // Playback starts anew, also when it goes on from where it stopped.
         self.last_end = Samples::MIN;
         // Zeroed in place: rebuilding the entries would allocate on the audio thread at every
@@ -1670,7 +1691,7 @@ impl MixEngine {
         }
         // A reverb on an aux or a master rings on after the auditioned track itself is silent.
         if self.auditioning() {
-            let peak = strip::loudest(&self.main, frames).max(strip::loudest(&self.physical, frames));
+            let peak = self.output_peak(frames);
             self.strips.values_mut().filter(|st| st.live.auditioning()).for_each(|st| st.live.hear(peak));
         }
     }
@@ -1745,6 +1766,8 @@ impl MixEngine {
             audition: &self.audition,
             audition_lost: self.audition_lost,
             monitor_only: self.monitor_only,
+            ringing: self.ringing,
+            hush_generators: self.hush_generators,
             recording: self.recording,
             midi_only: self.midi_only,
             armed_input,
@@ -1796,7 +1819,8 @@ impl MixEngine {
     }
 
     fn path_latencies(&mut self, s: &Session, work: &[(usize, Strip)], blk: Block, plan: &mut PreparedPathPdc) -> bool {
-        if self.monitor_only || !plan.matches(self.synced.0, s.sample_rate.hz(), self.max_block) {
+        // A tail that rings out keeps the delays it was played with.
+        if (self.monitor_only && !self.ringing) || !plan.matches(self.synced.0, s.sample_rate.hz(), self.max_block) {
             return false;
         }
         if !s.edit.delay_compensation {
@@ -2082,6 +2106,9 @@ impl MixEngine {
                             if strip::is_watched(strip.watched, i) && slot.is_bypassed(ins) {
                                 strip.readings.note_passed(i, meter::insert_peaks(&strip.buf, frames));
                             }
+                            continue;
+                        }
+                        if self.hush_generators && soundcraft_dsp::is_generator(&slot.id) {
                             continue;
                         }
                         let clock = blk.clock(age);

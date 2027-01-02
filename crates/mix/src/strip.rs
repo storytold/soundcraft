@@ -1003,6 +1003,41 @@ impl Strip {
         self.listening && self.heard.start == 0
     }
 
+    /// Drop all the state of its plugins, notes, faders and delay lines. Never allocates.
+    pub(crate) fn reset(&mut self) {
+        for p in self.plugins.iter_mut().flatten() {
+            p.plugin.reset();
+            p.starting = true;
+            if p.failed && !p.retried {
+                p.failed = false;
+                p.retried = true;
+            }
+        }
+        if let Some(i) = &mut self.instrument {
+            i.plugin.all_notes_off();
+            i.plugin.reset();
+            i.starting = true;
+            if i.failed && !i.retried {
+                i.failed = false;
+                i.retried = true;
+            }
+        }
+        self.held.clear();
+        self.chase = true;
+        self.forget_faders();
+        self.live.clear();
+        (self.running, self.joins_frozen, self.held_latency) = (false, false, 0);
+        // A solo changed while nothing played is in place in the next block, not faded into.
+        (self.solo_ramp, self.solo_drain) = (None, 0);
+        self.forget_listen();
+        self.forget_all_delay();
+        self.lfe.reset();
+        self.started = false;
+        for fx in self.clip_fx.values_mut() {
+            fx.reset();
+        }
+    }
+
     /// Empty the delay-compensation lines (no allocation), so what they hold is never played: the live input of a track that stopped hearing it.
     /// Nothing that came in late is left then.
     pub(crate) fn forget_delay(&mut self) {
@@ -1313,6 +1348,9 @@ pub(crate) struct LiveInput<'a> {
     pub(crate) audition: &'a [Audition],
     pub(crate) audition_lost: bool,
     pub(crate) monitor_only: bool,
+    /// See [`crate::MixEngine::ringing`] and [`crate::MixEngine::hush_generators`].
+    pub(crate) ringing: bool,
+    pub(crate) hush_generators: bool,
     pub(crate) recording: bool,
     /// See [`crate::MixEngine::midi_only`].
     pub(crate) midi_only: bool,
@@ -1748,7 +1786,7 @@ pub(crate) fn is_watched(watched: u32, slot: usize) -> bool {
 }
 
 /// Run the active inserts in order; records their latency, gain reduction and watched levels.
-fn run_inserts(t: &Track, strip: &mut Strip, blk: Block, transport: &Transport, input_age: SignalAge) {
+fn run_inserts(t: &Track, strip: &mut Strip, blk: Block, transport: &Transport, input_age: SignalAge, hush_generators: bool) {
     let frames = blk.frames;
     let mut readings = InsertReadings::default();
     let inst_latency = strip.instrument.as_ref().filter(|i| !i.failed).map_or(0, |i| i.plugin.latency());
@@ -1763,6 +1801,9 @@ fn run_inserts(t: &Track, strip: &mut Strip, blk: Block, transport: &Transport, 
             if is_watched(strip.watched, i) && slot.is_bypassed(ins) {
                 readings.note_passed(i, insert_peaks(&strip.buf, frames));
             }
+            continue;
+        }
+        if hush_generators && soundcraft_dsp::is_generator(&slot.id) {
             continue;
         }
         let clock = blk.clock(send_age);
@@ -1995,9 +2036,11 @@ pub(crate) fn process_strip(s: &Session, t: &Track, strip: &mut Strip, busses: &
             silence_span(strip, 0, frames);
         }
         // Stopped: only a track that plays live MIDI input sounds (and one that just stopped
-        // doing so, to release its notes), and one the editor auditions a note on.
+        // doing so, to release its notes), and one the editor auditions a note on. Just after the
+        // Stop they all do, to let go of the clips' notes.
         TrackKind::Instrument | TrackKind::Midi
             if live.monitor_only
+                && !live.ringing
                 && !midi_thru(s, t)
                 && !strip.live.touched()
                 && !strip.live.auditioning()
@@ -2028,7 +2071,7 @@ pub(crate) fn process_strip(s: &Session, t: &Track, strip: &mut Strip, busses: &
         }
     }
     strip.clip_fx.values_mut().for_each(ClipFx::end_block);
-    run_inserts(t, strip, blk, &transport, input_age);
+    run_inserts(t, strip, blk, &transport, input_age, live.hush_generators);
     if strip.live.auditioning() {
         strip.live.hear(loudest(&strip.buf, frames));
     }

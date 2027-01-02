@@ -547,10 +547,17 @@ impl SoundApp {
         // Record Ready holds only until the transport is stopped; a Stop pressed in it says so first.
         self.leave_record_ready();
         if let Some(p) = &self.player {
+            p.stop();
+        }
+        self.end_transport(played, unasked)
+    }
+
+    /// The rest of [`Self::stop_transport`], once the player was told to stop.
+    fn end_transport(&mut self, played: bool, unasked: bool) -> bool {
+        if let Some(p) = &self.player {
             // Half-speed is a separate command. Stop must not leave that rate for the next Play.
             // Stop first: a callback that renders at the speed put back has the Stop to read, and
             // publishes no stamp at that speed for the pass that is still playing.
-            p.stop();
             p.set_speed(1.0);
         }
         // Stopped before the takes are placed: a long take then plays from its file, which the
@@ -2270,6 +2277,14 @@ impl SoundApp {
             if self.is_playing() {
                 return stop(self);
             }
+            if let Some(p) = &self.player {
+                let rang = p.tail_rings();
+                // Also when it isn't heard yet: a Stop still on its way to the player may start one.
+                p.cut_tails();
+                if rang {
+                    return json!({"result": "stopped", "reason": "no take was recording; what still rang out was cut"});
+                }
+            }
             return json!({"result": "nothing", "reason": "no take was recording and the transport was stopped"});
         }
         if self.engine.session().edit.record_mode == "destructive" {
@@ -2289,6 +2304,10 @@ impl SoundApp {
             return self.refuse_cancel("Cannot cancel the take: its track or the Undo history changed since the punch-out");
         };
         self.stop_before(rest);
+        // Nothing of the take is to be heard any more either.
+        if let Some(p) = &self.player {
+            p.cut_tails();
+        }
         let (status, problems) = cancelled_take_report(looped, &left, plan_cleared);
         if let Some(p) = &problems {
             log::warn!("cancelled take: {p}");
@@ -3544,7 +3563,8 @@ impl SoundApp {
         // selection that is played.
         let edit = &self.engine.session().edit;
         let selected = (!edit.link_timeline_edit).then_some(edit.selection);
-        self.stop_transport(true, false);
+        // The player was stopped above: another Stop would cut the tail.
+        self.end_transport(true, false);
         if let Some(selected) = selected {
             self.engine.session_mut().edit.selection = selected;
         }
@@ -3860,6 +3880,7 @@ impl SoundApp {
                     self.post_roll_take = None;
                     if let Some(p) = &self.player {
                         p.stop();
+                        p.cut_tails();
                         p.set_recording(false);
                         p.set_speed(1.0);
                         p.locate(self.engine.transport.position);
