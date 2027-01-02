@@ -12,6 +12,8 @@ use soundcraft_ui_egui::dialogs::Dialog;
 use soundcraft_ui_egui::{Services, SoundApp, menus};
 use std::path::PathBuf;
 
+use crate::track_name_menu::host_click;
+
 /// The demo session, with presets kept in a fresh folder and a "Bass Chain" preset saved from Bass
 /// (its compressor and fader) into it.
 fn app(test: &str) -> (SoundApp, PathBuf) {
@@ -81,7 +83,7 @@ fn save_track_preset_asks_for_a_name_and_saves_into_the_folder() {
     // is the track `track.save_preset` writes.
     let clip = |app: &SoundApp, track: &str| app.engine.session().track_by_name(track).unwrap().clips()[0].id.0;
     let (hats, kick) = (clip(&app, "Hats"), clip(&app, "Kick"));
-    app.run("edit.select", json!({"clips": [hats, kick]})).unwrap();
+    app.run("edit.select", json!({"clips": [hats, kick], "exact": true})).unwrap();
     assert_eq!(app.engine.session().track_by_name("Hats").map(|t| t.id), app.engine.session().edit.selected_tracks.first().copied());
     menus::invoke_menu(&mut app, "track.save_preset", "Track > Save Track Preset...");
     let kick = app.engine.session().track_by_name("Kick").unwrap().id;
@@ -214,9 +216,11 @@ fn the_track_menu_recalls_a_preset_onto_the_selected_tracks_in_one_undo_step() {
     let volume = |app: &SoundApp| app.engine.session().track_by_name("Hats").unwrap().mixer.volume_db;
     let before = volume(&app);
     let mut h = harness(app);
-    h.get_by_label("Track").click();
-    h.run_steps(3);
-    recall(&mut h);
+    // A menu bar row reaches the app through the runtime's frame output, so click as the host does.
+    for label in ["Track", "Recall Track Preset", "Bass Chain"] {
+        let at = h.get_by_label(label).rect().center();
+        host_click(&mut h, at);
+    }
     assert!(compressor(h.state(), "Hats"));
     assert_eq!(volume(h.state()), -5.0, "the whole preset, fader included");
     assert_eq!(menus::live_label(h.state(), Some("edit.undo")).as_deref(), Some("Undo Recall Track Preset"));
@@ -351,7 +355,7 @@ fn a_plugin_preset_folder_that_cannot_be_read_is_named_in_its_menu() {
     let hats = app.engine.session().track_by_name("Hats").unwrap().id;
     app.ui.plugin_windows.push((hats, 0));
     let mut h = harness(app);
-    h.get_by_label("Presets v").click();
+    h.get_by_label("Factory Default, Presets").click();
     h.run_steps(3);
     assert!(h.query_by_label_contains("Couldn't read").is_some());
     drop(locked);
@@ -417,14 +421,116 @@ fn a_plugin_preset_saved_from_its_menu_is_listed_when_it_opens_again() {
     let hats = app.engine.session().track_by_name("Hats").unwrap().id;
     app.ui.plugin_windows.push((hats, 0));
     let mut h = harness(app);
-    h.get_by_label("Presets v").click();
+    // The window's Save button opens the menu with the name field; the menu's own Save is the lower one.
+    h.query_all_by_role_and_label(Role::Button, "Save").min_by(|a, b| a.rect().top().total_cmp(&b.rect().top())).unwrap().click();
     h.run_steps(3);
-    h.get_by_label("Save").click();
+    h.query_all_by_role_and_label(Role::Button, "Save").max_by(|a, b| a.rect().top().total_cmp(&b.rect().top())).unwrap().click();
     h.run_steps(3);
     let status = h.state().ui.status.clone();
     let name = status.strip_prefix("Saved preset ").unwrap_or_else(|| panic!("{status}")).to_string();
-    h.get_by_label("Presets v").click();
+    h.get_by_label(&format!("{name}, Presets")).click();
     h.run_steps(3);
     assert!(h.query_by_role_and_label(Role::Button, &name).is_some(), "{name} is listed");
+    let _ = std::fs::remove_dir_all(&presets);
+}
+
+#[test]
+fn the_replace_question_names_the_preset_the_file_name_stands_for() {
+    let (mut app, presets) = app("same-file");
+    let folder = presets.join("Track Presets");
+    std::fs::copy(folder.join("Bass Chain.json"), folder.join("AC_DC.json")).unwrap();
+    let before = std::fs::read_to_string(folder.join("AC_DC.json")).unwrap();
+    save_hats(&mut app, "AC/DC", folder.clone());
+    let mut h = harness(app);
+    enter(&mut h);
+    assert!(h.query_by_label("“AC_DC” already exists. Do you want to replace it?").is_some(), "the question names the file's preset");
+    assert_eq!(std::fs::read_to_string(folder.join("AC_DC.json")).unwrap(), before, "nothing is written before Replace");
+    let _ = std::fs::remove_dir_all(&presets);
+}
+
+#[test]
+fn a_name_of_only_dots_is_refused_and_a_long_name_still_saves() {
+    let (mut app, presets) = app("names");
+    let folder = presets.join("Track Presets");
+    save_hats(&mut app, "...", folder.clone());
+    let mut h = harness(app);
+    enter(&mut h);
+    assert!(matches!(&h.state().dialogs.open, Some(Dialog::SaveTrackPreset { error: Some(_), .. })), "refused, with the reason in the dialog");
+    assert_eq!(std::fs::read_dir(&folder).unwrap().count(), 1, "only Bass Chain");
+    // About 84 three-byte characters fill a file name before `.json` is added. The euro sign is one the test
+    // fonts can draw (they have no Han face), so the name field can show the name.
+    let long = "€".repeat(90);
+    save_hats(h.state_mut(), &long, folder.clone());
+    h.run_steps(2);
+    enter(&mut h);
+    assert!(h.state().dialogs.open.is_none(), "{:?}", h.state().dialogs.open);
+    assert!(std::fs::read_dir(&folder).unwrap().flatten().all(|f| f.file_name().len() <= 255));
+    assert_eq!(std::fs::read_dir(&folder).unwrap().count(), 2);
+    let _ = std::fs::remove_dir_all(&presets);
+}
+
+/// `preset_folder_ok` refuses what isn't a real folder (a link to one is no folder to `symlink_metadata`
+/// either): the dialog says why, and nothing is written.
+#[test]
+fn a_presets_folder_that_is_not_a_real_folder_is_refused_when_saving() {
+    let (mut app, presets) = app("not-a-folder");
+    let folder = presets.join("Track Presets");
+    std::fs::remove_dir_all(&folder).unwrap();
+    std::fs::write(&folder, "").unwrap();
+    save_hats(&mut app, "Hats", folder.clone());
+    let mut h = harness(app);
+    enter(&mut h);
+    assert!(matches!(&h.state().dialogs.open, Some(Dialog::SaveTrackPreset { error: Some(_), .. })), "the dialog says why");
+    assert!(folder.is_file(), "nothing replaced the file");
+    assert!(!presets.join("Track Presets").join("Hats.json").exists());
+    let _ = std::fs::remove_dir_all(&presets);
+}
+
+#[test]
+fn a_key_for_save_or_recall_track_preset_opens_the_same_dialogs_as_the_menu() {
+    let (mut app, presets) = app("shortcut");
+    app.run("edit.select", json!({"tracks": ["Hats"]})).unwrap();
+    assert!(menus::invoke_shortcut_dialog(&mut app, "track.save_preset"));
+    let hats = app.engine.session().track_by_name("Hats").unwrap().id;
+    assert_eq!(save_dialog(&app), (hats, "Hats".into()), "the name dialog, not the path prompt");
+    app.dialogs.open = None;
+    assert!(menus::invoke_shortcut_dialog(&mut app, "track.load_preset"));
+    let folder = presets.join("Track Presets");
+    match &app.dialogs.open {
+        Some(Dialog::PathPrompt { cmd, path, .. }) => {
+            assert_eq!(cmd, "track.load_preset");
+            assert!(path.starts_with(&*folder.to_string_lossy()), "starts in the Track Presets folder: {path}");
+        }
+        other => panic!("{other:?}"),
+    }
+    app.dialogs.open = None;
+    app.preset_dir = None;
+    assert!(menus::invoke_shortcut_dialog(&mut app, "track.save_preset"));
+    assert!(matches!(&app.dialogs.open, Some(Dialog::PathPrompt { cmd, .. }) if cmd == "track.save_preset"), "the web build keeps the path prompt");
+    let _ = std::fs::remove_dir_all(&presets);
+}
+
+#[test]
+fn the_replace_question_and_a_failed_save_are_announced() {
+    let (mut app, presets) = app("live");
+    let folder = presets.join("Track Presets");
+    save_hats(&mut app, "Bass Chain", folder.clone());
+    let mut h = harness(app);
+    enter(&mut h);
+    let live = |h: &Harness<SoundApp>, label: &str| h.get_by_label(label).accesskit_node().live();
+    assert_eq!(live(&h, "“Bass Chain” already exists. Do you want to replace it?"), egui::accesskit::Live::Polite);
+    let _ = std::fs::remove_dir_all(&presets);
+}
+
+/// The save that fails leaves the focus in the name field, so the reason is announced too.
+#[test]
+fn the_reason_a_save_failed_is_announced() {
+    let (mut app, presets) = app("live-error");
+    let blocker = presets.join("a file");
+    std::fs::write(&blocker, "").unwrap();
+    save_hats(&mut app, "Hats", blocker.join("Track Presets"));
+    let mut h = harness(app);
+    enter(&mut h);
+    assert_eq!(h.get_by_label_contains("Couldn't create").accesskit_node().live(), egui::accesskit::Live::Polite);
     let _ = std::fs::remove_dir_all(&presets);
 }

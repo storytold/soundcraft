@@ -2,7 +2,7 @@
 //! folder and recalls a preset's inserts or sends onto that track, starting at the clicked slot, and
 //! offers Save Track Preset... for that track.
 
-use egui::vec2;
+use egui::{PointerButton, vec2};
 use egui_kittest::Harness;
 use egui_kittest::kittest::Queryable;
 use serde_json::json;
@@ -64,7 +64,7 @@ fn s(x: &str) -> Option<String> {
 
 fn recall_inserts_on_c(window: MainWindow, test: &str) {
     let (mut h, presets) = harness(test, window);
-    h.get_by_label("Insert C for Vox").click();
+    h.get_by_label("Insert C for Vox").click_secondary();
     h.run_steps(3);
     recall(&mut h, "Recall Inserts");
     assert_eq!(inserts(&h), vec![s("compressor"), s("gain"), s("compressor"), s("gain"), None, None, None, None, None, None]);
@@ -97,7 +97,7 @@ fn recall_inserts_from_a_filled_slots_menu() {
 #[test]
 fn recall_sends_from_an_empty_send_slot() {
     let (mut h, presets) = harness("sends", MainWindow::Mix);
-    h.get_by_label("Send C for Vox").click();
+    h.get_by_label("c, Send C for Vox").click();
     h.run_steps(3);
     recall(&mut h, "Recall Sends");
     let sends = sends(&h);
@@ -111,7 +111,7 @@ fn recall_sends_from_a_slot_that_has_a_send() {
     let (mut h, presets) = harness("filled-send", MainWindow::Mix);
     h.state_mut().run("mix.send_level", json!({"track": "Vox", "slot": 0, "db": -12.0})).unwrap();
     h.run_steps(2);
-    h.get_by_label("Send A for Vox").click();
+    h.get_by_label("a, Send A for Vox").click();
     h.run_steps(3);
     recall(&mut h, "Recall Sends");
     let sends = sends(&h);
@@ -123,7 +123,7 @@ fn recall_sends_from_a_slot_that_has_a_send() {
 fn the_submenu_says_when_the_folder_is_empty() {
     let (mut h, presets) = harness("empty", MainWindow::Mix);
     std::fs::remove_file(presets.join("Track Presets").join("Vox Chain.json")).unwrap();
-    h.get_by_label("Insert C for Vox").click();
+    h.get_by_label("Insert C for Vox").click_secondary();
     h.run_steps(3);
     h.get_by_label("Recall Inserts").hover();
     h.run_steps(3);
@@ -132,8 +132,10 @@ fn the_submenu_says_when_the_folder_is_empty() {
 }
 
 fn save_from(slot: &str) {
-    let (mut h, presets) = harness(&format!("save-{slot}"), MainWindow::Mix);
-    h.get_by_label(slot).click();
+    let (mut h, presets) = harness(&format!("save-{}", slot.replace([',', ' '], "-")), MainWindow::Mix);
+    // A plain click on an empty insert slot opens its panel of plugins.
+    let button = if slot.starts_with("Insert") { PointerButton::Secondary } else { PointerButton::Primary };
+    h.get_by_label(slot).click_button(button);
     h.run_steps(3);
     h.get_by_label("Save Track Preset...").click();
     h.run_steps(3);
@@ -153,5 +155,5 @@ fn save_track_preset_from_an_insert_slot() {
 
 #[test]
 fn save_track_preset_from_a_send_slot() {
-    save_from("Send C for Vox");
+    save_from("c, Send C for Vox");
 }

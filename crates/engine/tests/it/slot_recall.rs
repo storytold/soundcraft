@@ -204,3 +204,74 @@ fn a_send_left_out_by_recall_sends_is_reported_by_the_tracks_slot() {
     assert_eq!(r["skipped_sends"], json!(["j"]), "B would land past J and isn't reported");
     let _ = std::fs::remove_file(&path);
 }
+
+fn lanes(e: &Engine, t: TrackId) -> Vec<String> {
+    e.session().track(t).unwrap().automation.iter().map(|l| l.param.label()).collect()
+}
+
+#[test]
+fn recall_inserts_takes_the_replaced_plugins_automation_away() {
+    let mut e = Engine::default();
+    let (src, dst) = tracks(&mut e);
+    insert(&mut e, src, 0, "compressor");
+    let path = save(&mut e, src, "lanes");
+    insert(&mut e, dst, 2, "expander_gate");
+    e.execute("automation.set_point", &json!({"track": dst.0, "param": "plugin:c:threshold", "at": 100, "value": -60.0})).unwrap();
+    e.execute("track.load_preset", &json!({"path": path, "tracks": [dst.0], "only": "inserts", "from": "c"})).unwrap();
+    let _ = std::fs::remove_file(&path);
+    assert_eq!(inserts(&e, dst)[2], s("compressor"));
+    assert!(lanes(&e, dst).is_empty(), "{:?}", lanes(&e, dst));
+}
+
+/// The live plugin in a slot takes a recalled setting only when its slot is marked, and a slot the recall
+/// doesn't reach must go on as it is.
+#[test]
+fn recall_inserts_renews_only_the_plugins_it_changes() {
+    let mut e = Engine::default();
+    let (src, dst) = tracks(&mut e);
+    insert(&mut e, src, 0, "gain");
+    e.execute("mix.insert_param", &json!({"track": src.0, "slot": 0, "param": "gain", "value": -9.0})).unwrap();
+    let path = save(&mut e, src, "generation");
+    insert(&mut e, dst, 0, "gain");
+    insert(&mut e, dst, 2, "gain");
+    let before = [0, 2].map(|slot| e.state_generation(dst, slot));
+    e.execute("track.load_preset", &json!({"path": path, "tracks": [dst.0], "only": "inserts", "from": 2})).unwrap();
+    let _ = std::fs::remove_file(&path);
+    assert_eq!(e.state_generation(dst, 0), before[0]);
+    assert_ne!(e.state_generation(dst, 2), before[1]);
+}
+
+/// A send the preset puts to another bus is another send: the old one's automation goes with it. One to the
+/// same bus is the same send with new settings.
+#[test]
+fn a_recalled_send_to_another_bus_is_another_send() {
+    let mut e = Engine::default();
+    let (src, dst) = tracks(&mut e);
+    for bus in ["Room", "Hall"] {
+        e.session_mut().add_bus(bus, ChannelFormat::Stereo);
+    }
+    let send = |e: &mut Engine, t: TrackId, slot: usize, bus: &str| {
+        e.execute("mix.send", &json!({"track": t.0, "slot": slot, "bus": bus, "level_db": -6.0})).unwrap();
+    };
+    send(&mut e, src, 0, "Room");
+    send(&mut e, src, 1, "Hall");
+    let path = save(&mut e, src, "other-bus");
+    for part in [json!({"only": "sends"}), json!({})] {
+        for (slot, param) in [(0, "send_a_level"), (1, "send_b_level")] {
+            send(&mut e, dst, slot, "Room");
+            e.execute("automation.set_point", &json!({"track": dst.0, "param": param, "at": 100, "value": -20.0})).unwrap();
+        }
+        assert_eq!(lanes(&e, dst).len(), 2);
+        let before = [0, 1].map(|slot| e.send_generation(dst, slot));
+        let mut p = part.clone();
+        p["path"] = json!(path);
+        p["tracks"] = json!([dst.0]);
+        e.execute("track.load_preset", &p).unwrap();
+        assert_eq!(e.send_generation(dst, 0), before[0], "{part}");
+        assert_ne!(e.send_generation(dst, 1), before[1], "{part}");
+        assert_eq!(lanes(&e, dst).len(), 1, "only the send to the same bus keeps its automation: {part}");
+        e.execute("edit.undo", &json!({})).unwrap();
+        assert_eq!(lanes(&e, dst).len(), 2, "{part}");
+    }
+    let _ = std::fs::remove_file(&path);
+}
