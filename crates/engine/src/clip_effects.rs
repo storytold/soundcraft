@@ -631,7 +631,8 @@ pub(crate) fn share_copy<'a>(s: &mut Session, pairs: impl IntoIterator<Item = (&
 }
 
 /// Keeps the swing state of a MIDI clip in step with an edit that changed its notes and aftertouch in place: `before`
-/// and `after` hold them as they were and as they are, each list in the same order ([`SwingState::follow`]).
+/// and `after` hold them as they were and as they are, each list in the same order ([`SwingState::follow`]). The other
+/// controllers, which no swing moves, may come and go between them.
 pub(crate) fn follow_swing(s: &mut Session, clip: ClipId, before: (&[Note], &[Note]), ctrls: (&[CtrlEvent], &[CtrlEvent])) {
     let same = |a: &Note, b: &Note| (a.channel, a.pitch, a.start, a.length) == (b.channel, b.pitch, b.start, b.length);
     let notes: Vec<(Note, Note)> = before.0.iter().zip(before.1).filter(|(a, b)| !same(a, b)).map(|(a, b)| (*a, *b)).collect();
@@ -639,8 +640,15 @@ pub(crate) fn follow_swing(s: &mut Session, clip: ClipId, before: (&[Note], &[No
         return;
     }
     let Some(mut state) = swing_state(s, clip) else { return };
-    let ctrls: Vec<(CtrlEvent, CtrlEvent)> =
-        ctrls.0.iter().zip(ctrls.1).filter(|(a, b)| (a.channel, a.tick, a.kind) != (b.channel, b.tick, b.kind)).map(|(a, b)| (*a, *b)).collect();
+    let pressure = |c: &&CtrlEvent| matches!(c.kind, CtrlKind::PolyPressure(_));
+    let ctrls: Vec<(CtrlEvent, CtrlEvent)> = ctrls
+        .0
+        .iter()
+        .filter(pressure)
+        .zip(ctrls.1.iter().filter(pressure))
+        .filter(|(a, b)| (a.channel, a.tick, a.kind) != (b.channel, b.tick, b.kind))
+        .map(|(a, b)| (*a, *b))
+        .collect();
     state.follow(&notes, &ctrls);
     set_swing_state(s, clip, &state);
 }

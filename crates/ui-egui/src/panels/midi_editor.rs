@@ -1954,7 +1954,7 @@ fn select_popup(app: &mut SoundApp, button: &egui::Response, cid: ClipId) -> Opt
 fn note_op_hint(id: &str) -> Option<&'static str> {
     match id {
         "event.reverse_notes" => Some(crate::localization::text(
-            "Reverse the selected notes (or the whole clip). Polyphonic aftertouch moves with its note. The sustain pedal and other controllers stay where they are.",
+            "Reverse the selected notes, or the whole clip with its sustain pedal and other controllers. Polyphonic aftertouch moves with its note.",
         )),
         "event.invert_pitches" => {
             Some(crate::localization::text("Turn the selected notes (or the whole clip) upside down: the highest and lowest pitches swap"))
