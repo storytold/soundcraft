@@ -980,6 +980,18 @@ pub struct SoundApp {
     /// back before it later: the pass ran through its range, so a take it couldn't read waits.
     punch_reached: bool,
     recorder_failed: bool,
+    /// The input opened first with the output (at launch, Apply or Reconnect) and the system
+    /// default input has not been checked against it since: with no input chosen, the first record
+    /// or monitor reopens the input when the default is another device now (see
+    /// `SoundApp::recheck_default_input`).
+    default_input_unchecked: bool,
+    /// The tuner, shown with no track or take asking, has looked at that default for itself: it
+    /// does not ask again while it is shown, and the record's check stays due
+    /// (`default_input_unchecked`).
+    default_input_tuner_checked: bool,
+    /// What the status line said for want of an audio input, to go once an input opens (see
+    /// `SoundApp::input_back`).
+    input_problem: Option<String>,
     /// When the audio devices were last reopened automatically after a device reset, so a device
     /// that keeps resetting is left to the user (see `SoundApp::reopen_after_reset`). Cleared by
     /// a user's open (Apply, Reconnect).

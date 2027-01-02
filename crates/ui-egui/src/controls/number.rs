@@ -171,12 +171,22 @@ pub fn slider<T: Numeric>(ui: &mut Ui, value: &mut T, range: RangeInclusive<T>, 
     slider_row(ui, value, range, label, None)
 }
 
+/// [`slider`] with its drag track and its typed input as two responses, for a caller that must know which has the keyboard.
+pub fn slider_parts<T: Numeric>(ui: &mut Ui, value: &mut T, range: RangeInclusive<T>, label: &str) -> (Response, Response) {
+    slider_row_parts(ui, value, range, label, None)
+}
+
 /// Change Duration and Real-Time Properties both nudge a note's length by five percentage points.
 pub fn duration_slider(ui: &mut Ui, value: &mut f64, range: RangeInclusive<f64>, label: &str) -> Response {
     slider_row(ui, value, range, label, Some(5.0))
 }
 
 fn slider_row<T: Numeric>(ui: &mut Ui, value: &mut T, range: RangeInclusive<T>, label: &str, nudge: Option<f64>) -> Response {
+    let (track, field) = slider_row_parts(ui, value, range, label, nudge);
+    track.union(field)
+}
+
+fn slider_row_parts<T: Numeric>(ui: &mut Ui, value: &mut T, range: RangeInclusive<T>, label: &str, nudge: Option<f64>) -> (Response, Response) {
     let bounds = range.start().to_f64()..=range.end().to_f64();
     let mut thumb = value.to_f64();
     let size = egui::vec2(ui.spacing().slider_width, ui.spacing().interact_size.y);
@@ -223,7 +233,7 @@ fn slider_row<T: Numeric>(ui: &mut Ui, value: &mut T, range: RangeInclusive<T>, 
                 }
                 let field = Number::new(value).range(range).label(label).show_scoped(ui);
                 ui.caption(label);
-                track.response.union(field)
+                (track.response, field)
             },
         )
     })

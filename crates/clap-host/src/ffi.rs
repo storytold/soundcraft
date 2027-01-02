@@ -146,8 +146,16 @@ mod hostwin;
 #[path = "ffi/hostwin/x11.rs"]
 mod hostwin;
 
+/// The macOS host window for embedded editors: a floating, transient `NSWindow` whose content view
+/// is the `NSView` the plugin adds its GUI's view to. Closing it only orders it out; the editor
+/// link notices in `idle`, destroys the GUI, then closes the window. Modelled on the VST3 host's
+/// window (same behaviour, `GuiSizer` in place of its `ViewSizer`).
+#[cfg(target_os = "macos")]
+#[path = "ffi/hostwin/macos.rs"]
+mod hostwin;
+
 /// Other platforms: embedded editors are not hosted (floating ones still are).
-#[cfg(not(any(windows, all(unix, not(target_os = "macos")))))]
+#[cfg(not(any(windows, target_os = "macos", all(unix, not(target_os = "macos")))))]
 #[path = "ffi/hostwin/other.rs"]
 mod hostwin;
 
@@ -197,5 +205,19 @@ mod tests {
         assert_eq!((e.tempo, e.bar_number, e.tsig_num, e.tsig_denom), (90.0, 1, 3, 4));
         let nan = transport_event(&Transport { quarters: f64::NAN, ..t });
         assert_eq!(nan.song_pos_beats, 0);
+    }
+
+    /// A value the plugin reported while the UI was reading the queue is not lost.
+    #[test]
+    fn a_report_made_while_the_queue_is_read_is_published_later() {
+        let queue = Mutex::new(Vec::with_capacity(4));
+        let mut reported = vec![(7, 0.5)];
+        let reading = queue.lock().unwrap();
+        instance::publish_edits(&mut reported, &queue);
+        drop(reading);
+        reported.push((7, 0.75));
+        instance::publish_edits(&mut reported, &queue);
+        assert_eq!(*queue.lock().unwrap(), [(7, 0.5), (7, 0.75)], "both, in the order reported");
+        assert!(reported.is_empty());
     }
 }

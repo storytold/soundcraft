@@ -218,6 +218,10 @@ struct Shared {
     reroutes: AtomicU64,
     /// The ASIO output's callback clock, when the input shares its driver (see [`Recorder::placement_offset`]).
     clock: Option<Arc<crate::record_clock::OutputClock>>,
+    /// Whether the input's callback runs before the output's in each device cycle (an input opened
+    /// first), so the output's count has not yet risen to the cycle the input belongs to (see
+    /// [`crate::record_clock::cycle_of_input`]).
+    before_output: bool,
     /// The output clock's cycle and the input latency at the take's first captured block, on a shared ASIO clock.
     first_block: crate::record_clock::Stamp,
     frames_captured: TakeCount,
@@ -273,6 +277,7 @@ impl Shared {
             fault,
             failed,
             clock: None,
+            before_output: false,
             first_block: Default::default(),
             frames_captured: TakeCount::default(),
             input_latency: Default::default(),
@@ -579,8 +584,14 @@ pub struct Recorder {
     /// has none, and this is another one (another device than the user expects, which the app
     /// says, since a take from the wrong microphone is only noticed afterwards).
     pub fell_back: bool,
+    /// Opened before the output on the output's own device (see `Player::with_input`): the
+    /// output callback mixes the input of the same device cycle.
+    pub opened_first: bool,
     pub sample_rate: u32,
     pub channels: usize,
+    /// The names the device gives these channels, read when it opened (see
+    /// [`crate::input_layout`]).
+    pub channel_names: Vec<String>,
     /// How fast the timeline runs while the next take records (1.0 is normal speed).
     speed: f32,
     /// The buffer it was opened with (`None`: the device default), the range its driver reports
@@ -702,7 +713,8 @@ where
                     && sh.first_block.read().is_none()
                 {
                     let time = info.timestamp();
-                    sh.first_block.write(clock.cycle.load(Ordering::Relaxed), time.callback.duration_since(time.capture), data.len() / frame);
+                    let cycle = crate::record_clock::cycle_of_input(clock.cycle.load(Ordering::Relaxed), sh.before_output);
+                    sh.first_block.write(cycle, time.callback.duration_since(time.capture), data.len() / frame);
                 }
                 let latency = sh.capture_latency();
                 let into = frames as f64 / rate;
@@ -848,11 +860,14 @@ pub(crate) fn input_config(device: &cpal::Device, audio: &crate::AudioConfig) ->
 
 /// A started input stream on `device` with its capture ring and monitor, at the chosen buffer size
 /// first and, if the device refuses it or will not start with it, its default by size when that is
-/// known, then cpal's default (`devices::buffer_attempts`).
+/// known, then cpal's default (`devices::buffer_attempts`). `clock`: the callback clock of the
+/// ASIO output this input runs before in each device cycle (an input opened first, see
+/// [`Recorder::open_first`]), which places its takes like one that opens after the output.
 fn open_input(
     device: &cpal::Device,
     audio: &crate::AudioConfig,
     cfg: &cpal::SupportedStreamConfig,
+    clock: Option<Arc<crate::record_clock::OutputClock>>,
 ) -> Result<(cpal::Stream, Arc<Shared>, Arc<InputRing>, cpal::StreamConfig), String> {
     use cpal::traits::StreamTrait;
     let format = cfg.sample_format();
@@ -860,7 +875,8 @@ fn open_input(
     let want = crate::devices::runnable_buffer(device, audio.buffer_size, config.sample_rate);
     config.buffer_size = crate::devices::buffer_size(want, cfg.buffer_size());
     let channels = usize::from(config.channels).max(1);
-    let shared = Arc::new(Shared::new(ring_for(config.sample_rate, channels), channels, config.sample_rate));
+    let before_output = clock.is_some();
+    let shared = Arc::new(Shared { clock, before_output, ..Shared::new(ring_for(config.sample_rate, channels), channels, config.sample_rate) });
     // The monitor ring is sized for the stream's callbacks before the stream starts; when the
     // host picks the buffer size, for the largest one Setup offers.
     let monitor_for = |buffer: cpal::BufferSize| {
@@ -873,6 +889,8 @@ fn open_input(
     let mut monitor = monitor_for(config.buffer_size);
     let build = |config: cpal::StreamConfig, monitor: &Arc<InputRing>| match format {
         cpal::SampleFormat::I32 => build_input::<i32>(device, config, &shared, monitor),
+        // Packed 24-bit samples (some ASIO drivers deliver only these), which `pick_input_config` picks.
+        cpal::SampleFormat::I24 => build_input::<cpal::I24>(device, config, &shared, monitor),
         cpal::SampleFormat::I16 => build_input::<i16>(device, config, &shared, monitor),
         _ => build_input::<f32>(device, config, &shared, monitor),
     };
@@ -930,7 +948,39 @@ impl Recorder {
     /// that is there has no fallback. The error is the first device's.
     pub fn open_with(audio: &crate::AudioConfig) -> Result<Recorder, String> {
         let (candidates, is_default, expected) = crate::devices::candidates(audio, false);
-        let (i, device, ((stream, shared, monitor, config), buffer_range)) = crate::stream::first_open(
+        Recorder::open_from(audio, candidates, is_default, expected, None)
+    }
+
+    /// Open the input on `device` alone at `rate`, for the input that opens before the output on
+    /// the output's device (see `Player::with_input`): at the rate the output is about to open at,
+    /// so that the output's open does not change the device's rate under it (on Core Audio that
+    /// invalidates the input as soon as it opened). An input that does not offer `rate` is not
+    /// opened first (see `input_first_rate`): it opens on the first record or monitor, as on two
+    /// devices. `clock`: the callback clock of the ASIO output about to open on `device`, which
+    /// the input shares as [`Recorder::open_synced`]'s does. The input's callback runs before the
+    /// output's in each cycle, so it stamps a take's first block with the cycle the output is
+    /// about to start ([`crate::record_clock::cycle_of_input`]).
+    pub(crate) fn open_first(
+        audio: &crate::AudioConfig,
+        device: &cpal::Device,
+        rate: u32,
+        clock: Option<Arc<crate::record_clock::OutputClock>>,
+    ) -> Result<Recorder, String> {
+        let audio = crate::AudioConfig { sample_rate: Some(rate), ..audio.clone() };
+        let mut r = Recorder::open_from(&audio, std::iter::once(device.clone()), false, 1, clock)?;
+        r.opened_first = true;
+        Ok(r)
+    }
+
+    /// Open the first of `candidates` that configures and starts (see [`Recorder::open_with`]).
+    fn open_from(
+        audio: &crate::AudioConfig,
+        candidates: impl Iterator<Item = cpal::Device>,
+        is_default: bool,
+        expected: usize,
+        clock: Option<Arc<crate::record_clock::OutputClock>>,
+    ) -> Result<Recorder, String> {
+        let (i, device, ((stream, shared, monitor, config), buffer_range, channel_names)) = crate::stream::first_open(
             candidates,
             |device| {
                 input_config(device, audio).inspect_err(|e| {
@@ -938,8 +988,11 @@ impl Recorder {
                 })
             },
             |device, cfg| {
-                let opened = open_input(device, audio, cfg);
-                opened.map(|opened| (opened, crate::devices::buffer_range(cfg.buffer_size()))).inspect_err(|e| {
+                // Read Core Audio names before starting capture, so the monitor ring does not
+                // build up a backlog while Core Audio reads each channel's name.
+                let names = crate::devices::channel_names(device, true, usize::from(cfg.channels()).max(1));
+                let opened = open_input(device, audio, cfg, clock.clone());
+                opened.map(|opened| (opened, crate::devices::buffer_range(cfg.buffer_size()), names)).inspect_err(|e| {
                     log::warn!("cannot start audio input {}: {e}", crate::devices::device_name(device).unwrap_or_default());
                 })
             },
@@ -975,8 +1028,10 @@ impl Recorder {
             audio_system,
             device_id,
             fell_back,
+            opened_first: false,
             sample_rate: config.sample_rate,
             channels,
+            channel_names,
             writer: None,
             output: None,
             seen,
@@ -995,12 +1050,14 @@ impl Recorder {
             monitor: InputRing::new(1, 0),
             _stream: None,
             bus: Some((bus, format)),
+            opened_first: false,
             device_name: String::new(),
             audio_system: None,
             device_id: String::new(),
             fell_back: false,
             sample_rate,
             channels,
+            channel_names: Vec::new(),
             // The mix makes a bus on the timeline: half speed only slows what is heard down.
             speed: 1.0,
             output: None,
@@ -1075,6 +1132,7 @@ impl Recorder {
             cpal::SampleFormat::I16 => build_input::<i16>(device, config, &shared, &monitor),
             _ => build_input::<f32>(device, config, &shared, &monitor),
         };
+        let channel_names = crate::devices::channel_names(device, true, channels);
         let stream = start_capture(config, true, build, StreamTrait::play)?;
         crate::devices::keep_opened(device, false, false);
         let audio_system = crate::devices::system_of(device);
@@ -1094,8 +1152,10 @@ impl Recorder {
             audio_system,
             device_id,
             fell_back: false,
+            opened_first: false,
             sample_rate: config.sample_rate,
             channels,
+            channel_names,
             writer: None,
             seen,
             silent_in_take: Vec::new(),
@@ -1320,11 +1380,13 @@ impl Recorder {
             audio_system: None,
             device_id: String::new(),
             fell_back: false,
+            opened_first: false,
             buffer: None,
             buffer_range: None,
             buffer_running: None,
             sample_rate,
             channels,
+            channel_names: Vec::new(),
             writer: None,
             speed: 1.0,
             output: None,
@@ -1411,11 +1473,13 @@ impl Recorder {
             audio_system: None,
             device_id: String::new(),
             fell_back: false,
+            opened_first: false,
             buffer: None,
             buffer_range: None,
             buffer_running: None,
             sample_rate,
             channels,
+            channel_names: Vec::new(),
             writer: None,
             output: None,
             silent_in_take: Vec::new(),
@@ -1454,6 +1518,57 @@ impl Recorder {
     /// already captured and [`Self::finish`] returns the files. Harmless when not recording.
     pub fn stop_capture(&self) {
         self.shared.armed.store(false, Ordering::Release);
+    }
+
+    /// Whether a take is being written from this input (armed, or through a punch's tail): what
+    /// tells that the input is in use, rather than the transport, which records a MIDI-only pass
+    /// without it.
+    pub fn holds_take(&self) -> bool {
+        self.writer.is_some()
+    }
+
+    /// Whether the input stopped on an internal error (its callback panicked), not a lost device.
+    pub fn broke(&self) -> bool {
+        self.shared.fault.load(Ordering::Relaxed) == BROKEN
+    }
+
+    /// Mark the input's device as gone, as its stream's error callback does, for tests of what
+    /// the app does then.
+    #[doc(hidden)]
+    pub fn lose_for_test(&self) {
+        self.shared.fault.store(GONE, Ordering::Relaxed);
+    }
+
+    /// An input whose device asked for it to be reopened (a reset), for tests of what an app does
+    /// then.
+    #[doc(hidden)]
+    pub fn reset_for_test(&self) {
+        self.shared.fault.store(RESET, Ordering::Relaxed);
+    }
+
+    /// Whether the system's default input is now another device than this input, which opened
+    /// first with the output as the default (`audio` chooses no input). An input stream stays on
+    /// the device it opened on; one opened with the output at launch would otherwise record from a
+    /// microphone the user has since chosen in the system settings. Asked on Core Audio only, the
+    /// one audio system that opens the input first and has a system default input that can
+    /// change (on ASIO no other driver opens while one plays). `false` when either identity is
+    /// unknown: the open input then stays.
+    pub fn default_input_moved(&self, audio: &crate::AudioConfig) -> bool {
+        use cpal::traits::HostTrait;
+        let host = crate::devices::host(audio);
+        if !crate::devices::checks_default_input(host.id().name(), audio.input.is_some()) {
+            return false;
+        }
+        let now = host.default_input_device().map(|d| crate::devices::device_id(&d));
+        crate::devices::moved(Some(self.device_id.as_str()), now.as_deref())
+    }
+
+    /// Finish the take and let go of what it recorded, as dropping the recorder does, while the
+    /// input stream stays open (a new document keeps an input opened first with the output).
+    pub fn discard_takes(&mut self) {
+        let (takes, _) = self.finish();
+        let paths: Vec<PathBuf> = takes.into_iter().map(|(_, path)| path).collect();
+        soundcraft_mix::forget_recorded(&paths);
     }
 
     pub fn finish(&mut self) -> Takes {
@@ -1516,6 +1631,24 @@ impl Recorder {
     pub fn on_output_clock(&self) -> bool {
         self.shared.clock.is_some()
     }
+}
+
+/// Whether `device` offers an input at `rate` in a format the input stream decodes.
+pub(crate) fn offers_input_rate(device: &cpal::Device, rate: u32) -> bool {
+    use cpal::traits::DeviceTrait;
+    let configs: Vec<cpal::SupportedStreamConfigRange> = device.supported_input_configs().map(|configs| configs.collect()).unwrap_or_default();
+    pick_input_config(&configs, rate).is_some()
+}
+
+/// Whether the audio input `audio` chooses (none: the default) is there now: listed, or the
+/// device that plays when the input opens on it (`on_output`, see `Player::input_on_output_device`).
+/// A chosen input that is not there would open the default in its place
+/// ([`crate::devices::candidates`]), which an input lost while unused must not do without a word.
+/// The output's own device counts as there because while an ASIO output holds its driver, cpal's
+/// ASIO host may list no device up to it.
+pub fn input_listed(audio: &crate::AudioConfig, on_output: bool) -> bool {
+    let Some(want) = audio.input.as_deref() else { return true };
+    on_output || crate::devices::chosen_device(&crate::devices::host(audio), Some(want), false).is_some()
 }
 
 impl Drop for Recorder {
@@ -2212,8 +2345,10 @@ mod tests {
             audio_system: None,
             device_id: "mic".into(),
             fell_back: false,
+            opened_first: false,
             sample_rate: 48_000,
             channels: 1,
+            channel_names: Vec::new(),
             buffer: None,
             buffer_range: None,
             buffer_running: None,

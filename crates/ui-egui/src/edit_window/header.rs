@@ -1125,9 +1125,11 @@ fn io_column(app: &mut SoundApp, ui: &mut Ui, track: &Track, r: Rect) {
         let resp = if split_routes {
             let resp = header_selector_frame(&ui, input, input_id, &input_name, true, &name);
             compact_route_label(ui.painter(), input.with_max_x(input.max.x - 7.0), &input_name, t.text);
-            resp.on_hover_text(input_name)
+            let tooltip = crate::mix_window::selector_tooltip(app, &ui, input, track, true, &input_name);
+            resp.on_hover_text(tooltip)
         } else {
-            header_selector(&ui, input, input_id, &input_name, t.text, true, &name).on_hover_text(crate::localization::text("Input"))
+            let tooltip = crate::mix_window::selector_tooltip(app, &ui, input, track, true, crate::localization::text("Input"));
+            header_selector(&ui, input, input_id, &input_name, t.text, true, &name).on_hover_text(tooltip)
         };
         crate::mix_window::route_popup(app, &resp, id, true);
         crate::mix_window::path_context_menu(app, &resp, id, true);
@@ -1162,7 +1164,9 @@ fn io_column(app: &mut SoundApp, ui: &mut Ui, track: &Track, r: Rect) {
         }
         // Over the outline of an open Output window.
         show_focus(ui.painter(), fader, &fresp);
-        let resp = if split_routes { resp.on_hover_text(output_name) } else { resp.on_hover_text(crate::localization::text("Output")) };
+        let fallback = if split_routes { output_name.as_str() } else { crate::localization::text("Output") };
+        let tooltip = crate::mix_window::selector_tooltip(app, &ui, sel, track, false, fallback);
+        let resp = resp.on_hover_text(tooltip);
         crate::mix_window::route_popup(app, &resp, id, false);
         crate::mix_window::path_context_menu(app, &resp, id, false);
         // As in Pro Tools, the fader button opens the track's Output window, not the Mix window (#1392).

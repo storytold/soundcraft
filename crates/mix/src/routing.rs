@@ -56,10 +56,16 @@ fn is_audio_input_name(name: &str) -> bool {
     digits(first) && last.is_none_or(digits)
 }
 
+/// The channel, counted from zero, at which the live input of an aux or folder track on `name` starts: `None` for a name
+/// that is no audio input, which plays nothing ([`plays_live_input`]).
+pub fn live_input_start(name: &str) -> Option<usize> {
+    is_audio_input_name(name).then(|| input_channel(name)).flatten()
+}
+
 /// Whether a track plays a hardware input of the audio device at all times, without a monitor or record button: an
 /// aux or folder track that has one as its input. A name that isn't one of the device's inputs plays nothing.
 pub fn plays_live_input(t: &Track) -> bool {
-    reads_bus(t) && !t.inactive && matches!(&t.mixer.input, Route::Hardware(name) if is_audio_input_name(name) && input_channel(name).is_some())
+    reads_bus(t) && !t.inactive && matches!(&t.mixer.input, Route::Hardware(name) if live_input_start(name).is_some())
 }
 
 /// Whether a track is heard with its audio input while the transport is stopped. Record-enable alone does not do that
