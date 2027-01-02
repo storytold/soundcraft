@@ -1062,6 +1062,21 @@ fn state_reader_reads_while_another_thread_processes() {
     assert_eq!(reader.save_state(), None);
 }
 
+/// A plugin that keeps no state is told apart from one that could not be read: a save warns only about the second (#4784).
+#[test]
+fn a_reader_tells_no_state_from_a_state_it_cannot_read() {
+    let mut without = soundcraft_vst3_host::create(&id_of("Fixture CC")).unwrap();
+    without.prepare(48_000.0, 64, 2);
+    let mut reader = without.state_reader().unwrap();
+    assert_eq!((reader.save_state(), reader.has_no_state()), (None, true));
+    drop(without);
+    assert_eq!((reader.save_state(), reader.has_no_state()), (None, false), "the instance is gone");
+
+    let mut with = prepared_gain();
+    let mut reader = with.state_reader().unwrap();
+    assert!(reader.save_state().is_some() && !reader.has_no_state());
+}
+
 #[test]
 fn host_set_controller_param_survives_state_round_trip() {
     // Freq lives only in the controller (the processor ignores it), so processing never carries

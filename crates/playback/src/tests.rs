@@ -3088,6 +3088,25 @@ fn a_plugin_that_gives_no_state_as_its_editor_opens_is_read_again_by_saves() {
     assert_eq!(side.capture_states(), vec![(TrackId(1), 0, b"the user's".to_vec())]);
 }
 
+/// Nothing is lost when a plugin keeps no state, so saving, copying and freezing don't count it as unread (#4784).
+#[test]
+fn a_plugin_without_a_state_is_not_one_that_could_not_be_read() {
+    struct Stateless;
+    impl soundcraft_dsp::PluginStateReader for Stateless {
+        fn save_state(&mut self) -> Option<Vec<u8>> {
+            None
+        }
+        fn has_no_state(&self) -> bool {
+            true
+        }
+    }
+    let mut side = Side::new(48_000.0, channel().1);
+    side.states.insert((TrackId(1), 0), Box::new(Stateless));
+    side.states.insert((TrackId(1), 1), Box::new(|| None));
+    assert_eq!(side.capture_states_checked(), (Vec::new(), vec![(TrackId(1), 1)]));
+    assert_eq!(side.capture_base_states_checked(), (Vec::new(), vec![(TrackId(1), 1)]));
+}
+
 #[test]
 fn preparing_an_inactive_track_closes_only_its_hosted_editors() {
     use soundcraft_model::{ChannelFormat, TrackKind};

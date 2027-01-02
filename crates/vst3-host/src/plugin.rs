@@ -1269,20 +1269,39 @@ impl Plugin for Vst3Plugin {
     }
 
     fn state_reader(&mut self) -> Option<Box<dyn soundcraft_dsp::PluginStateReader>> {
-        let (link, ids, unsynced) = (self.inst.state_link(), self.ids.clone(), Arc::clone(&self.unsynced));
-        let name = self.info.name;
-        Some(Box::new(move || {
-            let _activity = note(crate::FORMAT, name, Action::SaveState);
-            // A parameter only the controller stores (no processor state) would otherwise be
-            // saved with the controller's stale value.
-            for (&id, u) in ids.iter().zip(unsynced.iter()) {
-                let bits = u.swap(SYNCED, Ordering::Relaxed);
-                if bits != SYNCED {
-                    link.sync_param(id, f64::from_bits(bits));
-                }
-            }
-            link.save_state()
+        Some(Box::new(StateReader {
+            link: self.inst.state_link(),
+            ids: self.ids.clone(),
+            unsynced: Arc::clone(&self.unsynced),
+            name: self.info.name,
         }))
+    }
+}
+
+/// Reads a VST3 plugin's state from the main thread while it plays.
+struct StateReader {
+    link: Arc<EditorLink>,
+    ids: Vec<u32>,
+    unsynced: Arc<[AtomicU64]>,
+    name: &'static str,
+}
+
+impl soundcraft_dsp::PluginStateReader for StateReader {
+    fn save_state(&mut self) -> Option<Vec<u8>> {
+        let _activity = note(crate::FORMAT, self.name, Action::SaveState);
+        // A parameter only the controller stores (no processor state) would otherwise be
+        // saved with the controller's stale value.
+        for (&id, u) in self.ids.iter().zip(self.unsynced.iter()) {
+            let bits = u.swap(SYNCED, Ordering::Relaxed);
+            if bits != SYNCED {
+                self.link.sync_param(id, f64::from_bits(bits));
+            }
+        }
+        self.link.save_state()
+    }
+
+    fn has_no_state(&self) -> bool {
+        self.link.has_no_state()
     }
 }
 
