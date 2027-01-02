@@ -2325,9 +2325,7 @@ pub fn show(app: &mut SoundApp, ui: &mut egui::Ui) {
         ctx.memory_mut(|m| m.data.remove::<bool>(egui::Id::unique("dlg_cancel")));
     }
     cancel_opening_for_quit(app, &d, action.is_some());
-    if save_preset && keep {
-        keep = finish_track_preset_save(app, ctx, &mut d);
-    }
+    keep = finish_track_preset_save(app, ctx, &mut d, save_preset, keep);
     if let Some(strip) = rename_from
         && keep
     {
@@ -2981,8 +2979,12 @@ pub(crate) fn focus_is_on_layer(ctx: &egui::Context, layer: egui::LayerId) -> bo
     ctx.memory(|m| m.focused()).is_some_and(|id| ctx.read_response(id).is_none_or(|r| r.layer_id == layer))
 }
 
-/// Save Track Preset's OK: the dialog is saved, asks to replace, or stays open with the error. Whether it stays open.
-fn finish_track_preset_save(app: &mut SoundApp, ctx: &egui::Context, d: &mut Dialog) -> bool {
+/// Save Track Preset's OK, when `save` is asked of a dialog that is still `keep`ing open: the dialog is saved, asks to
+/// replace, or stays open with the error. Whether it stays open.
+fn finish_track_preset_save(app: &mut SoundApp, ctx: &egui::Context, d: &mut Dialog, save: bool, keep: bool) -> bool {
+    if !save || !keep {
+        return keep;
+    }
     let Dialog::SaveTrackPreset { track, name, dir, confirm, error } = d else {
         return true;
     };
