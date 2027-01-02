@@ -3573,16 +3573,21 @@ mod tests {
         // (the keys: where each is pressed and let go; where the pass stops; the clips it leaves, with their notes)
         let held = [(57_600, 60_000), (90_000, 100_800), (105_600, 108_000)];
         let in_loop = (96_000, 192_000, vec![(96_000, 100_800), (105_600, 108_000)]);
-        for (keys, stop, leaves) in [
+        for ((keys, stop, leaves), wait_for_note) in [
             (&held[..], 120_000, vec![vec![(57_600, 60_000), (90_000, 96_000)], in_loop.2.clone()]),
             (&held[..1], 72_000, vec![vec![(57_600, 60_000)]]),
             (&held[2..], 120_000, vec![vec![(105_600, 108_000)]]),
-        ] {
+        ]
+        .into_iter()
+        .flat_map(|case| [(case.clone(), false), (case, true)])
+        {
             let dir = tempfile::tempdir().unwrap();
             let mut app = recording(&["A"]);
             app.autosave_dir = Some(dir.path().to_owned());
             arm(&mut app, 0, true);
             app.run("options.loop_playback", serde_json::json!({"value": true})).unwrap();
+            // (Wait for Note is for a Record from stop: one pressed while playing records as without it)
+            app.run("options.wait_for_note", serde_json::json!({"value": wait_for_note})).unwrap();
             app.run("edit.select", serde_json::json!({"start": 96_000, "end": 192_000})).unwrap();
             let edit = &mut app.engine.session_mut().edit;
             (edit.pre_post_roll, edit.pre_roll) = (true, 48_000);
