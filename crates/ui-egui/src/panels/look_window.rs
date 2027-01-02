@@ -194,11 +194,8 @@ fn basic_settings(app: &mut SoundApp, ui: &mut egui::Ui) {
         egui::Grid::new("basic_timeline").num_columns(3).max_col_width(184.0).spacing(vec2(12.0, 6.0)).show(ui, |ui| {
             adjustment_row(app, ui, "grid_opacity", "Grid line visibility");
             adjustment_row(app, ui, "bar_opacity", "Bar line visibility");
-            if !app.ui.waveform_appearance.appearance().is_some_and(|values| values.folder_tint_only()) {
-                adjustment_row(app, ui, "timeline_color", "Timeline tint color");
-                adjustment_row(app, ui, "timeline_mix", "Timeline overlay strength");
-            }
-            adjustment_row(app, ui, "timeline_saturation", "Timeline saturation");
+            adjustment_row(app, ui, "timeline_color", "Timeline overlay color");
+            adjustment_row(app, ui, "timeline_mix", "Timeline overlay strength");
             adjustment_row(app, ui, "folder_timeline_tint", "Use folder colors only");
             adjustment_row(app, ui, "timeline_brightness", "Timeline background brightness");
         });

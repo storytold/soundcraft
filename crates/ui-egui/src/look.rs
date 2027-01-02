@@ -727,7 +727,7 @@ pub(crate) fn params_doc(id: &str) -> Option<&'static str> {
             "\"light_clip_inversion\"|\"selection_strength\"|\"insert_tint\"|\"toolbar_hue\"|\"toolbar_saturation\"|\"toolbar_lightness\"|",
             "\"toolbar_contrast\"|\"tcp_hue\"|\"tcp_saturation\"|\"tcp_lightness\"|\"tcp_contrast\"|",
             "\"inserts_brightness\"|\"active_slot_brightness\"|\"ruler_brightness\"|\"tcp_background_brightness\"|\"toolbar_background_brightness\", ",
-            "Additional settings: folder_indentation_and_spacing (bool), empty_slot_brightness, apply_active_brightness_to_tcp, custom_appearance, timeline_tint, timeline_saturation, grid_color, grid_opacity_on_clips (0..100), ",
+            "Additional settings: folder_indentation_and_spacing (bool), empty_slot_brightness, apply_active_brightness_to_tcp, custom_appearance, timeline_tint, grid_color, grid_opacity_on_clips (0..100), ",
             "original_rendering, waveform_thickness. ",
             "Renderer and navigation: pixel_coverage, gpu_pixel_coverage, peak_window (1..6 px), ",
             "zoom_granularity and scroll_granularity (smooth or stepped). ",
