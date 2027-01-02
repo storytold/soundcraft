@@ -14,7 +14,7 @@ pub fn specs() -> Vec<CommandSpec> {
         "Clear Clips",
         [],
         Some("Cmd+Shift+B"),
-        "{clips?: [id], sources?: [id], with_clips?: bool} — removes clips and audio files from the session (files stay on disk); default: the Clip List selection. A file still used on the timeline, or played by a Sampler or an IR Reverb, needs `with_clips: true`, which removes those clips too and leaves the plugin without a file",
+        "{clips?: [id], sources?: [id], with_clips?: bool} — removes clips and audio files from the session (files stay on disk); default: the Clip List selection. A file still used on the timeline, or played by a Sampler or a Convolution Reverb, needs `with_clips: true`, which removes those clips too and leaves the plugin without a file",
         has_list_selection,
         clear
     )]
@@ -69,7 +69,7 @@ fn clear(e: &mut Engine, p: &Value) -> Result<Value> {
         pl.clips.retain(|c| !gone.contains(&c.id));
     }
     crate::edit::forget_performances(s, &gone);
-    // A Sampler or an IR Reverb that plays one of the removed files has nothing left to play.
+    // A Sampler or a Convolution Reverb that plays one of the removed files has nothing left to play.
     for plugin in s.tracks.iter_mut().flat_map(crate::track_plugins_mut) {
         plugin.sample = plugin.sample.filter(|f| !sources.contains(f));
     }
@@ -83,6 +83,7 @@ fn clear(e: &mut Engine, p: &Value) -> Result<Value> {
     }
     s.edit.selected_clips.retain(|c| !gone.contains(c));
     s.edit.selected_sources.retain(|f| !sources.contains(f));
+    e.locked_takes.files_cleared(&sources);
     Ok(json!({"clips": gone.len(), "sources": sources.len()}))
 }
 

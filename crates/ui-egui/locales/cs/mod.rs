@@ -254,7 +254,6 @@ pub(super) fn translate(source: &str) -> Option<&'static str> {
         "Quit" => "Ukončit",
         "Recall" => "Vyvolat",
         "Reconnect audio device" => "Znovu připojit zvukové zařízení",
-        "Record (F12 or Cmd+Space)" => "Nahrávat (F12 nebo Cmd+mezerník)",
         "Recover" => "Obnovit",
         "Recover Unsaved Work" => "Obnovit neuloženou práci",
         "Reduce motion" => "Omezit pohyb",

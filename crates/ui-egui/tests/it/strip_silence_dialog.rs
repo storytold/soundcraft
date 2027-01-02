@@ -390,6 +390,29 @@ fn zoom_keys_work_while_a_strip_silence_number_is_being_edited() {
     assert_eq!(h.state().dialogs.open_name(), Some("strip_silence"), "Strip Silence stays open");
 }
 
+/// The caret keys with Cmd, Ctrl or Alt move the caret in a value box being typed in: no audition shortcut takes them.
+#[test]
+fn caret_chords_in_a_strip_silence_number_box_start_no_audition() {
+    let (mut h, _, _) = strip_silence_dialog();
+    h.state_mut().run("options.post_roll", json!({"length": 20})).unwrap();
+    h.get_by_role_and_label(Role::SpinButton, "Threshold dB").click();
+    h.run_steps(2);
+    assert!(h.ctx.text_edit_focused(), "the value box is open for typing");
+    let caret = |h: &Harness<'_, SoundApp>| {
+        let id = h.ctx.memory(|m| m.focused()).unwrap();
+        egui::TextEdit::load_state(&h.ctx, id).and_then(|s| s.cursor.char_range()).map(|r| r.primary.index)
+    };
+    let end = caret(&h).expect("a caret");
+    h.key_press_modifiers(Modifiers::COMMAND, Key::ArrowLeft);
+    h.run_steps(2);
+    assert!(h.ctx.text_edit_focused(), "the box is still being typed in");
+    assert!(caret(&h).is_some_and(|c| c < end), "the caret moved left");
+    h.key_press_modifiers(Modifiers::ALT, Key::ArrowRight);
+    h.run_steps(2);
+    assert!(h.state().engine.transport_requests.is_empty(), "no transport request is queued");
+    assert!(h.state().engine.journal.iter().all(|(id, _)| id != "transport.audition"), "no audition ran");
+}
+
 /// A key that no shortcut uses leaves the focus where it was, so a following Enter still presses
 /// the focused Separate instead of the default Strip Silence, which would remove audio.
 #[test]

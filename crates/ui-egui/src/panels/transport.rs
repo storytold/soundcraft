@@ -1,6 +1,6 @@
 use super::{Align2, SoundApp, Tokens, Ui, json, mono, pos2, vec2};
 use crate::controls::EditorUi as _;
-use crate::keymap::{tip, tip_with};
+use crate::keymap::tip;
 use soundcraft_model::Session;
 use soundcraft_time::{Samples, TimeFormat, format_length};
 
@@ -42,9 +42,11 @@ pub(super) fn transport_window(app: &mut SoundApp, ctx: &egui::Context) {
                 ("rewind", "transport.rewind", "Rewind"),
                 ("stop", "transport.stop", "Stop (Space)"),
                 ("play", "transport.play", "Play (Space)"),
+                ("pause", "transport.pause", "Pause"),
                 ("ffwd", "transport.fast_forward", "Fast Forward"),
                 ("end", "transport.go_to_end", "Go to End (End)"),
-                ("record", "transport.record", "Record (F12 or Cmd+Space)"),
+                // Named by `record_tip`, as the Edit toolbar's Record key.
+                ("record", "transport.record_ready", ""),
             ] {
                 let size = vec2(34.0, 26.0);
                 if cmd == "transport.play" {
@@ -52,16 +54,20 @@ pub(super) fn transport_window(app: &mut SoundApp, ctx: &egui::Context) {
                     crate::toolbar::play_button(app, ui, size, face);
                     continue;
                 }
-                let resp = if cmd == "transport.record" {
-                    // macOS gives Cmd+Space to Spotlight unless the user frees it, so name F12 first.
-                    let name = tip_with(name, cmd, Some("F12"), mac);
-                    crate::widgets::icon_button(ui, size, icon, app.engine.transport.recording, &name)
+                let record = cmd == "transport.record_ready";
+                let resp = if record {
+                    let name = crate::toolbar::record_tip(mac, app.pass_waits_for_note());
+                    let resp = crate::widgets::icon_button(ui, size, icon, crate::toolbar::record_lit(app, ui.ctx()), &name);
+                    // Its state for assistive technology holds while the button flashes.
+                    let on = app.engine.transport.recording || app.record_ready();
+                    resp.widget_info(|| egui::WidgetInfo::selected(egui::Role::Button, true, on, &*name));
+                    resp
+                } else if cmd == "transport.pause" {
+                    crate::widgets::icon_button(ui, size, icon, app.engine.is_paused(), &tip(name, cmd, mac))
                 } else {
                     crate::widgets::icon_action(ui, size, icon, &tip(name, cmd, mac))
                 };
-                if cmd == "transport.record"
-                    && let Some(why) = app.record_hint()
-                {
+                if record && let Some(why) = app.record_hint() {
                     egui::Tooltip::for_widget(&resp).show(|ui| ui.caption(why));
                 }
                 // Rewind and Fast Forward act once when let go, even after a long hold.
@@ -71,7 +77,17 @@ pub(super) fn transport_window(app: &mut SoundApp, ctx: &egui::Context) {
                     resp.clicked()
                 };
                 if acts {
-                    let _ = app.run(cmd, json!({}));
+                    let _ = if cmd == "transport.record_ready" { app.record_ready_from_window() } else { app.run(cmd, json!({})) };
+                }
+            }
+            if flags.contains("view.transport.output_meters") {
+                let (r, _) = ui.allocate_exact_size(vec2(22.0, 26.0), Sense::hover());
+                let m = app.main_meter;
+                crate::widgets::meter(ui, Rect::from_min_size(r.min, vec2(10.0, 26.0)), m.level[0], m.hold[0], m.clip);
+                crate::widgets::meter(ui, Rect::from_min_size(pos2(r.min.x + 12.0, r.min.y), vec2(10.0, 26.0)), m.level[1], m.hold[1], m.clip);
+                let name = crate::localization::text("Main output");
+                if crate::widgets::clip_light(ui, r, ui.scope_id().with("transport_clip_light"), m.clip, name) {
+                    let _ = app.run("track.clear_clip_indicators", json!({}));
                 }
             }
         });
@@ -113,7 +129,16 @@ pub(super) fn transport_window(app: &mut SoundApp, ctx: &egui::Context) {
                 let e = &app.engine.session().edit;
                 (e.click, e.countoff, e.midi_merge, e.loop_record, e.pre_post_roll)
             };
+            // Wait for Note: lit while on, flashing while the transport waits for a MIDI event.
+            let wait_for_note = app.wait_for_note();
+            let wait_lit = crate::toolbar::note_wait_lit(app, ui.ctx()).unwrap_or(wait_for_note);
             bar("Transport options").show(ui, |ui, _| {
+                let resp = ui.selectable_label(wait_lit, crate::localization::text("Wait for Note"));
+                // Its state for assistive technology holds while it flashes.
+                resp.widget_info(|| egui::WidgetInfo::selected(egui::Role::Button, true, wait_for_note, crate::localization::text("Wait for Note")));
+                if resp.on_hover_text(crate::toolbar::wait_for_note_tip()).clicked() {
+                    let _ = app.run("options.wait_for_note", json!({}));
+                }
                 for (label, on, cmd) in [
                     ("Click", click, "options.click"),
                     ("Count Off", countoff, "options.countoff"),
@@ -516,10 +541,13 @@ mod tests {
         );
         h.run_steps(4);
         let controls = h.get_by_role_and_label(Role::Toolbar, "Transport controls");
-        for name in ["Return to Zero (Home)", "Stop (Space)", "Record (F12 or Cmd+Space)"] {
+        // Record names the record-now keys of the system it runs on (this harness: not macOS).
+        for name in ["Return to Zero (Home)", "Stop (Space)", "Record Ready (record at once: F12 or Ctrl+Space)"] {
             let name = crate::localization::text(name);
             assert!(controls.query_by_role_and_label(Role::Button, name).is_some(), "{name} is a button of the bar");
         }
+        // Record is named as the toolbar's Record button: it arms the transport (Record Ready).
+        assert!(controls.query_by_label_contains("Record Ready").is_some(), "Record is a button of the bar");
         // The last option is inside its bar, not cut off at the window's edge.
         let options = h.get_by_role_and_label(Role::Toolbar, "Transport options");
         assert!(options.rect().contains_rect(options.get_by_label("Pre/Post").rect()), "Pre/Post is cut off");

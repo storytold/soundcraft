@@ -485,7 +485,7 @@ pub(super) fn scroll_and_zoom(app: &mut SoundApp, ui: &Ui, area: Rect, tl: Rect)
                         app.finish_stepped_zoom();
                         continue;
                     }
-                    ZoomInput::Playhead(factor) => json!({"factor": factor, "width_px": tl.width()}),
+                    ZoomInput::Playhead(factor) => json!({"factor": factor, "width_px": tl.width(), "locator_at": app.centred_locator()}),
                     ZoomInput::Pointer(factor) => json!({"factor": factor, "x": x}),
                 };
                 let _ = app.execute_with_zoom_granularity("view.zoom_by", &params);
@@ -504,7 +504,10 @@ pub(super) fn scroll_and_zoom(app: &mut SoundApp, ui: &Ui, area: Rect, tl: Rect)
         });
         match wheel_zoom {
             WheelZoom::Horizontal if !coarse_zoom && delta.y != 0.0 => {
-                let _ = app.execute_with_zoom_granularity("view.zoom_by", &json!({"factor": exp_factor(delta.y), "width_px": tl.width()}));
+                let factor = exp_factor(delta.y);
+                let locator_at = app.centred_locator();
+                let _ =
+                    app.execute_with_zoom_granularity("view.zoom_by", &json!({"factor": factor, "width_px": tl.width(), "locator_at": locator_at}));
             }
             WheelZoom::Waveform => {
                 // macOS transposes physical Shift+wheel Y deltas into X; fall back to X when Y is zero.

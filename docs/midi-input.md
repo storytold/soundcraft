@@ -6,8 +6,8 @@ MIDI clips.
 **Where it works.** Linux (ALSA sequencer), macOS (CoreMIDI) and Windows (WinMM).
 See [MIDI input verification](#midi-input-verification) for which paths were tested.
 There is no MIDI input on FreeBSD or in the web version. To play external synths from MIDI
-and instrument tracks, see [midi-output.md](midi-output.md). MIDI Thru to external gear, MIDI
-clock, and loop or merge recording are not there yet (see [gaps.md](gaps.md), G-02).
+and instrument tracks, or live from a keyboard (MIDI Thru), see [midi-output.md](midi-output.md).
+MIDI clock and loop or merge recording are not there yet (see [gaps.md](gaps.md), G-02).
 
 ## 1. Switch a device on
 
@@ -77,7 +77,10 @@ input it is plugged into on an audio track and switch that track's input monitor
 ## 3. Play
 
 Record-enable the track (its **R** button) or switch its input monitor on. The keyboard now plays
-the track's instrument, with the transport stopped or running.
+the track's instrument, and its MIDI output if it has one (MIDI Thru, see
+[midi-output.md](midi-output.md#5-midi-thru-playing-the-synth-from-a-keyboard)), with the
+transport stopped or running. **Options › MIDI Thru** (on by default) switches this off for every
+track; recording goes on regardless.
 
 - Notes, the sustain pedal, the other controllers, pitch bend, aftertouch and program changes
   reach the instrument.
@@ -102,8 +105,50 @@ stays a separate input; the track input menu then lists the window as *MIDI Keyb
 
 ## 4. Record
 
-Record-enable one or more MIDI or instrument tracks and record as usual (**Record**, then
-**Play**). No audio input is needed for a pass that records MIDI only.
+Record-enable one or more MIDI or instrument tracks and record as usual: **Record** arms the
+transport (Record Ready: the button flashes and nothing moves), then **Play** or Space starts the
+pass; Record again or Stop disarms. Play Edit and Play Timeline turn Record Ready off and only
+play. Half-Speed is refused in Record Ready, since a pass cannot record at half speed yet: Record
+Ready stays on and the status line says so. F12 or Cmd+Space (Ctrl+Space on Windows and Linux)
+record at once. No audio input is needed for a pass that records MIDI only.
+
+**Wait for Note** (the first button of the Transport window's MIDI controls, View › Transport ›
+MIDI Controls, and the note key after Click and Tap in the toolbar) makes the pass wait for you:
+with it on, Record (or F12, Cmd+Space / Ctrl+Space) arms the transport and Record, Play and Wait
+for Note flash; the first MIDI event you play starts the pass, and that event is recorded at
+the start point (the insertion point, or the start of the punch or loop range; the timeline
+selection's when it is not linked to the edit selection). Don't press Play: Play still starts
+the pass at once.
+
+- What starts it: a note, a controller, pitch bend, aftertouch or a program change from a
+  device and channel that a record-enabled MIDI or instrument track listens to, of a kind the
+  MIDI Input Filter records. A key release (left over from before Record) does not start it.
+- A key or chord that starts the pass goes on sounding until you let it go, and so do a pitch
+  bend, mod wheel or expression value held at that moment.
+- The pre-roll is not played: the pass starts with the note. A loop pass waits for its first
+  round only.
+- Audio tracks recorded in the same pass keep their timing with the note: their takes start
+  where the audio input began, a moment after the note. In a loop pass each round's audio sits
+  where it was played in the loop, and the first round opens with that moment as silence;
+  nothing from before the note is kept. A bus recorded in the pass lines up the same way.
+- Waiting is not playback: what you play while the transport waits is not kept for
+  [Retrospective Record](#retrospective-record), and the event that starts the pass is the
+  take's. The last playback stays for Retrospective Record while the transport waits, also
+  when Stop or Record cancels the wait; the pass that a note starts empties it, as every record
+  pass does.
+- It cannot be on with Count Off: switching one on switches the other off.
+- Stop or Record again cancels the wait; nothing is recorded. A dialog that opens (New Session,
+  Open, a question about unsaved changes, any other window that needs an answer) end Record Ready
+  too, and so does a session being opened while it waits for a note, so no note starts a pass
+  behind them.
+- With only audio tracks record-enabled there is nothing to wait for: Record arms as usual and
+  the status line says so. With no connected device that a record-enabled track listens to,
+  Record says so instead of waiting, and a wait whose device is unplugged is cancelled with a
+  message. The same goes for a MIDI Input Filter that leaves no kind of message to wait for:
+  Record says to change the filter, and a wait is cancelled when the filter is changed to that.
+- With **Setup › Preferences › MIDI › Use F11 for Wait for Note** on, F11 switches it (on a
+  Mac, free F11 from Show Desktop in System Settings first). Scripts use
+  `options.wait_for_note`; while waiting, `transport.status` reports `waiting_for_note` and the start point as its `position`.
 
 When the pass stops, each track that was record-enabled and active when it started gets a MIDI
 clip with what its input received: notes with their velocities, controllers, pitch bend, aftertouch and
@@ -188,7 +233,14 @@ SysEx message has no channel, so a track takes the SysEx of the device its input
 every device when the input is *All*), whatever channel it is set to. A pass that received only
 SysEx still makes a clip. As in Pro Tools, only what arrives while recording is recorded: SysEx sent
 while the transport is stopped is not kept. A message longer than one delivery is put together
-again. Sending recorded SysEx back to an instrument or device on playback is not there yet.
+again. On playback and in a bounce, the clip's SysEx goes to the track's instrument, if that is a
+CLAP, VST3 or Audio Unit plugin that takes MIDI: at its place, before the controllers and notes
+there. (A VST3 plugin gets controllers in a list of their own, and decides itself which it reads
+first; keep a reset a little ahead of the volume or pan that follows it.) An Audio Unit gets at most
+eight of them at their exact place in one audio block; the rest of that block come a little early.
+What comes before the place playback starts at is not sent again, so start before a patch dump to
+have it take effect. A message that does not fit in the 64 KiB a plugin gets in one audio block is
+left out. Sending SysEx to an external MIDI device is not there yet.
 
 **Setup › MIDI › MIDI Input Filter…** keeps kinds of messages (for example aftertouch, or System
 Exclusive) out of recordings. Choose **All** to record every recordable kind, **Only** to record only the checked
@@ -233,7 +285,8 @@ while it plays leaves the loop in the same way; from a place past the loop end, 
 back round the loop, and the clip is still the loop.
 
 Only the last playback is kept: a new Play starts over, whether or not you play anything in it.
-Nothing is kept while the transport stands still. A key still down at Stop gets the shortest note
+Nothing is kept while the transport stands still, also while it waits for a note (Wait for
+Note). A key still down at Stop gets the shortest note
 (a key let go after Stop is not seen). It holds up to 16,384 messages, dropping the oldest
 (Retrospective Record then says that some of what was played was lost, also when it makes no clip). A record pass empties it,
 and so does Retrospective Record once it made a clip, so a second Retrospective Record adds nothing.

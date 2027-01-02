@@ -169,6 +169,34 @@ pub(crate) fn device_name(d: &cpal::Device) -> Option<String> {
     d.description().ok().map(|description| description.name().to_owned())
 }
 
+/// The names `device` gives its first `channels` input or output channels ("Analog 1", "ADAT 3"),
+/// an empty string for a channel without one. cpal has no API for them; Core Audio names them
+/// per channel element, so they are read there. Other audio systems give none.
+pub(crate) fn channel_names(device: &cpal::Device, input: bool, channels: usize) -> Vec<String> {
+    #[cfg(target_os = "macos")]
+    if let Ok(id) = device.id()
+        && id.host() == cpal::HostId::CoreAudio
+    {
+        return soundcraft_au_host::device_channel_names(id.id(), input, channels);
+    }
+    let _ = (device, input, channels);
+    Vec::new()
+}
+
+/// `read()` (the names a device of audio system `system()` gives its channels) on Core Audio on
+/// macOS only (`os` is a `std::env::consts::OS` value), else none without calling it; off macOS
+/// `system` is not called either. Only Core Audio names channels (see [`channel_names`]); on
+/// WASAPI, ALSA and the others there is nothing to read: no names, and the selectors' tooltips
+/// fall back to "Input" and "Output".
+pub(crate) fn names_where_given(os: &str, system: impl FnOnce() -> &'static str, read: impl FnOnce() -> Vec<String>) -> Vec<String> {
+    if gives_names(os, system) { read() } else { Vec::new() }
+}
+
+/// Whether audio system `system()` on `os` names channels (see [`names_where_given`]).
+pub(crate) fn gives_names(os: &str, system: impl FnOnce() -> &'static str) -> bool {
+    os == "macos" && system() == "CoreAudio"
+}
+
 /// A device as its audio system knows it: its name, which other devices may have too, and its id
 /// (empty when the system gives none).
 #[derive(Clone)]
@@ -758,6 +786,108 @@ pub(crate) fn candidates(cfg: &AudioConfig, output: bool) -> (impl Iterator<Item
     lazy_candidates(chosen, move || default, move |tried| fallback_devices(&host, tried, output))
 }
 
+/// A device as the input-first open compares it (see [`open_in_order`]): the identity the audio
+/// system keeps for it, when it is known to stand for one interface. The name is no guide: two
+/// devices can share one (a Bluetooth headset on macOS lists its microphone and its speakers as two
+/// Core Audio devices of one name).
+pub(crate) trait Identified {
+    fn identity(&self) -> Option<String>;
+}
+
+impl Identified for cpal::Device {
+    fn identity(&self) -> Option<String> {
+        Some(device_id(self)).filter(|id| !id.is_empty() && one_device(self))
+    }
+}
+
+/// Whether the audio system `host` calls a device's input and output callbacks one after the
+/// other in each device cycle, in the order the streams opened (ASIO, Core Audio). There an input
+/// opened before the output on the same device is mixed by the output callback of the same cycle;
+/// WASAPI and the others run the two on threads of their own, and the order gains nothing.
+pub(crate) fn in_open_order(host: &str) -> bool {
+    matches!(host, "ASIO" | "CoreAudio")
+}
+
+/// Whether an input `cfg` leaves unchosen (`chosen`: it names one) is the output's own device
+/// under audio system `system`, not the system default input: under ASIO only one driver loads at
+/// a time, so the input left at Default opens on the driver that plays (`Player::open_input`), and
+/// the Playback Engine picker says so. On Core Audio it is the system default input, which can be
+/// another device than the output.
+pub(crate) fn input_follows_output(system: &str, chosen: bool) -> bool {
+    system == "ASIO" && !chosen
+}
+
+/// The device `cfg` chooses for output (or input), else the system default when it chooses none;
+/// an ASIO input left at Default is the output's device ([`input_follows_output`]). A chosen
+/// device that is not there gives `None`: the input does not open first in its place.
+pub(crate) fn chosen_or_default(host: &cpal::Host, cfg: &AudioConfig, output: bool) -> Option<cpal::Device> {
+    let output = output || input_follows_output(host.id().name(), cfg.input.is_some());
+    match choice(cfg, output) {
+        Some(name) => chosen_device(host, Some(name), output),
+        None => default_device(host, output),
+    }
+}
+
+/// Whether an input opened first as the system default under audio system `system` is compared
+/// with the default of the moment (see [`moved`]): only with no input `chosen`, and only on Core
+/// Audio, where the input opens first and the system default input can change; ASIO has no
+/// system default, and cpal's ASIO host lists no other driver while one is loaded.
+pub(crate) fn checks_default_input(system: &str, chosen: bool) -> bool {
+    system == "CoreAudio" && !chosen
+}
+
+/// Whether a device opened as the default (id `open`) is no longer the default (`now`). Unknown on
+/// either side (an empty id, or no default now) is not a move.
+pub(crate) fn moved(open: Option<&str>, now: Option<&str>) -> bool {
+    open.zip(now).is_some_and(|(open, now)| !open.is_empty() && !now.is_empty() && open != now)
+}
+
+/// Look up the output and the input under audio system `host` and, where the input opens first
+/// ([`in_open_order`], and the two are one device by [`Identified::identity`]), open the input:
+/// `Some` with the output device to open on and the input that opened, else `None` (nothing was
+/// opened; the output opens as it always did, and the input on the first record or monitor).
+/// `find` looks up the output (`true`) or the input device. `open_input` gets the output and the
+/// input device and opens the input, or gives `None` (the output then still opens on the device
+/// found here).
+///
+/// Before the input opens, `set_rate` gets the output device and brings its driver to the rate
+/// about to open; when it tried (`true`), both devices are looked up again. cpal's ASIO host keeps
+/// the channel counts and the buffer range it read while listing, at the rate the driver ran at.
+/// An RME Fireface UFX on its own ASIO driver offers 30 inputs and outputs and 256 frames at
+/// 48 kHz, but 22 and only 512 frames at 96 kHz (Windows 11, its buffer setting at 256): an input
+/// opened at 96 kHz on the device listed at 48 kHz asked for the 30 inputs and was refused.
+///
+/// Both devices are found before either stream opens. On ASIO an open stream keeps its driver
+/// loaded, and while one driver is loaded cpal's ASIO host loads no other: its device list ends at
+/// the first other driver it comes to (`DriverAlreadyExists`), so a device looked up after the
+/// input opened could be missing.
+pub(crate) fn open_in_order<D: Identified, I>(
+    host: &str,
+    find: impl Fn(bool) -> Option<D>,
+    set_rate: impl FnOnce(&D) -> bool,
+    open_input: impl FnOnce(&D, &D) -> Option<I>,
+) -> Option<(D, Option<I>)> {
+    if !in_open_order(host) {
+        return None;
+    }
+    let one = |output: &D, input: &D| output.identity().is_some_and(|o| input.identity().is_some_and(|i| i == o));
+    let (output, input) = (find(true)?, find(false)?);
+    if !one(&output, &input) {
+        return None;
+    }
+    let (output, input) = if set_rate(&output) {
+        // Listed again, the two must still be the one device: an input that is another device now
+        // (the chosen one went away meanwhile) is not opened first.
+        let output = find(true)?;
+        let input = find(false).filter(|input| one(&output, input));
+        (output, input)
+    } else {
+        (output, Some(input))
+    };
+    let opened = input.and_then(|input| open_input(&output, &input));
+    Some((output, opened))
+}
+
 /// The output device of `host` that the saved `name` means, and no other in its place.
 #[cfg(not(target_arch = "wasm32"))]
 pub(crate) fn saved_output(host: &cpal::Host, name: &str) -> Option<cpal::Device> {
@@ -976,6 +1106,231 @@ pub(crate) fn buffer_attempts(want: cpal::BufferSize, default: Option<u32>) -> V
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    impl Identified for &str {
+        fn identity(&self) -> Option<String> {
+            Some((*self).to_owned())
+        }
+    }
+
+    /// A device by its identity alone (`None`: none known, or not one interface).
+    impl Identified for Option<&str> {
+        fn identity(&self) -> Option<String> {
+            self.map(str::to_owned)
+        }
+    }
+
+    /// The input opens first only on ASIO and Core Audio, and only on the output's own device by
+    /// identity; nothing opens and the devices are not looked up elsewhere.
+    #[test]
+    fn the_input_opens_first_only_on_the_output_device() {
+        // (audio system, output, input, opens first?)
+        let cases = [
+            ("CoreAudio", "RMEUSBDevice-200-23693403", "RMEUSBDevice-200-23693403", true),
+            ("ASIO", "ASIO4ALL v2", "ASIO4ALL v2", true),
+            // Built-in speakers out, an interface in: two devices gain nothing from the order.
+            ("CoreAudio", "BuiltInSpeakerDevice", "RMEUSBDevice-200-23693403", false),
+            ("WASAPI", "same", "same", false),
+            ("ALSA", "hw:CARD=UFX", "hw:CARD=UFX", false),
+        ];
+        for (host, output, input, first) in cases {
+            let looked = std::cell::Cell::new(false);
+            let find = |o: bool| {
+                looked.set(true);
+                Some(if o { output } else { input })
+            };
+            let got = open_in_order(host, find, |_| false, |_: &&str, i: &&str| Some(*i));
+            assert_eq!(got.as_ref().is_some_and(|(_, input)| input.is_some()), first, "{host}: {output} / {input}");
+            assert_eq!(looked.get(), in_open_order(host), "{host}: devices looked up where the order does not apply");
+        }
+        // An unknown identity (an aggregate device, or none given) is not taken for one device.
+        assert!(open_in_order("CoreAudio", |_| Some(None::<&str>), |_| false, |_, _| Some(())).is_none());
+    }
+
+    /// A Bluetooth headset on macOS lists its microphone and its speakers as two Core Audio devices
+    /// that share one name, with identities of their own: its microphone does not open at launch
+    /// (opening it switches the headset to its call mode, which lowers the playback quality too).
+    #[test]
+    fn a_headset_listed_as_two_devices_of_one_name_does_not_open_its_input_first() {
+        struct Device {
+            name: &'static str,
+            uid: &'static str,
+        }
+        impl Identified for Device {
+            fn identity(&self) -> Option<String> {
+                Some(self.uid.to_owned())
+            }
+        }
+        let headset = |output: bool| Device { name: "Headset", uid: if output { "00-11-22-33-44-55:output" } else { "00-11-22-33-44-55:input" } };
+        assert_eq!(headset(true).name, headset(false).name, "the two share a name");
+        let opened = std::cell::Cell::new(false);
+        let got = open_in_order(
+            "CoreAudio",
+            |o| Some(headset(o)),
+            |_| false,
+            |_, _| {
+                opened.set(true);
+                Some(())
+            },
+        );
+        assert!(got.is_none() && !opened.get(), "the headset's microphone opened at launch");
+    }
+
+    #[test]
+    fn the_output_opens_on_the_device_found_before_the_input_opened() {
+        // An open stream keeps its ASIO driver loaded, and cpal's ASIO host stops listing devices
+        // at the first other driver while one is loaded: here nothing is found once the input is open.
+        let held = std::cell::Cell::new(false);
+        let found_while_held = std::cell::Cell::new(false);
+        let find = |_output: bool| {
+            found_while_held.set(found_while_held.get() || held.get());
+            (!held.get()).then_some("ASIO4ALL v2")
+        };
+        let open_input = |_: &&'static str, d: &&'static str| {
+            held.set(true);
+            Some(*d)
+        };
+        let (output, input) = open_in_order("ASIO", find, |_| false, open_input).expect("one device");
+        assert_eq!((output, input), ("ASIO4ALL v2", Some("ASIO4ALL v2")));
+        assert!(!found_while_held.get(), "no device was looked up while the input held the driver");
+    }
+
+    /// A fake ASIO driver like the RME Fireface UFX on its own driver (Windows 11, its buffer
+    /// setting at 256): 30 inputs and only 256 frames at 44.1 and 48 kHz, 22 and only 512 frames
+    /// at 96 kHz. A device listed from it keeps what the driver offered then, as cpal's ASIO host
+    /// does; a stream sets the driver's rate first and is then refused channels it no longer offers.
+    struct RateBoundDriver {
+        rate: std::cell::Cell<u32>,
+    }
+
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    struct Listed {
+        rate: u32,
+        ins: u16,
+        buffer: u32,
+    }
+
+    impl Identified for Listed {
+        fn identity(&self) -> Option<String> {
+            Some("ASIO Fireface USB".to_owned())
+        }
+    }
+
+    impl RateBoundDriver {
+        fn offers(rate: u32) -> (u16, u32) {
+            if rate > 48_000 { (22, 512) } else { (30, 256) }
+        }
+
+        fn list(&self) -> Listed {
+            let rate = self.rate.get();
+            let (ins, buffer) = Self::offers(rate);
+            Listed { rate, ins, buffer }
+        }
+
+        /// An input at `rate` asking for every input the listing found, at its one buffer size.
+        fn open_input(&self, listed: &Listed, rate: u32) -> Option<(u16, u32)> {
+            self.rate.set(rate);
+            let (ins, buffer) = Self::offers(rate);
+            (listed.ins <= ins && listed.buffer == buffer).then_some((listed.ins, buffer))
+        }
+    }
+
+    /// Measured on Windows 11 (RME native ASIO): Apply at 96 kHz from 48 kHz opened the input
+    /// first on the device listed at 48 kHz, asking for its 30 inputs: "input parameter invalid".
+    /// The driver is brought to the new rate and the device listed again first, so the input opens
+    /// at every step of a rate cycle with what the driver offers at that rate.
+    #[test]
+    fn after_a_rate_change_the_input_opens_with_what_the_driver_offers_at_the_new_rate() {
+        let open_at = |driver: &RateBoundDriver, rate: u32, set: bool| {
+            let settle = |d: &Listed| {
+                let differs = set && d.rate != rate;
+                if differs {
+                    driver.rate.set(rate);
+                }
+                differs
+            };
+            open_in_order("ASIO", |_| Some(driver.list()), settle, |_, d: &Listed| driver.open_input(d, rate)).and_then(|(_, input)| input)
+        };
+        let driver = RateBoundDriver { rate: std::cell::Cell::new(48_000) };
+        for rate in [48_000, 96_000, 44_100, 48_000] {
+            assert_eq!(open_at(&driver, rate, true), Some(RateBoundDriver::offers(rate)), "{rate} Hz");
+        }
+        let driver = RateBoundDriver { rate: std::cell::Cell::new(48_000) };
+        assert_eq!(open_at(&driver, 96_000, false), None, "without setting the rate first: 30 inputs asked of a driver that offers 22");
+    }
+
+    /// Listed again after the rate was set, the input is another device (the chosen one went away
+    /// in between and the lookup fell back): it is not opened first; the output still opens on
+    /// the device found.
+    #[test]
+    fn an_input_that_is_another_device_when_listed_again_is_not_opened_first() {
+        let finds = std::cell::Cell::new(0);
+        let find = |output: bool| {
+            finds.set(finds.get() + 1);
+            Some(if output || finds.get() <= 2 { "ASIO Fireface USB" } else { "ASIO4ALL v2" })
+        };
+        let got = open_in_order("ASIO", find, |_| true, |_, d: &&str| Some(*d));
+        assert_eq!(got, Some(("ASIO Fireface USB", None)));
+    }
+
+    /// An ASIO input left at Default is the output's driver, as the picker says, not the host's
+    /// default input, which can be another installed driver; on Core Audio it is the system
+    /// default input.
+    #[test]
+    fn an_unchosen_asio_input_is_the_outputs_device() {
+        assert!(input_follows_output("ASIO", false));
+        assert!(!input_follows_output("ASIO", true), "an input chosen by name is looked up by name");
+        assert!(!input_follows_output("CoreAudio", false), "Core Audio has its own default input");
+        assert!(!input_follows_output("WASAPI", false));
+    }
+
+    /// The default input moved only when both identities are known and differ, and is asked only
+    /// on Core Audio with no input chosen.
+    #[test]
+    fn the_default_input_moved_only_to_another_known_device() {
+        assert!(checks_default_input("CoreAudio", false));
+        assert!(!checks_default_input("CoreAudio", true), "an input chosen by name is not the default");
+        assert!(!checks_default_input("ASIO", false), "ASIO has no system default input");
+        assert!(!checks_default_input("WASAPI", false), "the input does not open first there");
+        assert!(moved(Some("BuiltInMicrophoneDevice"), Some("RMEUSBDevice-200-23693403")));
+        assert!(!moved(Some("RMEUSBDevice-200-23693403"), Some("RMEUSBDevice-200-23693403")), "still the default");
+        assert!(!moved(Some(""), Some("BuiltInMicrophoneDevice")), "the open input's identity is unknown");
+        assert!(!moved(Some("BuiltInMicrophoneDevice"), None), "no default input now: the open one stays");
+    }
+
+    /// Channel names exist only on Core Audio on macOS, so elsewhere (WASAPI, ALSA, ...) the
+    /// device is not listed or probed to read none, on every hover of an input selector. The OS is
+    /// passed as a value, so every case runs wherever the tests run.
+    #[test]
+    fn channel_names_are_read_only_where_the_system_gives_them() {
+        let names = |os: &str, system: &'static str| {
+            let (asked, read) = (std::cell::Cell::new(false), std::cell::Cell::new(false));
+            let names = names_where_given(
+                os,
+                || {
+                    asked.set(true);
+                    system
+                },
+                || {
+                    read.set(true);
+                    vec!["Analog 1".to_owned()]
+                },
+            );
+            (names.is_empty(), asked.get(), read.get())
+        };
+        // Core Audio on macOS reads the device's names.
+        assert_eq!(names("macos", "CoreAudio"), (false, true, true));
+        // Another system on macOS: the system is asked, the device is not read.
+        for system in ["JACK", ""] {
+            assert_eq!(names("macos", system), (true, true, false), "macos, {system}");
+        }
+        // Off macOS neither the system nor the device is asked, whatever the system.
+        for os in ["windows", "linux", "freebsd"] {
+            for system in ["WASAPI", "ASIO", "ALSA", "JACK", "CoreAudio"] {
+                assert_eq!(names(os, system), (true, false, false), "{os}, {system}");
+            }
+        }
+    }
 
     /// A buffer the driver does not take is said, not silently replaced (#1757).
     #[test]

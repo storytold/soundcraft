@@ -314,16 +314,17 @@ pub(crate) fn is_pcm_aiff(bytes: &[u8]) -> bool {
     bytes.starts_with(b"FORM") && bytes.get(8..12) == Some(b"AIFF")
 }
 
-/// How many f32 samples an imported source keeps in memory; `None` for one too long to import. One
-/// `converted` to the song's rate is held whole.
-fn held_cost(frames: u64, channels: u16, converted: bool) -> Option<u64> {
+/// How many f32 samples an imported file of `frames` at the song's rate keeps in memory; `None` for
+/// one too long to import. One `converted` to that rate is held whole.
+fn held_cost(file: &Media, frames: u64, converted: bool) -> Option<u64> {
     #[cfg(any(unix, windows))]
     if !converted {
-        return crate::io::managed::linked_cost(frames, channels);
+        let cost = if file.file_reference.is_some() { crate::io::managed::linked_cost } else { crate::io::managed::wav_cost };
+        return cost(frames, file.channels);
     }
     #[cfg(not(any(unix, windows)))]
     let _ = converted;
-    frames.checked_mul(u64::from(channels))
+    frames.checked_mul(u64::from(file.channels))
 }
 
 /// Builds and checks the selected tracks of a plan and returns them with the step that reads the
@@ -376,7 +377,7 @@ fn external(engine: &Engine, plan_value: &Value, params: &Value) -> Result<(Impo
         if away {
             reader.offline.insert(src.id);
         }
-        let cost = if away { Some(0) } else { held_cost(src.frames, src.channels, converted) };
+        let cost = if away { Some(0) } else { held_cost(file, src.frames, converted) };
         held_samples = cost
             .and_then(|cost| held_samples.checked_add(cost))
             .filter(|n| *n <= crate::io::MAX_IMPORT_SAMPLES as u64)

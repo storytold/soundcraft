@@ -140,8 +140,12 @@ pub fn linked_side_pairs(plugin: &str) -> impl Iterator<Item = (&'static str, &'
 
 /// What else changes when the settings `set` are stored in the built-in plugin `plugin`, which holds
 /// `held` until then: Mod Delay's Link moves the other side along, and gives both sides the left one's
-/// settings when it is switched on or off, so switching it off changes nothing you hear.
+/// settings when it is switched on or off, so switching it off changes nothing you hear. A Reverb's type or size brings
+/// its starting knobs.
 pub fn linked_sides(plugin: &str, set: &[(String, f32)], held: impl Fn(&str) -> Option<f32>) -> Vec<(String, f32)> {
+    if plugin == super::multi_reverb::INFO.id {
+        return super::multi_reverb::starting_knobs(set, held);
+    }
     if plugin != DELAY_INFO.id {
         return Vec::new();
     }

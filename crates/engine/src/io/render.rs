@@ -942,7 +942,7 @@ mod long_render_tests {
     use super::super::{Arc, SourceAudio, open_session, save_session};
     use super::*;
     use serde_json::{Value, json};
-    use soundcraft_model::{ChannelFormat, SourceId};
+    use soundcraft_model::{ChannelFormat, ClipId, SourceId};
 
     const LEN: i64 = 24_000;
 
@@ -1702,6 +1702,44 @@ mod long_render_tests {
         let done = render(&e);
         e.execute("clip.effects_set", &json!({"clips": [c], "params": {"gain": 6.0}})).unwrap();
         assert!(!e.offer_work(done));
+    }
+
+    /// What was changed on a clip while it was rendered isn't in the new audio, which would then play with both. Another
+    /// clip may change.
+    #[test]
+    fn a_render_apart_is_dropped_when_the_effects_or_the_gain_bypass_of_its_clip_changed() {
+        let changes = [
+            ("clip.effects_set", json!({"params": {"eq.b1_gain": 6.0}})),
+            ("clip.effects_bypass", json!({})),
+            ("clip.gain_bypass", json!({"value": true})),
+        ];
+        for command in ["clip.effects_render", "clip.gain_render", "edit.consolidate", "track.commit"] {
+            for (change, params) in &changes {
+                for own in [true, false] {
+                    let (mut e, t, c) = session_with_a_clip();
+                    let s = e.session_mut();
+                    let other_track = s.add_track(TrackKind::Audio, ChannelFormat::Stereo, Some("Other"));
+                    let id = s.new_clip_id();
+                    let mut copy = s.find_clip(ClipId(c)).unwrap().1.clone();
+                    copy.id = id;
+                    crate::edit::place_clip(s, other_track, copy);
+                    for clip in [c, id.0] {
+                        e.execute("clip.effects_set", &json!({"clips": [clip], "params": {"gain": 3.0}})).unwrap();
+                        e.session_mut().find_clip_mut(ClipId(clip)).unwrap().gain_db = -3.0;
+                    }
+                    let p = match command {
+                        "edit.consolidate" => json!({"tracks": [t], "start": 0, "end": LEN}),
+                        "track.commit" => json!({"tracks": [t]}),
+                        _ => json!({"clips": [c]}),
+                    };
+                    let done = e.work(command, &p).unwrap().run().unwrap();
+                    let mut params = params.clone();
+                    params["clips"] = json!([if own { c } else { id.0 }]);
+                    e.execute(change, &params).unwrap();
+                    assert_eq!(e.offer_work(done), !own, "{command}, {change}, its own clip: {own}");
+                }
+            }
+        }
     }
 
     /// Moving the playhead during the run takes away the selection the command began with. It is

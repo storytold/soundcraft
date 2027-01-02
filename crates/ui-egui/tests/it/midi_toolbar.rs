@@ -49,7 +49,7 @@ fn controls(view: &str) -> Vec<&'static str> {
         names.extend(["Select", "Draw", "Erase", "Actions", "Humanize…", "Grid: ", "Length: ", "Quantize", "Strength", "Swing"]);
     }
     if view == "piano_roll" {
-        names.extend(["Note color: ", "Scale root", "Scale", "Fit"]);
+        names.extend(["Select…", "Note color: ", "Scale root", "Scale", "Fit"]);
     }
     names
 }
@@ -338,4 +338,74 @@ fn the_midi_keyboard_follows_the_track_selection_while_the_editor_does_not() {
         _ => panic!("not MIDI"),
     });
     assert_eq!(notes, [0, 1]);
+}
+
+/// Where `text` is painted, as the rect of its galley.
+fn painted(h: &Harness<'_, SoundApp>, text: &str) -> Vec<Rect> {
+    h.output()
+        .shapes
+        .iter()
+        .filter_map(|c| match &c.shape {
+            egui::Shape::Text(t) if t.galley.text() == text => Some(t.galley.rect.translate(t.pos.to_vec2())),
+            _ => None,
+        })
+        .collect()
+}
+
+#[test]
+fn in_a_narrow_editor_the_toolbar_clears_the_title_and_tab_scrolls_to_the_last_button() {
+    let (mut h, _) = crate::midi_note_ops::editor(&[(60, 0, 480)]);
+    let window = vec2(1000.0, 700.0);
+    h.set_size(window);
+    h.run_steps(6);
+    let first = h.get_by_role_and_label(Role::Button, "Actions").rect();
+    // The header's title: where the toolbar shares its row, it clears the title.
+    for title in painted(&h, "MIDI EDITOR") {
+        assert!(!title.y_range().intersects(first.y_range()) || first.min.x >= title.max.x, "the first button {first:?} covers the title {title:?}");
+    }
+
+    h.get_by_role_and_label(Role::Button, "Actions").focus();
+    h.run_steps(2);
+    for _ in 0..30 {
+        if h.query_by_role_and_label(Role::Button, "Fit").is_some_and(|n| n.is_focused()) {
+            break;
+        }
+        h.key_press(Key::Tab);
+        h.run_steps(2);
+    }
+    h.run_steps(4);
+    let last = h.get_by_role_and_label(Role::Button, "Fit");
+    assert!(last.is_focused(), "Tab reaches the last button");
+    let seen = Rect::from_min_size(Pos2::ZERO, window);
+    assert!(seen.contains_rect(last.rect()), "the last button {:?} is out of view in {seen:?}", last.rect());
+}
+
+/// Where the whole hint doesn't fit, the editor drops what the tool does rather than cutting it off in mid-word, and the
+/// hint still reads whole to a screen reader.
+#[test]
+fn in_a_narrow_editor_the_hint_ends_in_an_ellipsis_before_the_toolbar_and_reads_whole() {
+    let (mut h, _) = crate::midi_note_ops::editor(&[(60, 0, 480)]);
+    h.set_size(vec2(700.0, 700.0));
+    h.run_steps(6);
+    let first = h.get_by_role_and_label(Role::Button, "Actions").rect();
+    let shown = h
+        .output()
+        .shapes
+        .iter()
+        .find_map(|c| match &c.shape {
+            egui::Shape::Text(t) if t.galley.text().starts_with("1 notes") => Some((t.galley.rect.translate(t.pos.to_vec2()), t.galley.text())),
+            _ => None,
+        })
+        .expect("the hint is drawn");
+    assert!(shown.0.max.x <= 700.0, "the hint {:?} runs past the editor", shown.0);
+    assert!(!shown.1.contains("Delete: remove"), "the hint isn't shortened: {}", shown.1);
+    // Where the toolbar shares the hint's row, the hint stops short of it.
+    assert!(
+        !shown.0.y_range().intersects(first.y_range()) || shown.0.max.x <= first.min.x,
+        "the hint {:?} runs under the first button {first:?}",
+        shown.0
+    );
+    let whole = |l: &str| l.starts_with("1 notes") && l.contains("Delete: remove") && l.ends_with("Alt+wheel: row height");
+    // A label's text is its accessible value, as for `ui.label`.
+    assert!(h.query_by(|n| n.role() == Role::Label && n.value().is_some_and(|v| whole(&v))).is_some(), "the whole hint isn't readable");
 }
