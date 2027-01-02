@@ -221,7 +221,7 @@ dependencies = [
  "ndk-context",
  "ndk-sys",
  "num_enum",
- "thiserror 2.0.24",
+ "thiserror 2.0.31",
 ]
 
 [[package]]
@@ -496,7 +496,7 @@ checksum = "4f8abc12baad266b1c8cec146854c195b5864b4221d4b2ca7296a7ae82d9e451"
 dependencies = [
  "proc-macro2",
  "quote",
- "syn 3.0.10",
+ "syn 3.0.12",
 ]
 
 [[package]]
@@ -531,7 +531,7 @@ checksum = "82f6aeea286b8eb4dd3431a1be1b59d290ace00f5bfd8e2a159bc2a05e2c1667"
 dependencies = [
  "proc-macro2",
  "quote",
- "syn 3.0.10",
+ "syn 3.0.12",
 ]
 
 [[package]]
@@ -611,7 +611,7 @@ dependencies = [
  "num-traits",
  "pastey",
  "rayon",
- "thiserror 2.0.24",
+ "thiserror 2.0.31",
  "v_frame",
  "y4m",
 ]
@@ -807,7 +807,7 @@ dependencies = [
  "proc-macro-crate",
  "proc-macro2",
  "quote",
- "syn 3.0.10",
+ "syn 3.0.12",
 ]
 
 [[package]]
@@ -860,7 +860,7 @@ checksum = "6a1f896587b6f2c069c73d2f0913e2d590c3990285cd2f0b6aa02b786b4c679c"
 dependencies = [
  "proc-macro2",
  "quote",
- "syn 3.0.10",
+ "syn 3.0.12",
 ]
 
 [[package]]
@@ -1085,7 +1085,7 @@ dependencies = [
  "heck",
  "proc-macro2",
  "quote",
- "syn 3.0.10",
+ "syn 3.0.12",
 ]
 
 [[package]]
@@ -1119,7 +1119,7 @@ version = "0.3.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "0fa961b519f0b462e3a3b4a34b64d119eeaca1d59af726fe450bbba07a9fc0a1"
 dependencies = [
- "thiserror 2.0.24",
+ "thiserror 2.0.31",
 ]
 
 [[package]]
@@ -1369,7 +1369,7 @@ dependencies = [
  "craft-audio",
  "craft-cfb",
  "craft-timeline",
- "thiserror 2.0.24",
+ "thiserror 2.0.31",
 ]
 
 [[package]]
@@ -1418,7 +1418,7 @@ dependencies = [
  "log",
  "serde",
  "symphonia",
- "thiserror 2.0.24",
+ "thiserror 2.0.31",
 ]
 
 [[package]]
@@ -1447,7 +1447,7 @@ dependencies = [
  "serde",
  "serde_json",
  "sha2 0.10.9",
- "thiserror 2.0.24",
+ "thiserror 2.0.31",
  "web-time",
 ]
 
@@ -1556,7 +1556,7 @@ dependencies = [
  "harfrust 0.13.3",
  "kurbo",
  "skrifa 0.47.0",
- "thiserror 2.0.24",
+ "thiserror 2.0.31",
  "unicode-bidi",
  "unicode-segmentation",
  "windows-registry",
@@ -1624,7 +1624,7 @@ name = "craft-jpeg"
 version = "0.1.0"
 source = "git+https://github.com/storytold/craft-libs?rev=2583574b78016f3be7f54336f52cf62546833370#2583574b78016f3be7f54336f52cf62546833370"
 dependencies = [
- "thiserror 2.0.24",
+ "thiserror 2.0.31",
 ]
 
 [[package]]
@@ -1665,7 +1665,7 @@ source = "git+https://github.com/storytold/craft-libs?rev=2583574b78016f3be7f543
 dependencies = [
  "chrono",
  "serde",
- "thiserror 2.0.24",
+ "thiserror 2.0.31",
 ]
 
 [[package]]
@@ -1680,7 +1680,7 @@ dependencies = [
  "serde",
  "serde_json",
  "tempfile",
- "thiserror 2.0.24",
+ "thiserror 2.0.31",
  "uuid",
 ]
 
@@ -1709,7 +1709,7 @@ version = "0.1.0"
 source = "git+https://github.com/storytold/craft-libs?rev=2583574b78016f3be7f54336f52cf62546833370#2583574b78016f3be7f54336f52cf62546833370"
 dependencies = [
  "serde",
- "thiserror 2.0.24",
+ "thiserror 2.0.31",
 ]
 
 [[package]]
@@ -1739,7 +1739,7 @@ dependencies = [
  "craft-geom",
  "kurbo",
  "linesweeper",
- "thiserror 2.0.24",
+ "thiserror 2.0.31",
 ]
 
 [[package]]
@@ -1820,7 +1820,7 @@ dependencies = [
  "craft-zip",
  "serde",
  "serde_json",
- "thiserror 2.0.24",
+ "thiserror 2.0.31",
 ]
 
 [[package]]
@@ -1854,7 +1854,7 @@ dependencies = [
  "quick-xml 0.41.0",
  "resvg",
  "roxmltree",
- "thiserror 2.0.24",
+ "thiserror 2.0.31",
  "usvg",
 ]
 
@@ -1863,7 +1863,7 @@ name = "craft-texture"
 version = "0.1.0"
 source = "git+https://github.com/storytold/craft-libs?rev=2583574b78016f3be7f54336f52cf62546833370#2583574b78016f3be7f54336f52cf62546833370"
 dependencies = [
- "thiserror 2.0.24",
+ "thiserror 2.0.31",
 ]
 
 [[package]]
@@ -1905,7 +1905,7 @@ version = "0.1.0"
 source = "git+https://github.com/storytold/craft-libs?rev=2583574b78016f3be7f54336f52cf62546833370#2583574b78016f3be7f54336f52cf62546833370"
 dependencies = [
  "serde",
- "thiserror 2.0.24",
+ "thiserror 2.0.31",
 ]
 
 [[package]]
@@ -2129,7 +2129,7 @@ dependencies = [
  "craft-media",
  "rav1e",
  "rayon",
- "thiserror 2.0.24",
+ "thiserror 2.0.31",
 ]
 
 [[package]]
@@ -2184,7 +2184,7 @@ source = "git+https://github.com/storytold/craft-libs?rev=2583574b78016f3be7f543
 dependencies = [
  "quick-xml 0.41.0",
  "serde",
- "thiserror 2.0.24",
+ "thiserror 2.0.31",
 ]
 
 [[package]]
@@ -2193,7 +2193,7 @@ version = "0.1.0"
 source = "git+https://github.com/storytold/craft-libs?rev=2583574b78016f3be7f54336f52cf62546833370#2583574b78016f3be7f54336f52cf62546833370"
 dependencies = [
  "flate2",
- "thiserror 2.0.24",
+ "thiserror 2.0.31",
  "zip",
 ]
 
@@ -2419,7 +2419,7 @@ checksum = "c6232dd377dcc64799954cbd3a9bb882e9cdc1308ccd87b1c098f1fb2eaf82a8"
 dependencies = [
  "proc-macro2",
  "quote",
- "syn 3.0.10",
+ "syn 3.0.12",
 ]
 
 [[package]]
@@ -2623,7 +2623,7 @@ dependencies = [
  "epaint",
  "log",
  "profiling",
- "thiserror 2.0.24",
+ "thiserror 2.0.31",
  "type-map",
  "web-time",
  "wgpu",
@@ -2765,7 +2765,7 @@ checksum = "7127272f64b3e098f7d81f350d672081b879bff896d219c42370dc858b1af9ff"
 dependencies = [
  "proc-macro2",
  "quote",
- "syn 3.0.10",
+ "syn 3.0.12",
 ]
 
 [[package]]
@@ -3075,7 +3075,7 @@ checksum = "ea5190182e6915eb873ddbc16e23b711b6eb1f9c00a0d0a3a91b5f6228475225"
 dependencies = [
  "proc-macro2",
  "quote",
- "syn 3.0.10",
+ "syn 3.0.12",
 ]
 
 [[package]]
@@ -3162,7 +3162,7 @@ checksum = "9fb9654ba8355388abeb8dcb4fc62f511300867002afc858860463bdd9fe0c44"
 dependencies = [
  "proc-macro2",
  "quote",
- "syn 3.0.10",
+ "syn 3.0.12",
 ]
 
 [[package]]
@@ -3272,14 +3272,14 @@ dependencies = [
 
 [[package]]
 name = "getrandom"
-version = "0.4.3"
+version = "0.4.4"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "300e883d756b2e4ec94e02791f39b04b522276138852cfc41d9fb7e904106099"
+checksum = "5f75376cdd048a779756122d303fbc591883b726d51683b0d6f681990d188f3f"
 dependencies = [
  "cfg-if",
  "js-sys",
  "libc",
- "r-efi 6.0.0",
+ "r-efi 7.2.0",
  "rand_core 0.10.1",
  "wasm-bindgen",
 ]
@@ -3414,7 +3414,7 @@ dependencies = [
  "hashbrown 0.16.1",
  "log",
  "presser",
- "thiserror 2.0.24",
+ "thiserror 2.0.31",
  "windows",
 ]
 
@@ -4005,7 +4005,7 @@ dependencies = [
  "libloading 0.8.9",
  "log",
  "simd_cesu8",
- "thiserror 2.0.24",
+ "thiserror 2.0.31",
  "walkdir",
  "windows-link 0.2.1",
 ]
@@ -4072,7 +4072,7 @@ version = "0.1.35"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "1c00acbd29eabad4a2392fa0e921c874934dbbf4194312ad20f04a0ed67a3cb3"
 dependencies = [
- "getrandom 0.4.3",
+ "getrandom 0.4.4",
  "libc",
 ]
 
@@ -4268,7 +4268,7 @@ dependencies = [
  "khronos-egl",
  "memmap2",
  "rustix 1.1.7",
- "thiserror 2.0.24",
+ "thiserror 2.0.31",
  "tracing",
  "wayland-backend",
  "wayland-client",
@@ -4475,7 +4475,7 @@ dependencies = [
  "objc2-core-foundation",
  "objc2-foundation 0.3.2",
  "png 0.18.1",
- "thiserror 2.0.24",
+ "thiserror 2.0.31",
  "windows-sys 0.61.2",
 ]
 
@@ -4495,7 +4495,7 @@ dependencies = [
  "objc2-foundation 0.3.2",
  "objc2-ui-kit 0.3.2",
  "png 0.18.1",
- "thiserror 2.0.24",
+ "thiserror 2.0.31",
  "windows-sys 0.61.2",
 ]
 
@@ -4527,7 +4527,7 @@ dependencies = [
  "once_cell",
  "rustc-hash 1.1.0",
  "spirv",
- "thiserror 2.0.24",
+ "thiserror 2.0.31",
  "unicode-ident",
 ]
 
@@ -4540,7 +4540,7 @@ dependencies = [
  "hashbrown 0.17.1",
  "indexmap",
  "rustc-hash 1.1.0",
- "thiserror 2.0.24",
+ "thiserror 2.0.31",
 ]
 
 [[package]]
@@ -4551,7 +4551,7 @@ checksum = "5c35c98fe1c187378e23a7e0634668fcc8b883184f3f417260258f17ceb06293"
 dependencies = [
  "serde",
  "serde_json",
- "thiserror 2.0.24",
+ "thiserror 2.0.31",
 ]
 
 [[package]]
@@ -5736,9 +5736,9 @@ dependencies = [
 
 [[package]]
 name = "proc-macro2"
-version = "1.0.112"
+version = "1.0.113"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "98498feb02bb59e43915480cf71e8e2f2fa2e787c29705f563aab7b4a7916263"
+checksum = "00f528c9ee4b908f08eb962dc889d0131b4f10de6eecd9e83c18fbaee1bef229"
 dependencies = [
  "unicode-ident",
 ]
@@ -5861,9 +5861,9 @@ checksum = "69cdb34c158ceb288df11e18b4bd39de994f6657d83847bdffdbd7f346754b0f"
 
 [[package]]
 name = "r-efi"
-version = "6.0.0"
+version = "7.2.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "f8dcc9c7d52a811697d2151c701e0d08956f92b0e24136cf4cf27b57a6a0d9bf"
+checksum = "985ede7b27e96936c369ba18787c9178af0ef38d130792fc88e936242a7071c4"
 
 [[package]]
 name = "rand"
@@ -5882,7 +5882,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "65c9fb96cbc91e3478eaae79a69fcd3f1ae4ad052e471fe6732fff548984b4af"
 dependencies = [
  "chacha20",
- "getrandom 0.4.3",
+ "getrandom 0.4.4",
  "rand_core 0.10.1",
 ]
 
@@ -5956,7 +5956,7 @@ dependencies = [
  "rand 0.9.5",
  "rand_chacha",
  "simd_helpers",
- "thiserror 2.0.24",
+ "thiserror 2.0.31",
  "v_frame",
 ]
 
@@ -6065,7 +6065,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "60dc65c0ff1a7ae1294b0c67b9f14baf70b644404010370171787bfac1038fc0"
 dependencies = [
  "libredox",
- "thiserror 2.0.24",
+ "thiserror 2.0.31",
 ]
 
 [[package]]
@@ -6219,7 +6219,7 @@ version = "0.2.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "353b74f9810d5b085b6c42c9d86a5f0fdb795553235cdd48753b32e3809d18a7"
 dependencies = [
- "thiserror 2.0.24",
+ "thiserror 2.0.31",
 ]
 
 [[package]]
@@ -6503,7 +6503,7 @@ checksum = "b0ae7ca74a3d1f19b1f0505dd53c9be96d8f4b54175516764124da7422cfb85e"
 dependencies = [
  "proc-macro2",
  "quote",
- "syn 3.0.10",
+ "syn 3.0.12",
 ]
 
 [[package]]
@@ -6527,7 +6527,7 @@ checksum = "8d3b1629de253c70a0508c3899572da79ca359fdab27c7920ff00406df418906"
 dependencies = [
  "proc-macro2",
  "quote",
- "syn 3.0.10",
+ "syn 3.0.12",
 ]
 
 [[package]]
@@ -6581,9 +6581,9 @@ checksum = "f8fadd59c855ef2080decdef8ff161eb6661b86933c9d82e5ba29dc602a55aba"
 
 [[package]]
 name = "signal-hook"
-version = "0.4.6"
+version = "0.4.7"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "49f7447afd772ca79ad17ae0a3972a6b0df0cb4b80990fd82707593e9e012a74"
+checksum = "e172ce136889b21a5488cfe8601c0a2c97cff11816705e9ab91943b4778efb07"
 dependencies = [
  "libc",
  "signal-hook-registry",
@@ -6734,7 +6734,7 @@ dependencies = [
  "log",
  "memmap2",
  "rustix 1.1.7",
- "thiserror 2.0.24",
+ "thiserror 2.0.31",
  "wayland-backend",
  "wayland-client",
  "wayland-csd-frame",
@@ -6823,7 +6823,7 @@ dependencies = [
  "objc2-foundation 0.3.2",
  "serde",
  "soundcraft-dsp",
- "thiserror 2.0.24",
+ "thiserror 2.0.31",
 ]
 
 [[package]]
@@ -6839,7 +6839,7 @@ dependencies = [
  "serde_json",
  "soundcraft-engine",
  "soundcraft-time",
- "thiserror 2.0.24",
+ "thiserror 2.0.31",
 ]
 
 [[package]]
@@ -6857,7 +6857,7 @@ dependencies = [
  "serde",
  "serde_json",
  "soundcraft-dsp",
- "thiserror 2.0.24",
+ "thiserror 2.0.31",
  "windows-sys 0.101.0",
  "x11rb 0.14.0",
 ]
@@ -6884,7 +6884,7 @@ dependencies = [
  "soundcraft-playback",
  "soundcraft-vst3-host",
  "sysinfo 0.40.5",
- "thiserror 2.0.24",
+ "thiserror 2.0.31",
 ]
 
 [[package]]
@@ -6916,7 +6916,7 @@ dependencies = [
  "craft-scraft-format",
  "craft-xml",
  "exacl",
- "getrandom 0.4.3",
+ "getrandom 0.4.4",
  "icu_normalizer",
  "image",
  "log",
@@ -6939,7 +6939,7 @@ dependencies = [
  "soundcraft-video",
  "soundcraft-vst3-host",
  "tempfile",
- "thiserror 2.0.24",
+ "thiserror 2.0.31",
  "web-time",
  "winsafe",
  "zip",
@@ -6955,7 +6955,7 @@ dependencies = [
  "serde_json",
  "soundcraft-model",
  "soundcraft-time",
- "thiserror 2.0.24",
+ "thiserror 2.0.31",
 ]
 
 [[package]]
@@ -7089,7 +7089,7 @@ dependencies = [
  "craft-video",
  "proptest",
  "serde",
- "thiserror 2.0.24",
+ "thiserror 2.0.31",
 ]
 
 [[package]]
@@ -7106,7 +7106,7 @@ dependencies = [
  "serde",
  "serde_json",
  "soundcraft-dsp",
- "thiserror 2.0.24",
+ "thiserror 2.0.31",
  "vst3",
  "wayland-backend",
  "wayland-client",
@@ -7433,9 +7433,9 @@ dependencies = [
 
 [[package]]
 name = "syn"
-version = "3.0.10"
+version = "3.0.12"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "4ae9ccbea3a7b0b09443036490c8f34a8b1b760fd345e5c0dae0aac718faea79"
+checksum = "b72eeaa69e2cd64084ba427a92c2838858189ee7942021345e2e5cedf20f3ae5"
 dependencies = [
  "proc-macro2",
  "quote",
@@ -7450,7 +7450,7 @@ checksum = "901704edd0dfe137f1987838ee4f259e4e063c31371bdb423f7ae38ec6f77f02"
 dependencies = [
  "proc-macro2",
  "quote",
- "syn 3.0.10",
+ "syn 3.0.12",
 ]
 
 [[package]]
@@ -7529,7 +7529,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "32497e9a4c7b38532efcdebeef879707aa9f794296a4f0244f6f69e9bc8574bd"
 dependencies = [
  "fastrand",
- "getrandom 0.4.3",
+ "getrandom 0.4.4",
  "once_cell",
  "rustix 1.1.7",
  "windows-sys 0.61.2",
@@ -7555,11 +7555,11 @@ dependencies = [
 
 [[package]]
 name = "thiserror"
-version = "2.0.24"
+version = "2.0.31"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "c21300cb2a837045128c2d4c73955e9e85128ad08d789c1b41c24ee1b116d8d6"
+checksum = "57fbff919f794f6ba95147b59dae8081ef492bc1074df2c8b37ce353e448a76c"
 dependencies = [
- "thiserror-impl 2.0.24",
+ "thiserror-impl 2.0.31",
 ]
 
 [[package]]
@@ -7575,13 +7575,14 @@ dependencies = [
 
 [[package]]
 name = "thiserror-impl"
-version = "2.0.24"
+version = "2.0.31"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "a34eeede7ab47a68da2c8682932c532f95f05d48040854615b1abea0beb3f2a1"
+checksum = "297f3dfdf5dc109245ee931890ac18b1c6f7402c64f9d30f011c9130f85afe1e"
 dependencies = [
  "proc-macro2",
  "quote",
- "syn 3.0.10",
+ "syn 3.0.12",
+ "unicode-ident",
 ]
 
 [[package]]
@@ -8003,7 +8004,7 @@ version = "1.29.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "4a0e2d11620c50695fe12bbbfde96b3477fe606e7284c22d505c12ce51214514"
 dependencies = [
- "getrandom 0.4.3",
+ "getrandom 0.4.4",
  "js-sys",
  "serde_core",
  "sha1_smol",
@@ -8039,7 +8040,7 @@ dependencies = [
  "log",
  "peniko",
  "smallvec",
- "thiserror 2.0.24",
+ "thiserror 2.0.31",
 ]
 
 [[package]]
@@ -8162,7 +8163,7 @@ dependencies = [
  "bumpalo",
  "proc-macro2",
  "quote",
- "syn 3.0.10",
+ "syn 3.0.12",
  "wasm-bindgen-shared",
 ]
 
@@ -8418,7 +8419,7 @@ dependencies = [
  "raw-window-handle",
  "rustc-hash 1.1.0",
  "smallvec",
- "thiserror 2.0.24",
+ "thiserror 2.0.31",
  "wgpu-core-deps-apple",
  "wgpu-core-deps-emscripten",
  "wgpu-core-deps-wasm",
@@ -8509,7 +8510,7 @@ dependencies = [
  "renderdoc-sys",
  "smallvec",
  "static_assertions",
- "thiserror 2.0.24",
+ "thiserror 2.0.31",
  "wasm-bindgen",
  "wayland-sys",
  "web-sys",
@@ -8911,7 +8912,7 @@ dependencies = [
  "log",
  "os_pipe",
  "rustix 1.1.7",
- "thiserror 2.0.24",
+ "thiserror 2.0.31",
  "tree_magic_mini",
  "wayland-backend",
  "wayland-client",
@@ -9006,7 +9007,7 @@ dependencies = [
  "rand 0.10.3",
  "scopeguard",
  "serde",
- "thiserror 2.0.24",
+ "thiserror 2.0.31",
  "url",
  "widestring",
  "windows",
@@ -9062,7 +9063,7 @@ version = "0.21.0"
 dependencies = [
  "proc-macro2",
  "serde_json",
- "syn 3.0.10",
+ "syn 3.0.12",
  "toml",
 ]
 
@@ -9097,7 +9098,7 @@ checksum = "ec8ebde2db3681e8c9980cc27822030e68752690ddfa9473e739aeb4dbde6d71"
 dependencies = [
  "proc-macro2",
  "quote",
- "syn 3.0.10",
+ "syn 3.0.12",
  "synstructure",
 ]
 
@@ -9198,7 +9199,7 @@ dependencies = [
  "proc-macro-crate",
  "proc-macro2",
  "quote",
- "syn 3.0.10",
+ "syn 3.0.12",
  "zbus_names",
  "zvariant",
  "zvariant_utils",
@@ -9212,7 +9213,7 @@ checksum = "20a1d9475002d1c9c4384c132dc115c530a26780472885d271202e1c7366e375"
 dependencies = [
  "proc-macro2",
  "quote",
- "syn 3.0.10",
+ "syn 3.0.12",
  "zbus_utils",
 ]
 
@@ -9236,7 +9237,7 @@ dependencies = [
  "proc-macro2",
  "quote",
  "serde",
- "syn 3.0.10",
+ "syn 3.0.12",
  "winnow",
 ]
 
@@ -9298,7 +9299,7 @@ checksum = "f75b4683f6c7f45248d4d64056a24298c6281e0993356d7d1b4a1a962ef10d4a"
 dependencies = [
  "proc-macro2",
  "quote",
- "syn 3.0.10",
+ "syn 3.0.12",
  "synstructure",
 ]
 
@@ -9356,7 +9357,7 @@ checksum = "c3743ddbf47738d929cd1ae2e199d40d0162979dfe31aef8ae646d2bf00bf97a"
 dependencies = [
  "proc-macro2",
  "quote",
- "syn 3.0.10",
+ "syn 3.0.12",
 ]
 
 [[package]]
@@ -9368,7 +9369,7 @@ dependencies = [
  "constant_time_eq",
  "crc32fast",
  "flate2",
- "getrandom 0.4.3",
+ "getrandom 0.4.4",
  "indexmap",
  "libc",
  "memchr",
@@ -9453,7 +9454,7 @@ dependencies = [
  "proc-macro-crate",
  "proc-macro2",
  "quote",
- "syn 3.0.10",
+ "syn 3.0.12",
  "zvariant_utils",
 ]
 
@@ -9466,7 +9467,7 @@ dependencies = [
  "proc-macro2",
  "quote",
  "serde",
- "syn 3.0.10",
+ "syn 3.0.12",
  "winnow",
 ]
 
