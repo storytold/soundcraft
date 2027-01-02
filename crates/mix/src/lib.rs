@@ -148,8 +148,8 @@ use parts::{Offered, bus_channels, new_bus, structure_key};
 pub use priority::{PriorityRefused, lower_audio_priority, raise_audio_priority};
 use routing::{FolderSolo, active_vca, any_solo, processing_order, solo_muted_tracks};
 pub use routing::{
-    can_play_bus, feeds_itself, hears_audio_input, midi_output_muted, midi_output_muted_fixed, plays_its_bus, plays_live_input, reads_bus,
-    returns_behind, solo_mutes,
+    can_play_bus, feeds_itself, hears_audio_input, live_input_start, midi_output_muted, midi_output_muted_fixed, plays_its_bus, plays_live_input,
+    reads_bus, returns_behind, solo_mutes,
 };
 pub use settled::{LiveValues, SETTLED_FLAG, note_settled, settled_flag, settled_flags, settled_values};
 pub use stream::disk_trouble;
@@ -928,6 +928,20 @@ impl MixEngine {
         self.fresh = true;
     }
 
+    /// Start playback at `pos` from a stopped transport without [`Self::reset`]: the instruments
+    /// are not silenced and the notes played live go on sounding, as do the plugins. A record
+    /// pass that the first note played starts this way, with that key still down. The rest is as
+    /// after a seek to `pos`: clip notes are chased from there and faders start at their level.
+    pub fn start_at(&mut self, pos: Samples) {
+        for s in self.strips.values_mut() {
+            s.chase = true;
+            s.forget_faders();
+            (s.running, s.joins_frozen, s.held_latency) = (false, false, 0);
+        }
+        self.moved_to = pos;
+        self.last_end = pos;
+    }
+
     /// While stopped: lets one hosted plugin that isn't processing start ([`Plugin::start_ahead`]), whether
     /// a reset stopped it or it hasn't played yet,
     /// so that the first block of the next pass does not have to start them all. One per call,
@@ -1148,6 +1162,35 @@ impl MixEngine {
             self.main_fmt = fmt;
             self.reset_loudness();
             self.weigh_loudness();
+        }
+    }
+
+    /// Lets every plugin that asked for it apply its own parameter changes without processing any
+    /// audio (`Plugin::flush`, CLAP `request_flush`): what a plugin that `render` does not process
+    /// needs (nothing is rendered, or it is bypassed or inactive). A plugin processed since the
+    /// last call is left alone, as processing answers its request. Audio thread, at most once per
+    /// callback; no allocation, never blocks (at most a `try_lock` on a CLAP plugin's editor-edit
+    /// queue). Call it outside `render` (which takes strips out of the map while it runs). Covers
+    /// the instruments and inserts of every track, aux and master strip.
+    pub fn flush_requested(&mut self) {
+        for strip in self.strips.values_mut() {
+            strip.flush_plugins();
+        }
+    }
+
+    /// Sends each hosted (third-party) insert's stored parameter values to its plugin where they
+    /// changed since the last send. `render` does that only for the inserts it processes; a host
+    /// calls this after it swaps sessions so that the others follow an Undo or a control too, as
+    /// their own editor may have moved them since (see [`MixEngine::flush_requested`]). `pos` is
+    /// where automation is read. Call it after [`MixEngine::ensure_synced`] with the same session.
+    /// Instruments are left out: edits in their editors are not written back to their stored
+    /// values. Built-in inserts are left out too: they have no editor to reconcile and get their
+    /// values from `render`, at the position it plays from.
+    pub fn apply_insert_params(&mut self, s: &Session, pos: Samples) {
+        for t in &s.tracks {
+            if let Some(strip) = self.strips.get_mut(&t.id) {
+                strip.apply_insert_params(t, pos);
+            }
         }
     }
 
@@ -2031,6 +2074,9 @@ impl MixEngine {
                 }
                 strip.readings = meter::InsertReadings::default();
                 for (i, ins) in t.mixer.inserts.iter().enumerate() {
+                    if let Some(at) = strip.insert_ages.get_mut(i) {
+                        *at = age;
+                    }
                     if let (Some(ins), Some(Some(slot))) = (ins, strip.plugins.get_mut(i)) {
                         if !slot.plays(ins) {
                             if strip::is_watched(strip.watched, i) && slot.is_bypassed(ins) {
@@ -2062,7 +2108,7 @@ impl MixEngine {
                 let m = self.meters.entry(t.id).or_default();
                 m.measure(&self.main, frames, &strip.readings);
                 m.plugin_failures = strip.failures;
-                m.late = Late { fader: clock.late(), ..Late::default() };
+                m.late = Late { fader: clock.late(), inserts: strip.insert_ages.map(|age| blk.clock(age).late()), ..Late::default() };
             }
         }
     }
@@ -2564,6 +2610,7 @@ impl MixEngine {
             fader: strip.clock.late(),
             pre_fader_sends: blk.clock(strip.send_pre_age).late(),
             post_fader_sends: blk.clock(strip.send_post_age).late(),
+            inserts: strip.insert_ages.map(|age| blk.clock(age).late()),
         };
         let src_fmt = strip_format(t, strip.buf.len());
         let law = self.pan_law;

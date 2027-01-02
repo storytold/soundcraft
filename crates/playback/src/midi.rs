@@ -116,7 +116,7 @@ use std::time::Instant;
 /// More than that marks the port as having lost events (see the module text).
 pub(crate) const INCOMING: usize = 1024;
 /// Recorded events waiting for the UI thread, which collects every frame.
-const RECORDED: usize = 16_384;
+pub(crate) const RECORDED: usize = 16_384;
 /// Events waiting for the MIDI output worker (MIDI Thru), which is woken for each.
 const THRU: usize = 1024;
 /// How long after SoundCraft sent a message to an output the same bytes arriving on an input of
@@ -619,6 +619,9 @@ pub struct MidiFeed {
     pass_end: AtomicI64,
     /// When the last record pass was begun ([`Self::begin_pass`]); `i64::MIN` before the first.
     pass_begin: AtomicI64,
+    /// Whether the pass last begun was begun by an event while stopped (Wait for Note): the audio
+    /// thread holds what arrives for it until the transport starts.
+    pass_on_event: AtomicBool,
     /// Where the transport starts for the last pass begun, when it was begun from stop
     /// ([`Self::begin_pass_from`]); `i64::MIN` for one begun while the transport was running.
     pass_start: AtomicI64,
@@ -635,6 +638,15 @@ pub struct MidiFeed {
     /// The transport had not started for that pass.
     stop_unstarted: AtomicBool,
     stop_pass: AtomicU64,
+    /// Wait for Note ([`Self::wait_for_event`]): for each channel, the ports ([`midi_port_bit`])
+    /// whose events on it start the pass. All zero: nothing is waited for.
+    wait_ports: [AtomicU64; 16],
+    /// Wait for Note: the kinds of message that start the pass, a bit per status nibble
+    /// (`1 << (status >> 4 & 7)`, note-on to pitch bend).
+    wait_kinds: AtomicU32,
+    /// When the first event that starts the pass arrived (the clock of the stamps); `i64::MAX`
+    /// while none has.
+    waited: AtomicI64,
     /// The way to the MIDI output worker (MIDI Thru).
     thru: ThruLink,
     /// SysEx placeholders the audio thread could not write down (the queue to the UI was full),
@@ -651,6 +663,10 @@ pub struct MidiFeed {
     /// A clock set by a test in place of the real one (`i64::MIN`: the real one).
     #[cfg(test)]
     test_clock: AtomicI64,
+    /// Run by every [`Self::next`] before it takes an entry, for tests: what a device thread
+    /// sends while the audio thread reads the queue.
+    #[cfg(test)]
+    on_next: Mutex<Option<Box<dyn FnMut() + Send>>>,
 }
 
 impl Default for MidiFeed {
@@ -683,6 +699,7 @@ impl Default for MidiFeed {
             passes: AtomicU64::new(0),
             pass_end: AtomicI64::new(i64::MAX),
             pass_begin: AtomicI64::new(i64::MIN),
+            pass_on_event: AtomicBool::new(false),
             pass_start: AtomicI64::new(i64::MIN),
             begin_pending: AtomicBool::new(false),
             overflow_at: (0..64).map(|_| AtomicI64::new(i64::MIN)).collect(),
@@ -690,6 +707,9 @@ impl Default for MidiFeed {
             stop_rendered: AtomicI64::new(0),
             stop_unstarted: AtomicBool::new(false),
             stop_pass: AtomicU64::new(0),
+            wait_ports: std::array::from_fn(|_| AtomicU64::new(0)),
+            wait_kinds: AtomicU32::new(0),
+            waited: AtomicI64::new(i64::MAX),
             thru: ThruLink::default(),
             sysex_unrecorded: AtomicU32::new(0),
             sysex: Mutex::new(SysexStore::default()),
@@ -697,6 +717,8 @@ impl Default for MidiFeed {
             sysex_arriving: AtomicU64::new(0),
             #[cfg(test)]
             test_clock: AtomicI64::new(i64::MIN),
+            #[cfg(test)]
+            on_next: Mutex::new(None),
         }
     }
 }
@@ -761,6 +783,13 @@ impl MidiFeed {
     #[cfg(test)]
     pub(crate) fn set_clock(&self, micros: i64) {
         self.test_clock.store(micros, Ordering::Relaxed);
+    }
+
+    /// Run `sent` each time the audio thread is about to take an entry from the queue, for
+    /// tests: it stands for a device thread sending while the queue is read.
+    #[cfg(test)]
+    pub(crate) fn while_read(&self, sent: Option<Box<dyn FnMut() + Send>>) {
+        *self.on_next.lock().unwrap_or_else(PoisonError::into_inner) = sent;
     }
 
     /// A message arrived from `port` (called on a MIDI system thread). Channel messages go on to
@@ -1080,6 +1109,15 @@ impl MidiFeed {
                 break;
             }
             *owed &= !(1u64 << bit);
+        }
+        // Wait for Note: the first event that starts the pass, noted before it is in the queue, so
+        // the audio thread that takes it out sees that it does. A SysEx placeholder (`stamp`)
+        // never starts one.
+        if stamp.is_none() {
+            let ev = unpack(e);
+            if self.starts_waiting_pass(port, ev.status, ev.data2) {
+                self.waited.fetch_min(now, Ordering::AcqRel);
+            }
         }
         if *owed != 0 || !self.incoming.push(stamp.unwrap_or(now).min(now), e) {
             // A placeholder is counted with the SysEx of the take, not with the events whose
@@ -1474,6 +1512,10 @@ impl MidiFeed {
     /// without an index, for `u8::MAX`) were dropped at this place in the queue, at the time it
     /// is stamped with ([`Self::lost_at`] as it was when the mark was written).
     pub(crate) fn next(&self) -> Option<(i64, LiveMidi)> {
+        #[cfg(test)]
+        if let Some(sent) = self.on_next.lock().unwrap_or_else(PoisonError::into_inner).as_mut() {
+            sent();
+        }
         self.incoming.pop().map(|(stamp, e)| (stamp, unpack(e)))
     }
 
@@ -1563,6 +1605,12 @@ impl MidiFeed {
     }
 
     fn begin_pass_at(&self, start: i64) {
+        self.begin_pass_since(start, self.now(), false);
+    }
+
+    /// A pass that starts the transport at `start` (`i64::MIN`: it runs already, or starts with
+    /// an event) and keeps what arrives `since` on; `on_event`: it was begun by an event.
+    fn begin_pass_since(&self, start: i64, since: i64, on_event: bool) {
         {
             // SysEx from here on is kept; what is left of an earlier pass goes.
             let mut st = self.sysex.lock().unwrap_or_else(PoisonError::into_inner);
@@ -1573,7 +1621,8 @@ impl MidiFeed {
         }
         // Place and time first: whoever sees the pass as begun also sees where and when.
         self.pass_start.store(start, Ordering::Release);
-        self.pass_begin.store(self.now(), Ordering::Release);
+        self.pass_begin.store(since, Ordering::Release);
+        self.pass_on_event.store(on_event, Ordering::Release);
         self.begin_pending.store(true, Ordering::Release);
     }
 
@@ -1725,6 +1774,66 @@ impl MidiFeed {
         self.begin_pending.store(false, Ordering::Release);
         self.pass_end.store(i64::MAX, Ordering::Release);
         self.captures_done.fetch_max(self.passes.load(Ordering::Acquire), Ordering::AcqRel);
+    }
+
+    /// UI thread: Wait for Note. Until [`Self::stop_waiting`], note the first event of a kind in
+    /// `kinds` (a bit per status nibble, `1 << (status >> 4 & 7)`) that arrives from a port in
+    /// `ports[channel]` ([`midi_port_bit`]): [`Self::waited_event`] says when. A note-off (or a
+    /// note-on of velocity 0) never counts: it is the release of a key pressed before. Called
+    /// again with other inputs (a track's input changed, a device came or went), it keeps an
+    /// event already noted.
+    pub fn wait_for_event(&self, ports: [u64; 16], kinds: u32) {
+        for (slot, p) in self.wait_ports.iter().zip(ports) {
+            slot.store(p, Ordering::Release);
+        }
+        self.wait_kinds.store(kinds, Ordering::Release);
+    }
+
+    /// UI thread: stop waiting for an event, and forget one that came. Under the lock a device
+    /// thread notes the event in: one that matched the old wait is noted before this and
+    /// forgotten here, or arrives after and finds nothing waited for.
+    pub fn stop_waiting(&self) {
+        let _writers = self.writers.lock().unwrap_or_else(PoisonError::into_inner);
+        self.wait_kinds.store(0, Ordering::Release);
+        for slot in &self.wait_ports {
+            slot.store(0, Ordering::Release);
+        }
+        self.waited.store(i64::MAX, Ordering::Release);
+    }
+
+    /// When the first event that [`Self::wait_for_event`] waits for arrived, on the clock of the
+    /// stamps ([`Self::now_micros`]); `None` while none has.
+    pub fn waited_event(&self) -> Option<i64> {
+        Some(self.waited.load(Ordering::Acquire)).filter(|at| *at != i64::MAX)
+    }
+
+    /// Whether a message from `port` starts the pass that waits for one.
+    fn starts_waiting_pass(&self, port: u8, status: u8, data2: u8) -> bool {
+        let kinds = self.wait_kinds.load(Ordering::Acquire);
+        let kind = status >> 4;
+        let release = kind == 0x8 || (kind == 0x9 && data2 == 0);
+        kinds & (1 << (kind & 7)) != 0
+            && !release
+            && self.wait_ports.get(usize::from(status & 0x0F)).is_some_and(|p| p.load(Ordering::Acquire) & midi_port_bit(port) != 0)
+    }
+
+    /// The clock the events are stamped with, in microseconds.
+    pub fn now_micros(&self) -> i64 {
+        self.now()
+    }
+
+    /// UI thread: [`Self::begin_pass`] for a pass from stop that started with an event that
+    /// arrived at `at` ([`Self::waited_event`]): that event and what came after it belong to the
+    /// pass. The audio thread holds them until the transport starts ([`crate::Player::play_from_event`]),
+    /// which places them by their time after `at`.
+    pub fn begin_pass_on_event(&self, at: i64) {
+        self.begin_pass_since(i64::MIN, at.min(self.now()), true);
+    }
+
+    /// Audio thread: whether the pass last begun was begun by an event ([`Self::begin_pass_on_event`])
+    /// and its start command has not been read yet.
+    pub(crate) fn event_pass_pending(&self) -> bool {
+        self.begin_pending() && self.pass_on_event.load(Ordering::Acquire)
     }
 
     /// UI thread: how many recorded events were dropped since the last call (the UI did not
@@ -5696,5 +5805,60 @@ mod tests {
         assert!(feed.next().is_none());
         // Nothing is kept for an output no input is the device of.
         assert!(feed.sent("Midi Through Other", &[0x92, 64, 90], SentBy::Thru).is_none());
+    }
+
+    /// A device thread notes the waited event under the writers lock, between reading what is
+    /// waited for and storing the time. Stopping the wait takes the same lock, so an event that
+    /// matched the old wait is either cleared by the stop or never noted.
+    #[test]
+    fn stopping_the_wait_waits_for_a_device_thread_noting_an_event() {
+        let f = Arc::new(MidiFeed::default());
+        let mut ports = [0u64; 16];
+        ports[0] = midi_port_bit(1);
+        f.wait_for_event(ports, 1 << (0x9 & 7));
+        let device = f.hold_writers().expect("no device thread is in");
+        let (g, done) = (Arc::clone(&f), Arc::new(AtomicBool::new(false)));
+        let d = Arc::clone(&done);
+        let stop = std::thread::spawn(move || {
+            g.stop_waiting();
+            d.store(true, Ordering::Release);
+        });
+        std::thread::sleep(std::time::Duration::from_millis(50));
+        assert!(!done.load(Ordering::Acquire), "the stop waits while a device thread is in");
+        drop(device);
+        stop.join().unwrap();
+        assert!(done.load(Ordering::Acquire));
+    }
+
+    #[test]
+    fn wait_for_note_notes_the_first_event_a_listening_input_sends_and_nothing_else() {
+        let f = MidiFeed::default();
+        let notes_and_cc = 1 << (0x9 & 7) | 1 << (0xB & 7);
+        let mut ports = [0u64; 16];
+        ports[0] = midi_port_bit(1);
+        f.set_clock(100);
+        f.receive(1, &[0x90, 60, 100]);
+        assert_eq!(f.waited_event(), None, "nothing is waited for yet");
+        f.wait_for_event(ports, notes_and_cc);
+        f.set_clock(200);
+        // Not what the pass waits for: a release, another port, another channel, a filtered kind.
+        f.receive(1, &[0x80, 60, 0]);
+        f.receive(1, &[0x90, 60, 0]);
+        f.receive(2, &[0x90, 60, 100]);
+        f.receive(1, &[0x91, 60, 100]);
+        f.receive(1, &[0xE0, 0, 64]);
+        assert_eq!(f.waited_event(), None);
+        f.set_clock(300);
+        f.receive(1, &[0xB0, 1, 20]);
+        f.set_clock(400);
+        f.receive(1, &[0x90, 62, 100]);
+        assert_eq!(f.waited_event(), Some(300), "the first one counts, a controller as much as a note");
+        // New inputs keep what came; stopping forgets it.
+        f.wait_for_event(ports, notes_and_cc);
+        assert_eq!(f.waited_event(), Some(300));
+        f.stop_waiting();
+        assert_eq!(f.waited_event(), None);
+        f.receive(1, &[0x90, 62, 100]);
+        assert_eq!(f.waited_event(), None);
     }
 }

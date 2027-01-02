@@ -782,6 +782,20 @@ fn swing_delays_only_the_off_beat_sixteenths_and_goes_back_exactly() {
 }
 
 #[test]
+fn swing_still_goes_back_after_a_swung_note_is_scaled_in_length_where_it_starts() {
+    for cmd in ["event.double_length", "event.halve_length"] {
+        let (mut e, clip) = fixture();
+        e.execute("midi.step_fill", &json!({"clip": clip, "pitch": 36, "every": 1})).unwrap();
+        swing(&mut e, clip, 60);
+        assert_ne!(starts(&mut e, clip, 36)[1], SIXTEENTH, "the off-beat note is late");
+        // A lone selected note keeps its start with these, and only its length changes.
+        e.execute(cmd, &json!({"clip": clip, "indices": [1]})).unwrap();
+        swing(&mut e, clip, 0);
+        assert_eq!(starts(&mut e, clip, 36)[1], SIXTEENTH, "{cmd}: the swung note goes back to its step");
+    }
+}
+
+#[test]
 fn a_step_set_after_the_swing_lands_where_the_swing_puts_it() {
     let (mut e, clip) = fixture();
     swing(&mut e, clip, 60);
@@ -2588,4 +2602,27 @@ fn an_inverted_row_takes_no_note_that_the_clip_end_hides() {
     set(&mut e, clip, 38, 0, false);
     length(&mut e, 2 * CLIP_LEN);
     assert!(starts(&mut e, clip, 38).contains(&(18 * S)), "{:?}", starts(&mut e, clip, 38));
+}
+
+#[test]
+fn a_swing_taken_off_after_another_step_width_leaves_no_note_late() {
+    // The clip starts on a sixteenth inside the row's first step, so that step begins before it.
+    for (from_bar, wide) in [(S, "1/8"), (3 * S, "1/8"), (S, "1/4"), (5 * S, "1/4")] {
+        for size in ["1/16", "1/32", "1/4", "1/2"].into_iter().filter(|size| *size != wide) {
+            let play = |amount: i64| {
+                let (mut e, clip) = fixture_at(from_bar * 25, CLIP_LEN);
+                row(&mut e, clip, json!({"length": 1, "step_size": wide}));
+                set(&mut e, clip, 36, 0, true);
+                swing(&mut e, clip, amount);
+                row(&mut e, clip, json!({"length": 2, "step_size": size}));
+                swing(&mut e, clip, 0);
+                places(&mut e, clip)
+            };
+            let straight = play(0);
+            assert!(!straight.is_empty());
+            for amount in [50, 100] {
+                assert_eq!(play(amount), straight, "{amount} %, clip {from_bar} ticks after the bar, {wide} to {size}");
+            }
+        }
+    }
 }

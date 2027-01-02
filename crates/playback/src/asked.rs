@@ -81,9 +81,11 @@ mod tests {
                 playing: AtomicBool::new(false),
                 speed: AtomicU32::new(1000),
                 meters: Mutex::default(),
+                event_start: AtomicI64::new(i64::MIN),
                 output_latency: latency::ReportedLatency::default(),
                 probe: Default::default(),
                 one_device: AtomicBool::new(true),
+                moved: Default::default(),
                 audition: Default::default(),
                 heard: Default::default(),
                 preview: Default::default(),
@@ -121,12 +123,14 @@ mod tests {
                 device_id: String::new(),
                 device_rate: 48_000,
                 device_channels: 2,
+                channel_names: Vec::new(),
                 extras: Default::default(),
                 main_device_channels: 2,
                 device_buffer: None,
                 device_buffer_range: None,
                 device_buffer_running: None,
                 silent: false,
+                opened_input: Mutex::new(None),
             };
             Late { player, sent, to_callback, callback }
         }
@@ -207,6 +211,21 @@ mod tests {
         l.deliver();
         l.render();
         assert_eq!(l.read(), (true, 48_512));
+    }
+
+    /// A pass that a note started is counted like Play: once the callback has taken it, the
+    /// player reads where the callback is, and the moves after it count too.
+    #[test]
+    fn a_pass_started_by_a_note_is_counted_like_play() {
+        let mut l = Late::new();
+        assert!(l.player.play_from_event(48_000, None, None, 0).is_some());
+        l.deliver();
+        l.render();
+        assert_eq!(l.read(), (true, 48_512), "where the callback is, not where it was asked to start");
+        l.player.locate(96_000);
+        l.deliver();
+        l.render();
+        assert_eq!(l.read(), (true, 96_512));
     }
 
     #[test]

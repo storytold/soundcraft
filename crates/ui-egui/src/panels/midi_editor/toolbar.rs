@@ -10,8 +10,8 @@
 //! still leaves too little, [`BARE`] has the values alone and the tooltips name them. No control is
 //! ever left out or cut off.
 use super::{
-    announce, clip_notes, follow_note_map, header_radio, humanize_popup, note_op_hint, select_popup, selected_notes, tool_icon_and_name,
-    view_icon_and_name,
+    announce, clip_notes, follow_note_map, header_radio, humanize_popup, note_op_hint, scale_result_words, select_popup, selected_notes,
+    tool_icon_and_name, view_icon_and_name,
 };
 use crate::SoundApp;
 use crate::controls::EditorUi as _;
@@ -787,8 +787,8 @@ fn note_values(ui: &mut Ui, values: &[NoteValue], current: Option<NoteLength>, m
     (picked, focus)
 }
 
-/// The Actions menu: operations on the whole clip, Reverse Notes and Invert Pitches on the selected notes or, with
-/// none, the whole clip, and the velocity steps and Move Selected to New Track on the selected notes only.
+/// The Actions menu: operations on the whole clip, Reverse Notes, Invert Pitches, Double Length and Halve Length on the
+/// selected notes or, with none, the whole clip, and the velocity steps and Move Selected to New Track on the selected notes only.
 fn actions(app: &SoundApp, ui: &mut Ui, r: Rect) -> Option<Run> {
     let has_selection = !app.midi.selected.is_empty();
     let label = text("Actions");
@@ -802,6 +802,8 @@ fn actions(app: &SoundApp, ui: &mut Ui, r: Rect) -> Option<Run> {
             (text("Transpose down an octave"), "event.transpose", json!({"semitones": -12})),
             (text("Reverse Notes"), "event.reverse_notes", json!({})),
             (text("Invert Pitches"), "event.invert_pitches", json!({})),
+            (text("Double Length"), "event.double_length", json!({})),
+            (text("Halve Length"), "event.halve_length", json!({})),
             (text("Remove Duplicate Notes"), "event.remove_duplicate_notes", json!({})),
         ];
         for (label, id, params) in items {
@@ -919,7 +921,9 @@ fn run_on_notes(app: &mut SoundApp, cid: ClipId, label: &str, id: &str, mut para
                 app.midi.selected.clear();
             }
             if !say_left_in_place(app, id, &reply) {
-                announce(app, crate::localized_format!("Done: {action}", action = label));
+                let done = crate::localized_format!("Done: {action}", action = label);
+                // Double Length and Halve Length can leave notes past the clip's end, or locked clips as they were.
+                announce(app, scale_result_words(&reply).map_or_else(|| done.clone(), |said| format!("{done} · {said}")));
             }
         }
         Err(e) => refuse(app, &e),

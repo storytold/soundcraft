@@ -122,12 +122,13 @@ where things are.
 - **Automation:** volume, pan, mute, send and every plugin parameter; Write, Touch, Latch and
   Trim passes recorded live from the faders; thin, glide, coalesce and convert to clip gain.
 - **Plugins:** 7-band and 1-band EQ, compressor/limiter, expander/gate, de-esser, maximizer,
-  channel strip, room and plate reverbs, a convolution reverb (plays an impulse response from an
-  audio file), mod delay, auto pan, chorus, flanger, phaser, ring modulator, frequency shifter,
-  saturator, lo-fi, rectifier, subharmonic, a captured amp that plays `.nam` files
-  ([how](docs/captured-amp.md)), pitch shifter, time shift, gain, trim, invert, DC
-  removal, signal generator, dither, a subtractive synth, a drum synth, a 16-pad drum kit and a
-  sampler (plays any WAV, AIFF, FLAC, MP3 or OGG across the keyboard), all original.
+  channel strip, a reverb with seven types from hall to non-linear, room and plate reverbs, a
+  convolution reverb (plays an impulse response from an audio file), mod delay, auto pan, chorus,
+  flanger, phaser, ring modulator, frequency shifter, saturator, lo-fi, rectifier, subharmonic, a
+  captured amp that plays `.nam` files ([how](docs/captured-amp.md)), pitch shifter, time shift,
+  gain, trim, invert, DC removal, signal generator, dither, a subtractive synth, a drum synth, a
+  16-pad drum kit and a sampler (plays any WAV, AIFF, FLAC, MP3 or OGG across the keyboard), all
+  original.
   **CLAP plugins** load too. Any processor but the convolution reverb and the captured amp runs
   offline as AudioSuite, and user presets save per plugin.
 - **MIDI:** instrument and MIDI tracks, a piano-roll MIDI editor with a velocity lane, an event
@@ -171,7 +172,21 @@ Useful shortcuts: <kbd>Space</kbd> play/stop, <kbd>⌘</kbd><kbd>=</kbd> Mix/Edi
 <kbd>F1</kbd>–<kbd>F4</kbd> edit modes, <kbd>F5</kbd>–<kbd>F9</kbd> tools, <kbd>⌘</kbd><kbd>6</kbd> Pencil, <kbd>⌘</kbd><kbd>E</kbd>
 separate, <kbd>⌘</kbd><kbd>D</kbd> duplicate, <kbd>Enter</kbd> new marker, <kbd>⌘</kbd><kbd>⇧</kbd><kbd>N</kbd>
 new tracks. **Setup › Keyboard Shortcuts** lists every command and changes its keys: choose a
-command's keys, then press the new ones.
+command's keys, then press the new ones. It keeps them as named sets too, to pick from or to take along as a file.
+
+With playback stopped, use these shortcuts to audition the time selection. Use Command on
+macOS and Ctrl on Windows or Linux. Alt is labeled Option on Mac keyboards.
+
+| Shortcut | Plays |
+| --- | --- |
+| Alt+Left | Pre-roll before the selection start |
+| Command/Ctrl+Left | From the selection start for the post-roll duration |
+| Command/Ctrl+Alt+Left | Pre-roll and post-roll around the selection start |
+| Alt+Right | Pre-roll before the selection end |
+| Command/Ctrl+Right | Post-roll after the selection end |
+| Command/Ctrl+Alt+Right | Pre-roll and post-roll around the selection end |
+
+With notes selected in the MIDI Editor, Alt+Left and Alt+Right change the notes' length by a grid step instead of auditioning.
 
 In **New Tracks**, each row has its own count, format, type, Samples/Ticks timebase and name.
 Use **+** to add a row below or **−** to remove it; **Create** makes all rows in order, with one

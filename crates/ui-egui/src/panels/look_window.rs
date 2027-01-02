@@ -142,7 +142,7 @@ fn footer(app: &mut SoundApp, ui: &mut egui::Ui, section: &LookSection) {
     ui.horizontal(|ui| {
         let import =
             file_button(ui, "Import…", app.services.pick_open.is_some(), "No file chooser here: import a look with the ui.theme.import command");
-        if import.clicked()
+        if crate::panels::plugin_native::file_dialog_due(app, ui.ctx(), egui::Id::unique("ui.theme.import"), import.clicked())
             && commit_drafts(app, ui.ctx())
             && let Some(pick) = &app.services.pick_open
             && let Some(path) = pick("ui.theme.import", &["json"])
@@ -152,7 +152,7 @@ fn footer(app: &mut SoundApp, ui: &mut egui::Ui, section: &LookSection) {
         }
         let export =
             file_button(ui, "Export…", app.services.pick_save.is_some(), "No file chooser here: export the look with the ui.theme.export command");
-        if export.clicked()
+        if crate::panels::plugin_native::file_dialog_due(app, ui.ctx(), egui::Id::unique("ui.theme.export"), export.clicked())
             && commit_drafts(app, ui.ctx())
             && let Some(pick) = &app.services.pick_save
             && let Some(path) = pick("ui.theme.export", std::path::Path::new("SoundCraft look.json"))

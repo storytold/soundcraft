@@ -1,18 +1,31 @@
 //! Dynamics: Compressor/Limiter, Expander/Gate, De-Esser and Maximizer.
 //!
 //! All detectors are stereo-linked (the loudest channel drives a shared gain) so the image does
-//! not wander. Gain computers work in the log domain with smoothed gain reduction.
+//! not wander. Gain computers work in the log domain. The Compressor's attack and release move the level it hears; the
+//! others smooth the gain reduction.
+
+use std::collections::VecDeque;
 
 use crate::biquad::{Biquad, Coeffs, FilterType};
 use crate::params::{Params, choice, lin, log, param_plumbing, toggle};
-use crate::util::{DelayLine, Smoother, Switch, frames_in, is_silent, ms_to_samples, sane_channels, sane_sr, time_coef};
+use crate::util::{DelayLine, GONE, Smoother, Switch, frames_in, is_silent, ms_to_samples, sane_channels, sane_sr, time_coef};
 use crate::{Category, ParamInfo, Plugin, PluginInfo, Unit, db_to_gain, gain_to_db};
 
 /// Static soft-knee gain computer: returns the gain reduction amount in dB (≥ 0).
 #[inline]
 pub(crate) fn compress_gr(level_db: f32, threshold: f32, ratio: f32, knee: f32) -> f32 {
-    let slope = 1.0 - 1.0 / ratio.max(1.0);
-    let over = level_db - threshold;
+    knee_gr(level_db - threshold, ratio_slope(ratio), knee)
+}
+
+/// How many dB of reduction each dB over the threshold asks for.
+#[inline]
+fn ratio_slope(ratio: f32) -> f32 {
+    1.0 - 1.0 / ratio.max(1.0)
+}
+
+/// The gain reduction, dB, for a level `over` dB above the threshold.
+#[inline]
+fn knee_gr(over: f32, slope: f32, knee: f32) -> f32 {
     if knee > 1e-3 && 2.0 * over.abs() <= knee {
         let t = over + knee / 2.0;
         slope * t * t / (2.0 * knee)
@@ -41,7 +54,42 @@ fn ballistic(state: f32, target: f32, att: f32, rel: f32) -> f32 {
 
 // ---------------------------------------------------------------------------------------------
 
-static COMP_PARAMS: [ParamInfo; 11] = [
+static COMP_PARAMS: [ParamInfo; 16] = [
+    lin("threshold", "Threshold", -60.0, 0.0, -24.0, Unit::Db),
+    log("ratio", "Ratio", 1.0, 100.0, 3.0, Unit::Ratio),
+    log("attack", "Attack", 0.01, 300.0, 10.0, Unit::Ms),
+    log("release", "Release", 5.0, 4000.0, 80.0, Unit::Ms),
+    lin("knee", "Knee", 0.0, 30.0, 0.0, Unit::Db),
+    lin("makeup", "Makeup", 0.0, 40.0, 0.0, Unit::Db),
+    // The low filter was a cut and nothing else at first: sessions know it by these ids.
+    toggle("sc_hpf_on", "SC LF", false),
+    log("sc_hpf_freq", "SC LF Freq", 20.0, 20000.0, 20.0, Unit::Hz),
+    toggle("limiter", "Limit", false),
+    lin("lookahead", "Lookahead", 0.0, 10.0, 0.0, Unit::Ms),
+    lin("mix", "Mix", 0.0, 100.0, 100.0, Unit::Percent),
+    choice("sc_lf_type", "SC LF Type", &["Cut", "Band"], 0),
+    toggle("sc_hf_on", "SC HF", false),
+    choice("sc_hf_type", "SC HF Type", &["Cut", "Band"], 0),
+    log("sc_hf_freq", "SC HF Freq", 20.0, 20000.0, 20000.0, Unit::Hz),
+    toggle("sc_listen", "SC Listen", false),
+];
+
+const COMP_LF_ON: usize = 6;
+const COMP_LF_FREQ: usize = 7;
+const COMP_LF_TYPE: usize = 11;
+const COMP_HF_ON: usize = 12;
+const COMP_HF_TYPE: usize = 13;
+const COMP_HF_FREQ: usize = 14;
+const COMP_LISTEN: usize = 15;
+/// How far up the low filter went when it was a cut and nothing else. Within that it changes at once, as it always has, so
+/// sessions that move it keep their sound. With Listen on, which they don't know, it moves like the others.
+const LOW_CUT_TOP: f32 = 500.0;
+/// Width of a side-chain filter of the compressor set to Band.
+const COMP_BAND_Q: f32 = std::f32::consts::FRAC_1_SQRT_2;
+
+/// The compressor of the clip effects. A clip stores only the settings that were changed, so what the others
+/// start at has to stay as it was. Of the side-chain filters it has the low cut alone.
+static CLIP_COMP_PARAMS: [ParamInfo; 11] = [
     lin("threshold", "Threshold", -60.0, 0.0, -20.0, Unit::Db),
     log("ratio", "Ratio", 1.0, 100.0, 4.0, Unit::Ratio),
     log("attack", "Attack", 0.01, 300.0, 10.0, Unit::Ms),
@@ -55,7 +103,12 @@ static COMP_PARAMS: [ParamInfo; 11] = [
     lin("mix", "Mix", 0.0, 100.0, 100.0, Unit::Percent),
 ];
 
-pub static COMP_INFO: PluginInfo = PluginInfo {
+/// What the clip effects' compressor is set by.
+pub static CLIP_COMP_INFO: PluginInfo = PluginInfo { params: &CLIP_COMP_PARAMS, ..COMP_INFO_BASE };
+
+pub static COMP_INFO: PluginInfo = COMP_INFO_BASE;
+
+const COMP_INFO_BASE: PluginInfo = PluginInfo {
     id: "compressor",
     name: "Compressor/Limiter",
     short_name: "Comp",
@@ -65,15 +118,34 @@ pub static COMP_INFO: PluginInfo = PluginInfo {
     audiosuite: true,
 };
 
-/// Feed-forward compressor / limiter with optional lookahead and sidechain high-pass.
+/// How long a changed threshold, ratio or knee takes: nothing else smooths them as attack and release move the level.
+const CURVE_GLIDE_MS: f32 = 10.0;
+
+/// Feed-forward compressor / limiter with optional lookahead and two filters for what it listens to.
+///
+/// Attack and release move the level it hears, and the gain reduction is what the curve says for that level. With Limit that
+/// level stays up for the peaks it holds back: see [`Compressor::hear`].
 pub struct Compressor {
+    info: &'static PluginInfo,
     p: Params,
     sr: f32,
-    sc: Vec<Biquad>,
-    delay: Vec<DelayLine>,
-    gr: f32,
-    att: f32,
-    rel: f32,
+    ch: usize,
+    hf: KeyFilter,
+    lf: KeyFilter,
+    /// Whether Listen is on, faded.
+    listen: Switch,
+    /// The sound, and what it listens to, on their way through the lookahead.
+    delay: Vec<[DelayLine; 2]>,
+    /// The level it hears, linear, the share of the way to a louder sound it goes each frame, and what it falls by each
+    /// frame.
+    level: f32,
+    rise: f32,
+    fall: f32,
+    /// With Limit, the sidechain levels still inside the lookahead that no later one reaches, each with the frame it came in.
+    ahead: VecDeque<(usize, f32)>,
+    frame: usize,
+    /// The curve for that level: the threshold, [`ratio_slope`] and the knee.
+    curve: [Smoother; 3],
     makeup: Smoother,
     mix: Smoother,
     lookahead: usize,
@@ -90,14 +162,30 @@ impl Default for Compressor {
 
 impl Compressor {
     pub fn new() -> Self {
+        Self::with(&COMP_INFO)
+    }
+
+    /// The compressor of the clip effects: [`CLIP_COMP_INFO`].
+    pub fn for_clips() -> Self {
+        Self::with(&CLIP_COMP_INFO)
+    }
+
+    fn with(info: &'static PluginInfo) -> Self {
         let mut c = Self {
-            p: Params::new(&COMP_PARAMS),
+            info,
+            p: Params::new(info.params),
             sr: 48_000.0,
-            sc: Vec::new(),
+            ch: 0,
+            hf: KeyFilter::new(FilterType::LowPass, COMP_BAND_Q),
+            lf: KeyFilter { at_once_to: LOW_CUT_TOP, ..KeyFilter::new(FilterType::HighPass, COMP_BAND_Q) },
+            listen: Switch::new(),
             delay: Vec::new(),
-            gr: 0.0,
-            att: 0.0,
-            rel: 0.0,
+            level: 0.0,
+            rise: 1.0,
+            fall: 0.0,
+            ahead: VecDeque::new(),
+            frame: 0,
+            curve: [Smoother::new(0.0); 3],
             makeup: Smoother::new(1.0),
             mix: Smoother::new(1.0),
             lookahead: 0,
@@ -114,86 +202,134 @@ impl Compressor {
 
     fn update(&mut self) {
         let sr = self.sr;
-        self.att = time_coef(self.p.v(2), sr);
-        self.rel = time_coef(self.p.v(3), sr);
+        // The level covers 90 % of the way to a louder sound in the attack time, and falls 20 dB in the release time.
+        // An attack of a few samples is a little softer than that, but not with Limit, which has peaks to catch.
+        let attack = ms_to_samples(self.p.v(2), sr) / std::f32::consts::LN_10;
+        self.rise = if self.limiting() { -(-1.0 / attack).exp_m1() } else { 1.0 / (1.0 + attack) };
+        self.fall = (-std::f32::consts::LN_10 / ms_to_samples(self.p.v(3), sr).max(1.0)).exp();
+        let ratio = if self.limiting() { LIMIT_RATIO } else { self.p.v(1) };
+        let curve = [self.p.v(0), ratio_slope(ratio), self.p.v(4)];
+        for (s, v) in self.curve.iter_mut().zip(curve) {
+            s.set(v);
+            // With no sound there is no step to hide, and the first sound gets the settings as they are.
+            if self.level == 0.0 {
+                s.snap();
+            }
+        }
+        if !self.limiting() {
+            self.ahead.clear();
+        }
         self.makeup.set(db_to_gain(self.p.v(5)));
         self.mix.set(self.p.v(10) / 100.0);
-        let f = self.p.v(7);
-        for b in &mut self.sc {
-            b.set(FilterType::HighPass, f, std::f32::consts::FRAC_1_SQRT_2, 0.0, sr);
-        }
-        let max = self.delay.first().map(|d| d.max_delay() as usize).unwrap_or(0);
+        self.hf.set(self.p.v(COMP_HF_FREQ));
+        self.lf.set(self.p.v(COMP_LF_FREQ));
+        let max = self.delay.first().map(|[d, _]| d.max_delay() as usize).unwrap_or(0);
         self.lookahead = (ms_to_samples(self.p.v(9), sr).round() as usize).min(max);
     }
 
-    /// The gain reduction a sidechain level (linear) asks for.
-    #[inline]
-    fn target_for(&self, level: f32) -> f32 {
-        let ratio = if self.limiting() { LIMIT_RATIO } else { self.p.v(1) };
-        compress_gr(gain_to_db(level), self.p.v(0), ratio, self.p.v(4))
+    fn listening(&self) -> usize {
+        usize::from(self.p.on(COMP_LISTEN))
     }
 
-    /// Moves the gain reduction one frame towards `target`.
+    /// The ways the high and the low side-chain filter are set to.
+    fn key_ways(&self) -> [usize; 2] {
+        [key_way(&self.p, COMP_HF_ON, COMP_HF_TYPE), key_way(&self.p, COMP_LF_ON, COMP_LF_TYPE)]
+    }
+
+    /// The gain reduction for the next frame, whose sidechain level is `level` (linear).
     #[inline]
-    fn follow(&mut self, target: f32) -> f32 {
-        self.gr = ballistic(self.gr, target, self.att, self.rel);
-        if !self.gr.is_finite() {
-            self.gr = 0.0;
+    fn next_gr(&mut self, level: f32) -> f32 {
+        self.hear(level);
+        let [threshold, slope, knee] = self.curve.each_mut().map(Smoother::next);
+        knee_gr(gain_to_db(self.level) - threshold, slope, knee)
+    }
+
+    /// Moves the level it hears one frame towards `level`. With Limit it falls no further than to the loudest sound still
+    /// inside the lookahead, so the reduction for a sound is there when the sound comes out.
+    #[inline]
+    fn hear(&mut self, level: f32) {
+        let least = if self.limiting() { self.loudest_ahead(level) } else { 0.0 };
+        self.level =
+            if level > self.level { self.level + (level - self.level) * self.rise } else { (self.level * self.fall).max(least.min(self.level)) };
+        if !(self.level >= GONE && self.level.is_finite()) {
+            self.level = 0.0;
         }
-        self.gr
+    }
+
+    /// The loudest sidechain level inside the lookahead, with `level` as the newest.
+    #[inline]
+    fn loudest_ahead(&mut self, level: f32) -> f32 {
+        self.frame = self.frame.wrapping_add(1);
+        while self.ahead.back().is_some_and(|(_, l)| *l <= level) {
+            self.ahead.pop_back();
+        }
+        while self.ahead.front().is_some_and(|(at, _)| self.frame.wrapping_sub(*at) > self.lookahead) {
+            self.ahead.pop_front();
+        }
+        self.ahead.push_back((self.frame, level));
+        self.ahead.front().map_or(level, |(_, l)| *l)
     }
 
     /// Whether no sound is left in the filters and delay lines and no setting is on its way: silence
     /// then only moves the gain reduction.
     fn at_rest(&self) -> bool {
-        self.quiet >= self.delay.iter().map(DelayLine::room).max().unwrap_or(0)
+        self.quiet >= self.delay.iter().flatten().map(DelayLine::room).max().unwrap_or(0)
+            && self.delay.iter().all(|[_, heard]| heard.pushed_nothing(self.lookahead + 1))
+            && !self.listen.fading()
+            && self.listen.to == self.listening()
             && self.makeup.is_still()
             && self.mix.is_still()
-            && (!self.p.on(6) || self.sc.iter().all(Biquad::at_rest))
+            && self.curve.iter().all(|s| s.is_still())
+            && [&self.hf, &self.lf].into_iter().zip(self.key_ways()).all(|(f, way)| f.at_rest(way))
     }
 
     /// The gain reduction over `frames` of silence, as [`Self::render`] moves it.
     fn recover(&mut self, frames: usize) {
-        let target = self.target_for(0.0);
-        let mut max_gr = 0.0f32;
-        for _ in 0..frames {
-            let before = self.gr;
-            max_gr = max_gr.max(self.follow(target));
-            if self.gr == before {
+        // The level only falls, so the first frame has the most reduction.
+        self.gr_meter = if frames > 0 { self.next_gr(0.0) } else { 0.0 };
+        for _ in 1..frames {
+            if self.level == 0.0 {
                 break;
             }
+            self.hear(0.0);
         }
-        self.gr_meter = max_gr;
     }
 
     fn render(&mut self, io: &mut [Vec<f32>], frames: usize) {
-        let ch = self.sc.len().min(io.len());
+        let ch = self.ch.min(io.len());
         let frames = frames_in(io, frames, ch);
-        let hpf = self.p.on(6);
-        let la = self.lookahead;
+        let [hf, lf] = self.key_ways();
+        let (la, listening) = (self.lookahead, self.listening());
+        // What the low cut does at once would click where it is listened to.
+        let heard = self.listen.fading() || self.listen.to.max(listening) > 0;
+        self.lf.at_once_to = if heard { 0.0 } else { LOW_CUT_TOP };
         let mut max_gr = 0.0f32;
         for n in 0..frames {
+            self.hf.follow(hf);
+            self.lf.follow(lf);
+            self.listen.follow(listening);
             let mut level = 0.0f32;
-            for c in 0..ch {
+            for (c, [_, heard]) in self.delay.iter_mut().enumerate().take(ch) {
                 let x = io.get(c).and_then(|b| b.get(n)).copied().unwrap_or(0.0);
-                let s = match self.sc.get_mut(c) {
-                    Some(f) if hpf => f.process_sample(x),
-                    _ => x,
-                };
+                let s = self.lf.next(c, self.hf.next(c, x));
+                heard.push(s);
                 if s.is_finite() {
                     level = level.max(s.abs());
                 }
             }
-            let gr = self.follow(self.target_for(level));
+            let gr = self.next_gr(level);
             max_gr = max_gr.max(gr);
             let g = db_to_gain(-gr) * self.makeup.next();
             let m = self.mix.next();
             for c in 0..ch {
-                let (Some(buf), Some(d)) = (io.get_mut(c), self.delay.get_mut(c)) else { continue };
+                let (Some(buf), Some([d, heard])) = (io.get_mut(c), self.delay.get_mut(c)) else { continue };
                 let Some(x) = buf.get_mut(n) else { continue };
                 d.push(*x);
                 let dry = if la == 0 { *x } else { d.tap(la + 1) };
-                *x = dry * (1.0 - m) + dry * g * m;
+                let made = dry * (1.0 - m) + dry * g * m;
+                // Lookahead delays what Listen plays too, so it stays in time with the other tracks.
+                let pick = |way: usize| if way == 1 { heard.tap(la + 1) } else { made };
+                *x = if self.listen.fading() { self.listen.mix(pick(self.listen.from), pick(self.listen.to)) } else { pick(self.listen.to) };
             }
         }
         self.gr_meter = max_gr;
@@ -201,20 +337,39 @@ impl Compressor {
 }
 
 impl Plugin for Compressor {
-    param_plumbing!(COMP_INFO);
+    fn info(&self) -> &'static PluginInfo {
+        self.info
+    }
+
+    fn set_param(&mut self, id: &str, value: f32) -> bool {
+        let known = self.p.set(id, value).is_some();
+        if known {
+            self.update();
+        }
+        known
+    }
+
+    fn param(&self, id: &str) -> Option<f32> {
+        self.p.get(id)
+    }
 
     fn prepare(&mut self, sample_rate: f32, _max_block: usize, channels: usize) {
         self.sr = sane_sr(sample_rate);
         let ch = sane_channels(channels);
-        self.sc = vec![Biquad::default(); ch];
+        self.ch = ch;
+        self.hf.prepare(self.sr, ch);
+        self.lf.prepare(self.sr, ch);
         let max = ms_to_samples(10.0, self.sr).ceil() as usize + 2;
         self.delay = (0..ch)
             .map(|_| {
-                let mut d = DelayLine::default();
-                d.allocate(max);
-                d
+                let mut lines = [DelayLine::default(), DelayLine::default()];
+                lines.iter_mut().for_each(|d| d.allocate(max));
+                lines
             })
             .collect();
+        self.listen.prepare(self.sr);
+        self.ahead = VecDeque::with_capacity(max + 1);
+        self.curve.iter_mut().for_each(|s| s.set_time(CURVE_GLIDE_MS, self.sr));
         self.makeup.set_time(20.0, self.sr);
         self.mix.set_time(20.0, self.sr);
         self.update();
@@ -222,21 +377,28 @@ impl Plugin for Compressor {
     }
 
     fn reset(&mut self) {
-        self.sc.iter_mut().for_each(Biquad::reset);
-        self.delay.iter_mut().for_each(DelayLine::clear);
-        self.gr = 0.0;
+        self.hf.reset();
+        self.lf.reset();
+        self.delay.iter_mut().flatten().for_each(DelayLine::clear);
+        self.listen.reset();
+        self.ahead.clear();
+        self.level = 0.0;
         self.gr_meter = 0.0;
+        self.curve.iter_mut().for_each(Smoother::snap);
         self.makeup.snap();
         self.mix.snap();
     }
 
     fn resume(&mut self) {
-        self.sc.iter_mut().for_each(Biquad::reset);
-        self.delay.iter_mut().for_each(DelayLine::clear);
+        self.hf.reset();
+        self.lf.reset();
+        self.delay.iter_mut().flatten().for_each(DelayLine::clear);
+        self.listen.reset();
+        self.ahead.clear();
     }
 
     fn process(&mut self, io: &mut [Vec<f32>], frames: usize) {
-        let ch = self.sc.len().min(io.len());
+        let ch = self.ch.min(io.len());
         let silent = is_silent(io, frames, ch);
         if silent && self.at_rest() {
             // Silence stays silent, but the gain still recovers for the sound after it.
@@ -288,7 +450,7 @@ const LF_ON: usize = 10;
 const LF_TYPE: usize = 11;
 const LF_FREQ: usize = 12;
 const SC_LISTEN: usize = 13;
-/// Width of a side-chain filter set to Band.
+/// Width of a side-chain filter of the gate set to Band.
 const KEY_BAND_Q: f32 = 1.0;
 /// How long a side-chain filter takes to a new frequency, and how many samples it keeps its shape on the way.
 const KEY_GLIDE_MS: f32 = 20.0;
@@ -316,16 +478,23 @@ pub fn gated_level_db(level_db: f32, value: impl Fn(&str) -> f32) -> f32 {
     level_db - expand_gr(level_db, value("threshold"), value("ratio"), value("range"))
 }
 
-/// One side-chain filter of the gate: off, a cut, or only the band around its frequency. A change of
+/// One side-chain filter of the compressor or the gate: off, a cut, or only the band around its frequency. A change of
 /// way is faded and the frequency glides, so it can be listened to: a filter set to a far lower frequency
 /// in one step rings many times louder than the sound.
 struct KeyFilter {
     cut: FilterType,
+    /// The width of the band.
+    q: f32,
     sr: f32,
-    /// The logarithm of the frequency.
+    /// The frequency it is set to, and its logarithm on the way there.
+    to: f32,
     freq: Smoother,
     /// Samples until the filters follow the glide again.
     keep: usize,
+    /// On the way to a frequency.
+    gliding: bool,
+    /// As long as it is off or a cut and stays at or below this frequency, a change counts at once.
+    at_once_to: f32,
     /// Nothing played yet: the next frequency counts at once.
     fresh: bool,
     /// 0 is off, 1 the cut, 2 the band.
@@ -335,8 +504,20 @@ struct KeyFilter {
 }
 
 impl KeyFilter {
-    fn new(cut: FilterType) -> Self {
-        Self { cut, sr: 48_000.0, freq: Smoother::new(0.0), keep: 0, fresh: true, way: Switch::new(), filters: Vec::new() }
+    fn new(cut: FilterType, q: f32) -> Self {
+        Self {
+            cut,
+            q,
+            sr: 48_000.0,
+            to: 1.0,
+            freq: Smoother::new(0.0),
+            keep: 0,
+            gliding: false,
+            at_once_to: 0.0,
+            fresh: true,
+            way: Switch::new(),
+            filters: Vec::new(),
+        }
     }
 
     fn prepare(&mut self, sr: f32, ch: usize) {
@@ -347,13 +528,16 @@ impl KeyFilter {
     }
 
     fn set(&mut self, freq: f32) {
+        self.to = freq;
         self.freq.set(freq.ln());
     }
 
     fn design(&mut self) {
-        let freq = self.freq.value().exp();
+        // As an old cut it is the setting itself, without the rounding of the logarithm.
+        let there = !self.freq.settling() && self.to <= self.at_once_to;
+        let freq = if there { self.to } else { self.freq.value().exp() };
         let cut = Coeffs::design(self.cut, freq, std::f32::consts::FRAC_1_SQRT_2, 0.0, self.sr);
-        let band = Coeffs::design(FilterType::BandPass, freq, KEY_BAND_Q, 0.0, self.sr);
+        let band = Coeffs::design(FilterType::BandPass, freq, self.q, 0.0, self.sr);
         for [a, b] in &mut self.filters {
             a.coeffs = cut;
             b.coeffs = band;
@@ -366,14 +550,29 @@ impl KeyFilter {
         self.filters.iter_mut().flatten().for_each(Biquad::reset);
     }
 
+    /// Whether silence leaves silence in it and no setting is on its way.
+    fn at_rest(&self, wanted: usize) -> bool {
+        let still = || !self.freq.settling() && self.filters.iter().filter_map(|f| f.get(self.way.to - 1)).all(Biquad::at_rest);
+        !self.fresh && !self.way.fading() && self.way.to == wanted && (wanted == 0 || still())
+    }
+
     /// Follows the setting for the next sample of all channels.
     #[inline]
     fn follow(&mut self, wanted: usize) {
+        let at_once = !self.way.fading() && self.way.to.max(wanted) <= 1 && self.to <= self.at_once_to;
+        if at_once && wanted != self.way.to {
+            self.way.reset();
+        }
+        if at_once && !self.gliding && self.freq.settling() && self.freq.value() <= self.at_once_to.ln() {
+            self.freq.snap();
+            self.design();
+        }
         if std::mem::take(&mut self.fresh) || (!self.way.fading() && self.way.to == 0 && self.freq.settling()) {
             // Unheard, it goes there at once.
             self.freq.snap();
             self.design();
             self.keep = 0;
+            self.gliding = false;
         } else if self.freq.settling() {
             if self.keep == 0 {
                 self.keep = KEY_GLIDE_STEP;
@@ -382,6 +581,7 @@ impl KeyFilter {
                 } else {
                     self.freq.advance(KEY_GLIDE_STEP);
                 }
+                self.gliding = self.freq.settling();
                 self.design();
             }
             self.keep -= 1;
@@ -404,6 +604,11 @@ impl KeyFilter {
         };
         if way.fading() { way.mix(play(way.from), play(way.to)) } else { play(way.to) }
     }
+}
+
+/// The way a side-chain filter is set to, its switch and its kind being parameters `on` and `kind`: see [`KeyFilter::way`].
+fn key_way(p: &Params, on: usize, kind: usize) -> usize {
+    if p.on(on) { 1 + p.choice(kind).min(1) } else { 0 }
 }
 
 /// Downward expander / gate with hold, look-ahead and a filtered side-chain.
@@ -443,8 +648,8 @@ impl ExpanderGate {
             p: Params::new(&GATE_PARAMS),
             sr: 48_000.0,
             ch: 0,
-            hf: KeyFilter::new(FilterType::LowPass),
-            lf: KeyFilter::new(FilterType::HighPass),
+            hf: KeyFilter::new(FilterType::LowPass, KEY_BAND_Q),
+            lf: KeyFilter::new(FilterType::HighPass, KEY_BAND_Q),
             delay: Vec::new(),
             look: 0,
             ahead: Switch::new(),
@@ -471,11 +676,6 @@ impl ExpanderGate {
         self.env_rel = time_coef(5.0, self.sr);
         self.hf.set(self.p.v(HF_FREQ));
         self.lf.set(self.p.v(LF_FREQ));
-    }
-
-    /// The way a side-chain filter is set to: see [`KeyFilter::way`].
-    fn key_way(&self, on: usize, kind: usize) -> usize {
-        if self.p.on(on) { 1 + self.p.choice(kind).min(1) } else { 0 }
     }
 
     /// Returns the gain reduction (dB ≥ 0) for one frame given the linked peak level.
@@ -545,7 +745,7 @@ impl Plugin for ExpanderGate {
     fn process(&mut self, io: &mut [Vec<f32>], frames: usize) {
         let ch = self.ch.min(io.len());
         let frames = frames_in(io, frames, ch);
-        let (hf, lf) = (self.key_way(HF_ON, HF_TYPE), self.key_way(LF_ON, LF_TYPE));
+        let (hf, lf) = (key_way(&self.p, HF_ON, HF_TYPE), key_way(&self.p, LF_ON, LF_TYPE));
         let (ahead, listen) = (usize::from(self.p.on(LOOKAHEAD)), usize::from(self.p.on(SC_LISTEN)));
         let look = self.look;
         let (mut max_gr, mut least_gr) = (0.0f32, f32::INFINITY);
@@ -1191,7 +1391,7 @@ mod tests {
     #[test]
     fn a_side_chain_filters_glide_ends() {
         for (sr, to) in [(44_100.0, 20.0), (48_000.0, 20.0), (48_000.0, 12_345.0), (192_000.0, 300.0)] {
-            let mut f = KeyFilter::new(FilterType::LowPass);
+            let mut f = KeyFilter::new(FilterType::LowPass, KEY_BAND_Q);
             f.prepare(sr, 1);
             f.set(8_000.0);
             f.follow(1);
