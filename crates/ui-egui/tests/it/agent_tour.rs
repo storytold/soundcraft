@@ -191,8 +191,11 @@ fn a_step_does_not_move_on_to_a_namesake_that_comes_into_sight() {
 #[test]
 fn a_step_keeps_its_control_while_the_window_changes() {
     let (mut h, tx) = window();
-    shows(&mut h, &tx, "Count Off", 1);
-    let gone = |h: &Harness<'_, SoundApp>| h.query_by_label("It isn't on screen right now.").is_some();
+    assert_eq!(shows(&mut h, &tx, "Count Off", 1)["ok"], true);
+    let gone = |h: &Harness<'_, SoundApp>| {
+        assert!(h.query_by_role_and_label(Role::Group, "Tour").is_some());
+        h.query_by_label("It isn't on screen right now.").is_some()
+    };
     h.state_mut().run("track.new", json!({"name": "New", "kind": "audio"})).unwrap();
     h.run_steps(6);
     assert!(!gone(&h), "a new track");
@@ -222,10 +225,11 @@ fn a_step_keeps_cancel_when_bounce_warns_of_a_file_that_exists() {
     };
     agent_sends(&mut h, &tx, "ui.menu.invoke", json!({"id": "file.bounce_mix"}));
     goes_to(&mut h, &fresh);
-    shows(&mut h, &tx, "Cancel", 1);
+    assert_eq!(shows(&mut h, &tx, "Cancel", 1)["ok"], true);
     for (to, button) in [(&taken, "Replace"), (&fresh, "Bounce"), (&taken, "Replace")] {
         goes_to(&mut h, to);
         assert!(h.query_by_role_and_label(Role::Button, button).is_some());
+        assert!(h.query_by_role_and_label(Role::Group, "Tour").is_some(), "{button}");
         assert!(h.query_by_label("It isn't on screen right now.").is_none(), "{button}");
     }
     goes_to(&mut h, &fresh);
@@ -604,11 +608,12 @@ fn a_step_stays_while_the_mix_opens_in_its_own_window() {
     let (mut h, tx) = window();
     h.state_mut().ui.mix_separate = true;
     h.run_steps(4);
-    shows(&mut h, &tx, "Count Off", 1);
+    assert_eq!(shows(&mut h, &tx, "Count Off", 1)["ok"], true);
     for id in ["window.mix", "window.edit"] {
         h.state_mut().run(id, json!({})).unwrap();
         h.run_steps(4);
         assert!(h.query_by_label("Back to the Edit window").is_none() && h.query_by_label("Back to the Mix window").is_none(), "{id}");
+        assert!(h.query_by_role_and_label(Role::Group, "Tour").is_some(), "{id}");
         assert!(h.query_by_label("It isn't on screen right now.").is_none(), "{id}");
     }
 }
