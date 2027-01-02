@@ -17,7 +17,6 @@ const PREFERENCES_TABS_WIDTH: f32 = 780.0;
 const PREFERENCES_WINDOW_WIDTH: f32 = PREFERENCES_TABS_WIDTH + 12.0;
 /// The footer bar under the page: Show unavailable settings, Cancel and OK.
 const PREFERENCES_FOOTER_HEIGHT: f32 = 24.0 + 2.0 * BAR_MARGIN as f32;
-const PREFERENCES_MIN_BODY_HEIGHT: f32 = 136.0;
 /// The dark ground showing between the search bar, the page and the footer bar.
 const GROUND_GAP: f32 = 5.0;
 /// Space inside the search and footer bars, and around the section cards on a page.
@@ -1006,7 +1005,7 @@ pub fn show(app: &mut SoundApp, ctx: &egui::Context) {
                 let page = tabs(ui, &mut requested_page, &search, agents_shown, show_unavailable);
                 let margin = egui::Margin::same(BAR_MARGIN);
                 // Every page is as tall as what the footer leaves, and scrolls when its settings are taller.
-                let body_height = (ui.available_height() - PREFERENCES_FOOTER_HEIGHT - GROUND_GAP - margin.sum().y).max(PREFERENCES_MIN_BODY_HEIGHT);
+                let body_height = (ui.available_height() - PREFERENCES_FOOTER_HEIGHT - GROUND_GAP - margin.sum().y).max(0.0);
                 egui::Frame::new().fill(page_fill()).corner_radius(egui::CornerRadius { nw: 0, ne: 0, sw: 3, se: 3 }).inner_margin(margin).show(
                     ui,
                     |ui| {
@@ -1038,16 +1037,16 @@ pub fn show(app: &mut SoundApp, ctx: &egui::Context) {
             });
             bar(ui, |ui| {
                 crate::widgets::checkbox(ui, &mut show_unavailable, crate::localization::text("Show unavailable settings"));
-                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    if ui.add_sized([80.0, 24.0], crate::widgets::primary_button(crate::localization::text("OK"))).clicked() {
-                        action = Some(Action::Apply);
-                    }
-                    let cancel = ui.add_sized([80.0, 24.0], crate::controls::Action::new(crate::localization::text("Cancel")));
-                    outline(ui, &cancel);
-                    if cancel.clicked() {
-                        action = Some(Action::Cancel);
-                    }
-                });
+                // From the left, so that the Tab key takes them in the order they stand in.
+                ui.add_space((ui.available_width() - 2.0 * 80.0 - ui.spacing().item_spacing.x).max(0.0));
+                let cancel = ui.add_sized([80.0, 24.0], crate::controls::Action::new(crate::localization::text("Cancel")));
+                outline(ui, &cancel);
+                if cancel.clicked() {
+                    action = Some(Action::Cancel);
+                }
+                if ui.add_sized([80.0, 24.0], crate::widgets::primary_button(crate::localization::text("OK"))).clicked() {
+                    action = Some(Action::Apply);
+                }
             });
         });
         let popup_open = keys.any_popup_open() || craft_popup_was_open;
@@ -1240,13 +1239,21 @@ fn tabs(ui: &mut egui::Ui, requested_page: &mut PreferencesPage, search: &str, a
 /// The gray of the page, its cards and the two bars: a step lighter than the app's panels, so the window stands out
 /// from them and from its own dark ground.
 fn page_fill() -> egui::Color32 {
-    crate::widgets::shade(Tokens::current().panel_bg2, 0.09)
+    let t = Tokens::current();
+    lighter(t.panel_bg2, 0.09, t.text)
 }
 
-/// The fill of a card's title band or of the tabs not shown: in a dark theme a step lighter than `color`, so that they
-/// stand out less sharply from the page.
-fn band_fill(ui: &egui::Ui, color: egui::Color32) -> egui::Color32 {
-    if ui.visuals().dark_mode { crate::widgets::shade(color, 0.05) } else { color }
+/// The fill of a card's title band or of the tabs not shown, with `ink` on it: in a dark theme a step lighter than
+/// `color`, so that they stand out less sharply from the page.
+fn band_fill(color: egui::Color32, ink: egui::Color32) -> egui::Color32 {
+    if crate::theme::is_light() { color } else { lighter(color, 0.05, ink) }
+}
+
+/// `color` lighter by `step`, or by as much of it as leaves `ink` readable: some looks have text close to their panels.
+fn lighter(color: egui::Color32, step: f32, ink: egui::Color32) -> egui::Color32 {
+    let ratio = |fill| crate::theme::contrast_ratio(ink, fill);
+    let least = ratio(color).min(4.5);
+    (1..=10u8).rev().map(|i| crate::widgets::shade(color, step * f32::from(i) / 10.0)).find(|fill| ratio(*fill) >= least).unwrap_or(color)
 }
 
 /// A bar of the page's gray on the window's dark ground, its contents in one row.
@@ -1276,6 +1283,8 @@ fn page_tabs(ui: &mut egui::Ui, labels: impl IntoIterator<Item = RichText>, show
         .collect();
     let text_width: f32 = galleys.iter().map(|galley| galley.size().x).sum();
     let padding = PADDING.clamp(((ui.available_width() - text_width) / (2.0 * galleys.len().max(1) as f32)).floor());
+    let band = band_fill(t.panel_bg, t.text_dim);
+    let behind = crate::theme::caption(t.text_dim, t.text, &[band]);
     let mut clicked = None;
     egui::ScrollArea::horizontal()
         .id_salt("preferences_tabs")
@@ -1306,12 +1315,12 @@ fn page_tabs(ui: &mut egui::Ui, labels: impl IntoIterator<Item = RichText>, show
                     }
                     ui.painter().vline(rect.right() - 0.5, rect.y_range(), Stroke::new(1.0, t.border));
                     crate::widgets::show_focus(ui.painter(), rect.shrink(2.0), &response);
-                    let color = if selected { t.text } else { t.text_dim };
+                    let color = if selected { t.text } else { behind };
                     ui.painter().galley(rect.center() - galley.size() / 2.0, galley, color);
                 }
                 let end = ui.cursor().left();
                 let strip = egui::Rect::from_min_max(row.min, egui::pos2(row.right().max(end), bottom));
-                ui.painter().set(rest, egui::Shape::rect_filled(strip, egui::CornerRadius { nw: 3, ne: 3, sw: 0, se: 0 }, band_fill(ui, t.panel_bg)));
+                ui.painter().set(rest, egui::Shape::rect_filled(strip, egui::CornerRadius { nw: 3, ne: 3, sw: 0, se: 0 }, band));
                 if end < strip.right() {
                     ui.painter().hline(end..=strip.right(), bottom - 0.5, Stroke::new(1.0, t.border));
                 }
@@ -1391,11 +1400,10 @@ fn page_body(app: &mut SoundApp, ui: &mut egui::Ui, page: PreferencesPage, searc
         return;
     }
 
-    let mut sections: Vec<Section> = page.sections().iter().copied().filter(|section| section.visible(show_unavailable)).collect();
+    let sections = page.sections().iter().copied().filter(|section| section.visible(show_unavailable));
     #[cfg(any(unix, windows))]
-    if page == PreferencesPage::Operation {
-        sections.push(MEDIA_CATALOG);
-    }
+    let sections = sections.chain((page == PreferencesPage::Operation).then_some(MEDIA_CATALOG));
+    let sections: Vec<Section> = sections.collect();
     for row in sections.chunks(2) {
         card_row(ui, |columns| {
             row.iter()
@@ -1485,7 +1493,7 @@ fn paint_cards(ui: &egui::Ui, cards: &[Card]) {
         let line = if card.highlight { Stroke::new(1.5, t.meter_yellow) } else { Stroke::new(1.0, t.border) };
         let ground = vec![
             egui::Shape::rect_filled(rect, CARD_RADIUS, page_fill()),
-            egui::Shape::rect_filled(rect.with_max_y(card.title_bottom), top, band_fill(ui, t.window_bg)),
+            egui::Shape::rect_filled(rect.with_max_y(card.title_bottom), top, band_fill(t.window_bg, t.text)),
             egui::Shape::rect_stroke(rect, CARD_RADIUS, line, egui::StrokeKind::Inside),
         ];
         ui.painter().set(card.ground, egui::Shape::Vec(ground));
@@ -1573,7 +1581,10 @@ fn labelled_row(ui: &mut egui::Ui, label: RichText, add_field: impl FnOnce(&mut 
 /// measure, then to show.
 fn readout(ui: &mut egui::Ui, mut add_number: impl FnMut(&mut egui::Ui) -> egui::Response) -> egui::Response {
     use craft_ui::contract::{Gap, ShowContainer as _, ThemeScope};
-    let scope = ThemeScope::new().theme(crate::theme::theme_with_text_color(Tokens::current().counter_text));
+    let t = Tokens::current();
+    // The theme makes that colour readable on a counter, which can be lighter than a field.
+    let ink = crate::theme::legible(t.counter_text, &[t.slot_bg], 4.5);
+    let scope = ThemeScope::new().theme(crate::theme::theme_with_text_color(ink));
     let mut response = None;
     let shown = craft_ui::layout_components::Row::new().gap(Gap::None).theme(scope).show(ui, |ui, _| response = Some(add_number(ui)));
     response.unwrap_or(shown.output)
@@ -1602,8 +1613,27 @@ fn control_ui(ui: &mut egui::Ui, page: PreferencesPage, section: &str, index: us
         field.ctx.accesskit_node_builder(field.id, |node| node.set_description(description));
         // Over the setting's parts and only sensing the pointer's place, so it takes no click from them.
         let over = ui.interact(shown.response.rect, shown.response.id.with("description"), egui::Sense::hover());
-        over.on_hover_text(description);
+        // The keyboard can't rest on a setting as the pointer does: it shows while the keyboard is on the field.
+        if focused_by_key(ui, field) {
+            over.show_tooltip_ui(|ui| {
+                ui.set_max_width(ui.spacing().tooltip_width);
+                ui.caption(description);
+            });
+        } else {
+            over.on_hover_text(description);
+        }
     }
+}
+
+/// Whether `field` has the keyboard focus and didn't get it by a press of the pointer.
+fn focused_by_key(ui: &egui::Ui, field: &egui::Response) -> bool {
+    // A number field's focus is on the text part inside it.
+    let focused = field.has_focus() || craft_ui::runtime::focus::has(ui.ctx(), field.id);
+    let slot = field.id.with("focused by a key");
+    let (before, by_key) = ui.data(|data| data.get_temp::<(bool, bool)>(slot)).unwrap_or_default();
+    let by_key = if focused == before { by_key } else { ui.input(|i| !i.pointer.any_down() && i.pointer.time_since_last_click() > 0.5) };
+    ui.data_mut(|data| data.insert_temp(slot, (focused, by_key)));
+    focused && by_key
 }
 
 /// Draws an implemented control, or a disabled placeholder for unavailable behavior, and returns its field.
@@ -2761,6 +2791,132 @@ mod tests {
         harness.get_by_value("Dark").click();
         harness.run_steps(2);
         assert!(harness.ctx.any_popup_open(), "the field still opens");
+    }
+
+    /// Every description shows while the Tab key is on its field, and goes when it moves on.
+    #[test]
+    fn a_description_shows_while_the_keyboard_is_on_its_field() {
+        let pages = PreferencesPage::ALL.into_iter().filter(|page| page.visible(false, false));
+        for page in pages {
+            let texts: Vec<_> = page.sections().iter().flat_map(|section| section.controls).filter_map(|control| control.description()).collect();
+            let drawn = |h: &Harness<'_, SoundApp>| -> Vec<&'static str> {
+                let on = |about: &str| {
+                    h.output().shapes.iter().any(|s| matches!(&s.shape, egui::Shape::Text(t) if t.galley.text().replace('\n', " ") == about))
+                };
+                texts.iter().copied().filter(|about| on(about)).collect()
+            };
+            let mut harness = preferences_harness(egui::vec2(1280.0, 1000.0));
+            harness.state_mut().ui.preferences_page = page;
+            harness.run_steps(4);
+            harness.get_by_role_and_label(egui::accesskit::Role::TextInput, "Search").focus();
+            harness.run_steps(2);
+            let mut shown = Vec::new();
+            for _ in 0..12 {
+                harness.key_press(Key::Tab);
+                harness.run_steps(4);
+                let now = drawn(&harness);
+                assert!(now.len() <= 1, "{page:?}: {now:?} at once");
+                let focused = harness.root().children_recursive().find(|n| n.is_focused()).and_then(|n| n.accesskit_node().description());
+                assert_eq!(now.first().copied(), focused.as_deref().filter(|about| texts.contains(about)), "{page:?}");
+                shown.extend(now);
+            }
+            let missing: Vec<_> = texts.iter().filter(|about| !shown.contains(about)).collect();
+            assert!(missing.is_empty(), "{page:?}: {missing:?}");
+        }
+    }
+
+    /// A press puts the keyboard into a number field, which must not hold its description open over what is below.
+    #[test]
+    fn a_press_does_not_hold_a_description_open() {
+        let about = Control::UndoLevels.description().unwrap();
+        let mut harness = preferences_harness(egui::vec2(1280.0, 1000.0));
+        harness.state_mut().ui.preferences_page = PreferencesPage::Editing;
+        harness.run_steps(4);
+        let role = egui::accesskit::Role::SpinButton;
+        let at = harness.get_by_role_and_label(role, "Levels of Undo").rect().center();
+        for pressed in [true, false] {
+            harness.event(egui::Event::PointerMoved(at));
+            harness.event(egui::Event::PointerButton { pos: at, button: egui::PointerButton::Primary, pressed, modifiers: Modifiers::NONE });
+            harness.run_steps(2);
+        }
+        harness.event(egui::Event::PointerMoved(egui::pos2(5.0, 5.0)));
+        harness.run_steps(60);
+        assert!(harness.get_by_role_and_label(role, "Levels of Undo").is_focused(), "the press counted");
+        let on = harness.output().shapes.iter().any(|s| matches!(&s.shape, egui::Shape::Text(t) if t.galley.text().replace('\n', " ") == about));
+        assert!(!on);
+    }
+
+    /// The Tab key takes the two buttons in the order they stand in.
+    #[test]
+    fn tab_goes_from_cancel_to_ok() {
+        let mut harness = preferences_harness(egui::vec2(1280.0, 1000.0));
+        harness.run_steps(4);
+        assert!(harness.get_by_label("Cancel").rect().right() < harness.get_by_label("OK").rect().left());
+        harness.get_by_label("Cancel").focus();
+        harness.run_steps(2);
+        harness.key_press(Key::Tab);
+        harness.run_steps(3);
+        assert!(harness.get_by_label("OK").is_focused());
+    }
+
+    /// The page and its bands are lighter than a panel, but not where that would take contrast from the text.
+    #[test]
+    fn text_reads_on_the_page_as_on_a_panel_in_every_look() {
+        let _palette = crate::theme::lock_test_palette();
+        let ctx = egui::Context::default();
+        let mut worse = Vec::new();
+        for preset in crate::look::PRESETS.iter() {
+            crate::theme::set_custom_look(&preset.look);
+            for light in [false, true] {
+                crate::theme::apply(&ctx, light);
+                let t = Tokens::current();
+                let grounds =
+                    [(page_fill(), t.panel_bg2), (band_fill(t.panel_bg, t.text_dim), t.panel_bg), (band_fill(t.window_bg, t.text), t.window_bg)];
+                for (fill, own) in grounds {
+                    let [now, before] = [fill, own].map(|fill| crate::theme::contrast_ratio(t.text, fill));
+                    if now < before.min(4.5) {
+                        worse.push(format!("{}, light {light}: {now:.2} instead of {before:.2}", preset.id));
+                    }
+                }
+            }
+        }
+        crate::theme::set_custom_look(&crate::look::CustomLook::default());
+        crate::theme::apply(&ctx, false);
+        assert!(worse.is_empty(), "{worse:?}");
+    }
+
+    /// A number in the counters' colour reads on a field, in both themes.
+    #[test]
+    fn a_number_reads_on_its_field() {
+        let _palette = crate::theme::lock_test_palette();
+        for mode in [ThemeMode::Dark, ThemeMode::Light] {
+            let mut app = SoundApp::new(Engine::default(), None, crate::Services::default());
+            app.ui.theme = mode;
+            app.ui.show_preferences = true;
+            app.ui.preferences_page = PreferencesPage::Editing;
+            let mut h =
+                Harness::builder().with_context_setup(crate::framework::install_headless).with_size(egui::vec2(1280.0, 1000.0)).build_ui_state(
+                    |ui, app: &mut SoundApp| {
+                        app.logic(ui.ctx());
+                        show(app, ui.ctx());
+                    },
+                    app,
+                );
+            for _ in 0..4 {
+                let ctx = h.ctx.clone();
+                h.state_mut().before_input(&ctx, &egui::RawInput::default());
+                h.step();
+            }
+            let ink = h.output().shapes.iter().find_map(|s| match &s.shape {
+                egui::Shape::Text(text) if text.galley.text() == "64" => {
+                    let own = text.galley.job.sections.first().map(|sec| sec.format.color).filter(|c| *c != egui::Color32::PLACEHOLDER);
+                    Some(text.override_text_color.or(own).unwrap_or(text.fallback_color))
+                }
+                _ => None,
+            });
+            let ratio = crate::theme::contrast_ratio(ink.expect("the number"), Tokens::current().slot_bg);
+            assert!(ratio >= 4.5, "{mode:?}: {ink:?} is {ratio:.2} to 1");
+        }
     }
 
     #[test]
