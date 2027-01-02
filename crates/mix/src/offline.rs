@@ -862,13 +862,13 @@ impl PreFaderRender {
         self.note_delay(before);
         let last = self.render.tmp.iter().filter_map(|c| c.iter().take(n).rposition(|x| x.abs() > QUIET)).max();
         self.heard = last.map_or(self.heard, |last| self.made + last + 1);
-        // Mono strips: fold back to one channel (undo the centre pan law).
-        let g = std::f32::consts::SQRT_2;
+        // Mono strips: fold back to one channel (undo the centre gain of the pan law it was rendered with).
+        let centre = soundcraft_dsp::pan::gains(0.0, self.render.eng.pan_law).0;
         if self.mono
             && let (Some(out), Some(l)) = (self.block.first_mut(), self.render.tmp.first())
         {
             out.clear();
-            out.extend(l.iter().take(n).map(|x| x * g));
+            out.extend(l.iter().take(n).map(|x| x / centre));
         }
         let block = if self.mono { &self.block } else { &self.render.tmp };
         let now = n.min(self.least.saturating_sub(self.made));
