@@ -623,7 +623,8 @@ fn bounce_reserves_missing_media_case_variants() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
-const PINNED: [[u32; 3]; 2] = [[0xc19d_8226, 0xc0af_9080, 0xc0af_9080], [0xc164_d5bd, 0xbdcc_ccc0, 0xbdcc_ccc0]];
+// (LUFS, true peak, peak.)
+const PINNED: [[u32; 3]; 2] = [[0xc19d_8226, 0xc0ad_0c20, 0xc0af_9080], [0xc164_d5bd, 0xbcae_d93a, 0xbdcc_ccc0]];
 
 #[test]
 fn demo_bounce_levels_are_pinned() {

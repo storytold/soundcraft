@@ -4,6 +4,7 @@
 //! None of the `process` methods allocate.
 
 use crate::biquad::{Biquad, Coeffs};
+use crate::offline::bessel_i0;
 use crate::util::sane_sr;
 use crate::{MIN_DB, gain_to_db};
 
@@ -135,8 +136,12 @@ const SUB_BLOCKS: usize = 30; // 3 s of 100 ms sub-blocks
 const HIST_MIN: f32 = -70.0;
 const HIST_STEP: f32 = 0.05;
 const HIST_BINS: usize = 1800; // -70 .. +20 LUFS
+/// Points the true peak is read at after each sample.
 const TP_PHASES: usize = 4;
-const TP_TAPS: usize = 12;
+/// Samples each of those points is worked out from, and the shape of the Kaiser window over them. With fewer samples or a
+/// steeper window the highest frequencies come out too quiet, and bright sound reads low.
+const TP_TAPS: usize = 32;
+const TP_BETA: f64 = 5.0;
 
 /// ITU-R BS.1770 / EBU R128 loudness meter.
 #[derive(Debug, Clone)]
@@ -164,6 +169,26 @@ pub struct LoudnessMeter {
 /// Loudness from mean-square energy (BS.1770 eq. 2).
 fn lufs(energy: f64) -> f32 {
     if energy <= 1e-20 { MIN_DB } else { (-0.691 + 10.0 * energy.log10()) as f32 }
+}
+
+/// The true-peak interpolator: a windowed sinc at the original Nyquist, split into phases that each pass a constant unchanged.
+fn true_peak_filter() -> [[f32; TP_PHASES]; TP_TAPS] {
+    let mut coefs = [[0.0f32; TP_PHASES]; TP_TAPS];
+    // (between two points, so none of them is the center itself)
+    let center = ((TP_TAPS * TP_PHASES) as f64 - 1.0) / 2.0;
+    for (tap, row) in coefs.iter_mut().enumerate() {
+        for (phase, c) in row.iter_mut().enumerate() {
+            let from = (tap * TP_PHASES + phase) as f64 - center;
+            let t = std::f64::consts::PI * from / TP_PHASES as f64;
+            let window = bessel_i0(TP_BETA * (1.0 - (from / (center + 1.0)).powi(2)).max(0.0).sqrt());
+            *c = (t.sin() / t * window / bessel_i0(TP_BETA)) as f32;
+        }
+    }
+    for p in 0..TP_PHASES {
+        let sum: f32 = coefs.iter().filter_map(|row| row.get(p)).sum();
+        coefs.iter_mut().filter_map(|row| row.get_mut(p)).for_each(|c| *c /= sum);
+    }
+    coefs
 }
 
 /// K-weighting pre-filter (high shelf) and RLB high-pass designed for any sample rate.
@@ -201,25 +226,6 @@ impl LoudnessMeter {
         let channels = channels.clamp(1, crate::util::MAX_CHANNELS);
         let weights = if channels == 6 { vec![1.0, 1.0, 1.0, 0.0, 1.41, 1.41] } else { vec![1.0; channels] };
         let [c1, c2] = k_weighting(sr);
-        // Interpolation filter: windowed sinc at the original Nyquist, split into 4 phases.
-        let mut tp_coefs = [[0.0f32; TP_PHASES]; TP_TAPS];
-        let total = TP_TAPS * TP_PHASES;
-        let center = (total as f64 - 1.0) / 2.0;
-        for i in 0..total {
-            let t = (i as f64 - center) / TP_PHASES as f64;
-            let sinc = if t.abs() < 1e-12 { 1.0 } else { (std::f64::consts::PI * t).sin() / (std::f64::consts::PI * t) };
-            let x = i as f64 / (total as f64 - 1.0);
-            let w = 0.42 - 0.5 * (2.0 * std::f64::consts::PI * x).cos() + 0.08 * (4.0 * std::f64::consts::PI * x).cos();
-            if let Some(slot) = tp_coefs.get_mut(i / TP_PHASES).and_then(|tap| tap.get_mut(i % TP_PHASES)) {
-                *slot = (sinc * w) as f32;
-            }
-        }
-        for p in 0..TP_PHASES {
-            let s: f32 = tp_coefs.iter().filter_map(|tap| tap.get(p)).sum();
-            if s.abs() > 1e-6 {
-                tp_coefs.iter_mut().filter_map(|tap| tap.get_mut(p)).for_each(|c| *c /= s);
-            }
-        }
         Self {
             sr,
             weights,
@@ -232,7 +238,7 @@ impl LoudnessMeter {
             sub_filled: 0,
             hist_count: vec![0; HIST_BINS],
             hist_energy: vec![0.0; HIST_BINS],
-            tp_coefs,
+            tp_coefs: true_peak_filter(),
             tp_hist: vec![[0.0; 2 * TP_TAPS]; channels],
             tp_pos: vec![0; channels],
             true_peak: 0.0,

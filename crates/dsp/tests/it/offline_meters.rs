@@ -104,6 +104,22 @@ fn true_peak_catches_intersample_overs() {
     assert!(m.true_peak_db() > -0.5, "{}", m.true_peak_db());
 }
 
+/// Tones from 12 to 20.1 kHz that all crest at one place between two samples: the true peak is 0 dBTP there, and no sample
+/// comes within 1 dB of it.
+#[test]
+fn true_peak_of_bright_sound_is_not_read_low() {
+    for sr in [44_100.0f64, 48_000.0] {
+        let tones: Vec<f64> = (40..=67).map(|k| f64::from(k) * 300.0).collect();
+        let crest = 2_400.375;
+        let at = |i: usize| tones.iter().map(|f| (std::f64::consts::TAU * f * (i as f64 - crest) / sr).cos()).sum::<f64>() / tones.len() as f64;
+        let x: Vec<f32> = (0..4_800).map(|i| at(i) as f32).collect();
+        assert!(gain_to_db(peak(&x)) < -1.0);
+        let mut m = LoudnessMeter::new(sr as f32, 1);
+        m.process(&[x], 4_800);
+        assert!(m.true_peak_db().abs() < 0.05, "{sr} Hz: {} dBTP", m.true_peak_db());
+    }
+}
+
 #[test]
 fn peak_meter_ballistics() {
     let mut m = PeakMeter::new(48_000.0);
@@ -336,7 +352,8 @@ fn spectrum_edge_cases() {
 }
 
 const PIN_LUFS: u32 = 3_215_227_935;
-const PIN_TRUE_PEAK: u32 = 3_162_870_746;
+// +0.313 dB. (A filter of 512 samples reads +0.415 at the same four points: this noise goes up to 24 kHz.)
+const PIN_TRUE_PEAK: u32 = 1_050_678_773;
 fn noise(len: usize, seed: u64, amp: f32) -> Vec<f32> {
     let mut x = seed.wrapping_mul(0x9E37_79B9_7F4A_7C15) | 1;
     (0..len)
