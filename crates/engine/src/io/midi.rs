@@ -155,7 +155,14 @@ pub fn export_midi(e: &Engine, only: Option<&[TrackId]>) -> Result<Vec<u8>> {
         tempos: s.tempo.tempos().iter().map(|t| (t.tick, t.bpm)).collect(),
         meters: s.tempo.meters().iter().map(|m| (m.tick, u8::try_from(m.numerator).unwrap_or(4), u8::try_from(m.denominator).unwrap_or(4))).collect(),
         markers: s.markers.iter().map(|m| (s.tempo.samples_to_ticks(m.start, s.sample_rate), m.name.clone())).collect(),
-        key_sigs: Vec::new(),
+        // Sessions from before unknown text was refused may hold a key that is none: it has no signature to write.
+        key_sigs: s
+            .key_signatures
+            .iter()
+            .filter_map(|(at, text)| {
+                crate::keys::Key::parse(text).map(|key| (s.tempo.samples_to_ticks(*at, s.sample_rate), key.sharps(), key.is_minor()))
+            })
+            .collect(),
     };
     let chosen: Vec<_> = s.tracks.iter().filter(|t| t.kind.is_midi() && only.is_none_or(|ids| ids.contains(&t.id))).collect();
     if only.is_some() && chosen.is_empty() {

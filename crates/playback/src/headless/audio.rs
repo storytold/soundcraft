@@ -177,7 +177,7 @@ fn check(e: &Engine) -> Result<Result<Option<PathBuf>, EngineError>, String> {
         return Err("audio and MIDI tracks are both record-enabled: without the open SoundCraft window they record one after the other".into());
     }
     if io::take_inputs(s, 0).any(|(_, from)| matches!(from, TakePlan::Bus(..))) {
-        return needs_window("recording a bus");
+        return needs_window("recording a bus or an instrument's output");
     }
     if s.edit.loop_record && crate::loops(soundcraft_engine::playback_range(s)) {
         return needs_window("Loop Record on audio tracks (`options.loop_record`)");

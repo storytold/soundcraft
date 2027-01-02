@@ -80,7 +80,7 @@ soundcraft-cli run --cmd 'track.new={"name":"Voice","kind":"audio","format":"mon
 The take is placed by the latencies the devices report, without the app's record offset. The input
 isn't heard while it records. The reply names the input (`audio_input`), and `problems` says when it
 delivered only silence, which on macOS can mean that the terminal may not use the microphone. Loop
-Record, pre- and post-roll, recording a bus, and audio together with MIDI need the open window.
+Record, pre- and post-roll, recording a bus or an instrument's output, and audio together with MIDI need the open window.
 
 The [MIDI input guide](midi-input.md#5-without-the-window) has the details. On Linux this uses the ALSA library; a `soundcraft-cli` built with
 `--no-default-features` does without it, and without these commands.

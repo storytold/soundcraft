@@ -341,6 +341,7 @@ pub(crate) fn keys_from_tool_windows(app: &SoundApp, ctx: &egui::Context) -> Opt
 
 /// Dispatch global keyboard shortcuts once no text field or dialog wants input, ignoring non-scripted auto-repeats
 /// (except the [`REPEATING`] zoom commands and the [`zoom_key`] zooms) while still running a host press alongside a scripted one.
+/// Undo or Redo right after a slider's arrow key waits for [`run_after_panels`].
 /// A press that depends on where the piano roll is waits for [`run_after_panels`], in the main window's pass only: a
 /// pass of another viewport (the separate Video window) runs its presses at once, and leaves the main window's waiting.
 pub fn handle(app: &mut SoundApp, ctx: &egui::Context) {
@@ -377,7 +378,7 @@ pub fn handle(app: &mut SoundApp, ctx: &egui::Context) {
     // (#2007), besides the chords below. Enter still presses a focused button. A Step
     // Sequencer cell, a fret and a note in the piano roll do the same, so Space plays and stops while notes are written and Enter toggles the step
     // or writes the fret; they leave Undo and Redo working too, as they have no text of their own to undo. So does a
-    // surround panner, where they take back what its arrow keys did.
+    // fader, a pan knob and a surround panner, where they take back what its arrow keys did.
     // A click on a file in the Workspace window gives its list the keyboard: the same goes for it.
     let roll = wants_keys && crate::panels::roll_has_keyboard(ctx);
     let note_grid = roll
@@ -385,8 +386,8 @@ pub fn handle(app: &mut SoundApp, ctx: &egui::Context) {
             && (crate::panels::step_grid_has_keyboard(ctx)
                 || crate::panels::fret_has_keyboard(ctx)
                 || crate::panels::workspace_list_has_keyboard(ctx)));
-    let panner = wants_keys && crate::widgets::surround_panner_has_keyboard(ctx);
-    let transport = note_grid || panner || (wants_keys && crate::panels::plugin_window_has_keyboard(app, ctx));
+    let slider = wants_keys && crate::widgets::painted_slider_has_keyboard(ctx);
+    let transport = note_grid || slider || (wants_keys && crate::panels::plugin_window_has_keyboard(app, ctx));
     // Every focused control keeps the keys it could use itself and leaves the chords (Undo, Save, a window's
     // key) to the session (#2975). A text field, and anything [`covered`] finds over the window, keeps them all.
     let chords = wants_keys && !text_has_keyboard(ctx) && !covered(app, ctx);
@@ -440,6 +441,8 @@ pub fn handle(app: &mut SoundApp, ctx: &egui::Context) {
     let mut list_ends = false;
     // The presses seen so far that stay in the input, for `take_key` to step over.
     let mut kept: Vec<(Key, Modifiers)> = Vec::new();
+    // An Undo or Redo of this pass waits for a slider.
+    let mut history_waits = false;
     for (n, event) in events.iter().copied().enumerate() {
         let Some((key, physical, mods, repeat)) = event else {
             may_edit = true;
@@ -478,7 +481,7 @@ pub fn handle(app: &mut SoundApp, ctx: &egui::Context) {
         }
         let named = rebound_key(key, physical, mods, mac);
         let undoes = history_key(named, mods, mac).is_some();
-        let history = (note_grid || panner) && undoes;
+        let history = (note_grid || slider) && undoes;
         let chord = passes_focus(key, mods);
         // A focused marker runs Undo and Redo itself: in turn with its nudges, and keeping itself in view.
         // Cmd+A in the piano roll selects its notes, not the session's clips, and the note edits act on them.
@@ -509,6 +512,17 @@ pub fn handle(app: &mut SoundApp, ctx: &egui::Context) {
         // focus: Clear must not remove the clip or its notes behind it.
         if popup_open && matches!(key, Key::Delete | Key::Backspace) {
             kept.push((key, mods));
+            continue;
+        }
+        // Undo or Redo after an arrow key that a fader or pan knob takes only as it is drawn waits for that, or the step
+        // would be made after it and lose Redo. The keys after it wait behind it.
+        let after_arrow = kept.iter().any(|(key, _)| matches!(key, Key::ArrowLeft | Key::ArrowRight | Key::ArrowUp | Key::ArrowDown));
+        if history_waits || slider && history && after_arrow {
+            if !repeat {
+                app.presses_after_panels.push(press);
+                history_waits = true;
+            }
+            take_key(ctx, key, mods, kept.iter().filter(|press| **press == (key, mods)).count());
             continue;
         }
         if root && !repeat && !focused && roll_pointer_decides(app, press, mac, windows) {
@@ -608,17 +622,20 @@ impl Press {
     }
 }
 
-/// Runs the presses [`handle`] left for after the panels: whether the piano roll or the Edit window takes them depends
-/// on the pointer being over the roll, and only now is the roll's place this frame's. With the pointer over it, the
-/// roll has already acted on them as it was drawn.
+/// Runs the presses [`handle`] left for after the panels. Undo and Redo waited for a slider's arrow key, and what comes
+/// after them for them. Whether the
+/// piano roll or the Edit window takes the others depends on the pointer being over the roll, and only now is the
+/// roll's place this frame's. With the pointer over it, the roll has already acted on them as it was drawn.
 pub(crate) fn run_after_panels(app: &mut SoundApp, ctx: &egui::Context) {
     let mac = ctx.os() == egui::os::OperatingSystem::Mac;
     let windows = ctx.os() == egui::os::OperatingSystem::Windows;
+    let mut history = false;
     for press in std::mem::take(&mut app.presses_after_panels) {
         if shortcuts_held(app) {
             break;
         }
-        if !(notes_take_keys(app) && roll_has_pointer(app)) {
+        history |= history_command(press.key, press.physical, press.mods, mac).is_some();
+        if history || !(notes_take_keys(app) && roll_has_pointer(app)) {
             dispatch(app, press, mac, windows);
             ctx.request_repaint();
         }

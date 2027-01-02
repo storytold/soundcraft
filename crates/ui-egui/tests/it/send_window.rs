@@ -53,7 +53,7 @@ fn a_sends_level_opens_its_send_window() {
     assert_eq!(h.state().ui.send_window, Some((vox, 0)));
     assert!(h.query_by_label_contains("Vox · Send A").is_some());
 
-    let fader = h.get_by_label("Send level").rect();
+    let fader = h.get_by_label("Send level fader").rect();
     h.hover_at(fader.center());
     press(&mut h, fader.center(), true, Modifiers::ALT);
     press(&mut h, fader.center(), false, Modifiers::ALT);
@@ -98,7 +98,7 @@ fn a_new_send_shows_its_fader_at_once() {
     assert_eq!(h.state().ui.send_window, Some((vox, 2)));
     assert!(h.query_by_label_contains("Vox · Send C").is_some(), "the window shows the new send");
     assert!(h.query_by_label_contains("Vox · Send A").is_none(), "and no longer send A");
-    assert!(h.query_by_label("Send level").is_some(), "the new send's fader is on screen");
+    assert!(h.query_by_label("Send level fader").is_some(), "the new send's fader is on screen");
 
     h.state_mut().engine.execute("edit.undo", &json!({})).unwrap();
     h.run_steps(3);
@@ -129,7 +129,7 @@ fn escape_closes_the_send_window_after_menus_and_typing() {
     assert_eq!(h.state().ui.send_window, Some((vox, 0)), "that Escape only closed the menu");
 
     // So does typing a level in the window.
-    let fader = h.get_by_label("Send level").rect();
+    let fader = h.get_by_label("Send level fader").rect();
     let field = egui::pos2(fader.center().x, fader.max.y + 10.0);
     h.hover_at(field);
     press(&mut h, field, true, Modifiers::NONE);

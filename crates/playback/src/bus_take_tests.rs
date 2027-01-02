@@ -65,7 +65,7 @@ impl Pass {
         tx.send(Cmd::Input(Arc::clone(&input), false)).unwrap();
         let file = std::env::temp_dir().join(format!("soundcraft-bus-take-{name}-{}.wav", std::process::id()));
         let _ = std::fs::remove_file(&file);
-        let mut recorder = Recorder::of_bus(bus, format, 48_000);
+        let mut recorder = Recorder::of_bus(Route::Bus(bus), format, 48_000);
         let files = TakeFiles {
             create_parent: false,
             samples: u64::MAX,
