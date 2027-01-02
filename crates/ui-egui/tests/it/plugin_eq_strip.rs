@@ -98,6 +98,33 @@ fn gain_says_when_the_type_has_no_use_for_it() {
     }
 }
 
+/// A cut has its slope where the other types have their Q. In an EQ from a session saved before the slopes it has its Q,
+/// which is heard there.
+#[test]
+fn a_cut_has_a_slope_in_place_of_its_q() {
+    let (mut h, track) = harness();
+    let set = |h: &mut Harness<'_, SoundApp>, param: &str, value: f32| {
+        h.state_mut().run("mix.insert_param", json!({"track": track.0, "slot": SLOT, "param": param, "value": value})).unwrap();
+        h.run_steps(3);
+    };
+    let has = |h: &Harness<'_, SoundApp>, what: &str| controls(h).iter().any(|(name, _)| name.contains(what));
+    for (kind, cut) in [(0.0, false), (3.0, true), (4.0, true), (5.0, false)] {
+        set(&mut h, "type", kind);
+        assert_eq!((has(&h, ", Slope"), controls(&h).iter().any(|(name, _)| name == "Q")), (cut, !cut), "type {kind}: {:?}", controls(&h));
+    }
+    set(&mut h, "type", 3.0);
+    h.get_by_role_and_label(Role::RadioButton, "24 dB/oct, Slope").focus();
+    h.run_steps(2);
+    h.key_press(Key::Enter);
+    h.run_steps(2);
+    let insert = |h: &Harness<'_, SoundApp>| h.state().engine.session().track(track).unwrap().mixer.inserts[SLOT].clone().unwrap();
+    assert_eq!(insert(&h).params["slope"], 3.0);
+
+    h.state_mut().engine.session_mut().track_mut(track).unwrap().mixer.inserts[SLOT].as_mut().unwrap().params.remove("shape");
+    h.run_steps(3);
+    assert!(!has(&h, ", Slope") && controls(&h).iter().any(|(name, _)| name == "Q"), "{:?}", controls(&h));
+}
+
 /// Neither longer words nor a long preset name makes the strip wider or pushes a button out of it.
 #[test]
 fn the_strip_keeps_its_size() {

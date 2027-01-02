@@ -1,11 +1,13 @@
-//! MIDI editing operations (Event Operations): quantize, transpose, reverse, invert, velocity, duration,
-//! humanize, split.
+//! MIDI editing operations (Event Operations): quantize, transpose, reverse, invert, time scale, velocity,
+//! duration, humanize, split.
 //!
 //! All operations work in place on a slice of notes and never change the slice length, so they
 //! can be applied to a selection. Randomised operations use a deterministic [`XorShift`] seeded
 //! with [`DEFAULT_SEED`] (or an explicit seed via the `*_with_seed` variants).
 
 use crate::{Note, XorShift};
+use std::cmp::Reverse;
+use std::collections::BinaryHeap;
 
 /// Seed used by [`quantize`] and [`change_velocity`] for their random components.
 pub const DEFAULT_SEED: u64 = 0x5EED_50DC_4AF7_0001;
@@ -150,6 +152,69 @@ pub fn invert(notes: &mut [Note]) {
         // `high - pitch` and the sum both stay within low..=high, so neither can overflow.
         n.pitch = low + (high - n.pitch);
     }
+}
+
+/// Where `tick` lands when its distance from `anchor` is scaled by `num / den`, rounded to the
+/// nearest tick (halves round up). The result saturates at the ends of the `i64` range; a `den`
+/// of 0 or less leaves the tick where it is.
+pub fn scale_tick(tick: i64, anchor: i64, num: i64, den: i64) -> i64 {
+    if den <= 0 {
+        return tick;
+    }
+    let (offset, den) = (i128::from(tick) - i128::from(anchor), i128::from(den));
+    // `offset * num / den` rounded half up is `floor((2 * offset * num + den) / (2 * den))`.
+    let scaled = offset.checked_mul(i128::from(num)).and_then(|x| x.checked_mul(2)).and_then(|x| x.checked_add(den)).map(|x| x.div_euclid(2 * den));
+    let scaled = scaled.unwrap_or(if (offset < 0) == (num < 0) { i128::MAX } else { i128::MIN });
+    let at = i128::from(anchor).saturating_add(scaled);
+    i64::try_from(at).unwrap_or(if at < 0 { i64::MIN } else { i64::MAX })
+}
+
+/// Scales the notes' timing by `num / den`, measured from `anchor`: with 2/1 they take twice as
+/// long, with 1/2 half as long. Each note's start and end move with [`scale_tick`], so notes
+/// that touched still touch and none of at least 2 ticks starts to overlap the next. A note keeps
+/// at least 1 tick. A note of the same channel and pitch that began after another ended still
+/// begins after it ends: when a note is scaled down to nothing and gets 1 tick, the notes that
+/// would now overlap it are moved later to where it ends, each as far as the one before it needs.
+/// That is the one case where a note ends up later than its scaled start, when the span the
+/// notes are scaled into has less room than they need at 1 tick each. Returns how many notes
+/// were moved later like that. Doubling then halving restores the notes. The caller re-sorts.
+pub fn scale_time(notes: &mut [Note], anchor: i64, num: i64, den: i64) -> usize {
+    let mut was = Vec::with_capacity(notes.len());
+    for n in notes.iter_mut() {
+        was.push((n.start, n.end()));
+        let start = scale_tick(n.start, anchor, num, den);
+        n.length = scale_tick(n.end(), anchor, num, den).saturating_sub(start).max(1);
+        n.start = start;
+    }
+    // Per channel and pitch, in the order the notes began: a note that began after another ended
+    // must still begin after it ends. `ended` holds the notes met so far by where they ended, so
+    // that the ones that ended before this note began are the ones it has to clear.
+    let keys: Vec<(u8, u8)> = notes.iter().map(|n| (n.channel, n.pitch)).collect();
+    let mut order: Vec<usize> = (0..notes.len()).collect();
+    order.sort_by_key(|&i| (keys[i], was[i].0));
+    let mut moved = 0;
+    for group in order.chunk_by(|&a, &b| keys[a] == keys[b]) {
+        let mut ended: BinaryHeap<Reverse<(i64, i64)>> = BinaryHeap::new();
+        let mut clear = i64::MIN;
+        for &i in group {
+            while let Some(&Reverse((was_end, now_end))) = ended.peek() {
+                if was_end > was[i].0 {
+                    break;
+                }
+                clear = clear.max(now_end);
+                ended.pop();
+            }
+            let n = &mut notes[i];
+            if n.start < clear {
+                let end = n.end().max(clear.saturating_add(1));
+                n.start = clear;
+                n.length = end.saturating_sub(clear).max(1);
+                moved += 1;
+            }
+            ended.push(Reverse((was[i].1, n.end())));
+        }
+    }
+    moved
 }
 
 /// Velocity change for [`change_velocity`]. Results are clamped to 1..=127.

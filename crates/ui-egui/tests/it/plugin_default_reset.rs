@@ -270,9 +270,10 @@ fn alt_click_returns_clip_effects_sliders_and_value_boxes_to_their_defaults() {
     app.engine.end_merge();
     app.ui.show_clip_effects = true;
     let mut h = harness(app);
-    for (label, key, p, on_box) in
-        [("Input", "eq.input_gain", param("eq_7band", "input_gain"), false), ("Threshold", "comp.threshold", param("compressor", "threshold"), true)]
-    {
+    for (label, key, p, on_box) in [
+        ("Input", "eq.input_gain", param("eq_7band", "input_gain"), false),
+        ("Threshold", "comp.threshold", soundcraft_dsp::CLIP_COMP_INFO.param("threshold").unwrap(), true),
+    ] {
         let key = format!("clip_fx.{}.{key}", clip.0);
         let read = |h: &Harness<'_, SoundApp>| h.state().engine.session().edit.values.get(&key).copied();
         assert_ne!(read(&h), Some(f64::from(p.default)));
@@ -300,7 +301,7 @@ fn alt_click_after_typing_in_a_clip_effects_value_box_is_its_own_undo_step() {
     app.engine.end_merge();
     app.ui.show_clip_effects = true;
     let mut h = harness(app);
-    let p = param("compressor", "threshold");
+    let p = soundcraft_dsp::CLIP_COMP_INFO.param("threshold").unwrap();
     let key = format!("clip_fx.{}.comp.threshold", clip.0);
     let read = |h: &Harness<'_, SoundApp>| h.state().engine.session().edit.values.get(&key).copied();
     let rail = h.get_by_role_and_label(Role::Slider, "Threshold").rect();

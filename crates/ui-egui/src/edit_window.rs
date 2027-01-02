@@ -31,8 +31,9 @@ mod track_markers;
 mod tracks;
 mod universe;
 
+pub(crate) use automation::automation_id;
 #[cfg(test)]
-use automation::{automation_id, draw_automation};
+use automation::draw_automation;
 pub use clips::strip_silence_stroke;
 #[cfg(test)]
 use clips::{
@@ -40,10 +41,10 @@ use clips::{
     marks_pill_left, name_pill_width,
 };
 pub(crate) use clips::{draw_clip_labels, missing_pill, text_pill};
-pub use drag::ClipDrag;
 use drag::drive_drag;
 #[cfg(test)]
 use drag::fade_drag_range;
+pub use drag::{ClipDrag, TrimSource};
 pub use folder_block::BlockDrag;
 pub(crate) use header::{arrow, drop_mark};
 #[cfg(test)]

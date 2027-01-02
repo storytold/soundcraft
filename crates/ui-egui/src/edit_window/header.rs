@@ -1125,9 +1125,11 @@ fn io_column(app: &mut SoundApp, ui: &mut Ui, track: &Track, r: Rect) {
         let resp = if split_routes {
             let resp = header_selector_frame(&ui, input, input_id, &input_name, true, &name);
             compact_route_label(ui.painter(), input.with_max_x(input.max.x - 7.0), &input_name, t.text);
-            resp.on_hover_text(input_name)
+            let tooltip = crate::mix_window::selector_tooltip(app, &ui, input, track, true, &input_name);
+            resp.on_hover_text(tooltip)
         } else {
-            header_selector(&ui, input, input_id, &input_name, t.text, true, &name).on_hover_text(crate::localization::text("Input"))
+            let tooltip = crate::mix_window::selector_tooltip(app, &ui, input, track, true, crate::localization::text("Input"));
+            header_selector(&ui, input, input_id, &input_name, t.text, true, &name).on_hover_text(tooltip)
         };
         crate::mix_window::route_popup(app, &resp, id, true);
         crate::mix_window::path_context_menu(app, &resp, id, true);
@@ -1162,7 +1164,9 @@ fn io_column(app: &mut SoundApp, ui: &mut Ui, track: &Track, r: Rect) {
         }
         // Over the outline of an open Output window.
         show_focus(ui.painter(), fader, &fresp);
-        let resp = if split_routes { resp.on_hover_text(output_name) } else { resp.on_hover_text(crate::localization::text("Output")) };
+        let fallback = if split_routes { output_name.as_str() } else { crate::localization::text("Output") };
+        let tooltip = crate::mix_window::selector_tooltip(app, &ui, sel, track, false, fallback);
+        let resp = resp.on_hover_text(tooltip);
         crate::mix_window::route_popup(app, &resp, id, false);
         crate::mix_window::path_context_menu(app, &resp, id, false);
         // As in Pro Tools, the fader button opens the track's Output window, not the Mix window (#1392).
@@ -1541,9 +1545,12 @@ fn volume_fader(app: &mut SoundApp, ui: &mut Ui, track: &Track, interactive: boo
     let t = Tokens::current();
     let id = track.id;
     let db = crate::mix_window::mixer_display_volume_db(app, track, id);
+    let record = app.engine.on_record_level(track);
     let (well, _) = ui.allocate_exact_size(vec2(56.0, 16.0), Sense::hover());
     crate::widgets::inset(ui.painter(), well, t.counter_bg);
-    let readout_id = ui.scope_id().with(("io-vol", id.0));
+    // The level is part of the id: arming or disarming the track while a value is typed ends the
+    // draft, so it never lands on a level it was not typed against.
+    let readout_id = ui.scope_id().with(("io-vol", id.0, record));
     let typed = if interactive {
         crate::mix_window::editable_readout(
             ui,
@@ -1568,7 +1575,7 @@ fn volume_fader(app: &mut SoundApp, ui: &mut Ui, track: &Track, interactive: boo
     ui.add_space(4.0);
     // ponytail: the fader is drawn, not focusable, so the keyboard sets the volume in the readout above it. Upgrade: arrow keys in `widgets::fader`.
     let (slot, _) = ui.allocate_exact_size(vec2(56.0, 170.0), Sense::hover());
-    let moved = crate::widgets::fader(ui, slot, db, ui.scope_id().with(("io-fader", id.0)), &format!("{} level", track.name));
+    let moved = crate::widgets::track_fader(ui, slot, db, ui.scope_id().with(("io-fader", id.0)), &format!("{} level", track.name), record);
     if let Some(moved) = moved.filter(|_| interactive) {
         crate::mix_window::move_track_fader(app, id, db, moved);
     }

@@ -17,6 +17,9 @@ fn agent_ui_state_mutations_are_refused_at_every_command_entry_point() {
         ("ui.menu.invoke", json!({"id": "ui.set"})),
         ("engine.execute", json!({"command": "ui.shortcut", "params": {"command": "session.save", "shortcut": null}})),
         ("ui.menu.invoke", json!({"id": "ui.shortcut"})),
+        ("engine.execute", json!({"command": "ui.shortcut_set", "params": {"set": "SoundCraft"}})),
+        ("command", json!({"command": "ui.shortcut_set"})),
+        ("ui.menu.invoke", json!({"id": "ui.shortcut_set"})),
     ];
     for (method, params) in requests {
         let error = agent_refuses(method, &params, &scope).expect_err(method);

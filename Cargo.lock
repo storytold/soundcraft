@@ -6852,6 +6852,9 @@ dependencies = [
  "libc",
  "libloading 0.9.1",
  "log",
+ "objc2 0.6.5",
+ "objc2-app-kit 0.3.2",
+ "objc2-foundation 0.3.2",
  "serde",
  "serde_json",
  "soundcraft-dsp",
@@ -6881,6 +6884,7 @@ dependencies = [
  "soundcraft-engine",
  "soundcraft-playback",
  "soundcraft-vst3-host",
+ "sysinfo 0.40.5",
  "thiserror 2.0.24",
 ]
 
@@ -6913,6 +6917,7 @@ dependencies = [
  "craft-scraft-format",
  "craft-xml",
  "exacl",
+ "getrandom 0.4.3",
  "icu_normalizer",
  "image",
  "log",
@@ -7010,6 +7015,7 @@ dependencies = [
  "objc2-core-foundation",
  "serde",
  "serde_json",
+ "soundcraft-au-host",
  "soundcraft-clap-host",
  "soundcraft-dsp",
  "soundcraft-engine",

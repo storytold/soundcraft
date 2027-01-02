@@ -102,7 +102,8 @@ pub(super) fn overlay(app: &mut SoundApp, ui: &mut Ui, tl: Rect, area: Rect) {
         }
         ui.ctx().request_repaint_after_secs(((1.0 - phase.fract()) / 2.0) as f32);
     }
-    if app.is_playing() {
+    // While paused the line stays where Play will continue from.
+    if app.is_playing() || app.engine.is_paused() {
         let x = x_of(s, tl, app.position());
         let (ends, recording) = ([pos2(x, area.min.y), pos2(x, area.max.y)], app.engine.transport.recording);
         if recording {
@@ -182,7 +183,7 @@ pub(super) fn overlay(app: &mut SoundApp, ui: &mut Ui, tl: Rect, area: Rect) {
     }
     if matches!(app.gesture, Some(Gesture::Fade { .. })) {
         ui.ctx().set_cursor_icon(egui::CursorIcon::ResizeNwSe);
-    } else if matches!(app.gesture, Some(Gesture::FadeCurve { .. })) {
+    } else if matches!(app.gesture, Some(Gesture::FadeCurve { .. } | Gesture::TrimAutomation { .. })) {
         ui.ctx().set_cursor_icon(egui::CursorIcon::ResizeVertical);
     }
 }

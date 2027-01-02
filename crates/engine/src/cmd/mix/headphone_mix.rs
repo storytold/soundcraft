@@ -20,7 +20,10 @@ pub(super) fn headphone_mix(e: &mut Engine, p: &Value) -> Result<Value> {
     let reset = flag_param(p, CMD, "reset")?;
     let tracks = tracks_required(e, CMD, p)?;
     let at = e.counter_position();
-    let s = e.session();
+    // As playback hears it: a record-enabled audio track at its record level, without its volume lane. The writes below
+    // still go to the document.
+    let heard = e.audio_session_arc();
+    let s = &*heard;
     let target = match output_path_route(s, output) {
         Some(Route::Main) => return Err(bad(CMD, "the main output plays the main mix: choose another output path")),
         Some(target) => target,
@@ -327,7 +330,7 @@ mod tests {
         mix.set_hardware_channels(4);
         let mut out = vec![vec![0.0f32; 512]; 2];
         for block in 0..4 {
-            mix.render(e.session(), block * 512, 512, &mut out);
+            mix.render(&e.audio_session_arc(), block * 512, 512, &mut out);
         }
         let phones = mix.hardware_output();
         ([out[0][511], out[1][511]], [phones[2][511], phones[3][511]])
@@ -679,5 +682,54 @@ mod tests {
         e.execute("mix.headphone_mix", &json!({"tracks": ["Vox", "Bass"], "output": "Singer"})).unwrap();
         assert!(send(&e, "Vox", 0).mute, "the VCA mutes Vox at the playhead");
         assert!((send(&e, "Bass", 0).level_db + 6.0).abs() < 1e-3, "{}", send(&e, "Bass", 0).level_db);
+    }
+
+    /// Vox armed on its record level, -20 dB below its 0 dB play level, whose volume lane falls from 0 to -24 dB over the
+    /// first second and is at -12 dB at the playhead.
+    fn armed_vox() -> Engine {
+        let mut e = song();
+        let vox = id(&e, "Vox");
+        let lane = e.session_mut().track_mut(vox).unwrap().lane_mut(&AutoParam::Volume);
+        lane.set_point(0, 0.0);
+        lane.set_point(48_000, -24.0);
+        e.session_mut().edit.selection = soundcraft_time::Range::new(24_000, 24_000);
+        e.execute("mix.record_arm", &json!({"track": vox.0, "value": true})).unwrap();
+        e.execute("mix.volume", &json!({"track": vox.0, "db": -20.0})).unwrap();
+        assert_eq!(e.session().track(vox).unwrap().mixer.volume_db, 0.0, "the fader moved the record level only");
+        e
+    }
+
+    fn vox_send_db(e: &mut Engine) -> f32 {
+        e.execute("mix.headphone_mix", &json!({"tracks": ["Vox"], "output": "Singer", "reset": true})).unwrap();
+        send(e, "Vox", 0).level_db
+    }
+
+    /// An armed track is heard at its record level, without its volume lane, and its send starts there.
+    #[test]
+    fn an_armed_track_starts_at_its_record_level() {
+        let mut e = armed_vox();
+        assert!((vox_send_db(&mut e) + 20.0).abs() < 1e-3, "{}", send(&e, "Vox", 0).level_db);
+        e.execute("mix.mute", &json!({"tracks": ["Bass"], "value": true})).unwrap();
+        let (main, phones) = heard(&e);
+        assert!(main[0] > 0.005 && close(main, phones), "{main:?} {phones:?}");
+    }
+
+    #[test]
+    fn with_linked_faders_an_armed_track_starts_at_its_play_level() {
+        let mut e = armed_vox();
+        assert!((vox_send_db(&mut e) + 20.0).abs() < 1e-3, "unlinked: the record level");
+        e.set_link_record_play_faders(true);
+        assert!((vox_send_db(&mut e) + 12.0).abs() < 1e-3, "linked: the play level's lane at the playhead, {}", send(&e, "Vox", 0).level_db);
+    }
+
+    #[test]
+    fn a_disarmed_track_starts_at_its_play_level_and_lane() {
+        let mut e = armed_vox();
+        assert!((vox_send_db(&mut e) + 20.0).abs() < 1e-3, "armed: the record level");
+        let vox = id(&e, "Vox");
+        e.execute("mix.record_arm", &json!({"track": vox.0, "value": false})).unwrap();
+        assert!((vox_send_db(&mut e) + 12.0).abs() < 1e-3, "disarmed: the lane at the playhead, {}", send(&e, "Vox", 0).level_db);
+        e.session_mut().track_mut(vox).unwrap().automation.clear();
+        assert!(vox_send_db(&mut e).abs() < 1e-3, "disarmed without a lane: the play level");
     }
 }
