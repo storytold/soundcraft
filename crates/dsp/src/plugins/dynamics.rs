@@ -82,7 +82,7 @@ const COMP_HF_TYPE: usize = 13;
 const COMP_HF_FREQ: usize = 14;
 const COMP_LISTEN: usize = 15;
 /// How far up the low filter went when it was a cut and nothing else. Within that it changes at once, as it always has, so
-/// sessions that move it keep their sound.
+/// sessions that move it keep their sound. With Listen on, which they don't know, it moves like the others.
 const LOW_CUT_TOP: f32 = 500.0;
 /// Width of a side-chain filter of the compressor set to Band.
 const COMP_BAND_Q: f32 = std::f32::consts::FRAC_1_SQRT_2;
@@ -300,6 +300,9 @@ impl Compressor {
         let frames = frames_in(io, frames, ch);
         let [hf, lf] = self.key_ways();
         let (la, listening) = (self.lookahead, self.listening());
+        // What the low cut does at once would click where it is listened to.
+        let heard = self.listen.fading() || self.listen.to.max(listening) > 0;
+        self.lf.at_once_to = if heard { 0.0 } else { LOW_CUT_TOP };
         let mut max_gr = 0.0f32;
         for n in 0..frames {
             self.hf.follow(hf);
