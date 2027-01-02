@@ -450,6 +450,9 @@ impl SoundApp {
                 Some(at) => p.play_from_event(from, end, looped, at),
                 None => p.play_numbered(from, end, looped),
             };
+            if play.is_some() {
+                self.midi_playhead.located();
+            }
             play.is_some()
         } else {
             self.sim = Some((from, end, looped));
@@ -1051,7 +1054,7 @@ impl SoundApp {
     /// playhead while playing, or play from the pre-roll into the selection (looped when loop
     /// recording). `asked` is the selection the Record was asked with, when that is no longer the one played.
     /// Its MIDI take was begun ([`Self::begin_midi_take`]).
-    fn begin_recording(&mut self, takes: Vec<soundcraft_engine::io::Take>, asked: Option<Range>) {
+    pub(super) fn begin_recording(&mut self, takes: Vec<soundcraft_engine::io::Take>, asked: Option<Range>) {
         self.lost_shown = 0;
         self.pass_dropouts = self.player.as_ref().map_or(0, soundcraft_playback::Player::dropouts);
         self.punch_reached = false;
@@ -1175,6 +1178,7 @@ impl SoundApp {
         if let Some(root) = self.autosave_dir.clone() {
             self.queue_autosave(root);
         }
+        self.autosave_midi_take(pass);
     }
 
     /// Once playback ends, a punch aligned by the output clock's measure waits for the remaining
@@ -1886,6 +1890,8 @@ impl SoundApp {
                 self.finishing = Some(FinishingPass { ended, rx, roots, why: None });
                 self.take_just_ended = true;
                 self.ui.status = crate::localization::text("Finishing the recording…").into();
+                // What was played since the last frame is in no autosave yet, and its clips come only with the files.
+                self.collect_midi_take();
                 if !unasked {
                     self.autosave_after_stop();
                 }
@@ -3439,6 +3445,7 @@ impl SoundApp {
                             None => soundcraft_mix::cue_streams(self.engine.session(), &[at]),
                         }
                         p.locate(at);
+                        self.midi_playhead.located();
                     }
                 }
             }
@@ -3501,6 +3508,9 @@ impl SoundApp {
             soundcraft_mix::cue_streams(self.engine.session(), &[at]);
             p.play_numbered(at, None, None)
         });
+        if play.is_some() {
+            self.midi_playhead.located();
+        }
         // What the audio engine took in before it applied the Play was played round the loop it
         // leaves.
         self.retro.relocate_after(at, None, play);
@@ -4198,7 +4208,7 @@ fn send_lane(slot: usize) -> String {
 mod bus_take_tests;
 
 #[cfg(test)]
-mod tests {
+pub(super) mod tests {
     use super::*;
 
     /// Two rounds of a one-second loop, and Stop as the third one starts: both rounds stay whole.
@@ -5781,6 +5791,381 @@ mod tests {
         assert!(plan_left.is_none(), "{plan_left:?}");
         assert!(status.contains("no autosave folder") && !status.contains("waiting"), "{status}");
         assert!(!after_record.contains("still waiting to be placed"), "{after_record}");
+    }
+
+    /// What a launch after a crash now would find of the autosave in `folder`: a copy of it, as the open session
+    /// still holds the folder's lock.
+    pub(in crate::app) fn left_by_a_crash_now(folder: &std::path::Path) -> (tempfile::TempDir, soundcraft_engine::autosave::Leftover) {
+        fn copy(from: &std::path::Path, to: &std::path::Path) {
+            std::fs::create_dir(to).unwrap();
+            for entry in std::fs::read_dir(from).unwrap().flatten() {
+                let (from, to) = (entry.path(), to.join(entry.file_name()));
+                if from.is_dir() {
+                    copy(&from, &to);
+                } else if entry.file_name().to_string_lossy().ends_with(".lock") {
+                    // (Windows lets no one read a locked file)
+                    std::fs::write(to, "").unwrap();
+                } else {
+                    std::fs::copy(&from, to).unwrap();
+                }
+            }
+        }
+        let root = tempfile::tempdir().unwrap();
+        copy(folder, &root.path().join("Untitled"));
+        let left = soundcraft_engine::autosave::leftovers(root.path()).remove(0);
+        (root, left)
+    }
+
+    /// The playhead is sent elsewhere while recording, the ways the window does it: Play from another place, the
+    /// range played round or once, and Play Edit. That ends the pass, and Recover after a crash brings back what it placed.
+    #[test]
+    fn a_recording_played_from_elsewhere_recovers_as_stop_places_it() {
+        let here = Range::new(480_000, 528_000);
+        for (looped, restart) in [
+            (true, soundcraft_engine::TransportRequest::PlayFrom(960_000)),
+            (true, soundcraft_engine::TransportRequest::PlaySelection),
+            (true, soundcraft_engine::TransportRequest::PlayRange(Range::new(960_000, 1_056_000))),
+            (false, soundcraft_engine::TransportRequest::PlayFrom(960_000)),
+            (false, soundcraft_engine::TransportRequest::PlayRange(here)),
+        ] {
+            let case = format!("looped: {looped}, {restart:?}");
+            let dir = std::env::temp_dir().join(format!("soundcraft-midi-restart-{}", std::process::id()));
+            let _ = std::fs::remove_dir_all(&dir);
+            let engine = soundcraft_engine::Engine::default();
+            let player = soundcraft_playback::Player::new(engine.session_arc());
+            let mut app = SoundApp::new(engine, Some(player), crate::Services::default());
+            app.autosave_dir = Some(dir.clone());
+            app.midi_inputs = Some(soundcraft_playback::midi::MidiInputs::with_port_names(Vec::new(), vec!["Keys".into()]));
+            app.attach_midi(app.player.as_ref().unwrap());
+            let track =
+                app.engine.execute("track.new", &json!({"name": "Keys", "kind": "instrument", "format": "stereo"})).unwrap()["tracks"][0].clone();
+            app.engine.execute("mix.record_arm", &json!({"tracks": [track], "value": true})).unwrap();
+            app.engine.session_mut().edit.selection = here;
+            app.engine.session_mut().edit.loop_playback = looped;
+            // Playing already when Record is pressed: a loop that is playing goes on.
+            app.play_from_selection();
+            let started = std::time::Instant::now();
+            let waiting = || started.elapsed() < std::time::Duration::from_secs(10);
+            let played = |app: &mut SoundApp, key: u8| {
+                let (from, known) = (app.player.as_ref().unwrap().position(), app.midi_take.len());
+                while app.player.as_ref().unwrap().position() == from && waiting() {
+                    std::thread::sleep(std::time::Duration::from_millis(5));
+                }
+                let feed = std::sync::Arc::clone(app.midi_inputs.as_ref().unwrap().feed());
+                for message in [[0x90, key, 100], [0x80, key, 0]] {
+                    feed.receive(0, &message);
+                    std::thread::sleep(std::time::Duration::from_millis(60));
+                    app.service_midi(0.0);
+                }
+                assert!(app.midi_take.len() > known, "{key} was recorded");
+            };
+            while !here.contains(app.player.as_ref().unwrap().position()) && waiting() {
+                std::thread::sleep(std::time::Duration::from_millis(5));
+            }
+            app.start_recording(None);
+            assert!(app.engine.transport.recording, "{case}: {}", app.ui.status);
+            played(&mut app, 60);
+            app.engine.transport_requests.push(restart);
+            app.handle_transport(1.0 / 60.0);
+            // The pass ended there, as at Stop.
+            assert!(!app.engine.transport.recording && app.is_playing(), "{case}");
+            app.autosave_changes();
+            app.autosaver.as_ref().unwrap().flush().unwrap();
+
+            let folder = std::fs::read_dir(&dir).unwrap().flatten().map(|d| d.path()).next().unwrap();
+            let (_copy, left) = left_by_a_crash_now(&folder);
+            let mut next = soundcraft_engine::Engine::default();
+            soundcraft_engine::autosave::recover(&mut next, &left).unwrap();
+            app.stop_play();
+            let _ = std::fs::remove_dir_all(&dir);
+            // Where each clip is, and its notes. A clip's end is where the playhead stood, a moment later at Stop.
+            let clips = |e: &soundcraft_engine::Engine| {
+                let clips = e.session().tracks.iter().flat_map(|t| &t.playlists).flat_map(|p| &p.clips);
+                clips
+                    .map(|c| match &c.content {
+                        soundcraft_model::ClipContent::Midi { sequence, .. } => (c.start, sequence.notes.clone()),
+                        _ => (c.start, Vec::new()),
+                    })
+                    .collect::<Vec<_>>()
+            };
+            let (stopped, recovered) = (clips(&app.engine), clips(&next));
+            assert!(!stopped.is_empty(), "{case}");
+            assert_eq!(recovered, stopped, "{case}");
+        }
+    }
+
+    /// What was played in the last moment before Stop reaches the recovery as well: with the disk refusing
+    /// the session with the clips, the take's own file is all a crash leaves. That holds for notes of that
+    /// moment, and for a key held since long before it, which comes back as long as it was held.
+    #[test]
+    fn the_last_notes_before_stop_come_back_when_the_clips_could_not_be_autosaved() {
+        for held in [false, true] {
+            let dir = std::env::temp_dir().join(format!("soundcraft-midi-last-{held}-{}", std::process::id()));
+            let _ = std::fs::remove_dir_all(&dir);
+            let engine = soundcraft_engine::Engine::default();
+            let player = soundcraft_playback::Player::new(engine.session_arc());
+            let mut app = SoundApp::new(engine, Some(player), crate::Services::default());
+            app.autosave_dir = Some(dir.clone());
+            app.midi_inputs = Some(soundcraft_playback::midi::MidiInputs::with_port_names(Vec::new(), vec!["Keys".into()]));
+            app.attach_midi(app.player.as_ref().unwrap());
+            let track =
+                app.engine.execute("track.new", &json!({"name": "Keys", "kind": "instrument", "format": "stereo"})).unwrap()["tracks"][0].clone();
+            app.engine.execute("mix.record_arm", &json!({"tracks": [track], "value": true})).unwrap();
+            app.start_recording(None);
+            assert!(app.engine.transport.recording, "{}", app.ui.status);
+            app.autosaver.as_ref().unwrap().flush().unwrap();
+            let folder = std::fs::read_dir(&dir).unwrap().flatten().map(|d| d.path()).find(|d| d.join("recording.json").is_file()).unwrap();
+            // The next session can't be written: files are where its checkpoints are made.
+            (2..60).for_each(|n| std::fs::write(folder.join(format!(".pending-{n}")), "").unwrap());
+            let started = std::time::Instant::now();
+            while app.player.as_ref().unwrap().position() <= app.record_start && started.elapsed() < std::time::Duration::from_secs(10) {
+                std::thread::sleep(std::time::Duration::from_millis(5));
+            }
+            let feed = std::sync::Arc::clone(app.midi_inputs.as_ref().unwrap().feed());
+            feed.receive(0, &[0x90, 60, 100]);
+            if held {
+                // In the file already, and Stop comes before the playhead is noted there again.
+                while app.midi_take.is_empty() && started.elapsed() < std::time::Duration::from_secs(10) {
+                    std::thread::sleep(std::time::Duration::from_millis(5));
+                    app.service_midi(0.0);
+                }
+                app.autosaver.as_ref().unwrap().flush().unwrap();
+                std::thread::sleep(std::time::Duration::from_millis(60));
+            } else {
+                // Played after the last frame that collected any.
+                std::thread::sleep(std::time::Duration::from_millis(200));
+            }
+            app.stop_play();
+            app.autosave_changes();
+            assert!(app.autosaver.as_ref().unwrap().flush().is_err(), "the session with the clip was not to be written");
+
+            let (_copy, left) = left_by_a_crash_now(&folder);
+            let mut next = soundcraft_engine::Engine::default();
+            soundcraft_engine::autosave::recover(&mut next, &left).unwrap();
+            let clips = |e: &soundcraft_engine::Engine| {
+                let clips = e.session().tracks.iter().flat_map(|t| t.clips());
+                clips.map(|c| (c.start, c.length, c.content.clone())).collect::<Vec<_>>()
+            };
+            let live = clips(&app.engine);
+            assert_eq!(live.len(), 1);
+            assert!(matches!(&live[0].2, soundcraft_model::ClipContent::Midi { sequence, .. } if sequence.notes.len() == 1), "{live:?}");
+            assert_eq!(clips(&next), live, "held: {held}");
+            let _ = std::fs::remove_dir_all(&dir);
+        }
+    }
+
+    /// SoundCraft crashes while a long take is still being finished: the audio comes back, and the MIDI played beside it
+    /// with every note, those of the last moment before Stop too.
+    #[test]
+    fn midi_beside_a_long_take_comes_back_when_a_crash_comes_before_it_is_placed() {
+        use soundcraft_engine::io::{Recording, Take};
+        for last_moment in [false, true] {
+            let dir = std::env::temp_dir().join(format!("soundcraft-midi-long-take-{last_moment}-{}", std::process::id()));
+            let _ = std::fs::remove_dir_all(&dir);
+            let (media, root) = (dir.join("Stage"), dir.join("Autosave"));
+            std::fs::create_dir_all(&media).unwrap();
+            let engine = soundcraft_engine::Engine::default();
+            let player = soundcraft_playback::Player::new(engine.session_arc());
+            let mut app = SoundApp::new(engine, Some(player), crate::Services::default());
+            app.autosave_dir = Some(root.clone());
+            app.run("media.configure", json!({"enabled": true, "folders": [media], "record_to": media})).unwrap();
+            app.midi_inputs = Some(soundcraft_playback::midi::MidiInputs::with_port_names(Vec::new(), vec!["Keys".into()]));
+            app.attach_midi(app.player.as_ref().unwrap());
+            app.run("track.new", json!({"count": 1, "format": "mono", "name": "Vox"})).unwrap();
+            let vox = app.engine.session().tracks[0].id;
+            let keys = json!({"name": "Keys", "kind": "instrument", "format": "stereo"});
+            let keys = app.engine.execute("track.new", &keys).unwrap()["tracks"][0].clone();
+            app.engine.execute("mix.record_arm", &json!({"tracks": [keys], "value": true})).unwrap();
+            app.start_recording(None);
+            assert!(app.engine.transport.recording, "{}", app.ui.status);
+            let take = soundcraft_engine::io::take_into(&media, std::path::Path::new("Vox_01.wav"));
+            let frames = FINISH_IN_BACKGROUND / 4;
+            let header = soundcraft_engine::io::take_header(&take, 48_000, 1, frames).unwrap();
+            let len = header.len() as u64 + frames * 4;
+            std::fs::write(&take, header).unwrap();
+            std::fs::OpenOptions::new().write(true).open(&take).unwrap().set_len(len).unwrap();
+            app.take_plan = Some(Recording {
+                start: 0,
+                pass: None,
+                punch: None,
+                placement_offset: 0,
+                record_offset: 0,
+                rate: 48_000,
+                takes: vec![Take { track: vox, path: take, channels: 1, bus: false, input_offset: 0 }],
+                new_playlists: false,
+                placed: Vec::new(),
+            });
+            let started = std::time::Instant::now();
+            let waiting = || started.elapsed() < std::time::Duration::from_secs(10);
+            while app.player.as_ref().unwrap().position() <= app.record_start && waiting() {
+                std::thread::sleep(std::time::Duration::from_millis(5));
+            }
+            let feed = std::sync::Arc::clone(app.midi_inputs.as_ref().unwrap().feed());
+            feed.receive(0, &[0x90, 60, 100]);
+            std::thread::sleep(std::time::Duration::from_millis(100));
+            feed.receive(0, &[0x80, 60, 0]);
+            while app.midi_take.len() < 2 && waiting() {
+                std::thread::sleep(std::time::Duration::from_millis(5));
+                app.service_midi(0.0);
+            }
+            if last_moment {
+                // Played after the last frame that collected any.
+                feed.receive(0, &[0x90, 64, 100]);
+                std::thread::sleep(std::time::Duration::from_millis(100));
+                feed.receive(0, &[0x80, 64, 0]);
+            }
+            app.stop_play();
+            assert!(app.finishing.is_some(), "{}", app.ui.status);
+            app.autosaver.as_ref().unwrap().flush().unwrap();
+            let folder = std::fs::read_dir(&root).unwrap().flatten().map(|d| d.path()).find(|d| d.join("recording.json").is_file()).unwrap();
+            let (_copy, left) = left_by_a_crash_now(&folder);
+            let mut next = soundcraft_engine::Engine::default();
+            next.execute("media.configure", &json!({"enabled": true, "folders": [media], "record_to": media})).unwrap();
+            soundcraft_engine::autosave::recover(&mut next, &left).unwrap();
+            app.finish_waiting_pass();
+            // Where each clip is, and its notes. A clip's end is where the playhead stood, a moment later at Stop.
+            let clips = |e: &soundcraft_engine::Engine| {
+                let clips = e.session().tracks.iter().flat_map(|t| t.clips());
+                clips
+                    .map(|c| match &c.content {
+                        soundcraft_model::ClipContent::Midi { sequence, .. } => (c.start, sequence.notes.clone()),
+                        _ => (c.start, Vec::new()),
+                    })
+                    .collect::<Vec<_>>()
+            };
+            let (stopped, recovered) = (clips(&app.engine), clips(&next));
+            app.close_autosave();
+            drop((app, next));
+            let _ = std::fs::remove_dir_all(&dir);
+            assert_eq!(stopped.len(), 2, "last moment: {last_moment}");
+            assert_eq!(recovered, stopped, "last moment: {last_moment}");
+        }
+    }
+
+    /// What is played in a pass only becomes a clip at Stop: a crash before that must not lose it.
+    #[test]
+    fn midi_played_before_a_crash_comes_back_on_recovery() {
+        let dir = std::env::temp_dir().join(format!("soundcraft-midi-crash-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let engine = soundcraft_engine::Engine::default();
+        let player = soundcraft_playback::Player::new(engine.session_arc());
+        let mut app = SoundApp::new(engine, Some(player), crate::Services::default());
+        app.autosave_dir = Some(dir.clone());
+        app.midi_inputs = Some(soundcraft_playback::midi::MidiInputs::with_port_names(Vec::new(), vec!["Keys".into()]));
+        app.attach_midi(app.player.as_ref().unwrap());
+        let track = app.engine.execute("track.new", &json!({"name": "Keys", "kind": "instrument", "format": "stereo"})).unwrap()["tracks"][0].clone();
+        app.engine.execute("mix.record_arm", &json!({"tracks": [track], "value": true})).unwrap();
+        // Not through `handle_transport`: it also reads the transport back, which can catch the audio
+        // thread before it has read the Play, and then ends the pass at once (#3061).
+        app.start_recording(None);
+        assert!(app.engine.transport.recording, "{}", app.ui.status);
+        // The note is played once the audio thread runs the pass, and waited for until it is written down.
+        let started = std::time::Instant::now();
+        let waiting = || started.elapsed() < std::time::Duration::from_secs(10);
+        while app.player.as_ref().unwrap().position() <= app.record_start && waiting() {
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        let feed = std::sync::Arc::clone(app.midi_inputs.as_ref().unwrap().feed());
+        feed.receive(0, &[0x90, 60, 100]);
+        while app.midi_take.is_empty() && waiting() {
+            std::thread::sleep(std::time::Duration::from_millis(5));
+            app.service_midi(0.0);
+        }
+        app.autosaver.as_ref().unwrap().flush().unwrap();
+
+        let folder = std::fs::read_dir(&dir).unwrap().flatten().map(|d| d.path()).find(|d| d.join("recording.json").is_file()).unwrap();
+        let (_copy, left) = left_by_a_crash_now(&folder);
+        let mut next = soundcraft_engine::Engine::default();
+        soundcraft_engine::autosave::recover(&mut next, &left).unwrap();
+        let clips = |e: &soundcraft_engine::Engine| e.session().tracks.iter().map(|t| t.clips().len()).sum::<usize>();
+        assert_eq!((clips(&app.engine), clips(&next)), (0, 1), "the note is only in the recovery");
+        app.stop_play();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// The newest events of a pass were dropped and nothing was played after them: a recovery says so as Stop
+    /// does, whether that was noticed while the pass ran or as it ended.
+    #[test]
+    fn midi_dropped_last_before_a_crash_is_told_on_recovery() {
+        for (while_recording, at_stop) in [(0, 0), (3, 0), (0, 3)] {
+            let dir = std::env::temp_dir().join(format!("soundcraft-midi-lost-tail-{}", std::process::id()));
+            let _ = std::fs::remove_dir_all(&dir);
+            let engine = soundcraft_engine::Engine::default();
+            let player = soundcraft_playback::Player::new(engine.session_arc());
+            let mut app = SoundApp::new(engine, Some(player), crate::Services::default());
+            app.autosave_dir = Some(dir.clone());
+            app.midi_inputs = Some(soundcraft_playback::midi::MidiInputs::with_port_names(Vec::new(), vec!["Keys".into()]));
+            app.attach_midi(app.player.as_ref().unwrap());
+            let track = app.engine.execute("track.new", &json!({"name": "Keys", "kind": "instrument"})).unwrap()["tracks"][0].clone();
+            app.engine.execute("mix.record_arm", &json!({"tracks": [track], "value": true})).unwrap();
+            app.start_recording(None);
+            assert!(app.engine.transport.recording, "{}", app.ui.status);
+            app.midi_take_lost = while_recording;
+            app.service_midi(0.0);
+            if at_stop > 0 {
+                app.midi_take_lost = at_stop;
+                app.finish_midi_take(Range::new(0, 48_000), None, false, true, soundcraft_engine::io::MidiPass::Linear);
+            }
+            app.autosaver.as_ref().unwrap().flush().unwrap();
+
+            let folder = std::fs::read_dir(&dir).unwrap().flatten().map(|d| d.path()).find(|d| d.join("recording.json").is_file()).unwrap();
+            let (_copy, left) = left_by_a_crash_now(&folder);
+            let got = soundcraft_engine::autosave::recover_reporting(&mut soundcraft_engine::Engine::default(), &left).unwrap();
+            app.stop_play();
+            let _ = std::fs::remove_dir_all(&dir);
+            assert_eq!(got.midi_gaps > 0, while_recording + at_stop > 0, "{while_recording} while recording, {at_stop} at Stop");
+        }
+    }
+
+    /// Loop recording: what was played in the loop comes back in the loop, as Stop places it, however
+    /// long the pre-roll before it was.
+    #[test]
+    fn loop_midi_played_before_a_crash_comes_back_in_the_loop() {
+        use soundcraft_engine::io::MidiTakeEvent;
+        let on_loop = Range { start: 48_000, end: 96_000 };
+        let key = |at, status, data1| MidiTakeEvent { at, device: 0, status, data1, data2: 100, echo: false };
+        let wrap = key(on_loop.end, MidiTakeEvent::WRAP, 0);
+        // What was played, where the playhead was, and the notes that makes: pitch, start and end.
+        let early_and_late = vec![key(60_000, 0x90, 60), key(62_000, 0x80, 60), key(90_000, 0x90, 64), key(92_000, 0x80, 64)];
+        let held_over = vec![key(90_000, 0x90, 60), wrap, key(54_000, 0x80, 60), wrap, key(72_000, 0x90, 64)];
+        let cases = [
+            (early_and_late, 94_000, vec![(60, 60_000, 62_000), (64, 90_000, 92_000)]),
+            (held_over, 84_000, vec![(60, 48_000, 54_000), (64, 72_000, 84_000), (60, 90_000, 96_000)]),
+            // The playhead is ahead of what is heard, so it goes round first: the key is held to the loop's end.
+            (vec![key(60_000, 0x90, 60)], 48_500, vec![(60, 60_000, 96_000)]),
+        ];
+        for (pre_roll, (played, playhead, notes)) in [None, Some(24_000), Some(48_000)].into_iter().flat_map(|p| cases.clone().map(|c| (p, c))) {
+            let dir = std::env::temp_dir().join(format!("soundcraft-midi-loop-crash-{}", std::process::id()));
+            let _ = std::fs::remove_dir_all(&dir);
+            let mut app = SoundApp::new(soundcraft_engine::Engine::default(), None, crate::Services::default());
+            app.autosave_dir = Some(dir.clone());
+            app.midi_inputs = Some(soundcraft_playback::midi::MidiInputs::with_port_names(Vec::new(), vec!["Keys".into()]));
+            let track =
+                app.engine.execute("track.new", &json!({"name": "Keys", "kind": "instrument", "format": "stereo"})).unwrap()["tracks"][0].clone();
+            app.run("mix.record_arm", json!({"tracks": [track], "value": true})).unwrap();
+            app.run("edit.select", json!({"start": on_loop.start, "end": on_loop.end})).unwrap();
+            app.run("options.loop_record", json!({"value": true})).unwrap();
+            app.run("options.pre_post_roll", json!({"value": pre_roll.is_some()})).unwrap();
+            app.engine.session_mut().edit.pre_roll = pre_roll.unwrap_or(0);
+            app.start_recording(None);
+            assert_eq!(app.record_start, on_loop.start - pre_roll.unwrap_or(0));
+            let autosaver = app.autosaver.as_ref().unwrap();
+            autosaver.midi_played(played, Vec::new(), playhead);
+            autosaver.flush().unwrap();
+
+            let folder = std::fs::read_dir(&dir).unwrap().flatten().map(|d| d.path()).find(|d| d.join("recording.json").is_file()).unwrap();
+            let (_copy, left) = left_by_a_crash_now(&folder);
+            let mut next = soundcraft_engine::Engine::default();
+            soundcraft_engine::autosave::recover(&mut next, &left).unwrap();
+            let s = next.session();
+            let clip = s.tracks.iter().flat_map(|t| t.clips()).next().expect("the pass comes back");
+            let soundcraft_model::ClipContent::Midi { sequence } = &clip.content else { panic!("not a MIDI clip") };
+            let tick = |at| s.tempo.samples_to_ticks(at, s.sample_rate) - s.tempo.samples_to_ticks(on_loop.start, s.sample_rate);
+            let back: Vec<_> = sequence.notes.iter().map(|n| (n.pitch, n.start, n.start + n.length)).collect();
+            let expected: Vec<_> = notes.iter().map(|&(pitch, start, end)| (pitch, tick(start), tick(end))).collect();
+            let _ = std::fs::remove_dir_all(&dir);
+            assert_eq!((clip.range(), back), (on_loop, expected), "pre-roll {pre_roll:?}, playhead at {playhead}");
+        }
     }
 
     /// While a take Stop couldn't read waits to be recovered, Record refuses a new pass, and says
