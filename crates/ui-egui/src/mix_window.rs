@@ -4,13 +4,14 @@ use crate::SoundApp;
 use crate::controls::EditorUi as _;
 use crate::theme::{Tokens, bold, regular, rgb};
 use crate::widgets::{
-    PannerEdit, PannerSpeaker, SelectorLabels, db_text, fader, fader_slot, groove, inset, meter, meter_scale, multi_meter, pan_knob, pan_text,
-    raised_key, rec_toggle, record_safe_button, selector_box_hovering, selector_box_named, shade, surround_panner, text_toggle, track_fader,
-    vgradient,
+    PannerEdit, PannerSpeaker, SelectorLabels, db_text, fader_response, fader_slot, groove, inset, meter, meter_scale, multi_meter, pan_knob,
+    pan_text, raised_key, rec_toggle, record_safe_button, selector_box_hovering, selector_box_named, shade, surround_panner, text_toggle,
+    track_fader, track_fader_response, vgradient,
 };
 use egui::{Align2, Color32, CornerRadius, Rect, Sense, Stroke, StrokeKind, Ui, pos2, vec2};
 use serde_json::json;
 use soundcraft_engine::cmd::{INSERT_SECTIONS, SECTION_SLOTS};
+use soundcraft_engine::midi_learn::{Parameter, Target};
 use soundcraft_model::{AutoParam, ChannelFormat, INSERT_SLOTS, Route, Session, SurroundPan, Track, TrackId, TrackKind};
 
 pub(crate) mod drop_notice;
@@ -1438,10 +1439,14 @@ fn pan_section(app: &mut SoundApp, ui: &mut Ui, cx: &StripCtx<'_>, mut y: f32) -
             let mut c = ui.new_child(egui::UiBuilder::new().max_rect(kr));
             let mut v = track.mixer.pan.get(i).copied().unwrap_or(0.0);
             let before = v;
-            pan_knob(&mut c, ks, &mut v, &crate::localized_format!("{} pan {} (drag; double-click centres)", track.name, i + 1));
+            let resp = pan_knob(&mut c, ks, &mut v, &crate::localized_format!("{} pan {} (drag; double-click centres)", track.name, i + 1));
+            if resp.dragged() {
+                app.gesture = Some(crate::Gesture::Pan { track: id, index: i });
+            }
             if (v - before).abs() > f32::EPSILON {
                 let _ = app.engine.execute_merged("mix.pan", &json!({"track": id.0, "pan": v, "index": i}), &format!("pan:{}:{i}", id.0));
             }
+            app.midi_learn_menu(&resp, Target { track: id, parameter: Parameter::Pan(i) });
             // Two readouts side by side stay inside the controls' width, clear of the margin folder frames run in.
             let pr = Rect::from_center_size(pos2(cx, y + 42.0), vec2((ks + 8.0).min(inner_w / n as f32 - 2.0), 13.0));
             inset(ui.painter(), pr, t.counter_bg);
@@ -1512,11 +1517,14 @@ fn toggle_rows(app: &mut SoundApp, ui: &mut Ui, cx: &StripCtx<'_>, mut y: f32) -
             crate::solo_mute::mark_solo_safe(&row, &solo, track.mixer.solo);
         }
         crate::solo_mute::solo_press(app, &solo);
+        app.midi_learn_menu(&solo, Target { track: id, parameter: Parameter::Solo });
         if solo.clicked() {
             crate::solo_mute::solo_click(app, id, row.input(|i| i.modifiers));
         }
         let mute_label = crate::localized_format!("Mute for {}", track.name);
-        if text_toggle(&mut row, vec2(bw, 18.0), "M", track.mixer.mute, t.mute, &mute_label).clicked() {
+        let mute = text_toggle(&mut row, vec2(bw, 18.0), "M", track.mixer.mute, t.mute, &mute_label);
+        app.midi_learn_menu(&mute, Target { track: id, parameter: Parameter::Mute });
+        if mute.clicked() {
             crate::solo_mute::mute_click(app, id, row.input(|i| i.modifiers));
         }
     }
@@ -1535,7 +1543,9 @@ fn fader_and_meter(app: &mut SoundApp, ui: &mut Ui, cx: &StripCtx<'_>, y: f32) {
     let display_db = mixer_display_volume_db(app, track, id);
     // A record-enabled audio track's fader is on its record level, drawn red with an "R".
     let record = app.engine.on_record_level(track);
-    if let Some(db) = track_fader(ui, fr, display_db, ui.scope_id().with(("fader", id.0)), &format!("{} level", track.name), record) {
+    let (response, moved) = track_fader_response(ui, fr, display_db, ui.scope_id().with(("fader", id.0)), &format!("{} level", track.name), record);
+    app.midi_learn_menu(&response, Target { track: id, parameter: Parameter::Volume });
+    if let Some(db) = moved {
         move_track_fader(app, id, display_db, db);
     }
     let md = app.meters.get(&id).copied().unwrap_or_default();

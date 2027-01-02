@@ -437,6 +437,21 @@ mod tests {
         assert!(apart < loudest * 0.005, "{apart} of {loudest}");
     }
 
+    /// The committed track has the instrument's main output only, so tracks on the other outputs fall silent: Commit names
+    /// them (#1549).
+    #[test]
+    fn committing_an_instrument_names_the_tracks_on_its_other_outputs() {
+        let mut e = Engine::default();
+        let kit = track(&mut e, "instrument");
+        let bell = track(&mut e, "audio");
+        rms_of_a_note(&mut e, kit, 1);
+        e.execute("track.input", &json!({"tracks": [bell.0], "input": format!("inst:{}:1", kit.0)})).unwrap();
+        let name = e.session().track(bell).unwrap().name.clone();
+        let reply = e.execute("track.commit", &json!({"tracks": [kit.0]})).unwrap();
+        assert_eq!(reply["silent_inputs"], json!([name]), "{reply}");
+        assert!(reply["warning"].as_str().is_some_and(|w| w.contains(&name)));
+    }
+
     /// Instrument and MIDI tracks both have an instrument slot, so an instrument goes between any
     /// two of them (#2886).
     #[test]

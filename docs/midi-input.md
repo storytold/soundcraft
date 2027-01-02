@@ -4,7 +4,8 @@ SoundCraft plays MIDI keyboards and pads through its instruments and records wha
 MIDI clips.
 
 **Where it works.** Linux (ALSA sequencer), macOS (CoreMIDI) and Windows (WinMM).
-See [MIDI input verification](#midi-input-verification) for which paths were tested.
+See [MIDI input verification](#midi-input-verification) for which paths were tested;
+MIDI Learn has also been tried with devices on Windows.
 There is no MIDI input on FreeBSD or in the web version. To play external synths from MIDI
 and instrument tracks, or live from a keyboard (MIDI Thru), see [midi-output.md](midi-output.md).
 MIDI clock and loop or merge recording are not there yet (see [gaps.md](gaps.md), G-02).
@@ -83,7 +84,7 @@ transport stopped or running. **Options › MIDI Thru** (on by default) switches
 track; recording goes on regardless.
 
 - Notes, the sustain pedal, the other controllers, pitch bend, aftertouch and program changes
-  reach the instrument.
+  reach the instrument, except a CC assigned with MIDI Learn, which moves its mixer control instead.
 - Several devices or channels can play one track. A note held on two of them sounds until both
   let go, and each has its own sustain pedal.
 - Taking the track out of record, or switching its monitor off, ends the notes that are held.
@@ -340,6 +341,16 @@ confined session (plain `mcp` using the agent folders, or `--automation-write-ro
 cannot be written, `problems` says so. A record-enabled audio track records the default audio input
 instead ([cli.md](cli.md#play-and-record-without-the-window)); audio and MIDI tracks together need
 the window.
+
+## Learn a mixer control
+
+In the Mix window, right-click a track's Volume, Pan, Mute or Solo. For a bus send, right-click its fader or pan knob in the Send window, or right-click the send slot in Mix and open **Send level** or **Send pan**. Choose **MIDI Learn**, then move the hardware control. A continuous control accepts an absolute 7-bit CC by default. For an encoder that sends 64 at rest and signed increments around 64, choose **MIDI Learn (relative, center 64)**. Relative mixer moves start from the nearest position on the 128-step CC scale. For Mute and Solo, a momentary button must send both a press and a release to toggle once per press. Choose **MIDI Learn (hold button)** for a controller that alternates on and off values on successive presses, or to engage a momentary switch only while held. Configure a press-only pad to send a release to use Toggle.
+
+The menu shows the input port, MIDI channel and CC number. Choose **Forget MIDI Assignment** to release the control, or **Escape** to cancel learning. Saving the project preserves the assignments and control modes. A pad that sends CC can control the mixer. Pads that send notes still play the instrument.
+
+The assigned CC goes to the mixer. Notes, other channels and unassigned controls still reach monitored instruments and MIDI takes. During Learn, the first eligible unassigned knob is reserved immediately. Switch pedals (64–69), bank select (0/32), data entry (6/38), RPN/NRPN (98–101), increment/decrement (96/97) and channel-mode messages (120–127) stay on the performance path. An instrument keeps the last value it received from a newly assigned CC. Before learning a modulation wheel or expression pedal, return it to the value you want the instrument to keep.
+
+A knob turn ends after 300 ms after its last value change. A repeated absolute value leaves the timeout unchanged. The 300 ms are counted from when the values arrived, so a stalled window neither joins turns across a pause nor splits a turn that had none. Overlapping turns share one undo step. Volume reaches unity at 95 and pan centers at 64. During playback, track Volume, track Pan and Send Level write automation on tracks in Touch, Latch, Touch/Latch or Write mode; in Off, Read or Trim mode they change the live mix only. Touch ends at release. Latch and Touch/Latch continue a ride until Stop. Write records throughout the pass. MIDI moves of Send Pan, Mute and Solo change the live mix without writing automation points.
 
 ## If something is lost
 

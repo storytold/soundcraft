@@ -1097,6 +1097,7 @@ pub(crate) fn track_context_menu_among(app: &mut SoundApp, ui: &mut Ui, id: Trac
     }
     vca_menu(app, ui, &selection);
     headphone_mix_menu(app, ui, &selection);
+    crate::track_presets::name_menu(app, ui, id, opener, &selection);
     // Only the track clicked: the command has one target, and the selection stays as it is.
     if ui.action(crate::localization::text("Scroll Into View")).clicked() {
         let _ = app.run("view.scroll_into_view", json!({"track": id.0}));

@@ -764,6 +764,10 @@ pub(crate) fn params_doc(id: &str) -> Option<&'static str> {
             "`plugin` look, or without it those of every built-in plugin without a skin of its own; \"preferences\" takes a ",
             "plugin's own away. Without `skin` it reads. Reply: {plugin, skin, same_as_preferences}, or {skin}"
         ),
+        "ui.reverb_advanced" => concat!(
+            "{value?: bool} — whether the Convolution Reverb's windows show the graph of how long each band rings (true) or the ",
+            "response's picture (false); without `value` it reads. Reply: {value}"
+        ),
         "ui.plugin_display" => concat!(
             "{plugin: \"compressor\"|\"expander_gate\", display?: \"meter\"|\"graph\"|\"skin\"} — set what the display in the windows of `plugin` shows in ",
             "every skin; \"skin\" goes back to what each skin shows. Without `display` it reads. ",

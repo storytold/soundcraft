@@ -2257,11 +2257,11 @@ pub(super) fn wants_audio_input(s: &soundcraft_model::Session) -> bool {
 }
 
 /// Whether what a track records and monitors comes from the audio input. A MIDI or instrument
-/// track listens to MIDI devices, and one whose input is a bus to the mix, so arming either does
+/// track listens to MIDI devices, and one whose input is a bus or an instrument's output to the mix, so arming either does
 /// not open an audio device or complain that there is none. A basic folder has no audio path, so a
 /// Record or Input Monitor flag a session file left on one opens nothing either.
 pub(super) fn takes_audio_input(t: &soundcraft_model::Track) -> bool {
-    !t.kind.is_midi() && t.kind != soundcraft_model::TrackKind::BasicFolder && !matches!(t.mixer.input, soundcraft_model::Route::Bus(_))
+    !t.kind.is_midi() && t.kind != soundcraft_model::TrackKind::BasicFolder && !soundcraft_mix::has_mix_input(t)
 }
 
 /// Why a record-enabled track can't record on the input `device`: its input names channels the device lacks, or the

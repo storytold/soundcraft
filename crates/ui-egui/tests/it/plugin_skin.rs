@@ -48,7 +48,8 @@ fn harness_of(plugin: &str, look: Look) -> (Harness<'static, SoundApp>, TrackId)
 fn knobs(h: &Harness<'_, SoundApp>) -> Vec<(String, Rect)> {
     let title = h.get_by(|n| {
         n.role() == Role::Window
-            && n.label().is_some_and(|l| ["EQ 7-Band", "Compressor", "Expander/Gate", "De-Esser"].iter().any(|title| l.contains(title)))
+            && n.label()
+                .is_some_and(|l| ["EQ 7-Band", "Compressor", "Expander/Gate", "De-Esser", "Convolution Reverb"].iter().any(|title| l.contains(title)))
     });
     title.get_all_by_role(Role::Slider).map(|n| (n.accesskit_node().label().unwrap_or_default(), n.rect())).collect()
 }
@@ -99,6 +100,23 @@ fn a_look_keeps_the_compressors_controls_and_shows_its_reduction() {
             let says = h.get_by_role_and_label(Role::Image, "Gain reduction").accesskit_node().value().unwrap();
             assert!(says.starts_with('-') && says != "0.0 dB", "{look:?}: {says}");
         }
+    }
+}
+
+#[test]
+fn a_look_keeps_the_convolution_reverbs_controls_and_their_work() {
+    let (stock, _) = harness_of("ir_reverb", Look::Stock);
+    let before = knobs(&stock);
+    assert!(!before.is_empty());
+    for look in [Look::Flat, Look::Metal, Look::Hardware] {
+        let (mut h, track) = harness_of("ir_reverb", look);
+        assert_eq!(knobs(&h), before, "{look:?}");
+        h.get_by_label("Low Mid On").focus();
+        h.run_steps(2);
+        h.key_press(Key::Enter);
+        h.run_steps(2);
+        let insert = h.state().engine.session().track(track).unwrap().mixer.inserts[SLOT].clone().unwrap();
+        assert_eq!(insert.params.get("lmf_on"), Some(&0.0), "{look:?}");
     }
 }
 

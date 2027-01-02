@@ -706,6 +706,16 @@ pub fn fader(ui: &mut Ui, r: Rect, db: f32, id: egui::Id, name: &str) -> Option<
 /// "R", and gives it the accessible description "Record level". A press holds to the level it
 /// began on: while `record` differs from what it was then, the drag or click returns nothing.
 pub fn track_fader(ui: &mut Ui, r: Rect, db: f32, id: egui::Id, name: &str, record: bool) -> Option<f32> {
+    track_fader_response(ui, r, db, id, name, record).1
+}
+
+/// [`fader`], with the fader's response too.
+pub(crate) fn fader_response(ui: &mut Ui, r: Rect, db: f32, id: egui::Id, name: &str) -> (Response, Option<f32>) {
+    track_fader_response(ui, r, db, id, name, false)
+}
+
+/// [`track_fader`], with the fader's response too.
+pub(crate) fn track_fader_response(ui: &mut Ui, r: Rect, db: f32, id: egui::Id, name: &str, record: bool) -> (Response, Option<f32>) {
     let t = Tokens::current();
     let resp = ui.interact(r, id, Sense::click_and_drag());
     // Read before it is forgotten: a click is reported on the pass the button is already up.
@@ -765,10 +775,10 @@ pub fn track_fader(ui: &mut Ui, r: Rect, db: f32, id: egui::Id, name: &str, reco
     }
     // Arming, disarming or Link changed the level under a held button: it moves neither.
     if pressed_on.is_some_and(|level| level != record) {
-        return None;
+        return (resp, None);
     }
     if resp.double_clicked() || (resp.clicked() && ui.input(|i| i.modifiers.alt)) {
-        return Some(0.0);
+        return (resp, Some(0.0));
     }
     if resp.dragged() {
         // `drag_delta` accumulates from the drag start. Apply only this frame's movement because
@@ -777,9 +787,9 @@ pub fn track_fader(ui: &mut Ui, r: Rect, db: f32, id: egui::Id, name: &str, reco
         let (dy, fine) = ui.input(|i| (i.pointer.delta().y, i.modifiers.command || i.modifiers.ctrl));
         let dy = dy / slot.height() * if fine { 0.1 } else { 1.0 };
         let np = (pos - dy).clamp(0.0, 1.0);
-        return Some(soundcraft_model::fader_pos_to_db(np).clamp(-144.0, 12.0));
+        return (resp, Some(soundcraft_model::fader_pos_to_db(np).clamp(-144.0, 12.0)));
     }
-    None
+    (resp, None)
 }
 
 pub fn db_text(db: f32) -> String {
