@@ -442,13 +442,14 @@ impl SoundApp {
             if recording && self.take_unread {
                 said = self.stopped_with_take_unread(&e.message, Some(then));
             } else if recording {
+                // Some causes are whole sentences.
                 said = self.with_stop_note(crate::localized_format!(
-                    "Recording stopped: {cause} The take is kept up to there. {then}",
-                    cause = e.message,
+                    "Recording stopped: {cause}. The take is kept up to there. {then}",
+                    cause = e.message.trim_end_matches('.'),
                     then = then
                 ));
             } else {
-                said = self.after_take_notice(said);
+                said = self.with_shown_stop_note(self.after_take_notice(said));
             }
             let restored = reopen(self);
             if restored.silent && !restored.output_pending() {
@@ -459,6 +460,8 @@ impl SoundApp {
             self.output_wait_said = false;
             self.sync_live_audio();
             self.settle_lost_refusal();
+        } else {
+            said = self.with_shown_stop_note(self.after_take_notice(said));
         }
         self.recorder_failed = true;
         self.say_audio_problem(said, recording && e.rebuild_output);
@@ -2775,10 +2778,12 @@ fn input_failure_status(message: &str, output_reopened: bool, was_playing: bool)
         return crate::localized_format!("No audio input: {e}", e = message);
     }
     let then = crate::localization::text("Use Reconnect audio device in Setup › Playback Engine.");
+    // Some causes are whole sentences.
+    let cause = message.trim_end_matches('.');
     if was_playing {
-        crate::localized_format!("Playback stopped: {cause} {then}", cause = message, then = then)
+        crate::localized_format!("Playback stopped: {cause}. {then}", cause = cause, then = then)
     } else {
-        crate::localized_format!("Audio input: {what} {then}", what = message, then = then)
+        crate::localized_format!("Audio input: {what}. {then}", what = cause, then = then)
     }
 }
 
@@ -3235,6 +3240,38 @@ mod audio_input_tests {
         assert!(!app.engine.transport.recording && !app.is_playing());
         assert!(app.ui.status.starts_with("Recording stopped: duplex build refused"), "{}", app.ui.status);
         assert!(app.ui.status.contains("The take is kept"), "{}", app.ui.status);
+    }
+
+    /// The advice follows the device's own words as a sentence of its own, whether they end with a full stop or not.
+    #[test]
+    fn the_advice_after_a_failed_shared_capture_is_a_sentence_of_its_own() {
+        for words in ["Input sample format is not supported", "Input sample format is not supported."] {
+            for playing in [false, true] {
+                let said = input_failure_status(words, true, playing);
+                assert!(said.contains("Input sample format is not supported. Use Reconnect"), "{said}");
+            }
+            let mut app = crate::SoundApp::new(soundcraft_engine::Engine::default(), None, crate::Services::default());
+            app.engine.transport.recording = true;
+            app.input_open_failed(&InputOpenError { message: words.into(), rebuild_output: true }, |app| app.reopen_player(false));
+            assert!(app.ui.status.starts_with("Recording stopped: Input sample format is not supported. "), "{}", app.ui.status);
+        }
+    }
+
+    /// The notice of a take that Stop couldn't read back stays when the input then can't be opened, as it does when the
+    /// output is lost, and so does what that Stop found wrong with the take's files, once.
+    #[test]
+    fn a_failed_input_keeps_the_notice_of_an_unread_take() {
+        for rebuild_output in [false, true] {
+            let mut app = crate::SoundApp::new(soundcraft_engine::Engine::default(), None, crate::Services::default());
+            let notice = crate::app::playback::take_unread(false).to_string();
+            app.ui.status = format!("{notice} (a.wav: unreadable)");
+            (app.take_unread, app.take_notice) = (true, Some(notice.clone()));
+            app.stop_note = vec![("(a.wav: unreadable)".into(), "a.wav: unreadable".into())];
+            app.input_open_failed(&InputOpenError { message: "no input".into(), rebuild_output }, |app| app.reopen_player(false));
+            let said = &app.ui.status;
+            assert!(said.starts_with(&notice) && said.contains("no input"), "{rebuild_output}: {said}");
+            assert_eq!(said.matches("(a.wav: unreadable)").count(), 1, "{rebuild_output}: {said}");
+        }
     }
 
     /// An output that can't be reopened at once leaves the silent clock with nothing pending: the status says that
