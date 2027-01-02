@@ -76,6 +76,10 @@ pub(crate) struct DisplayPalette {
     saturation: i8,
     lightness: i8,
     contrast: i8,
+    #[serde(skip)]
+    protect_neutrals: bool,
+    #[serde(skip)]
+    surface_brightness: i8,
 }
 
 impl DisplayPalette {
@@ -85,8 +89,12 @@ impl DisplayPalette {
             return base;
         }
         let mut hsv = egui::ecolor::Hsva::from(base);
-        hsv.h = (hsv.h + f32::from(self.hue) / 360.0).rem_euclid(1.0);
+        let [r, g, b, _] = base.to_srgba_unmultiplied();
+        let chroma = r.max(g).max(b) - r.min(g).min(b);
+        let weight = if self.protect_neutrals { (f32::from(chroma.saturating_sub(6)) / 32.0).min(1.0) } else { 1.0 };
+        hsv.h = (hsv.h + f32::from(self.hue) / 360.0 * weight).rem_euclid(1.0);
         let saturation = f32::from(self.saturation.clamp(-100, 100)) / 100.0;
+        let saturation = if saturation > 0.0 { saturation * weight } else { saturation };
         if hsv.s > 0.0 {
             hsv.s = if saturation < 0.0 { hsv.s * (1.0 + saturation) } else { hsv.s + (1.0 - hsv.s) * saturation };
         }
@@ -96,9 +104,18 @@ impl DisplayPalette {
         color.lerp_to_gamma(target, lightness.abs())
     }
 
+    pub(crate) fn fill(self, fill: Color32) -> Color32 {
+        shade_surface(self.color(fill), self.surface_brightness)
+    }
+
     pub(crate) fn pair(self, ink: Color32, fill: Color32) -> (Color32, Color32) {
-        let fill = self.color(fill);
+        let fill = self.fill(fill);
         (self.ink_on(ink, fill), fill)
+    }
+
+    pub(crate) fn key(self, [fill, ink]: [Color32; 2]) -> [Color32; 2] {
+        let (ink, fill) = self.pair(ink, fill);
+        [fill, ink]
     }
 
     /// Decorative rules follow the display tint while keeping their original visual weight.
@@ -121,6 +138,7 @@ impl DisplayPalette {
         let target = if contrast < 0.0 { fill } else { limit };
         let adjusted = ink.lerp_to_gamma(target, contrast.abs());
         let correction = self.hue.unsigned_abs() as f32 / 180.0;
+        let correction = correction.max(f32::from(self.surface_brightness.unsigned_abs()) / 100.0);
         let correction =
             correction.max(f32::from(self.saturation.unsigned_abs().max(self.lightness.unsigned_abs()).max(self.contrast.unsigned_abs())) / 100.0);
         adjusted.lerp_to_gamma(crate::waveform_appearance::ensure_contrast(adjusted, fill), (correction * 8.0).min(1.0))
@@ -134,7 +152,7 @@ impl DisplayPalette {
             let span = if to < from { from } else { 1.0 - from };
             ((to - from) / span.max(f32::EPSILON) * 100.0).round() as i8
         };
-        Self { hue, saturation: relative(base.s, tint.s), lightness: relative(base.v, tint.v), contrast: 0 }
+        Self { hue, saturation: relative(base.s, tint.s), lightness: relative(base.v, tint.v), ..Self::default() }
     }
 
     fn adjust(&mut self, name: &str, value: Option<&Value>) -> Result<Value, String> {
@@ -192,6 +210,13 @@ impl ThemeAdjustments {
 impl SoundApp {
     pub(crate) fn surface_brightness(&self) -> SurfaceBrightness {
         self.ui.theme_adjustments.surfaces(chosen(self))
+    }
+
+    pub(crate) fn toolbar_display_palette(&self) -> DisplayPalette {
+        let mut palette = self.ui.theme_adjustments.toolbar_palette();
+        palette.protect_neutrals = palette.hue != 0 || palette.saturation != 0;
+        palette.surface_brightness = self.surface_brightness().toolbar;
+        palette
     }
 
     pub(crate) fn tcp_control_brightness(&self) -> i8 {

@@ -32,14 +32,14 @@ fn is_on(app: &SoundApp) -> bool {
 
 /// The switch, Grid, Strength and Swing. Returns the switch, which comes first, the Grid list's button, and whether that list was open.
 fn settings(app: &mut SoundApp, ui: &mut Ui) -> (egui::Response, egui::Response, bool) {
-    let palette = app.ui.theme_adjustments.toolbar_palette();
+    let palette = app.toolbar_display_palette();
     let visuals = ui.visuals_mut();
     let panel_fill = visuals.window_fill();
     for widget in [&mut visuals.widgets.inactive, &mut visuals.widgets.hovered, &mut visuals.widgets.active, &mut visuals.widgets.open] {
-        let fill = palette.color(widget.weak_bg_fill);
+        let fill = palette.fill(widget.weak_bg_fill);
         widget.fg_stroke.color = palette.ink_on(widget.fg_stroke.color, crate::theme::composite(fill, panel_fill));
         widget.weak_bg_fill = fill;
-        widget.bg_fill = palette.color(widget.bg_fill);
+        widget.bg_fill = palette.fill(widget.bg_fill);
     }
     let (ink, fill) = palette.pair(visuals.selection.stroke.color, visuals.selection.bg_fill);
     visuals.selection.stroke.color = ink;
@@ -128,7 +128,8 @@ pub(crate) fn toolbar_key(app: &mut SoundApp, ui: &mut Ui, r: Rect) {
     let name = format!("IQ, {}", crate::localization::text("Input Quantize"));
     resp.widget_info(|| egui::WidgetInfo::selected(egui::Role::Button, ui.is_enabled(), on, &name));
     let colours = Tokens::current().panel_keys;
-    let ink = keys::panel_face(ui.painter(), r, &resp, CornerRadius::ZERO, if on { colours.on } else { colours.off });
+    let face = if on { colours.on } else { app.toolbar_display_palette().key(colours.off) };
+    let ink = keys::panel_face(ui.painter(), r, &resp, CornerRadius::ZERO, face);
     keys::panel_text(ui.painter(), r, "IQ", ink);
     let grid = grid_label(app.engine.session());
     resp.ctx.accesskit_node_builder(resp.id, |node| node.set_description(grid.as_str()));

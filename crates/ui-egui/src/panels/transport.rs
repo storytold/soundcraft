@@ -17,7 +17,7 @@ pub(super) fn transport_window(app: &mut SoundApp, ctx: &egui::Context) {
         return;
     }
     let t = Tokens::current();
-    let palette = app.ui.theme_adjustments.toolbar_palette();
+    let palette = app.toolbar_display_palette();
     let brightness = app.surface_brightness().toolbar;
     let theme = if crate::look::chosen(app) == craft_theme::Mode::Light { egui::Theme::Light } else { egui::Theme::Dark };
     let style = ctx.style_of(theme);
@@ -34,11 +34,9 @@ pub(super) fn transport_window(app: &mut SoundApp, ctx: &egui::Context) {
         .default_width(364.0);
     let window = if brightness == 0 { window } else { window.frame(egui::Frame::window(&style).fill(window_fill)) };
     let shown = window.show(ctx, |ui| {
-        let display_ink = if brightness == 0 {
-            palette.ink_on(t.counter_text, window_fill)
-        } else {
-            crate::waveform_appearance::ensure_contrast(palette.ink_on(t.counter_text, window_fill), window_fill)
-        };
+        let display_fill = palette.fill(style.visuals.window_fill());
+        let display_ink = palette.ink_on(t.counter_text, display_fill);
+        let display = egui::Frame::new().fill(display_fill);
         if brightness != 0 {
             ui.visuals_mut().override_text_color = Some(window_ink);
         }
@@ -89,26 +87,34 @@ pub(super) fn transport_window(app: &mut SoundApp, ctx: &egui::Context) {
         let s = app.engine.session_arc();
         let fmt = |x: i64| s.format_position(x, s.edit.main_counter);
         if flags.contains("view.transport.counters") || expanded || flags.is_empty() {
-            ui.add(crate::controls::report_text(egui::RichText::new(fmt(app.engine.counter_position())).font(mono(20.0)).color(display_ink)));
+            display.show(ui, |ui| {
+                ui.add(crate::controls::report_text(egui::RichText::new(fmt(app.engine.counter_position())).font(mono(20.0)).color(display_ink)));
+            });
         }
         if expanded {
             let e = &s.edit;
             let range = soundcraft_engine::playback_range(&s);
-            egui::Grid::new("tx_exp").num_columns(4).show(ui, |ui| {
-                ui.caption(crate::localization::text("Start"));
-                ui.add(crate::controls::report_text(egui::RichText::new(fmt(range.start)).font(mono(11.0))));
-                ui.caption(crate::localization::text("Pre-roll"));
-                roll_field(app, ui, Roll::Pre);
-                ui.end_row();
-                ui.caption(crate::localization::text("End"));
-                ui.add(crate::controls::report_text(egui::RichText::new(fmt(range.end)).font(mono(11.0))));
-                ui.caption(crate::localization::text("Post-roll"));
-                roll_field(app, ui, Roll::Post);
-                ui.end_row();
-                ui.caption(crate::localization::text("Length"));
-                let length = soundcraft_time::format_length(range.start, range.len(), e.main_counter, s.sample_rate, &s.tempo, s.frame_rate);
-                ui.add(crate::controls::report_text(egui::RichText::new(length).font(mono(11.0))));
-                ui.end_row();
+            display.show(ui, |ui| {
+                if palette != crate::look::DisplayPalette::default() {
+                    ui.visuals_mut().override_text_color = Some(display_ink);
+                    ui.visuals_mut().text_edit_bg_color = Some(palette.fill(style.visuals.text_edit_bg_color()));
+                }
+                egui::Grid::new("tx_exp").num_columns(4).show(ui, |ui| {
+                    ui.caption(crate::localization::text("Start"));
+                    ui.add(crate::controls::report_text(egui::RichText::new(fmt(range.start)).font(mono(11.0))));
+                    ui.caption(crate::localization::text("Pre-roll"));
+                    roll_field(app, ui, Roll::Pre);
+                    ui.end_row();
+                    ui.caption(crate::localization::text("End"));
+                    ui.add(crate::controls::report_text(egui::RichText::new(fmt(range.end)).font(mono(11.0))));
+                    ui.caption(crate::localization::text("Post-roll"));
+                    roll_field(app, ui, Roll::Post);
+                    ui.end_row();
+                    ui.caption(crate::localization::text("Length"));
+                    let length = soundcraft_time::format_length(range.start, range.len(), e.main_counter, s.sample_rate, &s.tempo, s.frame_rate);
+                    ui.add(crate::controls::report_text(egui::RichText::new(length).font(mono(11.0))));
+                    ui.end_row();
+                });
             });
         }
         if flags.contains("view.transport.midi_controls") || expanded {
@@ -132,11 +138,13 @@ pub(super) fn transport_window(app: &mut SoundApp, ctx: &egui::Context) {
             let tick = app.engine.session().tempo.samples_to_ticks(app.position(), app.engine.session().sample_rate);
             let bpm = app.engine.session().tempo.tempo_at_tick(tick);
             let m = app.engine.session().tempo.meter_at_tick(tick);
-            ui.add(crate::controls::report_text(
-                egui::RichText::new(crate::localized_format!("♩ = {bpm:.2}   {n}/{d}", bpm = bpm, n = m.numerator, d = m.denominator))
-                    .font(mono(12.0))
-                    .color(display_ink),
-            ));
+            display.show(ui, |ui| {
+                ui.add(crate::controls::report_text(
+                    egui::RichText::new(crate::localized_format!("♩ = {bpm:.2}   {n}/{d}", bpm = bpm, n = m.numerator, d = m.denominator))
+                        .font(mono(12.0))
+                        .color(display_ink),
+                ));
+            });
         }
     });
     super::escape::window(ctx, &shown, &mut open);
@@ -210,7 +218,7 @@ fn roll_field(app: &mut SoundApp, ui: &mut Ui, roll: Roll) {
     let entry: RollDraft = ui.ctx().memory(|m| m.data.get_temp(draft)).unwrap_or_else(|| RollDraft { text: shown.clone(), format, shown });
     let mut text = entry.text.clone();
     let mut field = egui::TextEdit::singleline(&mut text).id(id).font(mono(11.0)).desired_width(96.0);
-    let palette = app.ui.theme_adjustments.toolbar_palette();
+    let palette = app.toolbar_display_palette();
     if palette != crate::look::DisplayPalette::default() || app.surface_brightness().toolbar != 0 {
         let fill = ui.visuals().text_edit_bg_color();
         let ink = palette.ink_on(Tokens::current().counter_text, fill);
@@ -292,7 +300,7 @@ pub(super) fn big_counter(app: &mut SoundApp, ctx: &egui::Context) {
             let txt = s.format_position(app.engine.counter_position(), s.edit.main_counter);
             let r = ui.available_rect_before_wrap();
             let t = Tokens::current();
-            let (ink, fill) = app.ui.theme_adjustments.toolbar_palette().pair(t.counter_text, t.big_counter_bg);
+            let (ink, fill) = app.toolbar_display_palette().pair(t.counter_text, t.big_counter_bg);
             ui.painter().rect_filled(r, 4.0, fill);
             ui.painter().text(r.center(), Align2::CENTER_CENTER, txt, mono((r.height() * 0.6).clamp(20.0, 120.0)), ink);
         });

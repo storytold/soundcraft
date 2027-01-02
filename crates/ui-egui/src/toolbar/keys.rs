@@ -120,8 +120,8 @@ fn raised(p: &Painter, r: Rect, resp: &Response, fill: Color32, corners: CornerR
 }
 
 /// The place of each key in a joined row of small keys in a counter panel, one point apart, on the row's backdrop in `r`.
-pub(super) fn panel_row<const N: usize>(p: &Painter, r: Rect, widths: [f32; N]) -> [Rect; N] {
-    p.rect_filled(r, SMALL_CORNER, Tokens::current().panel_keys.line);
+pub(super) fn panel_row<const N: usize>(p: &Painter, r: Rect, widths: [f32; N], fill: Color32) -> [Rect; N] {
+    p.rect_filled(r, SMALL_CORNER, fill);
     let mut x = r.min.x;
     widths.map(|w| {
         x += 1.0 + w;

@@ -584,7 +584,7 @@ fn solo_mode_items(app: &mut SoundApp, ui: &mut Ui) {
 
 /// Draws the compact Grid and Nudge readouts and their scale menus.
 fn grid_nudge(app: &mut SoundApp, ui: &mut Ui) {
-    let palette = app.ui.theme_adjustments.toolbar_palette();
+    let palette = app.toolbar_display_palette();
     let t = group_readout_tokens(palette);
     let (grid, nudge, lines, grid_follow, nudge_follow, clips_markers) = {
         let e = &app.engine.session().edit;
@@ -903,8 +903,7 @@ pub(crate) fn play_button(app: &mut SoundApp, ui: &mut Ui, size: egui::Vec2, fac
     }
     let name = crate::localization::text(if looped { "Play (Loop Playback)" } else { "Play" });
     resp.widget_info(|| egui::WidgetInfo::selected(egui::Role::Button, ui.is_enabled(), playing, name));
-    let palette = app.ui.theme_adjustments.toolbar_palette();
-    let (ink, fill) = if playing { palette.pair(t.play_on_mark, t.play_on) } else { palette.pair(t.counter_text, (face.off)(&resp)) };
+    let (ink, fill) = if playing { (t.play_on_mark, t.play_on) } else { (t.counter_text, (face.off)(&resp)) };
     (face.paint)(ui.painter(), r, &resp, fill);
     if looped {
         icons::draw(ui.painter(), r, "loop", ink);
@@ -1074,7 +1073,8 @@ const NEAR: f32 = 4.0;
 /// The count-off's length and the tempo, over the keys that belong to them. The tempo value edits the event at or before
 /// the playhead.
 fn tempo(app: &mut SoundApp, ui: &mut Ui) {
-    let t = group_readout_tokens(app.ui.theme_adjustments.toolbar_palette());
+    let palette = app.toolbar_display_palette();
+    let t = group_readout_tokens(palette);
     let (bpm, countoff, click, bars) = {
         let s = app.engine.session();
         let tick = s.tempo.samples_to_ticks(app.position(), s.sample_rate);
@@ -1090,9 +1090,9 @@ fn tempo(app: &mut SoundApp, ui: &mut Ui) {
         tempo_value(app, ui, [r.min.x + 8.0, right], tempo_y, bpm);
 
         let row = Rect::from_min_size(r.min + vec2(6.0, 52.0), vec2(121.0, 16.0));
-        let [metronome, quantize, tap, count] = keys::panel_row(ui.painter(), row, [24.0, 24.0, 29.0, 39.0]);
+        let [metronome, quantize, tap, count] = keys::panel_row(ui.painter(), row, [24.0, 24.0, 29.0, 39.0], palette.fill(t.panel_keys.line));
         let corners = |i| joined(SMALL_CORNER, i, 4);
-        let colours = |on: bool| if on { t.panel_keys.on } else { t.panel_keys.off };
+        let colours = |on: bool| if on { t.panel_keys.on } else { palette.key(t.panel_keys.off) };
 
         let resp = keys::show_unpainted(ui, keys::button(ui.scope_id().with("click"), crate::localization::text("Click")).selected(click), metronome);
         let ink = keys::panel_face(ui.painter(), metronome, &resp, corners(0), colours(click));
@@ -1121,7 +1121,7 @@ fn tempo(app: &mut SoundApp, ui: &mut Ui) {
 
 /// How many bars are counted off, ending at `right`, and the menu to change it.
 fn countoff_bars(app: &mut SoundApp, ui: &Ui, r: Rect, right: f32, bars: u32) {
-    let t = group_readout_tokens(app.ui.theme_adjustments.toolbar_palette());
+    let t = group_readout_tokens(app.toolbar_display_palette());
     let label =
         |bars: u32| if bars == 1 { crate::localization::text("1 bar").to_owned() } else { crate::localized_format!("{bars} bars", bars = bars) };
     let text = label(bars);
@@ -1146,7 +1146,7 @@ const TEMPO_SIZE: f32 = 12.5;
 /// The label at `left` and the tempo in effect at the playhead, right-aligned at `right`: drag it (Shift for fine
 /// steps), or click and type.
 fn tempo_value(app: &mut SoundApp, ui: &mut Ui, [left, right]: [f32; 2], y: f32, bpm: f64) {
-    let palette = app.ui.theme_adjustments.toolbar_palette();
+    let palette = app.toolbar_display_palette();
     let t = group_readout_tokens(palette);
     // Measured with every digit a 4, Inter's widest: the box must not change width as the digits do.
     let widest = format!("{bpm:.4}").replace(|c: char| c.is_ascii_digit(), "4");
@@ -1167,7 +1167,7 @@ fn tempo_value(app: &mut SoundApp, ui: &mut Ui, [left, right]: [f32; 2], y: f32,
     c.style_mut().override_font_id = Some(regular(TEMPO_SIZE));
     let v = c.visuals_mut();
     v.override_text_color = Some(t.group_text);
-    let field = palette.color(crate::theme::group_field(&Tokens::current()));
+    let field = palette.fill(crate::theme::group_field(&Tokens::current()));
     if palette != DisplayPalette::default() {
         v.override_text_color = Some(crate::waveform_appearance::ensure_contrast(t.group_text, field));
     }
@@ -1209,6 +1209,7 @@ fn tap_key(app: &mut SoundApp, ui: &mut Ui, rect: Rect) {
     let resp = keys::show_unpainted(ui, button.tooltip(crate::localization::text("Click on the beat to set the tempo")), hit).response;
     // Bright while a tap is down, as a lit key.
     let colours = if resp.is_pointer_button_down_on() { t.panel_keys.on } else { t.panel_keys.off };
+    let colours = app.toolbar_display_palette().key(colours);
     let ink = keys::panel_face(ui.painter(), rect, &resp, CornerRadius::ZERO, colours);
     keys::panel_text(ui.painter(), rect, crate::localization::text("Tap"), ink);
     // A mouse tap counts when the button goes down, on the beat, however long it is held; a keyboard or
