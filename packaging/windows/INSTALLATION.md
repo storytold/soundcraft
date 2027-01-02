@@ -5,7 +5,9 @@ The first setup page offers installation for everyone. Scope is selected before 
 checks and directory costing. An update uses the existing context's remembered exact folder;
 `INSTALLFOLDER` supplied explicitly is never replaced. It is a secure MSI property so the
 chosen folder reaches the elevated installer. Silent machine updates pass `ALLUSERS=1`.
-A cross-context copy is refused; changing context means uninstalling the old copy first.
+A run whose basic UI never shows the scope page (for example the launcher's `/passive`
+update) adopts the scope of the only existing copy instead of refusing; a cross-context
+second copy is still refused, and changing context means uninstalling the old copy first.
 
 App registration follows the selected context. Existing optional shortcuts and file-handler
 choices stay app-owned. No new cleanup operation or model/settings migration is introduced.
