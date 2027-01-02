@@ -92,6 +92,13 @@ pub enum Dialog {
         id: TrackId,
         name: String,
     },
+    SaveTrackPreset {
+        track: TrackId,
+        name: String,
+        dir: std::path::PathBuf,
+        confirm: bool, // once Save found a preset of that name
+        error: Option<String>,
+    },
     RenameClip {
         id: ClipId,
         name: String,
@@ -471,6 +478,7 @@ impl Dialogs {
             Dialog::ClipGain { .. } => "clip_gain",
             Dialog::ScrollToTrack(_) => "scroll_to_track",
             Dialog::RenameTrack { .. } => "rename_track",
+            Dialog::SaveTrackPreset { .. } => "save_track_preset",
             Dialog::BatchRenameTracks(_) => "batch_rename_tracks",
             Dialog::RenameClip { .. } => "rename_clip",
             Dialog::NameKey { .. } => "name_key",
@@ -551,6 +559,7 @@ impl Dialogs {
                     | Dialog::ClipGain { .. }
                     | Dialog::DuplicateTracks { .. }
                     | Dialog::RenameTrack { .. }
+                    | Dialog::SaveTrackPreset { .. }
                     | Dialog::BatchRenameTracks(_)
                     | Dialog::RenameClip { .. }
                     | Dialog::NameKey { .. }
@@ -774,6 +783,7 @@ impl Dialogs {
                     | Dialog::Group { .. }
                     | Dialog::ScrollToTrack(_)
                     | Dialog::RenameTrack { .. }
+                    | Dialog::SaveTrackPreset { .. }
                     | Dialog::RenameClip { .. }
                     | Dialog::NameKey { .. }
                     | Dialog::ClipGain { .. }
@@ -1578,12 +1588,6 @@ fn report(app: &mut SoundApp, cmd: &str, v: &Value) {
                 v["clipped"]
             )
         });
-    } else if (v["incomplete_samples"].is_array() || v["missing_samples"].is_array())
-        && let Some(warning) = v["warning"].as_str()
-    {
-        // A track preset saved or loaded without audio one of its plugins plays (the Sampler's
-        // sample, a Convolution Reverb's impulse response) says which, rather than look complete.
-        app.ui.say(crate::localization::error_text(warning));
     } else if cmd == "clip.loop" {
         // Fit to Grid left some clips alone: say so, instead of showing a partial result as success.
         let skipped = v["skipped"].as_array().map_or(&[][..], Vec::as_slice);
@@ -1728,6 +1732,7 @@ fn dialog_title(d: &Dialog) -> &str {
         Dialog::ClipGain { .. } => "Clip Gain",
         Dialog::ScrollToTrack(_) => "Scroll to Track",
         Dialog::RenameTrack { .. } => "Rename Track",
+        Dialog::SaveTrackPreset { .. } => "Save Track Preset",
         Dialog::BatchRenameTracks(_) => "Batch Rename Tracks",
         Dialog::RenameClip { .. } => "Rename Clip",
         Dialog::NameKey { .. } => "Name Key",
@@ -1893,6 +1898,7 @@ pub fn show(app: &mut SoundApp, ui: &mut egui::Ui) {
     let mut action: Option<(String, Value)> = None;
     let mut bounce_params: Option<Value> = None;
     let mut save_first: Option<(String, Value)> = None;
+    let mut save_preset = false;
     let mut save_as = false;
     let confirmed = matches!(d, Dialog::SaveChanges { .. });
     // Strip Silence's Rename button, and the naming scheme its dialog's OK keeps.
@@ -2025,6 +2031,9 @@ pub fn show(app: &mut SoundApp, ui: &mut egui::Ui) {
                     }
                     bounce_params = Some(params);
                 }
+            }
+            Dialog::SaveTrackPreset { name, dir, confirm, error, .. } => {
+                save_preset = crate::track_presets::save_form(ui, name, dir, confirm, error, enter);
             }
             Dialog::BatchRenameTracks(_) => {} // Drawn as its own modal above.
             Dialog::ClipGain { .. } => {}      // Drawn as its own modal above.
@@ -2328,6 +2337,7 @@ pub fn show(app: &mut SoundApp, ui: &mut egui::Ui) {
         ctx.memory_mut(|m| m.data.remove::<bool>(egui::Id::unique("dlg_cancel")));
     }
     cancel_opening_for_quit(app, &d, action.is_some());
+    keep = finish_track_preset_save(app, ctx, &mut d, save_preset, keep);
     if let Some(strip) = rename_from
         && keep
     {
@@ -2617,8 +2627,13 @@ fn run_dialog_action(app: &mut SoundApp, d: &mut Dialog, cmd: &str, mut params: 
             if !answered {
                 old_preset::ask(app, cmd, &path, &v);
             } else if v["warning"].is_null() {
-                // Replaces the first load's request to load the sound again.
-                app.ui.say(crate::localization::text("Track preset loaded with its sound").to_owned());
+                // Replaces the first load's request to load the sound again, and keeps what the recall did about its
+                // sends (a send left out, a bus made), which `run` has already said.
+                let loaded = crate::localization::text("Track preset loaded with its sound").to_owned();
+                app.ui.say(match crate::track_presets::result_note(&v) {
+                    Some(note) => format!("{loaded} · {note}"),
+                    None => loaded,
+                });
             }
             // As with a new bus, a new send opens its Send window, so its fader is on screen.
             if let Dialog::SendToNewTrack(d) = d
@@ -2976,10 +2991,30 @@ pub(crate) fn focus_is_on_layer(ctx: &egui::Context, layer: egui::LayerId) -> bo
     ctx.memory(|m| m.focused()).is_some_and(|id| ctx.read_response(id).is_none_or(|r| r.layer_id == layer))
 }
 
+/// Save Track Preset's OK, when `save` is asked of a dialog that is still `keep`ing open: the dialog is saved, asks to
+/// replace, or stays open with the error. Whether it stays open.
+fn finish_track_preset_save(app: &mut SoundApp, ctx: &egui::Context, d: &mut Dialog, save: bool, keep: bool) -> bool {
+    if !save || !keep {
+        return keep;
+    }
+    let Dialog::SaveTrackPreset { track, name, dir, confirm, error } = d else {
+        return true;
+    };
+    match crate::track_presets::save(app, *track, name, dir, *confirm) {
+        Ok(true) => return false,
+        Ok(false) => *confirm = true,
+        Err(e) => {
+            (*confirm, *error) = (false, Some(e));
+            refocus_name_field(ctx);
+        }
+    }
+    true
+}
+
 /// `focus_is_on_layer` for a dialog's window: also true while a list or edit menu one of its controls opened is up,
 /// including on the pass a Craft menu opens and moves focus to a foreground layer above `window` (before
 /// `craft_popup_open` sees it on the next pass).
-fn focus_is_in_dialog(ctx: &egui::Context, window: egui::LayerId) -> bool {
+pub(crate) fn focus_is_in_dialog(ctx: &egui::Context, window: egui::LayerId) -> bool {
     crate::framework::any_popup_open(ctx)
         || focus_is_on_layer(ctx, window)
         || ctx.memory(|m| m.focused()).is_some_and(|id| ctx.read_response(id).is_some_and(|r| r.layer_id.order > window.order))
@@ -3167,10 +3202,15 @@ fn name_field_focused_id() -> egui::Id {
     egui::Id::unique("dialog_name_field_focused")
 }
 
+/// Has `name_field` take the focus again next pass, in a dialog that goes back to it.
+pub(crate) fn refocus_name_field(ctx: &egui::Context) {
+    ctx.data_mut(|d| d.insert_temp(name_field_focused_id(), false));
+}
+
 /// A name field that takes the focus with its text selected when its dialog opens, so typing replaces the old name.
 /// It takes the focus only then, and after an Enter in it that leaves the dialog open: Tab can move it to Cancel or
 /// OK, and Enter presses the button it is on.
-fn name_field(ui: &mut egui::Ui, name: &mut String) {
+pub(crate) fn name_field(ui: &mut egui::Ui, name: &mut String) {
     let mut out = egui::TextEdit::singleline(name).show(ui);
     let _ = crate::widgets::named_text_field(out.response.response.clone(), crate::localization::text("Name"));
     // Not in a pass with an Enter in its input: a single-line field gives the focus up on Enter, and the Enter that

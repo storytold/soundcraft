@@ -1311,6 +1311,44 @@ fn a_dragged_send_level_writes_send_automation() {
     }
 }
 
+/// A latched send stops writing once it is retargeted, and returning it to the touched bus
+/// does not resume the latch without a new touch.
+#[test]
+fn a_send_retargeted_away_and_back_stays_released() {
+    use soundcraft_model::AutoParam;
+    let mut app = SoundApp::new(soundcraft_engine::demo::demo_engine(), None, Services::default());
+    let lead = app.engine.session().track_by_name("Lead").unwrap().id;
+    let points = |app: &SoundApp| app.engine.session().track(lead).unwrap().lane(&AutoParam::SendLevel(0)).map_or(0, |l| l.points.len());
+    let pass = |app: &mut SoundApp| {
+        app.handle_transport(0.1);
+        app.write_automation();
+    };
+    let original = {
+        let s = app.engine.session();
+        let soundcraft_model::Route::Bus(bus) = &s.track(lead).unwrap().mixer.sends[0].as_ref().unwrap().target else { panic!("a bus send") };
+        s.bus(*bus).unwrap().name.clone()
+    };
+    app.run("mix.new_bus", json!({"name": "Other"})).unwrap();
+    app.run("mix.automation_mode", json!({"tracks": ["Lead"], "mode": "latch"})).unwrap();
+    app.run("transport.play", json!({})).unwrap();
+    pass(&mut app);
+    app.pointer_down = true;
+    app.gesture = Some(super::Gesture::SendFader { track: lead, slot: 0 });
+    pass(&mut app);
+    app.pointer_down = false;
+    app.gesture = None;
+    pass(&mut app);
+    assert!(points(&app) > 0, "the touch latched the send");
+    app.run("mix.send", json!({"track": lead.0, "slot": 0, "bus": "Other"})).unwrap();
+    pass(&mut app);
+    app.run("mix.send", json!({"track": lead.0, "slot": 0, "bus": original})).unwrap();
+    let returned = points(&app);
+    for _ in 0..3 {
+        pass(&mut app);
+    }
+    assert_eq!(points(&app), returned, "the latch stays released after the send returns");
+}
+
 #[test]
 fn plugin_states_read_during_a_drag_keep_it_one_undo_step() {
     let mut app = SoundApp::new(soundcraft_engine::demo::demo_engine(), None, Services::default());
@@ -3896,6 +3934,24 @@ fn hover_decodes_are_bounded_and_a_drop_waits_for_the_one_under_way() {
     drop_settle(&mut app, &ctx);
     assert_eq!(app.engine.session().track(audio).unwrap().clips().len(), 1);
     assert_eq!((app.file_drops.hover_starts, app.imports.spawned), (1, 0));
+}
+
+/// A file dragged from the Workspace window is read for its ghost, but one kept online isn't: that would download it.
+#[test]
+fn a_file_kept_online_is_not_downloaded_by_dragging_it_over_a_track() {
+    let (ctx, mut app, audio) = drop_app();
+    let wav = drop_tone("kept-online.wav");
+    let p = drop_lane_point(&app, audio);
+    let button = |pressed| egui::Event::PointerButton { pos: p, button: egui::PointerButton::Primary, pressed, modifiers: Default::default() };
+    // Pressed somewhere else than in the Edit window, which would start a drag of its own.
+    let _ = ctx.run_ui(egui::RawInput { events: vec![button(true)], ..Default::default() }, |_| {});
+    for (online, reads) in [(true, 0), (false, 1)] {
+        crate::edit_window::file_drop::drag(&mut app, &wav, online);
+        for _ in 0..3 {
+            drop_frame(&mut app, &ctx, Some(p), &[], &[]);
+        }
+        assert_eq!(app.file_drops.hover_starts, reads, "online: {online}");
+    }
 }
 
 /// A file lands where its ghost was last shown, whatever the pointer does around the release; and a pointer

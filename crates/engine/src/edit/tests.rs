@@ -547,6 +547,23 @@ fn shuffle_moves_reorder_clips_and_keep_the_silence() {
 }
 
 #[test]
+fn shuffle_groups_keep_destination_order_and_the_earliest_movable_start() {
+    let (mut s, first, [locked, b, c]) = three_clips();
+    s.find_clip_mut(locked).unwrap().time_locked = true;
+    let home = s.add_track(TrackKind::Audio, ChannelFormat::Mono, None);
+    let later = s.add_track(TrackKind::Audio, ChannelFormat::Mono, None);
+    let destination = s.add_track(TrackKind::Audio, ChannelFormat::Mono, None);
+    let add = |s: &mut Session, track, start| {
+        let id = s.new_clip_id();
+        s.track_mut(track).unwrap().playlist_mut().unwrap().clips.push(Clip::audio(id, "clip", SourceId(500), 0, start, 100));
+        id
+    };
+    let ids = [locked, b, c, add(&mut s, home, 250), add(&mut s, later, 500)];
+    let mappings = [(first, destination), (first, home), (later, destination)];
+    assert_eq!(shuffle_groups(&s, &ids, &mappings), vec![(destination, 500), (home, 250)]);
+}
+
+#[test]
 fn shuffling_onto_an_empty_track_starts_it_at_zero() {
     let (mut s, t, [_, _, c]) = three_clips();
     let other = s.add_track(TrackKind::Audio, ChannelFormat::Mono, None);
