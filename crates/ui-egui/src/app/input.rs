@@ -64,6 +64,10 @@ impl SoundApp {
             ctx.input_mut(|i| i.pointer = Default::default());
             ctx.stop_dragging();
             crate::panels::escape::drag_cancelled(ctx);
+            // The Clip List's rows drag in craft-ui's own session, which would offer the file again in the next pass.
+            if craft_ui::runtime::drag::active::<crate::DragSource>(ctx).is_some() {
+                craft_ui::runtime::drag::cancel(ctx, craft_behavior::CancelReason::Blur);
+            }
             egui::DragAndDrop::clear_payload(ctx);
             self.gesture = None;
             self.ops.forget_offset_drag();

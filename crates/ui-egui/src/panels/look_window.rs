@@ -1063,6 +1063,89 @@ mod tests {
         }
     }
 
+    /// Runs frames as the desktop app does: craft-ui takes the look in force before each one.
+    fn frames(h: &mut Harness<'_, SoundApp>, n: usize) {
+        for _ in 0..n {
+            let ctx = h.ctx.clone();
+            h.state_mut().before_input(&ctx, &egui::RawInput::default());
+            h.run_steps(1);
+        }
+    }
+
+    /// Every text painted whole inside `within`.
+    fn words_in(h: &Harness<'_, SoundApp>, within: egui::Rect) -> Vec<String> {
+        fn walk(shape: &egui::Shape, within: egui::Rect, out: &mut Vec<String>) {
+            match shape {
+                egui::Shape::Vec(v) => v.iter().for_each(|s| walk(s, within, out)),
+                egui::Shape::Text(t) if within.expand(2.0).contains_rect(t.visual_bounding_rect()) => out.push(t.galley.text().to_owned()),
+                _ => {}
+            }
+        }
+        let mut out = vec![];
+        h.output().shapes.iter().for_each(|s| walk(&s.shape, within, &mut out));
+        out
+    }
+
+    #[test]
+    fn a_clip_and_what_follows_its_name_read_in_every_ready_made_look() {
+        let _palette = lock_test_palette();
+        let _builtin = BuiltinAfter;
+        let mut app = SoundApp::new(soundcraft_engine::demo::demo_engine(), None, Services::default());
+        let snare = app.engine.session().tracks.iter().find(|t| t.name == "Snare").expect("a Snare track").clips()[1].id;
+        app.run("edit.select", json!({"clips": [snare.0]})).unwrap();
+        let mut h = customization_window(app);
+        h.state_mut().extra.show_ui_customization = false;
+        for look in crate::look::PRESETS.iter() {
+            h.state_mut().run("ui.theme.look", json!({"id": look.id})).unwrap();
+            for mode in ["light", "dark"] {
+                h.state_mut().run("ui.theme", json!({"mode": mode})).unwrap();
+                frames(&mut h, 4);
+                let t = crate::theme::Tokens::current();
+                // The selected row reads; another one reads at least as well as the look's own text on its panels.
+                let own = crate::theme::contrast_ratio(t.text, t.panel_bg).min(4.5);
+                for (name, least) in [("Snare (subset) (2)", 4.5), ("Snare (subset) (1)", own)] {
+                    let rect = h.get_by_role_and_label(Role::ListBoxOption, name).rect();
+                    let words = words_in(&h, rect);
+                    assert_eq!(words.join(" "), name, "{}, {mode}: the whole name is painted", look.id);
+                    for word in &words {
+                        let (ink, fill) = ink_and_fill(&h, word, rect);
+                        let ratio = crate::theme::contrast_ratio(ink, fill);
+                        assert!(ratio >= least, "{}, {mode}: `{word}` of `{name}`, {ink:?} on {fill:?}, is {ratio:.2} to 1", look.id);
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn long_clips_of_one_name_keep_their_numbers_in_the_list_in_every_ready_made_look() {
+        let _palette = lock_test_palette();
+        let _builtin = BuiltinAfter;
+        let mut app = SoundApp::new(soundcraft_engine::demo::demo_engine(), None, Services::default());
+        let clips: Vec<u64> =
+            app.engine.session().tracks.iter().find(|t| t.name == "Snare").expect("a Snare track").clips().iter().map(|c| c.id.0).collect();
+        let long = "Snare top microphone take four comped and tuned by hand";
+        for id in &clips {
+            app.run("clip.rename", json!({"clip": id, "name": long})).unwrap();
+        }
+        app.run("edit.select", json!({"clips": clips})).unwrap();
+        let mut h = customization_window(app);
+        h.state_mut().extra.show_ui_customization = false;
+        for look in crate::look::PRESETS.iter() {
+            h.state_mut().run("ui.theme.look", json!({"id": look.id})).unwrap();
+            for mode in ["light", "dark"] {
+                h.state_mut().run("ui.theme", json!({"mode": mode})).unwrap();
+                frames(&mut h, 4);
+                for number in 1..=clips.len() {
+                    let rect = h.get_by_role_and_label(Role::ListBoxOption, &format!("{long} (subset) ({number})")).rect();
+                    let words = words_in(&h, rect).join(" ");
+                    assert!(words.contains('…'), "{}, {mode}: the name is too long for the list: {words}", look.id);
+                    assert!(words.ends_with(&format!("({number})")), "{}, {mode}: clip {number} reads `{words}`", look.id);
+                }
+            }
+        }
+    }
+
     #[test]
     fn the_edit_preview_shows_selected_rows_in_the_list_and_not_on_the_track_header() {
         let _palette = lock_test_palette();

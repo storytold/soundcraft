@@ -215,3 +215,122 @@ fn a_fractional_stretch_rounded_before_import_stays_whole_but_a_shorter_piece_do
     h.run_steps(3);
     assert!(rows(&h).1.contains(&"Full (subset)".to_owned()));
 }
+
+/// Three clips named by their place on one track, in a panel as wide as `panel_harness` makes it.
+fn three_clips() -> Harness<'static, SoundApp> {
+    let mut s = Session::default();
+    let track = s.add_track(TrackKind::Audio, ChannelFormat::Mono, None);
+    let audio = craft_audio::AudioBuffer { sample_rate: 48_000, channels: vec![vec![0.25; 100]] };
+    let source = soundcraft_engine::io::add_source(&mut s, "File", audio, None, FileFormat::Wav);
+    let clips: Vec<Clip> =
+        ["One", "Two", "Three"].into_iter().zip([0, 100, 200]).map(|(n, at)| Clip::audio(s.new_clip_id(), n, source, 0, at, 100)).collect();
+    s.track_mut(track).unwrap().playlist_mut().unwrap().clips.extend(clips);
+    list_harness(s)
+}
+
+fn selected_names(h: &Harness<'_, SoundApp>) -> Vec<String> {
+    let s = h.state().engine.session();
+    s.tracks[0].clips().iter().filter(|c| s.edit.selected_clips.contains(&c.id)).map(|c| c.name.clone()).collect()
+}
+
+fn key(h: &mut Harness<'_, SoundApp>, modifiers: egui::Modifiers, key: Key) {
+    h.key_press_modifiers(modifiers, key);
+    h.run_steps(3);
+}
+
+fn row_center(h: &Harness<'_, SoundApp>, name: &str) -> egui::Pos2 {
+    h.get_by_role_and_label(Role::ListBoxOption, name).rect().center()
+}
+
+fn click_at(h: &mut Harness<'_, SoundApp>, pos: egui::Pos2, button: egui::PointerButton, modifiers: egui::Modifiers) {
+    h.event(egui::Event::PointerMoved(pos));
+    h.run_steps(1);
+    h.event(egui::Event::ModifiersChanged(modifiers));
+    for pressed in [true, false] {
+        h.event(egui::Event::PointerButton { pos, button, pressed, modifiers });
+        h.run_steps(1);
+    }
+    h.event(egui::Event::ModifiersChanged(egui::Modifiers::NONE));
+    h.run_steps(3);
+}
+
+#[test]
+fn the_list_is_one_tab_stop_and_the_arrows_walk_its_rows() {
+    let mut h = three_clips();
+    let in_list =
+        |h: &Harness<'_, SoundApp>| [Role::ListBox, Role::ListBoxOption].iter().any(|role| h.query_all_by_role(*role).any(|n| n.is_focused()));
+    let to_list = |h: &mut Harness<'_, SoundApp>| {
+        h.get_by_label(CLIPS).focus();
+        h.run_steps(3);
+        key(h, egui::Modifiers::NONE, Key::Tab);
+        assert!(in_list(h), "Tab goes from the switches to the list");
+    };
+    to_list(&mut h);
+    key(&mut h, egui::Modifiers::NONE, Key::Tab);
+    assert!(!in_list(&h), "the next Tab leaves it");
+    to_list(&mut h);
+    // The first row is the file.
+    key(&mut h, egui::Modifiers::NONE, Key::ArrowDown);
+    key(&mut h, egui::Modifiers::NONE, Key::ArrowDown);
+    let first = selected_names(&h);
+    key(&mut h, egui::Modifiers::NONE, Key::ArrowDown);
+    let second = selected_names(&h);
+    assert!(first.len() == 1 && second.len() == 1 && first != second, "each arrow selects the next clip: {first:?}, {second:?}");
+    key(&mut h, egui::Modifiers::NONE, Key::ArrowUp);
+    assert_eq!(selected_names(&h), first, "Up goes back");
+    key(&mut h, egui::Modifiers::NONE, Key::Tab);
+    assert!(!in_list(&h), "Tab leaves it from a row the arrows reached");
+}
+
+#[test]
+fn a_click_on_a_row_leaves_the_keyboard_with_the_session() {
+    let mut h = three_clips();
+    let at = row_center(&h, "Two");
+    click_at(&mut h, at, egui::PointerButton::Primary, egui::Modifiers::NONE);
+    assert_eq!(selected_names(&h), ["Two"]);
+    assert!(h.ctx.memory(|m| m.focused()).is_none(), "no row or list took the keyboard, so Space still plays");
+}
+
+#[test]
+fn a_right_click_on_one_of_several_selected_clips_keeps_them_all_for_its_menu() {
+    let mut h = three_clips();
+    let (one, three) = (row_center(&h, "One"), row_center(&h, "Three"));
+    click_at(&mut h, one, egui::PointerButton::Primary, egui::Modifiers::NONE);
+    click_at(&mut h, three, egui::PointerButton::Primary, egui::Modifiers::COMMAND);
+    assert_eq!(selected_names(&h), ["One", "Three"], "a command click adds a clip");
+    click_at(&mut h, one, egui::PointerButton::Secondary, egui::Modifiers::NONE);
+    assert_eq!(selected_names(&h), ["One", "Three"], "the menu acts on both");
+    h.get_by_label("Auto Rename…");
+    assert!(h.query_by_label("Place on New Track").is_none(), "a clip's menu, not a file's");
+    h.get_by_label("Auto Rename…").click();
+    h.run_steps(3);
+    assert!(h.state().dialogs.open.is_some(), "the menu's row opens its dialog");
+}
+
+#[test]
+fn a_shift_click_selects_every_clip_from_the_last_one_clicked() {
+    let mut h = three_clips();
+    let (one, three) = (row_center(&h, "One"), row_center(&h, "Three"));
+    click_at(&mut h, one, egui::PointerButton::Primary, egui::Modifiers::NONE);
+    click_at(&mut h, three, egui::PointerButton::Primary, egui::Modifiers::SHIFT);
+    assert_eq!(selected_names(&h), ["One", "Two", "Three"]);
+}
+
+#[test]
+fn a_file_dragged_from_the_list_carries_its_source_and_a_clip_carries_nothing() {
+    for (name, carries) in [("File (1ch)", true), ("One", false)] {
+        let mut h = three_clips();
+        let source = h.state().engine.session().sources[0].id.0;
+        let from = row_center(&h, name);
+        h.event(egui::Event::PointerMoved(from));
+        h.run_steps(1);
+        h.event(egui::Event::PointerButton { pos: from, button: egui::PointerButton::Primary, pressed: true, modifiers: egui::Modifiers::NONE });
+        h.run_steps(1);
+        for step in 1..=4 {
+            h.event(egui::Event::PointerMoved(from + vec2(0.0, 30.0 * step as f32)));
+            h.run_steps(1);
+        }
+        let payload = egui::DragAndDrop::payload::<soundcraft_ui_egui::DragSource>(&h.ctx).map(|p| p.0);
+        assert_eq!(payload, carries.then_some(source), "{name}");
+    }
+}

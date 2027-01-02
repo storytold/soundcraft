@@ -2072,6 +2072,21 @@ pub fn context_menu(resp: &Response, give_back: bool, add_contents: impl FnOnce(
     show_menu(resp, popup, popup_id, by_key, give_back, add_contents);
 }
 
+/// [`context_menu`] for a row of a craft-ui list, whose response `list` is the whole list's. The list says which row's menu
+/// is `asked` for: where it opens, and whether the keyboard asked.
+pub fn context_menu_at(list: &Response, asked: Option<(egui::Pos2, bool)>, give_back: bool, add_contents: impl FnOnce(&mut Ui)) {
+    let ctx = &list.ctx;
+    let popup_id = list.id.with("row_menu");
+    let place = popup_id.with("at");
+    if let Some((at, _)) = asked {
+        ctx.data_mut(|d| d.insert_temp(place, at));
+        egui::Popup::open_id(ctx, popup_id);
+    }
+    let Some(at) = ctx.data(|d| d.get_temp::<egui::Pos2>(place)) else { return };
+    let popup = egui::Popup::menu(list).id(popup_id).open_memory(None).at_position(at);
+    show_menu(list, popup, popup_id, asked.is_some_and(|(_, by_key)| by_key), give_back, add_contents);
+}
+
 /// The menu a press of the button `resp` opens, by the pointer or by Enter or Space, with the
 /// keyboard and focus rules of [`context_menu`]. Opened by the pointer it leaves the focus alone until an
 /// arrow key is pressed, so Space still plays after a choice made with the pointer. `close` says whether a choice

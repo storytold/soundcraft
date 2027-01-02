@@ -253,16 +253,18 @@ fn a_control_in_a_dock_columns_flyout_passes_the_chords() {
     h.state_mut().run("mix.volume", json!({"track": "Kick", "db": before - 7.0})).unwrap();
     h.get_by_role_and_label(Role::Button, "Clips").click();
     h.run_steps(8);
-    // The flyout opens on the list's Keyboard Focus button: Tab on to the first clip.
-    let on_clip = |h: &Harness<'_, SoundApp>| h.query_all_by_role(Role::ListBoxOption).any(|n| n.is_focused());
+    // The flyout opens on the list's Keyboard Focus button: Tab on to the list, then an arrow to a clip.
+    let on = |h: &Harness<'_, SoundApp>, role| h.query_all_by_role(role).any(|n| n.is_focused());
     for _ in 0..8 {
-        if on_clip(&h) {
+        if on(&h, Role::ListBox) || on(&h, Role::ListBoxOption) {
             break;
         }
         h.key_press(Key::Tab);
         h.run_steps(2);
     }
-    assert!(on_clip(&h), "a clip in the flyout has the focus");
+    h.key_press(Key::ArrowDown);
+    h.run_steps(2);
+    assert!(on(&h, Role::ListBoxOption), "a clip in the flyout has the focus");
     h.key_press_modifiers(Modifiers::COMMAND, Key::Z);
     h.run_steps(2);
     assert_eq!(volume(&h), before);
