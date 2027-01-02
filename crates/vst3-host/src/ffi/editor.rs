@@ -377,6 +377,12 @@ pub(crate) struct EditorLink {
     pub(super) stateless: std::sync::atomic::AtomicBool,
 }
 
+/// Whether a controller that answered `getState` with `answer`, and wrote `state`, has no state of its own. One that
+/// refused or failed may have one.
+fn keeps_none(state: Option<&[u8]>, answer: sb::tresult) -> bool {
+    state.map_or(answer == sb::kNotImplemented, <[u8]>::is_empty)
+}
+
 impl EditorLink {
     fn lock(&self) -> std::sync::MutexGuard<'_, EditorInner> {
         self.inner.lock().unwrap_or_else(PoisonError::into_inner)
@@ -735,12 +741,16 @@ impl EditorLink {
             answer = unsafe { component.getState(s) };
             answer
         });
-        let ctrl = match &g.controller {
-            // SAFETY: valid controller; as above.
-            Some(c) => Instance::read_state(|s| unsafe { c.getState(s) }).unwrap_or_default(),
-            None => Vec::new(),
-        };
-        self.stateless.store(comp.is_none() && answer == sb::kNotImplemented && ctrl.is_empty(), Ordering::Relaxed);
+        let mut ctrl_answer = sb::kNotImplemented;
+        let ctrl = g.controller.as_ref().and_then(|c| {
+            Instance::read_state(|s| {
+                // SAFETY: valid controller; as above.
+                ctrl_answer = unsafe { c.getState(s) };
+                ctrl_answer
+            })
+        });
+        self.stateless.store(comp.is_none() && answer == sb::kNotImplemented && keeps_none(ctrl.as_deref(), ctrl_answer), Ordering::Relaxed);
+        let ctrl = ctrl.unwrap_or_default();
         let comp = comp?;
         let mut out = Vec::with_capacity(12 + comp.len() + ctrl.len());
         out.extend_from_slice(STATE_MAGIC);
@@ -1788,6 +1798,12 @@ mod nested_tests {
             self.in_create.run();
             self.view.to_com_ptr::<sb::IPlugView>().map_or(std::ptr::null_mut(), ComPtr::into_raw)
         }
+    }
+
+    #[test]
+    fn a_controller_that_fails_to_give_its_state_is_not_one_without() {
+        assert!(keeps_none(None, sb::kNotImplemented) && keeps_none(Some(&[]), sb::kResultOk));
+        assert!(!keeps_none(None, sb::kResultFalse) && !keeps_none(None, sb::kInternalError) && !keeps_none(Some(&[1]), sb::kResultOk));
     }
 
     /// A plugin may show a dialog while its editor opens, whose event loop closes the editor, serves
