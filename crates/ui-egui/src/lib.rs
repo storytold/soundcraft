@@ -801,6 +801,15 @@ pub(crate) struct QueuedInstrumentParam {
     pub(crate) generation: u64,
 }
 
+/// A parameter of a track's instrument turned in its window, which the session holds no value for.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct UnheldTurn {
+    pub(crate) track: TrackId,
+    pub(crate) param: String,
+    /// The state generation of the instrument it was turned on: another has nothing to do with it.
+    pub(crate) generation: u64,
+}
+
 /// The tracks of a pick for several. One that is given another plugin while the pick waits is taken out.
 pub(crate) type PickTracks = std::rc::Rc<std::cell::RefCell<Vec<TrackId>>>;
 
@@ -1502,6 +1511,9 @@ pub struct SoundApp {
     /// Plugins whose last change the session doesn't hold: their settings couldn't be read or stored. Leaving the
     /// session asks about them.
     unstored_plugins: Vec<(TrackId, usize)>,
+    /// Values of instruments turned in their windows that the session holds no value for: the instrument's state carries
+    /// them, or nothing does (see `SoundApp::edits_lost`).
+    unheld_turns: Vec<UnheldTurn>,
     /// The states width changes stored in each plugin slot, oldest first, each with the one it replaced (see
     /// `update_player_session`).
     replaced_states: std::collections::BTreeMap<(TrackId, usize), Vec<(Vec<u8>, Option<Vec<u8>>)>>,

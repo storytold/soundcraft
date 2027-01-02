@@ -133,13 +133,11 @@ impl SoundApp {
             let states;
             (states, failed) = self.read_plugin_states(&slots, false);
             // Nor does it hold what was turned in the window of an instrument that keeps no state.
-            let read = |k: &(_, _)| states.iter().any(|(t, slot, _)| (*t, *slot) == *k);
-            let lost = self.unstored_plugins.iter().filter(|k| k.1 == soundcraft_mix::INSTRUMENT_SLOT && slots.contains(k) && !read(k));
-            let lost: Vec<_> = lost.filter(|k| !failed.contains(k)).copied().collect();
-            failed.extend(lost);
+            let lost = self.edits_lost(&[]);
+            failed.extend(&lost);
             failed.extend(self.store_plugin_states(states));
             // Of the slots that failed, those with a change are remembered, as the poll forgets them.
-            let changed: Vec<_> = self.editor_states.iter().chain(&self.unstored_plugins).copied().collect();
+            let changed: Vec<_> = self.editor_states.iter().chain(&self.unstored_plugins).chain(&lost).copied().collect();
             self.unstored_plugins = failed.iter().filter(|k| changed.contains(k)).copied().collect();
         }
         // Anything still queued belongs to a track the capture did not return. A save must not
@@ -541,6 +539,8 @@ impl SoundApp {
             if !stored {
                 self.requeue_held_instrument_params(edited);
                 failed.push(key);
+            } else if instrument && !before_opening {
+                self.unheld_turns.retain(|turn| turn.track != t);
             }
         }
         failed
@@ -632,11 +632,33 @@ impl SoundApp {
             // The session doesn't send it, so the plugin's window has to.
             p.editor_pass_on(track, soundcraft_mix::INSTRUMENT_SLOT, &param, value);
             // Nor does the session hold it, until the state that does is read: one that keeps none loses it.
-            let key = (track, soundcraft_mix::INSTRUMENT_SLOT);
-            if !self.unstored_plugins.contains(&key) {
-                self.unstored_plugins.push(key);
+            let turn = crate::UnheldTurn { track, param, generation: self.engine.state_generation(track, soundcraft_mix::INSTRUMENT_SLOT) };
+            self.unheld_turns.retain(|t| t.track != track || t.generation == turn.generation);
+            if !self.unheld_turns.contains(&turn) {
+                self.unheld_turns.push(turn);
             }
         }
+    }
+
+    /// The instruments that keep no state and had a value turned in their window that the session holds nothing for: it
+    /// is in no save. Counts the turns in `fresh` too. A value that was given to the session since is not lost, nor is
+    /// one of an instrument that was replaced.
+    pub(crate) fn edits_lost(&self, fresh: &[crate::UnheldTurn]) -> Vec<(TrackId, usize)> {
+        let instrument = soundcraft_mix::INSTRUMENT_SLOT;
+        let Some(player) = &self.player else { return Vec::new() };
+        let mut lost = Vec::new();
+        for turn in self.unheld_turns.iter().chain(fresh) {
+            let key = (turn.track, instrument);
+            let current = self.engine.state_generation(turn.track, instrument) == turn.generation;
+            if !lost.contains(&key)
+                && current
+                && self.session_instrument_param(turn.track, &turn.param).is_none()
+                && player.keeps_no_state(turn.track, instrument)
+            {
+                lost.push(key);
+            }
+        }
+        lost
     }
 
     /// Stores queued held parameters for `tracks` with `mix.insert_params` (slot `"instrument"`).
@@ -1213,6 +1235,7 @@ impl SoundApp {
             self.persist_queued_instrument_params(&queued);
             self.editor_states.clear();
             self.unstored_plugins.clear();
+            self.unheld_turns.clear();
             self.panel_corrections.clear();
             self.note_editor_gestures(Vec::new());
             return;
@@ -1247,11 +1270,8 @@ impl SoundApp {
         }
         self.editor_states = pending;
         // (one read only in case keeps the change it couldn't give before)
-        // (and for one that keeps no state, what it lost)
-        let player = self.player.as_ref();
-        let stateless = |k: &(TrackId, usize)| player.is_some_and(|p| p.keeps_no_state(k.0, k.1));
-        self.unstored_plugins.retain(|k| !asked.contains(k) || settled.contains(k) || stateless(k));
-        asked.retain(|k| !stateless(k));
+        self.unstored_plugins.retain(|k| !asked.contains(k) || settled.contains(k));
+        asked.retain(|k| !self.player.as_ref().is_some_and(|p| p.keeps_no_state(k.0, k.1)));
         // A gesture that ended is read once: a plugin that gave no state leaves its edit out of the session.
         // One that can't give a state at all has nothing to read: what its editor reported is all there is.
         asked.retain(|k| {
@@ -1260,6 +1280,15 @@ impl SoundApp {
         });
         self.note_editor_gestures(gestures);
         self.finish_editor_capture(edits, states, &missed, asked);
+        // One that keeps no state has nothing to read, but what it lost is a change the session doesn't hold.
+        let lost = self.edits_lost(&[]);
+        let player = self.player.as_ref();
+        self.unstored_plugins.retain(|k| !player.is_some_and(|p| p.keeps_no_state(k.0, k.1)) || lost.contains(k));
+        for k in lost {
+            if !self.unstored_plugins.contains(&k) {
+                self.unstored_plugins.push(k);
+            }
+        }
     }
 
     /// As [`Self::apply_editor_edits`], now and with every open window given its turn first: for a
@@ -2499,6 +2528,12 @@ mod tests {
             app.player = Some(player);
             turned.store(turn, std::sync::atomic::Ordering::Relaxed);
             let path = dir.path().join(format!("{n}.scraft"));
+            // (the first copy is made before anything else took what the window reported)
+            let copy = |app: &mut crate::SoundApp, name: &str| {
+                let path = dir.path().join(format!("{name}{n}.scraft"));
+                app.run("session.save_copy", json!({"path": path.to_string_lossy()})).unwrap()
+            };
+            let first = copy(&mut app, "first");
             let told = app.run("session.save_as", json!({"path": path.to_string_lossy()})).unwrap();
             let told_again = app.run("session.save", json!({})).unwrap();
             let mut opened = soundcraft_engine::Engine::default();
@@ -2506,8 +2541,21 @@ mod tests {
             let tr = opened.session().track(track).unwrap();
             let insert = if slot == 0 { tr.mixer.inserts[0].as_ref() } else { tr.instrument.as_ref() }.unwrap();
             assert_eq!(insert.params.get(knob.id).copied(), (turn && !lost).then_some(knob.max), "case {n}");
-            for told in [told, told_again] {
+            // A copy and a bounce lack it too.
+            let copied = copy(&mut app, "copy");
+            for told in [first, told, told_again, copied] {
                 assert_eq!(!told["unread_plugins"].is_null(), lost, "case {n}: {told}");
+            }
+            assert_eq!(app.export_engine_checked().1.contains(&(track, slot)), lost, "case {n}");
+            if lost {
+                // Given to the session, the value is in the save. Turned on an instrument that is replaced, it left with it.
+                app.run("mix.instrument_param", json!({"track": t, "param": knob.id, "value": knob.min})).unwrap();
+                assert!(app.run("session.save", json!({})).unwrap()["unread_plugins"].is_null());
+                app.engine.session_mut().track_mut(track).unwrap().instrument.as_mut().unwrap().params.clear();
+                assert!(!app.edits_lost(&[]).is_empty());
+                let plugin = app.engine.session().track(track).unwrap().instrument.as_ref().unwrap().plugin.clone();
+                app.run("mix.instrument", json!({"track": t, "plugin": plugin})).unwrap();
+                assert!(app.edits_lost(&[]).is_empty());
             }
         }
     }

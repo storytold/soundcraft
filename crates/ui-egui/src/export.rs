@@ -77,11 +77,14 @@ impl SoundApp {
         let played = |t, slot| self.player.as_ref().map(|p| p.captured_values(t, slot)).unwrap_or_default();
         let (mut copy, refused) = detached_engine(&self.engine, states, same_sound, played);
         unread.extend(refused);
-        let mut instruments = Vec::new();
+        let (mut instruments, mut unheld) = (Vec::new(), Vec::new());
         for report in self.export_edits.iter().filter(|e| e.current(self)) {
             let (track, slot, ref param, value) = report.edit;
             if slot == soundcraft_mix::INSTRUMENT_SLOT {
-                instruments.extend(self.editor_instrument_param(track, param.clone(), value));
+                match self.editor_instrument_param(track, param.clone(), value) {
+                    Some(held) => instruments.push(held),
+                    None => unheld.push(crate::UnheldTurn { track, param: param.clone(), generation: report.generation }),
+                }
             } else if held_value(&copy, track, slot, param) != Some(value) && !self.linked_echoes.is_echo(&(track, slot, param.clone()), value) {
                 if self.untouched(track, slot) {
                     copy.keep_freeze_of(track, slot);
@@ -92,6 +95,8 @@ impl SoundApp {
             }
         }
         self.overlay_held_params(&mut copy, &instruments);
+        // What was turned on an instrument that keeps no state is not in the copy either.
+        unread.extend(self.edits_lost(&unheld));
         (copy, unread)
     }
 
