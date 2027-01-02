@@ -784,7 +784,8 @@ pub fn place_midi_recording(
             let stopped = (!lost && round.last().is_none_or(|ev| ev.at <= playhead)).then_some(playhead);
             (l, MidiPass::Loop { stopped, marked: true })
         }
-        (None, Some(p)) => (Range { start: p.start, end: p.end.min(stopped) }, MidiPass::Linear),
+        // A crash in the pre-roll leaves nothing, as a Stop there does.
+        (None, Some(p)) => (Range { start: p.start, end: p.end.min(stopped).max(p.start) }, MidiPass::Linear),
         (None, None) => (Range { start: plan.start, end: stopped }, MidiPass::Linear),
     };
     add_midi_tracks(e, range, pass, MidiTakeData { events, sysex: &[] }, &plan.devices, tracks, same_pass)
@@ -2400,6 +2401,22 @@ mod tests {
         place_midi_recording(&mut e, &plan, &MidiTakeTracks::new(plan.inputs.clone(), Vec::new()), &events, 84_000, false, false);
         let held: Vec<_> = sequence(&e, keys, on).notes.iter().filter(|n| n.pitch == 64).map(|n| (n.start, n.length)).collect();
         assert_eq!(held, [(960, 480)]);
+    }
+
+    /// A key is held as its track goes out of record in the pre-roll of a punch, and the crash comes before the
+    /// punch-in: nothing was recorded, as after a Stop there.
+    #[test]
+    fn a_crash_in_the_pre_roll_leaves_nothing_of_a_track_taken_out_of_record_there() {
+        use crate::io::{MidiTakePoint, MidiTakeSpan, PASS_START};
+        let mut e = Engine::default();
+        armed(&mut e, "Keys", "none");
+        let punch = Some(Range { start: 96_000, end: 192_000 });
+        let plan = MidiRecording { start: 48_000, punch, looped: None, devices: vec!["Keys".into()], inputs: midi_record_inputs(&e) };
+        let out = MidiTakePoint { at: 70_000, time: 0, entry: 1, wraps: 0 };
+        let span = MidiTakeSpan { input: plan.inputs[0].clone(), from: None, to: Some(out), sounding: PASS_START, heard: Vec::new() };
+        let tracks = MidiTakeTracks::new(Vec::new(), vec![span]);
+        let made = place_midi_recording(&mut e, &plan, &tracks, &[ev(60_000, 0, 0x90, 60, 100)], 80_000, false, false);
+        assert!(made.clips.is_empty());
     }
 
     #[test]
