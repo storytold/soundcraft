@@ -12,6 +12,8 @@ mod thumbs;
 
 use super::windows::WorkspaceListing;
 use crate::SoundApp;
+#[cfg(not(target_arch = "wasm32"))]
+use crate::controls::EditorUi as _;
 use crate::localization::text;
 use crate::theme::Tokens;
 use details::Details;
@@ -45,6 +47,8 @@ pub struct WorkspacePanel {
     roots: Roots,
     /// The list takes the keyboard when it is next drawn: the folder it had it in was left.
     focus_list: bool,
+    /// The height a finger that scrolls the list, from one of its rows, was last at.
+    swiping: Option<f32>,
     /// The folder shown is empty, so the way back up takes the keyboard for the list.
     focus_up: bool,
     /// The file being listened to, whoever asked for it.
@@ -196,7 +200,7 @@ pub(crate) fn after_command(app: &mut SoundApp) {
     app.workspace.open = app.ui.show_workspace;
 }
 
-fn stop(app: &mut SoundApp) {
+pub(crate) fn stop(app: &mut SoundApp) {
     if app.workspace.previewing.is_some() {
         let _ = app.run("file.preview_stop", json!({}));
     }
@@ -323,7 +327,7 @@ pub(super) fn content(app: &mut SoundApp, ui: &mut Ui, dir: &str, listing: Optio
                 ui.set_max_width(places::WIDTH);
                 to = places::show(app, ui, dir);
             });
-            ui.separator();
+            ui.rule();
             ui.vertical(|ui| files(app, ui, listing.as_ref(), 0.0));
         });
         // Only now: the list drawn here is still that of the folder before.
@@ -338,7 +342,8 @@ pub(super) fn content(app: &mut SoundApp, ui: &mut Ui, dir: &str, listing: Optio
     let audio = app.workspace.selected.clone().filter(|p| !app.workspace.folder && is_audio(p));
     waveform(app, ui, audio.as_deref());
     bar(app, ui, audio.as_deref());
-    ui.label(egui::RichText::new(text("Double-click to import audio/MIDI at the insertion point or open a session.")).small());
+    let open = text("Double-click to import audio/MIDI at the insertion point or open a session.");
+    ui.label(egui::RichText::new(format!("{} {open}", text("Drag audio onto a track, or below the last one for a new track."))).small());
 }
 
 /// The list of files, once the folder was read, with room for `below` under it.
@@ -380,7 +385,7 @@ fn position(app: &SoundApp, path: &Path) -> Option<f64> {
 fn waveform(app: &mut SoundApp, ui: &mut Ui, audio: Option<&Path>) {
     let t = Tokens::current();
     let (rect, r) = ui.allocate_exact_size(vec2(ui.available_width(), WAVEFORM), Sense::click());
-    ui.painter().rect(rect, 3.0, t.playlist_bg, egui::Stroke::new(1.0, t.border_light), egui::StrokeKind::Inside);
+    ui.painter().rect(rect, 3.0, t.waveform_ground, egui::Stroke::new(1.0, t.border_light), egui::StrokeKind::Inside);
     let Some(path) = audio else {
         // The last file, which may be long and on a slow drive, isn't read on.
         app.workspace.overview.leave();

@@ -81,7 +81,7 @@ fn take_event(e: &RecordedMidi) -> MidiTakeEvent {
     } else {
         e.status
     };
-    MidiTakeEvent { at: e.at, device: e.port, status, data1: e.data1, data2: e.data2 }
+    MidiTakeEvent { at: e.at, device: e.port, status, data1: e.data1, data2: e.data2, echo: e.echo }
 }
 
 /// The names of the devices a take's events come from, by [`MidiTakeEvent::device`].

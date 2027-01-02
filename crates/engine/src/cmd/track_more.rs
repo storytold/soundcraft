@@ -82,13 +82,13 @@ pub fn specs() -> Vec<CommandSpec> {
             has_selection,
             extract_midi
         ),
-        cmd!(noundo "track.save_preset", "Save Track Preset...", ["Track"], None, "{path, track?, replace?: false} — writes the track's type, width, mixer, inserts, sends and instrument as JSON; a sampler sample or an IR Reverb's impulse response with no audio in this session is saved by name only, and `incomplete_samples` and `warning` say so", has_selection, save_preset),
+        cmd!(noundo "track.save_preset", "Save Track Preset...", ["Track"], None, "{path, track?, replace?: false} — writes the track's type, width, mixer, inserts, sends (with their buses' names) and instrument as JSON; a sampler sample or a Convolution Reverb's impulse response with no audio in this session is saved by name only, and `incomplete_samples` and `warning` say so", has_selection, save_preset),
         cmd!(
             "track.load_preset",
-            "Load Track Preset",
+            "Recall Track Preset",
             [],
             None,
-            "{path, tracks?, use_sources?: [source ids]} — applies a saved track preset's mixer, inserts, sends and instrument; a sampler finds its sample's audio in this session and an IR Reverb its impulse response, else `missing_samples` and `warning` say to load it again (with `unverified_sample` for a preset saved before presets recorded that audio, which never binds by source id by itself: `session_sources` lists what this session holds under the preset's ids as {source, name}, and `use_sources` names the ones that are the preset's audio)",
+            "{path, tracks?, use_sources?: [source ids]} — applies a saved track preset's mixer, inserts, sends and instrument; a sampler finds its sample's audio in this session and a Convolution Reverb its impulse response, else `missing_samples` and `warning` say to load it again (with `unverified_sample` for a preset saved before presets recorded that audio, which never binds by source id by itself: `session_sources` lists what this session holds under the preset's ids as {source, name}, and `use_sources` names the ones that are the preset's audio). A send finds its bus by name; a bus the session doesn't have is made (`created_buses`) unless an output path or a built-in route has that name (`refused_sends`); a bus send from a preset saved without bus names is left out (`skipped_sends`, its slots); a track keeps its own send in a slot left out, and a master or VCA track makes no bus",
             has_selection,
             load_preset
         ),
@@ -326,16 +326,22 @@ fn save_preset(e: &mut Engine, p: &Value) -> Result<Value> {
         "width": tr.format.label(),
         "color": tr.color,
         "mixer": tr.mixer,
+        // Bus ids are per session, so recall finds a send's bus by its name (or makes it).
+        "send_buses": tr.mixer.sends.iter().map(|send| match send.as_ref().map(|x| &x.target) {
+            Some(Route::Bus(b)) => e.session().bus(*b).map(|bus| json!({"name": bus.name, "format": bus.format.label()})),
+            _ => None,
+        }).collect::<Vec<_>>(),
         "instrument": tr.instrument,
         "sample": sample,
         "insert_samples": insert_samples,
+        "settled": soundcraft_mix::settled_flags(e.session(), first),
         "elastic": tr.elastic,
         "comments": tr.comments,
     });
     let text = serde_json::to_string_pretty(&preset).map_err(|err| EngineError::Io(err.to_string()))?;
     crate::io::write_file(&path, text.as_bytes())?;
     e.wrote_other_session(std::path::Path::new(&path));
-    // The preset finds an IR Reverb's response only while a session has its audio, so that stays in this
+    // The preset finds a Convolution Reverb's response only while a session has its audio, so that stays in this
     // one when a step replaces it.
     let plays: Vec<_> = e.session().track(first).into_iter().flat_map(crate::plugin_sources).collect();
     e.impulses_tried.retain(|id, _| !plays.contains(id));
@@ -344,8 +350,10 @@ fn save_preset(e: &mut Engine, p: &Value) -> Result<Value> {
         notes.push(format!("saved without the sampler's sample, which has no audio in this session: load {} again", incomplete.join(", ")));
     }
     if !responses.is_empty() {
-        notes
-            .push(format!("saved without the IR Reverb's impulse response, which has no audio in this session: load {} again", responses.join(", ")));
+        notes.push(format!(
+            "saved without the Convolution Reverb's impulse response, which has no audio in this session: load {} again",
+            responses.join(", ")
+        ));
     }
     if notes.is_empty() {
         return Ok(json!({"path": path, "track": first}));
@@ -359,7 +367,7 @@ const SAMPLE: &str = "sample";
 const RESPONSE: &str = "impulse response";
 
 /// How a preset describes source `id`, which a plugin of its track plays: the sampler's sample, or the
-/// impulse response of an IR Reverb. It is a source of this session, so the preset keeps its name and a
+/// impulse response of a Convolution Reverb. It is a source of this session, so the preset keeps its name and a
 /// fingerprint of its audio, which another session (or this one, after a save renames the file) can
 /// look up. The audio the session plays was resampled to its rate, so the preset also keeps a
 /// fingerprint of the file as decoded at the file's own rate, which a session at another rate finds
@@ -462,6 +470,20 @@ fn load_preset(e: &mut Engine, p: &Value) -> Result<Value> {
     // The send slots the preset empties: a send that comes into one later is another send.
     let mut emptied_sends = Vec::new();
     let s = e.session_mut();
+    // What the plugins' states hold, as the session that saved the preset noted it: no other flag comes from a file.
+    let settled = v.get("settled").and_then(Value::as_array).into_iter().flatten().filter_map(Value::as_str);
+    s.edit.flags.extend(settled.filter(|f| f.starts_with(soundcraft_mix::SETTLED_FLAG)).map(str::to_string));
+    // Buses are for the destinations that have sends: a master fader or a VCA has none, so a preset
+    // recalled onto only those drops its bus sends without making a bus.
+    let sends = tracks.iter().any(|t| s.track(*t).is_some_and(|tr| soundcraft_mix::has_pan_and_sends(tr.kind)));
+    let matched = if sends {
+        match_send_buses(&mut mixer, v.get("send_buses"), s)
+    } else {
+        for slot in mixer.sends.iter_mut().filter(|x| x.as_ref().is_some_and(|x| matches!(x.target, Route::Bus(_)))) {
+            *slot = None;
+        }
+        SendBuses::default()
+    };
     for t in &tracks {
         if let Some(tr) = s.track_mut(*t) {
             let slots = tr.mixer.inserts.len().max(mixer.inserts.len());
@@ -473,7 +495,8 @@ fn load_preset(e: &mut Engine, p: &Value) -> Result<Value> {
                     super::mix::empty_insert_slot(tr, i);
                 }
             }
-            for i in 0..tr.mixer.sends.len() {
+            // A send the preset left out (`SendBuses::left_out`) is not one it empties: the track keeps its own.
+            for i in (0..tr.mixer.sends.len()).filter(|i| !matched.left_out.contains(i)) {
                 let used = |m: &soundcraft_model::Mixer| m.sends.get(i).is_some_and(Option::is_some);
                 if used(&tr.mixer) && !used(&mixer) && super::mix::empty_send_slot(tr, i) {
                     emptied_sends.push((*t, i));
@@ -482,7 +505,16 @@ fn load_preset(e: &mut Engine, p: &Value) -> Result<Value> {
             // Routing and live input state are track-specific: a preset must not replace them.
             let keep =
                 (tr.mixer.input.clone(), tr.mixer.output.clone(), tr.mixer.vca, tr.mixer.record_arm, tr.mixer.input_monitor, tr.mixer.pan.clone());
+            let own_sends = std::mem::take(&mut tr.mixer.sends);
             tr.mixer = mixer.clone();
+            for &i in &matched.left_out {
+                if let Some(own) = own_sends.get(i).cloned().flatten() {
+                    if tr.mixer.sends.len() <= i {
+                        tr.mixer.sends.resize(i + 1, None);
+                    }
+                    tr.mixer.sends[i] = Some(own);
+                }
+            }
             tr.mixer.input = keep.0;
             tr.mixer.output = keep.1;
             tr.mixer.vca = keep.2;
@@ -514,17 +546,19 @@ fn load_preset(e: &mut Engine, p: &Value) -> Result<Value> {
     }
     if unverified_response {
         notes.push(
-            "this preset was saved before presets recorded impulse responses, so the IR Reverb loads without one: load the response again"
+            "this preset was saved before presets recorded impulse responses, so the Convolution Reverb loads without one: load the response again"
                 .to_string(),
         );
     } else if !responses.is_empty() {
-        notes.push(format!("the IR Reverb's impulse response isn't in this session: load {} again", responses.join(", ")));
+        notes.push(format!("the Convolution Reverb's impulse response isn't in this session: load {} again", responses.join(", ")));
     }
+    let mut out = json!({"tracks": tracks, "created_buses": matched.created, "skipped_sends": matched.skipped, "refused_sends": matched.refused});
     if notes.is_empty() {
-        return Ok(json!({"tracks": tracks}));
+        return Ok(out);
     }
     missing.append(&mut responses);
-    let mut out = json!({"tracks": tracks, "missing_samples": missing, "warning": notes.join("; ")});
+    out["missing_samples"] = json!(missing);
+    out["warning"] = json!(notes.join("; "));
     if unverified || unverified_response {
         out["unverified_sample"] = json!(true);
     }
@@ -533,6 +567,68 @@ fn load_preset(e: &mut Engine, p: &Value) -> Result<Value> {
         out["session_sources"] = offered.iter().map(|id| json!({"source": id.0, "name": name(*id)})).collect();
     }
     Ok(out)
+}
+
+/// What [`match_send_buses`] did with a preset's bus sends.
+#[derive(Default)]
+struct SendBuses {
+    /// The buses it made, by name.
+    created: Vec<String>,
+    /// The slots (a, b, ...) it left out because the preset names no bus for the send.
+    skipped: Vec<String>,
+    /// The sends it left out because their bus can't be made here: `{slot, bus, reason}` each.
+    refused: Vec<Value>,
+    /// The indexes of the slots in both lists: a track keeps its own send there.
+    left_out: Vec<usize>,
+}
+
+/// Points the preset's bus sends at this session's buses of the names it saved (`send_buses`, one
+/// `{name, format}` per send slot): the bus of exactly that name, else one that differs only in case
+/// or in the spaces around it. As in Pro Tools, a bus the session doesn't have is made, in the saved
+/// format (stereo if unknown), unless routing couldn't tell it from a built-in route or an output
+/// path of that name. A bus send without a name (older presets, or a send whose bus was gone when
+/// saved) and one whose bus can't be made is dropped from `mixer` and its slot listed as left out.
+fn match_send_buses(mixer: &mut soundcraft_model::Mixer, saved: Option<&Value>, s: &mut Session) -> SendBuses {
+    let mut out = SendBuses::default();
+    // `Mixer::sanitize` has capped the sends at 10 slots, a..j.
+    for ((i, slot), letter) in mixer.sends.iter_mut().enumerate().zip('a'..) {
+        let Some(send) = slot.as_mut().filter(|x| matches!(x.target, Route::Bus(_))) else { continue };
+        let bus = saved.and_then(|b| b.get(i));
+        let Some(name) = bus.and_then(|b| b.get("name")).and_then(Value::as_str).filter(|n| !n.trim().is_empty()) else {
+            *slot = None;
+            out.skipped.push(letter.to_string());
+            out.left_out.push(i);
+            continue;
+        };
+        // The exact name first: a bus name keeps its spaces, and a loaded session can hold buses that differ only in case.
+        let found = s.busses.iter().find(|b| b.name == name).or_else(|| s.bus_by_name(name)).or_else(|| s.bus_by_name(name.trim())).map(|b| b.id);
+        let id = match found {
+            Some(id) => id,
+            None => {
+                let name = name.trim();
+                // One name can't be a bus and a built-in route or an output path (`mix.new_bus`).
+                let reason = if super::track::built_in_route(name).is_some() {
+                    Some("the name is reserved for a built-in route")
+                } else if s.outputs.iter().any(|path| path.name.eq_ignore_ascii_case(name)) {
+                    Some("an output path has that name")
+                } else {
+                    None
+                };
+                if let Some(reason) = reason {
+                    *slot = None;
+                    out.refused.push(json!({"slot": letter.to_string(), "bus": name, "reason": reason}));
+                    out.left_out.push(i);
+                    continue;
+                }
+                out.created.push(name.to_string());
+                let format =
+                    bus.and_then(|b| b.get("format")).and_then(Value::as_str).and_then(ChannelFormat::from_id).unwrap_or(ChannelFormat::Stereo);
+                s.add_bus(name, format)
+            }
+        };
+        send.target = Route::Bus(id);
+    }
+    out
 }
 
 /// Points `ins`, a preset's plugin that plays a source of the session it was saved in, at the source
@@ -727,7 +823,11 @@ fn read_file_fingerprint(e: &Engine, id: soundcraft_model::SourceId) -> Option<(
     let audio = s.pool.get(id)?;
     let path = match e.path.as_deref() {
         Some(session) => crate::io::stored_path(&src.path, std::path::Path::new(session)).ok()?,
-        None => Some(std::path::PathBuf::from(&src.path)).filter(|p| p.is_absolute())?,
+        // (a backup has no file to save to, but its audio is in the original's folder)
+        None => match &s.folder {
+            Some(folder) => crate::io::stored_path(&src.path, &folder.join("Session.scraft")).ok()?,
+            None => Some(std::path::PathBuf::from(&src.path)).filter(|p| p.is_absolute())?,
+        },
     };
     let bytes = crate::io::read_file(&path).ok()?;
     let ext = path.extension().and_then(std::ffi::OsStr::to_str).map(str::to_ascii_lowercase);
@@ -739,8 +839,8 @@ fn read_file_fingerprint(e: &Engine, id: soundcraft_model::SourceId) -> Option<(
     }
     let audio = soundcraft_mix::whole(audio).ok()?;
     let played = &audio.buffer.channels;
-    // Converted to the session's rate the way loading it was: `io::at_rate` at any quality (the
-    // setting may have changed since), or for an IR Reverb's impulse response `io::response_at_rate`.
+    // Converted to the session's rate the way loading it was: `io::at_rate` at any quality (the setting may
+    // have changed since), or for a Convolution Reverb's impulse response `io::response_at_rate`.
     let still = if buf.sample_rate != at && buf.sample_rate > 0 {
         crate::SrcQuality::ALL
             .into_iter()
@@ -1228,6 +1328,52 @@ fn toggle_recent(e: &mut Engine, p: &Value) -> Result<Value> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    /// What a plugin's state holds goes along with its track, by a track preset or Import Session Data:
+    /// without it, every stored value would be sent on top of the state in the session it comes to.
+    #[test]
+    fn a_track_brought_to_another_session_keeps_what_its_plugins_states_hold() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = |name: &str| dir.path().join(name).to_string_lossy().into_owned();
+        let (song, preset) = (path("song.scraft"), path("strip.json"));
+        let mut e = Engine::default();
+        e.execute("track.new", &json!({"name": "Keys", "kind": "instrument"})).unwrap();
+        let t = e.session().tracks.iter().find(|t| t.name == "Keys").unwrap().id;
+        let plugin = |id: &str, state: &[u8]| {
+            let mut ins = Insert::new(id);
+            ins.params.insert("7".into(), 0.5);
+            ins.set_state_bytes(state);
+            Some(ins)
+        };
+        let s = e.session_mut();
+        let track = s.track_mut(t).unwrap();
+        (track.mixer.inserts[1], track.instrument) = (plugin("clap:test.effect", b"one"), plugin("clap:test.synth", b"two"));
+        let slots = [1, soundcraft_mix::INSTRUMENT_SLOT];
+        for slot in slots {
+            let flag = soundcraft_mix::settled_flag(s, t, slot, |_| Some(0.5)).unwrap();
+            soundcraft_mix::note_settled(s, &flag);
+        }
+        e.execute("session.save_as", &json!({"path": song})).unwrap();
+        e.execute("track.save_preset", &json!({"path": preset, "track": "Keys"})).unwrap();
+        let held = |e: &Engine, t: TrackId| slots.map(|slot| soundcraft_mix::settled_values(e.session(), t, slot));
+        let holds = held(&e, t);
+        assert_eq!(holds[0], [("7".to_string(), 0.5)]);
+
+        let mut other = Engine::default();
+        let r = other.execute("file.import_session_data", &json!({"path": song, "tracks": ["Keys"]})).unwrap();
+        assert_eq!(held(&other, TrackId(r["tracks"][0].as_u64().unwrap())), holds, "imported");
+
+        // Only such notes come from a preset, no other setting of the session.
+        let mut file: Value = serde_json::from_str(&std::fs::read_to_string(&preset).unwrap()).unwrap();
+        file["settled"].as_array_mut().unwrap().push(json!("options.midi_thru"));
+        std::fs::write(&preset, file.to_string()).unwrap();
+        let mut other = Engine::default();
+        other.execute("track.new", &json!({"name": "New", "kind": "instrument"})).unwrap();
+        other.execute("track.load_preset", &json!({"path": preset, "tracks": ["New"]})).unwrap();
+        let t = other.session().tracks.iter().find(|t| t.name == "New").unwrap().id;
+        assert_eq!(held(&other, t), holds, "from a preset");
+        assert!(!other.session().edit.flag("options.midi_thru"));
+    }
+
     #[test]
     fn bypass_by_category_and_range() {
         let mut e = crate::demo::demo_engine();

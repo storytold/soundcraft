@@ -6,8 +6,9 @@ use soundcraft_model::{EditState, Session, TrackId};
 use soundcraft_time::Samples;
 use std::collections::{BTreeMap, BTreeSet};
 
-/// The flags of the `options.*` toggles in `cmd/setup_more.rs`, and which groups the Groups list shows.
-const FLAGS: [&str; 12] = [
+/// The flags of the `options.*` toggles in `cmd/setup_more.rs` and of Wait for Note
+/// (`cmd/options.rs`), and which groups the Groups list shows.
+const FLAGS: [&str; 13] = [
     "groups_display_edit",
     "groups_display_mix",
     "options.destructive_punch",
@@ -20,6 +21,7 @@ const FLAGS: [&str; 12] = [
     "options.calibration_mode",
     "options.midi_live_mode",
     "options.low_latency_monitoring",
+    crate::cmd::WAIT_FOR_NOTE,
 ];
 
 /// The `values` of the AFL and PFL listen levels: monitoring levels, kept as the Options are.
@@ -45,7 +47,7 @@ fn fold_change<T: Clone + PartialEq>(start: &mut T, end: &mut T, before: &T, aft
 /// Names of tracks' MIDI settings, as in the edit values.
 pub(crate) type MidiNames = BTreeSet<String>;
 
-/// The MIDI Track Offset (`midi.offset.<track>`) and MIDI Real-Time Properties (`rtp.<track>.<name>`)
+/// The global MIDI playback offset, and the MIDI Track Offset (`midi.offset.<track>`) and MIDI Real-Time Properties (`rtp.<track>.<name>`)
 /// of every track, by their names in the edit values. One that plays the same as none is left out, so
 /// storing it or taking it off is not a change.
 #[derive(Debug, Clone, PartialEq)]
@@ -81,13 +83,13 @@ impl TrackMidi {
     /// twice. What it changed is added to `moved`, which knows it from then on. A track that is not
     /// in both `left`, the session the step leaves, and `doc`, the one it restores, gets what `doc`
     /// holds for it: Undo frees the track's number for a new track, which must not take over these
-    /// settings, and a track that comes back has its own.
+    /// settings, and a track that comes back has its own. The global offset (`midi.offset.global`) belongs to no track.
     fn across(&self, from: &Self, now: &Self, moved: &mut MidiNames, left: &Session, doc: &Session) -> Self {
         moved.extend(self.0.keys().chain(from.0.keys()).filter(|name| self.0.get(*name) != from.0.get(*name)).cloned());
         let held = Self::of(&doc.edit);
         let names: BTreeSet<&String> = [self, from, now, &held].into_iter().flat_map(|m| m.0.keys()).collect();
         let value = |name: &String| {
-            if Self::track(name).is_some_and(|t| left.track(t).is_some() && doc.track(t).is_some()) {
+            if Self::track(name).is_none_or(|t| left.track(t).is_some() && doc.track(t).is_some()) {
                 if moved.contains(name) { self.0.get(name) } else { now.0.get(name) }
             } else {
                 held.0.get(name)

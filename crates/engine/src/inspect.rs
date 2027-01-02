@@ -7,7 +7,7 @@ use soundcraft_model::{Clip, ClipContent, ClipId, Session, Source, SourceAudio, 
 use soundcraft_time::TimeFormat;
 use std::sync::Arc;
 
-fn clip_json(e: &Engine, c: &Clip) -> Value {
+fn clip_json(e: &Engine, t: TrackId, c: &Clip) -> Value {
     let s = e.session();
     let fmt = |x| s.format_position(x, TimeFormat::MinSecs);
     let mut v = json!({
@@ -22,6 +22,7 @@ fn clip_json(e: &Engine, c: &Clip) -> Value {
         }
         ClipContent::Midi { sequence } => {
             v["notes"] = json!(sequence.notes.len());
+            v["past_end"] = json!(crate::cmd::notes_past_end_in(s, t, c));
         }
         ClipContent::Video { source, offset } => {
             v["video"] = json!(source);
@@ -61,11 +62,16 @@ fn track_json(e: &Engine, t: &Track, full: bool) -> Value {
         "volume_db": t.mixer.volume_db, "pan": t.mixer.pan, "surround": t.mixer.surround, "mute": t.mixer.mute, "solo": t.mixer.solo,
         "record_arm": t.mixer.record_arm, "record_safe": crate::record_safe::is_on(e.session(), t.id), "input": t.mixer.input, "output": t.mixer.output,
         "automation_mode": t.mixer.automation_mode.label(), "inserts": inserts, "sends": sends,
-        "clips": t.clips().iter().map(|c| clip_json(e, c)).collect::<Vec<_>>(),
+        "clips": t.clips().iter().map(|c| clip_json(e, t.id, c)).collect::<Vec<_>>(),
         "playlist": t.playlist().map(|p| p.name.clone()), "playlists": t.playlists.len(),
         "hidden": t.hidden, "inactive": t.inactive, "view": t.view, "height": t.height.label(), "shown_height": e.shown_height(t).label(),
         "automation": t.automation.iter().filter(|l| !l.points.is_empty()).map(|l| json!({"param": soundcraft_model::auto_param_label(&l.param), "points": if full { json!(l.points) } else { json!(l.points.len()) }})).collect::<Vec<_>>(),
     });
+    // An audio track's record level and the level its fader is on now.
+    if t.kind == soundcraft_model::TrackKind::Audio {
+        v["record_volume_db"] = json!(crate::record_level::record_volume_db(e.session(), t));
+        v["fader_level"] = json!(if e.on_record_level(t) { "record" } else { "play" });
+    }
     if let Some(i) = &t.instrument {
         v["instrument"] = json!(i.plugin);
     }
@@ -145,7 +151,7 @@ pub fn session(e: &Engine, full: bool) -> Value {
             v
         }).collect::<Vec<_>>(),
         "selection": {"start": s.edit.selection.start, "end": s.edit.selection.end, "tracks": s.edit.selected_tracks, "clips": s.edit.selected_clips},
-        "edit_mode": s.edit.edit_mode, "tool": s.edit.tool, "grid": s.edit.grid.label(), "nudge": s.edit.nudge.label(),
+        "edit_mode": s.edit.edit_mode, "tool": s.edit.tool, "zoom_mode": e.zoom_mode().id(), "grid": s.edit.grid.label(), "nudge": s.edit.nudge.label(),
         "zoom": {"samples_per_px": s.edit.zoom.samples_per_px, "scroll": s.edit.zoom.scroll},
         "transport": e.transport,
         "undo": e.undo_label(), "redo": e.redo_label(),
@@ -158,7 +164,7 @@ pub fn track(e: &Engine, t: TrackId) -> Option<Value> {
 
 pub fn clip(e: &Engine, id: ClipId) -> Option<Value> {
     e.session().find_clip(id).map(|(t, c)| {
-        let mut v = clip_json(e, c);
+        let mut v = clip_json(e, t, c);
         v["track"] = json!(t);
         if let ClipContent::Midi { sequence } = &c.content {
             v["note_list"] = json!(sequence.notes);

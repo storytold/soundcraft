@@ -5,7 +5,7 @@ use craft_audio::AudioBuffer;
 use soundcraft_dsp::Plugin;
 
 use super::send_automation::SignalAge;
-use super::strip::{ArmedInput, Block, BusBuf, LiveInput, MAX_LATENCY, PluginSlot, Strip, process_strip};
+use super::strip::{ArmedInput, Block, BusBuf, Feeds, LiveInput, MAX_LATENCY, PluginSlot, Strip, process_strip};
 use super::*;
 
 #[test]
@@ -100,11 +100,12 @@ fn processed_insert_age_is_uncapped_while_pdc_stays_capped_and_overflow_falls_ba
         audition_lost: false,
         monitor_only: false,
         recording: false,
+        midi_only: false,
         armed_input: ArmedInput::Clips,
         bus_pos: 0,
     };
     let blk = Block { pos: 0, start: Some(0), frames: 16, soloed_out: false, pre_tap: false, solo_ramp: None };
-    process_strip(&source, source.track(audio).unwrap(), &mut strip, &busses, &live, blk);
+    process_strip(&source, source.track(audio).unwrap(), &mut strip, Feeds { busses: &busses, strips: None }, &live, blk);
     let declared_sum = 2 * MAX_LATENCY as u64 + 14;
     assert_eq!(strip.latency, MAX_LATENCY, "the existing PDC cap remains unchanged");
     assert_eq!(strip.send_pre_age, SignalAge::Known(declared_sum));
@@ -126,7 +127,7 @@ fn processed_insert_age_is_uncapped_while_pdc_stays_capped_and_overflow_falls_ba
     let mut aux_strip = Strip::new();
     aux_strip.buf = vec![vec![0.0; 16]];
     aux_strip.plugins = vec![Some(slot(1))];
-    process_strip(&source, source.track(aux).unwrap(), &mut aux_strip, &busses, &live, blk);
+    process_strip(&source, source.track(aux).unwrap(), &mut aux_strip, Feeds { busses: &busses, strips: None }, &live, blk);
     assert_eq!(aux_strip.latency, 1);
     assert_eq!(aux_strip.send_pre_age, SignalAge::Mixed);
     assert_eq!(aux_strip.send_post_age, SignalAge::Mixed);
@@ -153,6 +154,7 @@ fn clips_around_a_punch_do_not_rest_while_the_bus_is_silent() {
         audition_lost: false,
         monitor_only: false,
         recording: true,
+        midi_only: false,
         armed_input: ArmedInput::Punch { from: 4, to: 8 },
         bus_pos: 0,
     };
@@ -164,7 +166,7 @@ fn clips_around_a_punch_do_not_rest_while_the_bus_is_silent() {
         t.mixer.record_arm = kind == TrackKind::Audio;
         let mut strip = Strip::new();
         strip.buf = vec![vec![0.0; 16]];
-        process_strip(&s, s.track(id).unwrap(), &mut strip, &busses, &live, blk);
+        process_strip(&s, s.track(id).unwrap(), &mut strip, Feeds { busses: &busses, strips: None }, &live, blk);
         strip.resting
     };
     assert!(rests(TrackKind::Aux));

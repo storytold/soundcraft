@@ -2,10 +2,13 @@
 use super::import::add_source;
 use super::import::{Link, MAX_IMPORT_SAMPLES, add_source_audio};
 #[cfg(test)]
+use super::locked_take::LockedTakes;
+use super::locked_take::{TakesOverLocked, place_take_clips};
+#[cfg(test)]
 use super::session::{save_copy, save_session};
 use super::{
-    Arc, AudioBuffer, BusId, ChannelFormat, Clip, Engine, EngineError, FileFormat, OsStr, Path, PathBuf, Range, Samples, Session, SourceAudio,
-    TrackId, TrackKind, probe_file, read_file,
+    Arc, AudioBuffer, ChannelFormat, Clip, Engine, EngineError, FileFormat, OsStr, Path, PathBuf, Range, Samples, Session, SourceAudio, TrackId,
+    TrackKind, probe_file, read_file,
 };
 use crate::SrcQuality;
 use soundcraft_model::{Bus, Route, SourceId, Track};
@@ -41,6 +44,41 @@ pub struct Recording {
     /// Autosave plans written before this field read as off.
     #[serde(default)]
     pub new_playlists: bool,
+    /// The files of `takes` Stop placed before the one it couldn't read: recovery places only the
+    /// rest. Empty in a plan whose recording is still running.
+    #[serde(default)]
+    pub placed: Vec<PlacedFile>,
+}
+
+/// A take file Stop placed, by the name it was recorded under, and the source it became. The length
+/// and time stamp tell that source from another one that got its ID and name after an Undo.
+#[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize)]
+pub struct PlacedFile {
+    pub path: PathBuf,
+    pub source: SourceId,
+    #[serde(default)]
+    pub frames: u64,
+    #[serde(default)]
+    pub time_reference: u64,
+}
+
+impl Recording {
+    /// Whether a take of it is recorded into a Media Folder, rather than the session's own folder.
+    pub fn in_media_folder(&self) -> bool {
+        self.takes.iter().any(|t| take_file(&t.path).1)
+    }
+}
+
+impl Recording {
+    /// Where the take's first sample belongs on the timeline, after the measured delay.
+    pub fn origin(&self) -> Samples {
+        self.start.saturating_sub(self.placement_offset)
+    }
+
+    /// Keep leading capture from replacing material before the requested start.
+    pub fn crop(&self) -> Option<Range> {
+        self.punch.or_else(|| (self.placement_offset > 0).then(|| Range::new(self.start, soundcraft_time::MAX_POSITION)))
+    }
 }
 
 /// One track's take file.
@@ -49,7 +87,13 @@ pub struct Take {
     pub track: TrackId,
     pub path: PathBuf,
     pub channels: usize,
-    /// A bus is already on the session clock. The input can change before Stop or recovery.
+    /// Session samples this take is placed later by, on top of the plan's placement offset: the
+    /// offset set for the hardware input it records from, for an input whose delay differs from
+    /// the one the driver reports for every input (a digital input has no converter delay).
+    /// Negative places it earlier. Older plans have none.
+    #[serde(default)]
+    pub input_offset: Samples,
+    /// A bus (or an instrument's output) is already on the session clock. The input can change before Stop or recovery.
     #[serde(default)]
     pub bus: bool,
 }
@@ -59,8 +103,8 @@ pub struct Take {
 pub enum TakePlan {
     /// The audio input: the input channel that each channel of the take records.
     Input(Vec<usize>),
-    /// A bus, as a track of this format hears it.
-    Bus(BusId, ChannelFormat),
+    /// A bus, or an output of another track's instrument, as a track of this format hears it. The mixer makes both.
+    Bus(Route, ChannelFormat),
 }
 
 impl TakePlan {
@@ -85,7 +129,7 @@ pub(super) fn recorded_loop<'a>(s: &'a Session, t: &Track) -> Option<&'a Bus> {
     soundcraft_mix::feeds_itself(s, t).then(|| s.bus(*input)).flatten()
 }
 
-/// What each record-enabled audio track records: the bus that is its input, or the input channels its input route names,
+/// What each record-enabled audio track records: the bus or instrument output that is its input, or the input channels its input route names,
 /// "In 3" → 2, whether or not the device's `input_channels` reach that far (only a one-channel input goes to every channel
 /// of a track that starts at In 1); with no input, [`NO_INPUT_CHANNEL`](crate::no_input::NO_INPUT_CHANNEL), which records
 /// silence. A track that would record its own output is left out ([`refused_takes`]).
@@ -93,9 +137,10 @@ pub fn take_inputs(s: &Session, input_channels: usize) -> impl Iterator<Item = (
     audio_takes(s).filter(|t| recorded_loop(s, t).is_none()).map(move |t| {
         let first = super::input_start(t);
         let from = match &t.mixer.input {
-            Route::Bus(bus) if s.bus(*bus).is_some() => TakePlan::Bus(*bus, t.format),
-            // A bus that is gone is no input either.
-            Route::None | Route::Bus(_) => TakePlan::Input(vec![crate::no_input::NO_INPUT_CHANNEL; t.channels()]),
+            Route::Bus(bus) if s.bus(*bus).is_some() => TakePlan::Bus(t.mixer.input.clone(), t.format),
+            Route::Instrument { track, .. } if s.track(*track).is_some() => TakePlan::Bus(t.mixer.input.clone(), t.format),
+            // A bus or an instrument track that is gone is no input either.
+            Route::None | Route::Bus(_) | Route::Instrument { .. } => TakePlan::Input(vec![crate::no_input::NO_INPUT_CHANNEL; t.channels()]),
             // A one-channel microphone goes to every channel of the track.
             _ if input_channels == 1 && first == 0 => TakePlan::Input(vec![0; t.channels()]),
             _ => TakePlan::Input((0..t.channels()).map(|k| first.saturating_add(k)).collect()),
@@ -111,6 +156,22 @@ pub fn refused_takes(s: &Session) -> Vec<String> {
         Some(format!("“{}” can't record “{bus}”: its output or a send leads back into that bus", t.name))
     };
     audio_takes(s).filter_map(line).collect()
+}
+
+impl Recording {
+    /// Whether decoding all armed tracks together would reach the disk streaming threshold. The longest take has
+    /// `input_frames` at the input's rate or `session_frames` at the session's, which a bus records at.
+    pub fn large_capture(&self, input_frames: u64, session_frames: u64, session_rate: u32) -> bool {
+        // Allow for upsampling a device take.
+        let input_frames = if self.rate != 0 && self.rate < session_rate {
+            input_frames.saturating_mul(u64::from(session_rate)).div_ceil(u64::from(self.rate))
+        } else {
+            input_frames
+        };
+        let frames = input_frames.max(session_frames);
+        let channels = self.takes.iter().fold(0_u64, |n, t| n.saturating_add(t.channels as u64));
+        frames.saturating_mul(channels) >= super::session::stream_min_samples()
+    }
 }
 
 /// The `part`-th file (2, 3, …) of a take whose first file is `first`: a take recorded into
@@ -169,6 +230,31 @@ pub fn take_header(path: &Path, rate: u32, channels: u16, frames: u64) -> std::i
 #[cfg(any(unix, windows))]
 fn capture(path: &Path) -> Option<craft_media_catalog::ManagedWave> {
     craft_media_catalog::ManagedWave::from_capture(path)
+}
+
+/// Whether `src` is the take file `done`, which Stop placed. In a Media Folder, by the identity the
+/// recording got before it began: `src` plays it under the name it was published under there, or keeps
+/// its audio with the session because it couldn't be published ([`recording_identity`]). One in the
+/// session's own folder has no identity: `src` must have the name, length and time stamp Stop gave it.
+/// Its file isn't asked: it can be away, cut off or gone while the session has the audio.
+pub(crate) fn is_take(src: &soundcraft_model::Source, done: &PlacedFile) -> bool {
+    let recorded = recording_identity(&done.path);
+    if recorded.is_some() {
+        return src.media_identity == recorded || src.original_media_identity == recorded;
+    }
+    src.name == take_name(&done.path) && (src.frames, src.time_reference) == (done.frames, done.time_reference)
+}
+
+/// The identity of the recording at `path`, when it is one in a Media Folder. A source that keeps the
+/// audio of a take that couldn't be published there holds it as its original's.
+fn recording_identity(path: &Path) -> Option<soundcraft_model::MediaIdentity> {
+    #[cfg(any(unix, windows))]
+    return capture(path).map(|wave| soundcraft_model::MediaIdentity::BroadcastWave(wave.umid()));
+    #[cfg(not(any(unix, windows)))]
+    {
+        let _ = path;
+        None
+    }
 }
 
 /// Every name the take recorded at `path` can have: `path` itself and, for one in a Media Folder,
@@ -283,9 +369,10 @@ pub struct PlacedRecording {
     /// them to [`add_loop_playlists`]. Their clips join [`PlacedRecording::clips`] once added.
     pub new_playlists: Vec<(TrackId, Vec<Clip>)>,
     /// The first file of each take that held audio and would have kept some without the record
-    /// offset, but kept none with it: the offset moved it before the record start, outside the
-    /// punch range, or past the loop passes. Nothing was placed from it, and its files stay on
-    /// disk: the offset may have been set wrong, and Undo can't bring back a deleted take.
+    /// offset and its input's offset, but kept none with them: the offsets moved it before the
+    /// record start, outside the punch range, or past the loop passes. Nothing was placed from it,
+    /// and its files stay on disk: an offset may have been set wrong, and Undo can't bring back a
+    /// deleted take.
     pub kept_for_offset: Vec<PathBuf>,
 }
 
@@ -306,6 +393,8 @@ struct PlacedTake {
     recorder_sources: Vec<SourceId>,
     /// Loop recording with new playlists: the clips of each one, to add as a step of their own.
     playlists: Vec<Vec<Clip>>,
+    /// The files placed.
+    placed: Vec<PlacedFile>,
 }
 
 /// Place recorded take files as `plan` says, as one undo step ("Record"), and then the new
@@ -313,7 +402,7 @@ struct PlacedTake {
 /// that places no clip (a loop take stopped before the middle of its first pass, or one whose file
 /// could not be read) adds no step.
 pub fn place_recording(e: &mut Engine, plan: &Recording, takes: Vec<(TrackId, PathBuf)>) -> PlacedRecording {
-    let mut placed = add_recording_in(e, plan, takes, &[], Ended::Stopped, PublishedTakes::default()).recording();
+    let mut placed = add_recording_in(e, plan, takes, None, Ended::Stopped, PublishedTakes::default()).recording();
     add_loop_playlists(e, &mut placed);
     placed
 }
@@ -355,6 +444,8 @@ pub(crate) struct Unread {
     pub track: TrackId,
     /// The take was recorded into a Media Folder.
     pub managed: bool,
+    /// The take was recorded into the session's own folder, and may be there to read later.
+    pub away: bool,
     /// The file, where it was then: one of its [`take_names`].
     pub path: PathBuf,
     /// What went wrong, naming the file.
@@ -365,17 +456,18 @@ pub(crate) struct Unread {
 /// is no choice to discard a take: every loop pass it reached is placed, as [`finish_recording_cut_off`]
 /// does, unless the plan is one a Stop kept (`stopped`, a take Stop couldn't read), which keeps the
 /// Stop's rule. A file left out because the pre-roll, a punch or a loop keeps none of it isn't one of them. The files of
-/// `takes` in `placed` are already in the session: they only hold their place in their take, so
-/// the files after them go where they were recorded.
+/// `takes` in `placed` are already in the session, each with the length its audio has there: they
+/// only hold their place in their take, so the files after them go where they were recorded.
 pub(crate) fn place_recording_reporting(
     e: &mut Engine,
     plan: &Recording,
     takes: Vec<(TrackId, PathBuf)>,
-    placed: &[PathBuf],
+    placed: &[(PathBuf, Samples)],
     stopped: bool,
 ) -> (Vec<soundcraft_model::ClipId>, Vec<Unread>) {
     let ended = if stopped { Ended::Stopped } else { Ended::CutOff };
-    let mut placed = add_recording_in(e, plan, takes, placed, ended, PublishedTakes::default());
+    let resumed = (!plan.placed.is_empty() || !placed.is_empty()).then_some(placed);
+    let mut placed = add_recording_in(e, plan, takes, resumed, ended, PublishedTakes::default());
     let unread = std::mem::take(&mut placed.unread);
     let mut placed = placed.recording();
     add_loop_playlists(e, &mut placed);
@@ -397,12 +489,12 @@ pub fn finish_recording(e: &mut Engine, plan: &Recording, takes: Vec<(TrackId, P
 }
 
 /// [`finish_recording`], also returning the part of `plan` recovery still has to place: the takes
-/// recorded into a Media Folder that ended at a file Stop couldn't read (its drive went away, say),
-/// with the plan's start, loop and punch. `None` when there are none. A take nothing was placed
-/// from because the pre-roll, a punch or a loop keeps none of it isn't one of them, nor is one
-/// whose placed files recovery couldn't tell from the rest (one kept in memory, or a loop pass),
-/// nor one whose file was deleted from its connected Media Folder
-/// ([`deleted_from_connected_folder`]) while another file of the recording is still there.
+/// that ended at a file Stop couldn't read (its drive went away, say),
+/// with the plan's start, loop and punch, and which of their files were placed. `None` when there
+/// are none. A take nothing was placed from because the pre-roll, a punch or a loop keeps none of
+/// it isn't one of them, nor is one whose file was deleted from its connected Media Folder
+/// ([`deleted_from_connected_folder`]) while another file of the recording is still there, or from
+/// the session's own folder.
 pub fn finish_recording_keeping(e: &mut Engine, plan: &Recording, takes: Vec<(TrackId, PathBuf)>) -> (PlacedRecording, Option<Recording>) {
     finish_recording_published(e, plan, takes, false, PublishedTakes::default())
 }
@@ -429,7 +521,7 @@ pub fn finish_recording_published(
     let mut not_covered = std::mem::take(&mut published.not_covered);
     not_covered.extend(cover_unfinished(plan, &left, e.session().sample_rate.hz()));
     let ended = if cut_off { Ended::CutOff } else { Ended::Stopped };
-    let mut placed = add_recording_in(e, plan, takes, &[], ended, published);
+    let mut placed = add_recording_in(e, plan, takes, None, ended, published);
     for take in not_covered {
         // What a pass or the punch keeps of it isn't known: none of its files is unused for certain.
         placed.unused.retain(|(track, _)| *track != take.track);
@@ -442,9 +534,10 @@ pub fn finish_recording_published(
     }
     let unused = std::mem::take(&mut placed.unused);
     let retry = std::mem::take(&mut placed.retry);
+    let files = std::mem::take(&mut placed.placed);
     let placed = placed.recording();
     let kept: Vec<Take> = plan.takes.iter().filter(|t| retry.contains(&t.track)).cloned().collect();
-    let kept = (!kept.is_empty()).then(|| Recording { takes: kept, ..plan.clone() });
+    let kept = (!kept.is_empty()).then(|| Recording { takes: kept, placed: files, ..plan.clone() });
     if !unused.is_empty() {
         let unused: Vec<PathBuf> = unused.into_iter().map(|(_, path)| path).collect();
         for err in delete_takes(e, &unused) {
@@ -455,7 +548,7 @@ pub fn finish_recording_published(
 }
 
 /// Deletes `files`, take files nothing was placed from, and leaves those a source names, in the session, in a document
-/// Undo or Redo can bring back, or in the session as last saved. Returns those that couldn't be deleted, with the reason;
+/// Undo or Redo can bring back, or in the session as last saved, and the linked ones a copied clip would play once pasted. Returns those that couldn't be deleted, with the reason;
 /// a file that is already gone isn't one of them.
 pub fn delete_takes(e: &Engine, files: &[PathBuf]) -> Vec<String> {
     // Each path a source names, resolved once, so a Stop with many takes, sources and undo steps
@@ -464,8 +557,9 @@ pub fn delete_takes(e: &Engine, files: &[PathBuf]) -> Vec<String> {
     let dir = e.path.as_deref().and_then(|p| Path::new(p).parent()).map(Path::to_path_buf);
     let named: std::collections::HashSet<&str> =
         std::iter::once(e.session()).chain(e.kept_docs()).flat_map(|s| s.sources.iter().map(|src| src.path.as_str())).collect();
+    let copied = e.clipboard.sources.iter().filter(|c| super::linked(&c.source)).map(|c| c.source.path.as_str());
     let mut used = std::collections::HashSet::new();
-    for path in named {
+    for path in named.into_iter().chain(copied) {
         let path = Path::new(path);
         used.insert(super::resolved(path));
         if let Some(d) = dir.as_deref().filter(|_| path.is_relative()) {
@@ -476,8 +570,10 @@ pub fn delete_takes(e: &Engine, files: &[PathBuf]) -> Vec<String> {
     // can't be searched, say) is, so it is named.
     files
         .iter()
+        // A take already given its name in a Media Folder is deleted under that name.
+        .map(|path| take_file(path).0)
         .filter(|path| !used.contains(&super::resolved(path)))
-        .filter_map(|path| super::remove_file(path).err().filter(|_| !super::is_gone(path)))
+        .filter_map(|path| super::remove_file(&path).err().filter(|_| !super::is_gone(&path)))
         .map(|err| err.to_string())
         .collect()
 }
@@ -498,7 +594,7 @@ fn cover_unfinished(plan: &Recording, takes: &[(TrackId, PathBuf)], session_rate
         });
         if let Err(err) = covered {
             let error = format!("{}: the end of this take may be missing from the session, so its file is kept: {err}", file.display());
-            not_covered.push(Unread { track: *track, managed, path: file, error });
+            not_covered.push(Unread { track: *track, managed, away: false, path: file, error });
         }
     }
     not_covered
@@ -513,10 +609,24 @@ fn cover_unfinished(plan: &Recording, takes: &[(TrackId, PathBuf)], session_rate
 /// partial pass past its midpoint (at most 1000), each a file of its own in the Clip List (more
 /// than one for a pass longer than the session loads from one file), and the last one goes on the
 /// track's playlist, cut from the take's files (`place_loop_takes`).
+/// A take never overlaps a time- or edit-locked clip: it cuts the clip
+/// around itself, or is held off the timeline when the clip is edit-locked and
+/// [`Engine::over_edit_locked`] does not allow that (see [`super::OverEditLocked`]); what happened
+/// is in [`Engine::locked_takes`].
 pub fn add_recording(e: &mut Engine, start: Samples, takes: Vec<(TrackId, PathBuf)>, pass: Option<Samples>) -> Vec<soundcraft_model::ClipId> {
     let rate = e.session().sample_rate.hz();
-    let plan = Recording { start, pass, punch: None, placement_offset: 0, record_offset: 0, rate, takes: Vec::new(), new_playlists: false };
-    add_recording_in(e, &plan, takes, &[], Ended::Stopped, PublishedTakes::default()).clips
+    let plan = Recording {
+        start,
+        pass,
+        punch: None,
+        placement_offset: 0,
+        record_offset: 0,
+        rate,
+        takes: Vec::new(),
+        new_playlists: false,
+        placed: Vec::new(),
+    };
+    add_recording_in(e, &plan, takes, None, Ended::Stopped, PublishedTakes::default()).clips
 }
 
 /// What [`add_recording_in`] placed and left.
@@ -524,17 +634,16 @@ struct Placed {
     clips: Vec<soundcraft_model::ClipId>,
     /// The files of the takes nothing was placed from because the pre-roll, a punch or a loop kept
     /// none of them, whose files could all be read, and that would have kept none without the
-    /// record offset either.
+    /// record offset and their input's offset either.
     unused: Vec<(TrackId, PathBuf)>,
-    /// The first file of each take kept on disk because only the record offset made it keep
-    /// nothing (see [`PlacedRecording::kept_for_offset`]).
+    /// The first file of each take kept on disk because only the record offset and its input's
+    /// offset made it keep nothing (see [`PlacedRecording::kept_for_offset`]).
     kept_for_offset: Vec<PathBuf>,
     /// The files that couldn't be read, each of which ended its take.
     unread: Vec<Unread>,
-    /// The tracks whose take, recorded into a Media Folder, ended at a file that couldn't be read,
-    /// and that recovery can place the rest of from the plan: each file placed from it plays from
-    /// the Media Folder, where recovery finds it in the session, and no loop pass was placed. Not
-    /// one whose file was deleted from its connected Media Folder.
+    /// The tracks whose take ended at a file that couldn't be read, in a Media Folder or in the
+    /// session's folder: recovery can place the rest of it from the plan. Not one whose file was
+    /// deleted there.
     retry: Vec<TrackId>,
     /// What went wrong writing a loop take's own file.
     write_errors: Vec<String>,
@@ -544,6 +653,8 @@ struct Placed {
     take_sources: Vec<(TrackId, SourceId)>,
     /// The new playlists of a loop recording, each track's in order ([`PlacedRecording::new_playlists`]).
     new_playlists: Vec<(TrackId, Vec<Clip>)>,
+    /// The files placed of the takes in `retry`.
+    placed: Vec<PlacedFile>,
 }
 
 impl Placed {
@@ -567,14 +678,15 @@ impl Placed {
 /// [`add_recording`] with an optional selection: a punch cuts each clip to it, so the material
 /// around the punch isn't overwritten; a loop's passes start at it, after any pre-roll. Also tells
 /// which takes nothing was placed from, and which files couldn't be read ([`Placed`]). The files in
-/// `placed` are already in the session ([`place_recording_reporting`]). `ended` says how the pass
-/// ended, which decides whether a partial last loop pass is kept whatever its length. The files in
-/// `published` have their names in their Media Folder already, or were refused one.
+/// `placed` are already in the session ([`place_recording_reporting`]); it is `None` unless Stop placed part
+/// of the recording before. `ended` says how the pass ended, which decides whether a partial last loop pass is
+/// kept whatever its length. The files in `published` have their names in their Media Folder already, or were
+/// refused one.
 fn add_recording_in(
     e: &mut Engine,
     plan: &Recording,
     takes: Vec<(TrackId, PathBuf)>,
-    placed: &[PathBuf],
+    placed: Option<&[(PathBuf, Samples)]>,
     ended: Ended,
     mut published: PublishedTakes,
 ) -> Placed {
@@ -593,6 +705,9 @@ fn add_recording_in(
             None => tracks.push((tid, vec![path])),
         }
     }
+    let mut report = std::mem::take(&mut e.locked_takes);
+    let held_before = report.held.len();
+    let mut locks = TakesOverLocked { over: e.over_edit_locked, report: &mut report };
     // What a drive that is away left at its path can hold files too: only another file of this
     // recording shows that the folder is the one a missing take was made in.
     let was_deleted = |path: &Path, file: &Path| {
@@ -610,10 +725,18 @@ fn add_recording_in(
     // Every source a loop recording added: its takes aren't all on the playlist.
     let mut loop_sources = Vec::new();
     let mut new_playlists_out = Vec::new();
+    let mut kept = Vec::new();
     for (tid, paths) in tracks {
-        // The mixer has already lined up a bus. Only device input needs the timing correction.
-        let (shift, record_offset) =
-            if plan.takes.iter().any(|take| take.track == tid && take.bus) { (0, 0) } else { (plan.placement_offset, plan.record_offset) };
+        // The mixer has already lined up a bus. Only device input needs the timing correction: the
+        // plan's, and the offset the user set for the take's input, which moves it later and so
+        // counts with the record offset.
+        let take = plan.takes.iter().find(|take| take.track == tid);
+        let (shift, record_offset) = if take.is_some_and(|take| take.bus) {
+            (0, 0)
+        } else {
+            let later = take.map_or(0, |take| take.input_offset);
+            (plan.placement_offset.saturating_sub(later), plan.record_offset.saturating_add(later))
+        };
         // Without a loop, a punch or a positive shift every file is placed whole, so each is loaded
         // once, here. With one, each file's length is read from its header first; a file is loaded
         // once the take is laid out and it holds a kept span, one file at a time, so a punch on a take
@@ -625,24 +748,20 @@ fn add_recording_in(
         let count = paths.len();
         let managed = paths.iter().any(|p| take_file(p).1);
         let mut problems = Vec::new();
-        // Every file read plays from its Media Folder.
-        let mut linked = true;
         // The file that couldn't be read was deleted from its connected Media Folder: no recovery
         // will find it again.
         let mut deleted = false;
+        // A file of it in the session's folder couldn't be read, but may be later.
+        let mut away = false;
+        let first_recorded = paths.first().cloned();
         for path in paths {
             // Where the take recorded at `path` is now: its file's published name once it has one.
             let (file, in_media) = take_file(&path);
-            if placed.contains(&path) {
+            if let Some((_, len)) = placed.into_iter().flatten().find(|(done, _)| *done == path) {
                 // Already in the session: only its length is needed, for where the next file goes.
-                match measure_take_file(&file, hz) {
-                    Ok(file) => files.push(TakeFile { placed: true, ..file }),
-                    Err(err) => {
-                        deleted = in_media && was_deleted(&path, &file);
-                        problems.push((file, err.to_string()));
-                        break;
-                    }
-                }
+                // The file itself may be gone by now.
+                let len = measure_take_file(&file, hz).map_or(*len, |file| file.len.max(*len));
+                files.push(TakeFile { name: take_name(&path), recorded: path, placed: true, ..TakeFile::new(&file, len, false, None) });
                 continue;
             }
             // Asked before the take is published, while its folder is as the recorder left it.
@@ -655,9 +774,10 @@ fn add_recording_in(
             });
             let in_place = link.is_some() || !in_media;
             let name = take_name(&path);
+            let recorded = path;
             // Without a link, the file as it is now: a capture recovery finds already published
             // is under its published name, not the capture's.
-            let read_at = link.as_ref().map_or_else(|| take_file(&path).0, |l| PathBuf::from(&l.path));
+            let read_at = link.as_ref().map_or_else(|| take_file(&recorded).0, |l| PathBuf::from(&l.path));
             let read = if every_file_placed {
                 read_take_file(&read_at, hz, TakeLoad { stream: load.stream && in_place, ..load })
             } else {
@@ -666,20 +786,31 @@ fn add_recording_in(
             // Where the files after an unreadable one go depends on its length: the take ends there.
             match read {
                 Ok(file) => {
-                    linked &= link.is_some();
-                    files.push(TakeFile { recorded: path, name, link, unsaved: file.unsaved || !in_place, ..file });
+                    files.push(TakeFile { recorded, name, link, unsaved: file.unsaved || !in_place, ..file });
                 }
                 Err(err) => {
-                    problems.push((path, err.to_string()));
+                    away = !in_media && crate::autosave::may_come_back(&recorded);
+                    problems.push((recorded, err.to_string()));
                     deleted = gone;
                     break;
                 }
             }
         }
         let all_read = files.len() == count;
-        // What the take would keep with the record offset taken out: a take that keeps nothing
-        // but would have kept audio without it was moved out by the offset, not stopped in the
-        // pre-roll or before the punch, and keeps its files.
+        // Recovery goes on after what is placed now, so all of it is. It never finds a deleted file.
+        if (managed || away)
+            && !deleted
+            && !problems.is_empty()
+            && let Some(last) = files.last_mut()
+        {
+            last.goes_on = true;
+        }
+        if let Some(first) = files.first_mut() {
+            first.resumes = placed.is_some();
+        }
+        // What the take would keep with the record offset and its input's offset taken out: a
+        // take that keeps nothing but would have kept audio without them was moved out by the
+        // offsets, not stopped in the pre-roll or before the punch, and keeps its files.
         let held = files.iter().fold(0, |n: Samples, f| n.saturating_add(f.len));
         let first = files.first().map(|f| f.path.clone());
         // A pass stopped in the pre-roll arrives with its punch range cut to nothing at the
@@ -696,14 +827,18 @@ fn add_recording_in(
             take_sources: numbered,
             recorder_sources,
             playlists,
-        } = place_take(e.session_mut(), tid, files, start, shift, pass, punch, load, new_playlists, ended);
+            placed: sources,
+        } = place_take(e.session_mut(), tid, files, start, shift, pass, punch, load, new_playlists, ended, &mut locks);
         let failed = !problems.is_empty() || !placing.is_empty();
-        if managed && failed && linked && !deleted && (pass.is_none() || clips.is_empty()) {
+        // Its folder can also go away between measuring a file and loading what a punch or loop keeps.
+        away |= !managed && !placing.is_empty() && first_recorded.is_some_and(|p| crate::autosave::may_come_back(&p));
+        if (managed || away) && failed && !deleted {
             retry.push(tid);
+            kept.extend(sources);
         }
         for (path, error) in problems.into_iter().chain(placing) {
             e.message(error.clone());
-            unread.push(Unread { track: tid, managed, path, error });
+            unread.push(Unread { track: tid, managed, away, path, error });
         }
         // A take the offset alone threw away keeps its files: only a pre-roll, punch or loop
         // that keeps none of a take makes them unused.
@@ -724,13 +859,28 @@ fn add_recording_in(
             unused.extend(skipped.into_iter().map(|path| (tid, path)));
         }
     }
+    e.locked_takes = report;
     soundcraft_mix::forget_recorded(&recorded);
     if !out.is_empty() {
         e.push_undo("Record", before);
         e.note_recorded(&out);
         e.note_recorded_sources(&loop_sources);
     }
-    Placed { clips: out, unused, kept_for_offset, unread, retry, write_errors, loop_takes, take_sources, new_playlists: new_playlists_out }
+    // A take held off the timeline is a recording too, though it adds no undo step: closing without saving loses it.
+    let held: Vec<SourceId> = e.locked_takes.held.iter().skip(held_before).filter_map(|h| h.clip.source()).collect();
+    e.note_recorded_sources(&held);
+    Placed {
+        clips: out,
+        unused,
+        kept_for_offset,
+        unread,
+        retry,
+        write_errors,
+        loop_takes,
+        take_sources,
+        new_playlists: new_playlists_out,
+        placed: kept,
+    }
 }
 
 /// One file of a take: its length at the session's rate (`hz`), whether it is recorded at
@@ -752,10 +902,22 @@ struct TakeFile {
     link: Option<Link>,
     /// It is in the session already: it only holds its place in the take.
     placed: bool,
+    /// It is the first of a take Stop placed part of before.
+    resumes: bool,
+    /// The take goes on after it in a file that couldn't be read, which recovery can place later.
+    goes_on: bool,
+}
+
+impl TakeFile {
+    /// The file at `path`, still under the name it was recorded under.
+    fn new(path: &Path, len: Samples, unsaved: bool, audio: Option<Arc<SourceAudio>>) -> TakeFile {
+        let (path, recorded, name) = (path.to_path_buf(), path.to_path_buf(), take_name(path));
+        TakeFile { path, recorded, len, unsaved, audio, name, link: None, placed: false, resumes: false, goes_on: false }
+    }
 }
 
 /// What the source of the take recorded at `path` is called.
-fn take_name(path: &Path) -> String {
+pub(crate) fn take_name(path: &Path) -> String {
     #[cfg(any(unix, windows))]
     if let Some(wave) = capture(path) {
         return wave.stem().to_owned();
@@ -773,6 +935,8 @@ struct TakeLoad {
 
 /// A take file's audio at the session's rate `hz` (converted at `quality`), and what the file says about itself.
 fn decode_take(path: &Path, hz: u32, quality: SrcQuality) -> Result<(AudioBuffer, craft_audio::AudioInfo), EngineError> {
+    #[cfg(test)]
+    crate::autosave::drive_goes_away_at(path, true);
     let bytes = read_file(path)?;
     let (info, mut buf) = craft_audio::decode(&bytes, None).map_err(|err| EngineError::Io(format!("{}: {err}", path.display())))?;
     if buf.sample_rate != hz && buf.sample_rate > 0 {
@@ -792,7 +956,7 @@ fn load_take(path: &Path, hz: u32, load: TakeLoad) -> Result<(Arc<SourceAudio>, 
     // (a file that can't be streamed, or opened, is decoded: that reports what is wrong with it)
     if load.stream
         && crate::file_access::check_read(path).is_ok()
-        && let Ok(Some(audio)) = super::session::stream_file(path, hz, None)
+        && let Ok(Some(audio)) = super::session::stream_file(path, hz, super::session::stream_min_samples(), None)
     {
         return Ok((audio, false));
     }
@@ -820,6 +984,7 @@ thread_local! {
 /// [`FAIL_TAKE_READ_OF`]).
 #[cfg(test)]
 fn injected_read_failure(path: &Path) -> Result<(), EngineError> {
+    crate::autosave::drive_goes_away_at(path, false);
     let named = FAIL_TAKE_READ_OF.with_borrow(|name| name.is_some_and(|name| path.file_name().is_some_and(|f| f.to_string_lossy().contains(name))));
     if FAIL_TAKE_READS.get() || named {
         let err = std::io::Error::other("injected read failure");
@@ -858,9 +1023,7 @@ fn injected_publish_refusal() -> Result<(), EngineError> {
 fn read_take_file(path: &Path, hz: u32, load: TakeLoad) -> Result<TakeFile, EngineError> {
     let (audio, resampled) = load_take(path, hz, load)?;
     let len = i64::try_from(soundcraft_mix::source_frames(&audio)).unwrap_or(0);
-    let (path, recorded) = (path.to_path_buf(), path.to_path_buf());
-    let name = take_name(&path);
-    Ok(TakeFile { path, recorded, len, unsaved: resampled, audio: Some(audio), name, link: None, placed: false })
+    Ok(TakeFile::new(path, len, resampled, Some(audio)))
 }
 
 /// A take file's length at the session's rate `hz`, from its header alone ([`probe_file`]).
@@ -871,15 +1034,14 @@ fn measure_take_file(path: &Path, hz: u32) -> Result<TakeFile, EngineError> {
     let frames = usize::try_from(info.frames).unwrap_or(usize::MAX);
     let len = if resampled { soundcraft_dsp::offline::resampled_len(frames, info.sample_rate, hz) } else { frames };
     let len = i64::try_from(len).unwrap_or(i64::MAX);
-    let (path, recorded) = (path.to_path_buf(), path.to_path_buf());
-    let name = take_name(&path);
-    Ok(TakeFile { path, recorded, len, unsaved: resampled, audio: None, name, link: None, placed: false })
+    Ok(TakeFile::new(path, len, resampled, None))
 }
 
 /// Place one track's take, from its files in order, as [`add_recording_in`] says. A file that
 /// holds a kept span and isn't loaded yet is loaded now; one that can't be ends the take there,
 /// as an unreadable file does, and that file and what went wrong are returned beside the clips, with
-/// the take's files when nothing at all was placed from it.
+/// the take's files when nothing at all was placed from it. What goes on the playlist goes over
+/// locked clips as `locks` says ([`place_take_clips`]).
 #[allow(clippy::too_many_arguments)]
 fn place_take(
     s: &mut Session,
@@ -892,6 +1054,7 @@ fn place_take(
     load: TakeLoad,
     new_playlists: bool,
     ended: Ended,
+    locks: &mut TakesOverLocked<'_>,
 ) -> PlacedTake {
     let mut problems: Vec<(PathBuf, String)> = Vec::new();
     // A track deleted while it recorded gets nothing: none of its files is placed from.
@@ -899,6 +1062,7 @@ fn place_take(
         return PlacedTake { unused: files.into_iter().map(|f| f.path).collect(), ..PlacedTake::default() };
     }
     let hz = s.sample_rate.hz();
+    let goes_on = files.last().is_some_and(|f| f.goes_on);
     // The span of the take each file holds.
     let mut len: i64 = 0;
     let files: Vec<_> = files
@@ -911,12 +1075,14 @@ fn place_take(
         .collect();
     // Work out what each pass keeps first, so a file nothing is placed from isn't read or registered:
     // what each pass keeps, as a span of the take, and where that span starts on the timeline.
-    let kept_of = |len| kept_spans(start, shift, len, pass, punch, ended);
+    let ended = if goes_on { Ended::CutOff } else { ended };
+    let kept_of = |len, ended| kept_spans(start, shift, len, pass, punch, ended);
     if pass.is_some() {
-        return place_loop_take(s, tid, files, &kept_of, load, new_playlists);
+        return place_loop_take(s, tid, files, &kept_of, ended, load, LoopOver { new_playlists, locks });
     }
-    let kept_passes = kept_of(len);
+    let kept_passes = kept_of(len, ended);
     let mut sources = Vec::new();
+    let mut placed = Vec::new();
     let mut unused = Vec::new();
     for (file, span) in files {
         if file.placed {
@@ -947,27 +1113,31 @@ fn place_take(
         if let Some(x) = s.sources.last_mut() {
             x.unsaved = file.unsaved;
             x.time_reference = stamp.time_reference;
-            if let Some(link) = file.link {
-                x.name.clone_from(&name);
-                link.attach(x);
+            // (whole, also where it holds a dot: recovery looks for it)
+            x.name.clone_from(&name);
+            match file.link {
+                Some(link) => link.attach(x),
+                None => x.original_media_identity = recording_identity(&file.recorded),
             }
+            placed.push(PlacedFile { path: file.recorded, source: src, frames: x.frames, time_reference: x.time_reference });
         }
         sources.push((src, name, span));
     }
     let mut out = Vec::new();
     for (_, kept, clip_start) in kept_passes {
+        let mut clips = Vec::new();
         for (src, name, span) in &sources {
             let Some(piece) = kept.intersect(span) else { continue };
             let cid = s.new_clip_id();
             let at = clip_start.saturating_add(piece.start - kept.start);
-            crate::edit::place_clip(s, tid, Clip::audio(cid, name.as_str(), *src, piece.start - span.start, at, piece.len()));
-            out.push(cid);
+            clips.push(Clip::audio(cid, name.as_str(), *src, piece.start - span.start, at, piece.len()));
         }
+        out.extend(place_take_clips(s, tid, clips, locks));
     }
     // Only a take nothing at all is placed from, whose files could all be read, is unused: a kept
     // take's other files stay with it.
     let unused = if sources.is_empty() && problems.is_empty() { unused } else { Vec::new() };
-    PlacedTake { clips: out, unused, problems, ..PlacedTake::default() }
+    PlacedTake { clips: out, unused, problems, placed, ..PlacedTake::default() }
 }
 
 /// [`place_take`] for a loop recording: the take's files that hold a kept pass (`kept_of` the
@@ -978,25 +1148,38 @@ fn place_take(
 /// from what was decoded: a pass it cuts short is kept only past its middle, as when recording
 /// stops (of any length when the pass was cut off). When no pass is kept (a loop take stopped before the middle of its first pass), the
 /// take's files are returned as unused, so a finished recording removes them; a kept take keeps
-/// them all.
+/// them all. A take that ends at a file that can't be read now, but may be later, keeps every pass it
+/// reached, since recovery goes on after what is placed now. In that recovery, the files placed
+/// before hold their place in the take, and only what the others hold of each pass is placed.
 fn place_loop_take(
     s: &mut Session,
     tid: TrackId,
     files: Vec<(TakeFile, Range)>,
-    kept_of: &dyn Fn(Samples) -> Vec<(Samples, Range, Samples)>,
+    kept_of: &dyn Fn(Samples, Ended) -> Vec<(Samples, Range, Samples)>,
+    ended: Ended,
     load: TakeLoad,
-    new_playlists: bool,
+    LoopOver { new_playlists, locks }: LoopOver<'_, '_>,
 ) -> PlacedTake {
     let hz = s.sample_rate.hz();
     let mut problems = Vec::new();
-    let mut kept_passes = kept_of(files.last().map_or(0, |(_, span)| span.end));
+    let mut kept_passes = kept_of(files.last().map_or(0, |(_, span)| span.end), ended);
+    let managed = files.first().is_some_and(|(f, _)| take_file(&f.recorded).1);
+    let goes_on = files.last().is_some_and(|(f, _)| f.goes_on);
+    let resumed = files.first().is_some_and(|(f, _)| f.resumes);
     // The takes are named after the take's first file, even one that holds only pre-roll.
     let stem = files.first().map_or("Take", |(f, _)| f.name.as_str()).to_string();
     let linked = files.iter().any(|(f, _)| f.link.is_some());
     let store = take_store(files.first().map_or(Path::new(""), |(f, _)| f.recorded.as_path()), linked);
     let mut decoded = Vec::new();
     let mut unused = Vec::new();
+    // The spans of the files in the session already, and of all that hold their place in the take.
+    let (mut done, mut held) = (Vec::new(), Vec::new());
     for (file, span) in files {
+        if file.placed {
+            done.push(span);
+            held.push(span);
+            continue;
+        }
         if !kept_passes.iter().any(|(_, kept, _)| kept.intersect(&span).is_some()) {
             unused.push(file.path);
             continue;
@@ -1010,28 +1193,87 @@ fn place_loop_take(
         };
         // (its passes stay within what it holds, should the header have said more)
         let span = Range::new(span.start, span.start.saturating_add(i64::try_from(buf.frames()).unwrap_or(0).min(span.len())));
-        decoded.push(LoopFile { path: file.path, buf, span, name: file.name, link: file.link, unsaved: file.unsaved });
+        held.push(span);
+        decoded.push(LoopFile { path: file.path, recorded: file.recorded, buf, span, name: file.name, link: file.link, unsaved: file.unsaved });
     }
-    // How far the decoded files run on from one to the next without a gap.
-    let mut covered = decoded.first().map_or(0, |f| f.span.start);
-    for f in &decoded {
-        if f.span.start != covered {
+    // How far the files run on from one to the next without a gap.
+    let mut covered = held.first().map_or(0, |span| span.start);
+    for span in &held {
+        if span.start != covered {
             break;
         }
-        covered = f.span.end;
+        covered = span.end;
     }
+    // (the drive of a take in the session's folder can also go after a file's length was read)
+    let goes_on = goes_on || problems.iter().any(|(path, _)| managed || crate::autosave::may_come_back(path));
     if kept_passes.last().is_some_and(|(_, kept, _)| kept.end > covered) {
-        kept_passes = kept_of(covered);
+        kept_passes = kept_of(covered, if goes_on { Ended::CutOff } else { ended });
     }
+    let kept_passes = without(kept_passes, &done);
     let unused = if decoded.is_empty() && problems.is_empty() { unused } else { Vec::new() };
-    let placed = place_loop_takes(s, tid, &stem, &store, decoded, &kept_passes, new_playlists, load.stream, MAX_IMPORT_SAMPLES);
+    let placed = place_loop_takes(
+        s,
+        tid,
+        &stem,
+        &store,
+        decoded,
+        &kept_passes,
+        LoopPlacing { new_playlists, goes_on, resumed },
+        load.stream,
+        MAX_IMPORT_SAMPLES,
+        locks,
+    );
     PlacedTake { unused, problems, ..placed }
+}
+
+/// `kept` (pass index, span of the take, timeline start) without what the files at `done` hold,
+/// which is in the session already: a pass one of them holds the middle of becomes two.
+fn without(mut kept: Vec<(Samples, Range, Samples)>, done: &[Range]) -> Vec<(Samples, Range, Samples)> {
+    for done in done {
+        let rest = |(index, span, at): (Samples, Range, Samples)| {
+            let left = move |from: Samples, to: Samples| (from < to).then(|| (index, Range::new(from, to), at.saturating_add(from - span.start)));
+            [left(span.start, span.end.min(done.start)), left(span.start.max(done.end), span.end)].into_iter().flatten()
+        };
+        kept = kept.into_iter().flat_map(rest).collect();
+    }
+    kept
+}
+
+/// What a loop take's passes go over: whether each earlier take also goes on a playlist of its own, and what is
+/// done with a take that would change an edit-locked clip.
+struct LoopOver<'a, 'b> {
+    new_playlists: bool,
+    locks: &'a mut TakesOverLocked<'b>,
+}
+
+/// How a loop take's passes go on playlists.
+#[derive(Clone, Copy)]
+struct LoopPlacing {
+    /// Each take but the last also goes on a new playlist of its own.
+    new_playlists: bool,
+    /// The take goes on in a file that couldn't be read, which recovery can place later: every file
+    /// placed from now becomes a source, which tells recovery that it is in the session.
+    goes_on: bool,
+    /// Part of the take was placed before. That can have been edited since, or undone and something
+    /// else put there: the last take goes on a playlist of its own, and the numbers go on after those
+    /// in the session.
+    resumed: bool,
+}
+
+/// The highest number a take named after `stem` has in `s` ([`place_loop_takes`]).
+fn last_take_number(s: &Session, stem: &str) -> usize {
+    let number = |name: &str| {
+        let digits = name.strip_prefix(stem)?.strip_prefix('-')?.split('-').next()?;
+        digits.parse().ok().filter(|n| format!("{n:02}") == digits)
+    };
+    s.sources.iter().filter_map(|src| number(&src.name)).max().unwrap_or(0)
 }
 
 /// One decoded file of a loop take: its audio at the session's rate, the span of the take it
 /// holds, and how its source is registered (as its [`TakeFile`] says).
 struct LoopFile {
     path: PathBuf,
+    recorded: PathBuf,
     buf: AudioBuffer,
     span: Range,
     name: String,
@@ -1101,9 +1343,10 @@ fn place_loop_takes(
     store: &TakeStore,
     decoded: Vec<LoopFile>,
     kept: &[(Samples, Range, Samples)],
-    new_playlists: bool,
+    LoopPlacing { new_playlists, goes_on, resumed }: LoopPlacing,
     stream: bool,
     limit: usize,
+    locks: &mut TakesOverLocked<'_>,
 ) -> PlacedTake {
     let mut problems = Vec::new();
     let hz = s.sample_rate.hz();
@@ -1111,6 +1354,7 @@ fn place_loop_takes(
     let dir = decoded.first().and_then(|f| f.path.parent());
     let mut takes = Vec::new();
     let mut take_sources = Vec::new();
+    let mut number = if resumed { last_take_number(s, stem) } else { 0 };
     for (_, pass, at) in kept {
         let mut audio = vec![Vec::new(); channels];
         let mut pieces = Vec::new();
@@ -1133,8 +1377,8 @@ fn place_loop_takes(
         if end - pass.start <= 0 {
             continue;
         }
-        let number = takes.len() + 1;
-        let take = format!("{stem}-{number:02}");
+        number += 1;
+        let mut take = format!("{stem}-{number:02}");
         // At most this many frames to a file, so each loads again; the last file holds the rest.
         let most = (limit / channels.max(1)).max(1);
         let mut part = 0;
@@ -1142,7 +1386,7 @@ fn place_loop_takes(
         while from < audio.first().map_or(0, Vec::len) {
             let to = from.saturating_add(most);
             part += 1;
-            let name = if part == 1 { take.clone() } else { format!("{take}-{part}") };
+            let mut name = if part == 1 { take.clone() } else { format!("{take}-{part}") };
             let buf =
                 AudioBuffer { sample_rate: hz, channels: audio.iter().map(|c| c.get(from..to.min(c.len())).unwrap_or_default().to_vec()).collect() };
             // (where the take's first sample belongs, as the stamp of a take file says)
@@ -1157,8 +1401,16 @@ fn place_loop_takes(
                 }
                 #[cfg(any(unix, windows))]
                 TakeStore::MediaFolder(folder, wave) => {
-                    let link =
-                        publish_loop_take(folder, wave, (number, part), &name, &buf, stamp).inspect_err(|err| problems.push(err.to_string())).ok();
+                    let mut link = publish_loop_take(folder, wave, (number, part), &name, &buf, stamp.clone());
+                    // A take of the part that was undone can have the number, with other audio.
+                    while resumed && part == 1 && link.is_err() && super::file_found(loop_take_wave(folder, wave, (number, part), &name).path(folder))
+                    {
+                        number += 1;
+                        take = format!("{stem}-{number:02}");
+                        name.clone_from(&take);
+                        link = publish_loop_take(folder, wave, (number, part), &name, &buf, stamp.clone());
+                    }
+                    let link = link.inspect_err(|err| problems.push(err.to_string())).ok();
                     (link.as_ref().map(|l| l.path.clone()), link)
                 }
                 #[cfg(any(unix, windows))]
@@ -1182,9 +1434,11 @@ fn place_loop_takes(
         }
         takes.push((take, pieces));
     }
-    // The takes that go on a playlist: every one with new playlists, the last one otherwise.
-    let first_on_playlist = if new_playlists { 0 } else { takes.len().saturating_sub(1) };
+    // The takes whose files become sources: every one with new playlists or when the take goes on, the
+    // last one otherwise.
+    let first_on_playlist = if new_playlists || goes_on { 0 } else { takes.len().saturating_sub(1) };
     let mut recorder = Vec::new();
+    let mut placed = Vec::new();
     for (file, f) in decoded.into_iter().enumerate() {
         // Stamped so that the latest pass cut from it goes back to where it was played.
         let cut = takes.get(first_on_playlist..).unwrap_or_default().iter().flat_map(|(_, pieces)| pieces).rfind(|p| p.file == file);
@@ -1197,9 +1451,11 @@ fn place_loop_takes(
                 x.name = f.name;
                 x.unsaved = f.unsaved;
                 x.time_reference = stamp.time_reference;
-                if let Some(link) = f.link {
-                    link.attach(x);
+                match f.link {
+                    Some(link) => link.attach(x),
+                    None => x.original_media_identity = recording_identity(&f.recorded),
                 }
+                placed.push(PlacedFile { path: f.recorded, source: src, frames: x.frames, time_reference: x.time_reference });
             }
             src
         }));
@@ -1214,10 +1470,13 @@ fn place_loop_takes(
     let mut out = Vec::new();
     let mut playlists = Vec::new();
     if let Some(((last, pieces), earlier)) = takes.split_last() {
-        for clip in clips_of(s, last, pieces) {
-            out.push(clip.id);
-            crate::edit::place_clip(s, tid, clip);
+        if resumed && let Some(t) = s.track_mut(tid) {
+            t.playlists.push(soundcraft_model::Playlist::new(crate::cmd::more_util::new_playlist_name(t)));
+            let last = t.playlists.len() - 1;
+            crate::cmd::more_util::activate_playlist(s, tid, last);
         }
+        let clips = clips_of(s, last, pieces);
+        out.extend(place_take_clips(s, tid, clips, locks));
         if new_playlists {
             for (name, pieces) in earlier {
                 playlists.push(clips_of(s, name, pieces));
@@ -1231,6 +1490,7 @@ fn place_loop_takes(
         take_sources,
         recorder_sources: recorder.into_iter().flatten().collect(),
         playlists,
+        placed,
         ..PlacedTake::default()
     }
 }
@@ -1239,7 +1499,27 @@ fn place_loop_takes(
 /// stream and may be read.
 fn streamed_take(path: &Path, hz: u32) -> Option<Arc<SourceAudio>> {
     crate::file_access::check_read(path).ok()?;
-    super::session::stream_file(path, hz, None).ok().flatten()
+    super::session::stream_file(path, hz, super::session::stream_min_samples(), None).ok().flatten()
+}
+
+/// What [`publish_loop_take`] writes: file `part` of take `number` of the one recorded as `wave`, named `name`.
+#[cfg(any(unix, windows))]
+fn loop_take_wave(
+    folder: &Path,
+    wave: &craft_media_catalog::ManagedWave,
+    (number, part): (usize, usize),
+    name: &str,
+) -> craft_media_catalog::ManagedWave {
+    let own = wave.part(number).part(part);
+    // Its file is named as the take is: a capture's name holds an identity and a stem, so the
+    // stem is swapped there.
+    let capture_path = own.capture_path(folder);
+    capture_path
+        .file_name()
+        .and_then(OsStr::to_str)
+        .and_then(|file| file.strip_suffix(&format!("{}.wav", own.stem())))
+        .and_then(|identity| craft_media_catalog::ManagedWave::from_capture(&folder.join(format!("{identity}{name}.wav"))))
+        .unwrap_or(own)
 }
 
 /// Write a loop take into Media Folder `folder` as a recording: file `part` of take `number` of
@@ -1254,16 +1534,7 @@ fn publish_loop_take(
     buf: &AudioBuffer,
     stamp: craft_audio::BwfInfo,
 ) -> Result<Link, EngineError> {
-    let own = wave.part(number).part(part);
-    // Its file is named as the take is: a capture's name holds an identity and a stem, so the
-    // stem is swapped there.
-    let capture_path = own.capture_path(folder);
-    let named = capture_path
-        .file_name()
-        .and_then(OsStr::to_str)
-        .and_then(|file| file.strip_suffix(&format!("{}.wav", own.stem())))
-        .and_then(|identity| craft_media_catalog::ManagedWave::from_capture(&folder.join(format!("{identity}{name}.wav"))))
-        .unwrap_or(own);
+    let named = loop_take_wave(folder, wave, (number, part), name);
     let path = named.path(folder);
     Link::storable(&path)?;
     crate::file_access::check_write(&path).map_err(EngineError::Io)?;
@@ -1277,9 +1548,7 @@ fn publish_loop_take(
 /// over another file: an existing one is used only if it holds these very samples (a recovered
 /// recording placed again). Returns the file's path.
 fn write_take_audio(dir: &Path, name: &str, buf: &AudioBuffer) -> Result<String, EngineError> {
-    let opts = craft_audio::EncodeOptions::new(craft_audio::EncodeFormat::Wav).with_bit_depth(craft_audio::BitDepth::Float32);
-    let bytes = craft_audio::encode(buf, &opts).map_err(|err| EngineError::Io(format!("{}: {err}", dir.join(name).display())))?;
-    let (file, _) = super::store_wav(dir, name, &bytes, &|_| false, &mut |_, _| ())?;
+    let (file, _) = super::store_wav(dir, name, buf, &|_| false, &mut |_, _| ())?;
     Ok(dir.join(file).to_string_lossy().into_owned())
 }
 
@@ -1346,6 +1615,23 @@ pub fn live_span(start: Samples, pass: Option<Samples>, punch: Option<Range>, le
     let span = Range::new(origin, origin.saturating_add(len));
     let range = punch.unwrap_or_else(|| Range::new(if pass.is_some() { loop_start.max(0) } else { 0 }, span.end.max(0)));
     Some((origin, span.intersect(&range)?))
+}
+
+/// [`live_span`] for a take placed with a measured `lead` (the take's first sample precedes `start` by
+/// that much, or follows it when negative): just the pass under way when loop recording in passes of
+/// `pass` that start at `start`, within the `punch` range. `lead` is [`Recording::placement_offset`],
+/// plus any pre-roll when `start` is a loop's start rather than the record start.
+/// Returns the timeline position of its first captured sample and the span it covers.
+pub fn live_span_placed(start: Samples, lead: Samples, pass: Option<Samples>, punch: Option<Range>, len: Samples) -> Option<(Samples, Range)> {
+    let pass = pass.filter(|p| *p > 0);
+    let skip = lead.clamp(0, len.max(0));
+    let delay = lead.saturating_neg().max(0);
+    let delay = pass.map_or(delay, |p| delay % p);
+    // How far the placed frames reach from `start`, counting the late start of the first pass.
+    let reach = len.saturating_sub(skip).saturating_add(delay);
+    let pass_start = start.saturating_sub(pass.map_or(0, |p| reach / p * p));
+    let span = Range::new(start.max(pass_start.saturating_add(delay)), pass_start.saturating_add(reach));
+    Some((pass_start.saturating_add(delay).saturating_sub(skip), span.intersect(&punch.unwrap_or(span))?))
 }
 
 #[cfg(test)]
@@ -1434,6 +1720,7 @@ mod record_tests {
             rate: 48_000,
             takes: Vec::new(),
             new_playlists: false,
+            placed: Vec::new(),
         };
         place_recording(&mut e, &plan, vec![(vox, take)]);
         let t = |n: &str, start, len, at| (n.to_string(), start, len, at);
@@ -1567,7 +1854,7 @@ mod record_tests {
     }
 
     /// The bus called `name`.
-    fn bus(e: &Engine, name: &str) -> BusId {
+    fn bus(e: &Engine, name: &str) -> soundcraft_model::BusId {
         e.session().busses.iter().find(|b| b.name == name).unwrap().id
     }
 
@@ -1594,11 +1881,20 @@ mod record_tests {
             .map(|(track, name, bus)| {
                 let path = dir.path().join(name);
                 write_take(&path, 1_000);
-                Take { track, path, channels: 1, bus }
+                Take { track, path, channels: 1, bus, input_offset: 0 }
             })
             .collect();
-        let plan =
-            Recording { start: 1_000, pass: None, punch: None, placement_offset: 100, record_offset: 50, rate: 48_000, takes, new_playlists: false };
+        let plan = Recording {
+            start: 1_000,
+            pass: None,
+            punch: None,
+            placement_offset: 100,
+            record_offset: 50,
+            rate: 48_000,
+            takes,
+            new_playlists: false,
+            placed: Vec::new(),
+        };
         let files = plan.takes.iter().map(|t| (t.track, t.path.clone())).collect();
         finish_recording(&mut e, &plan, files);
         let placed = |track| {
@@ -1609,6 +1905,22 @@ mod record_tests {
         assert_eq!(placed(print), (1_000, 1_000, 0));
     }
 
+    /// An armed audio track on an instrument's extra output records that output, not a channel of the input device (#1549).
+    #[test]
+    fn a_take_of_an_instruments_output_needs_no_device() {
+        let dir = std::env::temp_dir().join(format!("soundcraft-inst-take-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let mut e = Engine::default();
+        let inst = e.execute("track.new", &json!({"kind": "instrument", "name": "Kit"})).unwrap()["tracks"][0].as_u64().unwrap();
+        let kit = e.execute("track.new", &json!({"name": "KitPrint", "format": "stereo"})).unwrap()["tracks"][0].as_u64().unwrap();
+        e.execute("track.input", &json!({"tracks": [kit], "input": format!("inst:{inst}:1")})).unwrap();
+        e.execute("mix.record_arm", &json!({"tracks": [kit], "value": true})).unwrap();
+        let from = TakePlan::Bus(Route::Instrument { track: TrackId(inst), bus: 1 }, ChannelFormat::Stereo);
+        assert_eq!(plan_takes(&e, &dir, 0).unwrap(), vec![(TrackId(kit), from, dir.join("Audio Files/KitPrint_01.wav"))]);
+        assert_eq!(track_beyond_input(&e, 1), None, "a stereo take needs no stereo input");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     /// It recorded hardware input 1.
     #[test]
     fn a_track_whose_input_is_a_bus_records_that_bus_in_its_own_format() {
@@ -1617,11 +1929,18 @@ mod record_tests {
         let mono = armed(&mut e, "Mono", "mono", "Mix");
         let mic = armed(&mut e, "Mic", "mono", "In 2");
         let mix = bus(&e, "Mix");
-        let takes =
-            [(vox, TakePlan::Bus(mix, ChannelFormat::Stereo)), (mono, TakePlan::Bus(mix, ChannelFormat::Mono)), (mic, TakePlan::Input(vec![1]))];
+        let takes = [
+            (vox, TakePlan::Bus(Route::Bus(mix), ChannelFormat::Stereo)),
+            (mono, TakePlan::Bus(Route::Bus(mix), ChannelFormat::Mono)),
+            (mic, TakePlan::Input(vec![1])),
+        ];
         assert_eq!(planned(&e), takes);
         assert_eq!(takes.map(|(_, from)| from.channels()), [2, 1, 1]);
-        assert_eq!(TakePlan::Bus(mix, ChannelFormat::Ambisonics(8)).channels(), soundcraft_mix::MAX_CHANNELS, "as many as the mixer makes");
+        assert_eq!(
+            TakePlan::Bus(Route::Bus(mix), ChannelFormat::Ambisonics(8)).channels(),
+            soundcraft_mix::MAX_CHANNELS,
+            "as many as the mixer makes"
+        );
     }
 
     /// Only a damaged session has such an input: deleting a bus takes its tracks off it.
@@ -1664,7 +1983,7 @@ mod record_tests {
         let (mut e, vox) = routed(&[("audio", "In 1", "Mix"), ("aux", "Next", "main")]);
         e.execute("track.output", &json!({"tracks": [vox.0], "output": "Next"})).unwrap();
         let other = armed(&mut e, "Other", "stereo", "Mix");
-        let mix = TakePlan::Bus(bus(&e, "Mix"), ChannelFormat::Stereo);
+        let mix = TakePlan::Bus(Route::Bus(bus(&e, "Mix")), ChannelFormat::Stereo);
         assert_eq!(planned(&e), [(vox, mix.clone()), (other, mix)]);
         assert_eq!(refused_takes(e.session()), [""; 0]);
     }
@@ -1802,6 +2121,7 @@ mod record_tests {
             rate: 48_000,
             takes: vec![],
             new_playlists,
+            placed: Vec::new(),
         };
         place_recording(&mut e, &plan, vec![(vox, take)]);
         (e, vox, ramp(len), dir)
@@ -1852,6 +2172,7 @@ mod record_tests {
             rate: 48_000,
             takes: vec![],
             new_playlists: false,
+            placed: Vec::new(),
         };
         let placed = place_recording(&mut e, &plan, vec![(vox, take)]);
         assert_eq!(passes(&e, vox), [vec![("Vox_01-01".to_string(), 1_000, 400, 300)]]);
@@ -1951,8 +2272,9 @@ mod record_tests {
             placement_offset: 0,
             record_offset: 0,
             rate: 48_000,
-            takes: vec![Take { track: vox, path: take.clone(), channels: 1, bus: false }],
+            takes: vec![Take { track: vox, path: take.clone(), channels: 1, bus: false, input_offset: 0 }],
             new_playlists: false,
+            placed: Vec::new(),
         };
         place_recording(&mut e, &plan, vec![(vox, take)]);
         let clips: Vec<_> = e.session().track(vox).unwrap().clips().iter().map(|c| (c.start, c.length, c.source_offset())).collect();
@@ -2041,8 +2363,9 @@ mod record_tests {
             placement_offset: 0,
             record_offset: 0,
             rate: 48_000,
-            takes: vec![Take { track: vox, path: take.clone(), channels: 1, bus: false }],
+            takes: vec![Take { track: vox, path: take.clone(), channels: 1, bus: false, input_offset: 0 }],
             new_playlists: false,
+            placed: Vec::new(),
         };
         let placed = place_recording(&mut e, &plan, vec![(vox, take)]);
         assert!(placed.clips.is_empty());
@@ -2069,8 +2392,9 @@ mod record_tests {
             placement_offset: 0,
             record_offset: 0,
             rate: 48_000,
-            takes: vec![Take { track: vox, path: path.to_path_buf(), channels: 1, bus: false }],
+            takes: vec![Take { track: vox, path: path.to_path_buf(), channels: 1, bus: false, input_offset: 0 }],
             new_playlists: false,
+            placed: Vec::new(),
         };
 
         // Stopped 2,000 samples into a pre-roll that runs from 1,000 to the punch-in at 5,000.
@@ -2111,8 +2435,9 @@ mod record_tests {
             placement_offset: 0,
             record_offset: 0,
             rate: 48_000,
-            takes: vec![Take { track: vox, path: path.to_path_buf(), channels: 1, bus: false }],
+            takes: vec![Take { track: vox, path: path.to_path_buf(), channels: 1, bus: false, input_offset: 0 }],
             new_playlists: false,
+            placed: Vec::new(),
         };
         let lengths = |e: &Engine| {
             e.session().track(vox).unwrap().playlists.iter().flat_map(|p| p.clips.iter().map(|c| (c.start, c.length))).collect::<Vec<_>>()
@@ -2167,8 +2492,9 @@ mod record_tests {
             placement_offset: 0,
             record_offset: 0,
             rate: 48_000,
-            takes: vec![Take { track: vox, path: first.clone(), channels: 1, bus: false }],
+            takes: vec![Take { track: vox, path: first.clone(), channels: 1, bus: false, input_offset: 0 }],
             new_playlists: false,
+            placed: Vec::new(),
         };
         assert_eq!(finish_recording(&mut e, &plan, vec![(vox, first.clone()), (vox, part.clone())]).clips.len(), 1);
         assert!(first.exists() && part.exists(), "both files of the kept take stay");
@@ -2192,8 +2518,9 @@ mod record_tests {
             placement_offset: measured - record_offset,
             record_offset,
             rate: 48_000,
-            takes: vec![Take { track: vox, path: path.to_path_buf(), channels: 1, bus: false }],
+            takes: vec![Take { track: vox, path: path.to_path_buf(), channels: 1, bus: false, input_offset: 0 }],
             new_playlists: false,
+            placed: Vec::new(),
         };
         let early = dir.join("Vox_01.wav");
         write_take(&early, 1_000);
@@ -2210,6 +2537,15 @@ mod record_tests {
         write_take(&empty, 0);
         let done = finish_recording(&mut e, &plan(0, -1_000, &empty), vec![(vox, empty.clone())]);
         assert!(done.clips.is_empty() && done.kept_for_offset.is_empty(), "a take that held nothing is not blamed on the offset");
+
+        // The take's input offset counts with the record offset: -400 with -600 moves it all.
+        let by_input = dir.join("Vox_05.wav");
+        write_take(&by_input, 1_000);
+        let mut moved = plan(0, -600, &by_input);
+        moved.takes[0].input_offset = -400;
+        let done = finish_recording(&mut e, &moved, vec![(vox, by_input.clone())]);
+        assert!(done.clips.is_empty() && done.kept_for_offset == [by_input.clone()], "the two offsets moved the whole take before the record start");
+        assert!(by_input.exists(), "its file stays: a mistyped pair of offsets must not cost the recording");
 
         // The devices' timing alone put it all before the start: it held only what came before
         // playback reached the record start, as a pre-roll stop does, and is removed.
@@ -2238,8 +2574,9 @@ mod record_tests {
             placement_offset: -record_offset,
             record_offset,
             rate: 48_000,
-            takes: vec![Take { track: vox, path: path.to_path_buf(), channels: 1, bus: false }],
+            takes: vec![Take { track: vox, path: path.to_path_buf(), channels: 1, bus: false, input_offset: 0 }],
             new_playlists: false,
+            placed: Vec::new(),
         };
         // A 1 s punch from the punch-in.
         let punch = dir.join("Audio Files/Vox_01.wav");
@@ -2279,6 +2616,65 @@ mod record_tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+    /// A punch moved out by its input's offset, alone or added to the record offset (192,000
+    /// together, 4 s at 48 kHz), keeps its file; a pre-roll stop with an input offset is still
+    /// removed. Only the take that lost its audio is reported.
+    #[test]
+    fn a_punch_moved_out_by_both_offsets_keeps_its_file() {
+        let dir = std::env::temp_dir().join(format!("soundcraft-take-input-offset-kept-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let mut e = Engine::default();
+        let vox = armed(&mut e, "Vox", "mono", "In 1");
+        let gtr = armed(&mut e, "Gtr", "mono", "In 2");
+        let plan = |start: Samples, record_offset: Samples, takes: Vec<Take>| Recording {
+            start,
+            pass: None,
+            punch: Some(Range::new(48_000, 240_000)),
+            placement_offset: -record_offset,
+            record_offset,
+            rate: 48_000,
+            takes,
+            new_playlists: false,
+            placed: Vec::new(),
+        };
+        let take = |track, path: &Path, input_offset| Take { track, path: path.to_path_buf(), channels: 1, bus: false, input_offset };
+        // A 3 s punch from the punch-in, its input at +96,000 on top of a +96,000 record offset:
+        // it lands 4 s late, past the punch range. The guitar's input has none and keeps its punch.
+        let (v, g) = (dir.join("Audio Files/Vox_01.wav"), dir.join("Audio Files/Gtr_01.wav"));
+        write_take(&v, 144_000);
+        write_take(&g, 144_000);
+        let both = plan(48_000, 96_000, vec![take(vox, &v, 96_000), take(gtr, &g, 0)]);
+        let done = finish_recording(&mut e, &both, vec![(vox, v.clone()), (gtr, g.clone())]);
+        assert_eq!(done.clips.len(), 1, "the guitar's take is placed");
+        assert_eq!(done.kept_for_offset, vec![v.clone()], "only the vocal's is reported");
+        assert!(v.exists() && g.exists());
+
+        // The input offset alone moves a 1 s punch at the end of the range out.
+        let alone = dir.join("Audio Files/Vox_02.wav");
+        write_take(&alone, 48_000);
+        let done = finish_recording(&mut e, &plan(192_000, 0, vec![take(vox, &alone, 96_000)]), vec![(vox, alone.clone())]);
+        assert!(done.clips.is_empty() && done.kept_for_offset == [alone.clone()] && alone.exists());
+
+        // Stopped in the pre-roll: before the punch-in with the offsets or without them.
+        let preroll = dir.join("Audio Files/Vox_03.wav");
+        write_take(&preroll, 20_000);
+        let done = finish_recording(&mut e, &plan(0, 5_000, vec![take(vox, &preroll, 5_000)]), vec![(vox, preroll.clone())]);
+        assert!(done.clips.is_empty() && done.kept_for_offset.is_empty());
+        assert!(!preroll.exists(), "a pre-roll stop still cleans up");
+
+        // Stopped 0.5 s before the punch-in with the input at -96,000: the tail kept the input
+        // open 96,000 samples longer, and the Stop cut the punch range to nothing at the
+        // punch-in, so the tail doesn't count as audio the take would have kept without it.
+        let tailed = dir.join("Audio Files/Vox_04.wav");
+        write_take(&tailed, 120_000);
+        let mut stopped = plan(0, 0, vec![take(vox, &tailed, -96_000)]);
+        stopped.punch = Some(Range::new(48_000, 48_000));
+        let done = finish_recording(&mut e, &stopped, vec![(vox, tailed.clone())]);
+        assert!(done.clips.is_empty() && done.kept_for_offset.is_empty());
+        assert!(!tailed.exists(), "a pre-roll stop with a negative input offset still cleans up");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     /// A loop recording that a negative record offset (-96,000) moves past every pass it held keeps
     /// no pass, but would have kept one without the offset: its file stays and the take is
     /// reported.
@@ -2295,8 +2691,9 @@ mod record_tests {
             placement_offset: -record_offset,
             record_offset,
             rate: 48_000,
-            takes: vec![Take { track: vox, path: path.to_path_buf(), channels: 1, bus: false }],
+            takes: vec![Take { track: vox, path: path.to_path_buf(), channels: 1, bus: false, input_offset: 0 }],
             new_playlists: false,
+            placed: Vec::new(),
         };
         // Stopped 1.9 s in: a pass and most of a second.
         let looped = dir.join("Audio Files/Vox_01.wav");
@@ -2406,8 +2803,9 @@ mod record_tests {
             placement_offset: 0,
             record_offset: 0,
             rate: 48_000,
-            takes: vec![Take { track: vox, path: take.clone(), channels: 1, bus: false }],
+            takes: vec![Take { track: vox, path: take.clone(), channels: 1, bus: false, input_offset: 0 }],
             new_playlists: false,
+            placed: Vec::new(),
         };
         assert!(finish_recording(&mut e, &plan, vec![(vox, take.clone())]).clips.is_empty());
         assert!(take.exists(), "the file the source names stays");
@@ -2430,8 +2828,9 @@ mod record_tests {
             placement_offset: 0,
             record_offset: 0,
             rate: 48_000,
-            takes: vec![Take { track: vox, path: take.clone(), channels: 1, bus: false }],
+            takes: vec![Take { track: vox, path: take.clone(), channels: 1, bus: false, input_offset: 0 }],
             new_playlists: false,
+            placed: Vec::new(),
         };
         e.execute("track.delete", &json!({"tracks": [vox.0]})).unwrap();
         assert!(finish_recording(&mut e, &plan, vec![(vox, take.clone())]).clips.is_empty());
@@ -2465,8 +2864,9 @@ mod record_tests {
             placement_offset: 0,
             record_offset: 0,
             rate: 48_000,
-            takes: vec![Take { track: vox, path: take.clone(), channels: 1, bus: false }],
+            takes: vec![Take { track: vox, path: take.clone(), channels: 1, bus: false, input_offset: 0 }],
             new_playlists: false,
+            placed: Vec::new(),
         };
         e.execute("track.delete", &json!({"tracks": [vox.0]})).unwrap();
         assert!(finish_recording(&mut e, &plan, vec![(vox, take.clone())]).clips.is_empty());
@@ -2510,10 +2910,11 @@ mod record_tests {
             record_offset: 0,
             rate: 48_000,
             takes: vec![
-                Take { track: vox, path: saved.clone(), channels: 1, bus: false },
-                Take { track: bass, path: early.clone(), channels: 1, bus: false },
+                Take { track: vox, path: saved.clone(), channels: 1, bus: false, input_offset: 0 },
+                Take { track: bass, path: early.clone(), channels: 1, bus: false, input_offset: 0 },
             ],
             new_playlists: false,
+            placed: Vec::new(),
         };
         // With one Undo level, deleting the tracks pushes the step that dropped the source out.
         e.execute("track.delete", &json!({"tracks": [vox.0, bass.0]})).unwrap();
@@ -2552,8 +2953,9 @@ mod record_tests {
             placement_offset: 0,
             record_offset: 0,
             rate: 48_000,
-            takes: vec![Take { track: vox, path: take.clone(), channels: 1, bus: false }],
+            takes: vec![Take { track: vox, path: take.clone(), channels: 1, bus: false, input_offset: 0 }],
             new_playlists: false,
+            placed: Vec::new(),
         };
         e.execute("track.delete", &json!({"tracks": [vox.0]})).unwrap();
         assert!(finish_recording(&mut e, &plan, vec![(vox, take.clone())]).clips.is_empty());
@@ -2600,6 +3002,7 @@ mod record_tests {
             rate: 48_000,
             takes: Vec::new(),
             new_playlists: false,
+            placed: Vec::new(),
         };
         place_recording(&mut e, &plan, takes);
         assert_eq!(passes(&e, vox), [vec![("Vox_01".into(), 1_800, 200, 800), ("Vox_01-2".into(), 2_000, 200, 0)]]);
@@ -2635,7 +3038,17 @@ mod record_tests {
             let mut e = Engine::default();
             let vox = armed(&mut e, "Vox", "mono", "In 1");
             e.execute("setup.current_timecode", &json!({"timecode": "01:00:00:00"})).unwrap();
-            let plan = Recording { start: 96_000, pass, punch, placement_offset, record_offset, rate, takes: Vec::new(), new_playlists: false };
+            let plan = Recording {
+                start: 96_000,
+                pass,
+                punch,
+                placement_offset,
+                record_offset,
+                rate,
+                takes: Vec::new(),
+                new_playlists: false,
+                placed: Vec::new(),
+            };
             place_recording(&mut e, &plan, files.iter().map(|f| (vox, f.clone())).collect());
             let s = e.session();
             assert_eq!(s.format_position(0, soundcraft_time::TimeFormat::Timecode), "01:00:00:00");
@@ -2701,6 +3114,7 @@ mod record_tests {
             rate: 48_000,
             takes: vec![],
             new_playlists: false,
+            placed: Vec::new(),
         };
         place_recording(&mut e, &plan, files.iter().map(|f| (vox, f.clone())).collect());
         assert_eq!(passes(&e, vox), [vec![("Vox_01-03".to_string(), 1_000, 400, 800)]]);
@@ -2738,6 +3152,7 @@ mod record_tests {
         let vox = armed(&mut e, "Vox", "mono", "In 1");
         let recorded = ramp(1_200);
         let file = |name: &str, audio: &[f32], from| LoopFile {
+            recorded: PathBuf::new(),
             path: dir.join("Audio Files").join(format!("{name}.wav")),
             buf: AudioBuffer { sample_rate: 48_000, channels: vec![audio.to_vec()] },
             span: Range::new(from, from + audio.len() as i64),
@@ -2748,7 +3163,18 @@ mod record_tests {
         // Two recorder files, each within the limit; the pass runs across both.
         let decoded = vec![file("Vox_01", &recorded[..600], 0), file("Vox_01-2", &recorded[600..], 600)];
         let kept = [(0, Range::new(0, 1_000), 5_000)];
-        let placed = place_loop_takes(e.session_mut(), vox, "Vox_01", &TakeStore::Beside, decoded, &kept, true, false, 400);
+        let placed = place_loop_takes(
+            e.session_mut(),
+            vox,
+            "Vox_01",
+            &TakeStore::Beside,
+            decoded,
+            &kept,
+            LoopPlacing { new_playlists: true, goes_on: false, resumed: false },
+            false,
+            400,
+            &mut TakesOverLocked::keep(&mut LockedTakes::default()),
+        );
         assert!(placed.write_errors.is_empty(), "{:?}", placed.write_errors);
         assert_eq!(placed.loop_takes, 1, "one pass is one take, however many files it is kept in");
         let s = e.session();
@@ -2817,6 +3243,7 @@ mod record_tests {
             rate: 48_000,
             takes: Vec::new(),
             new_playlists: false,
+            placed: Vec::new(),
         };
         place_recording(&mut e, &plan, takes);
         assert_eq!(heard(&e, vox), [vec![0.2, 0.3]]);
@@ -2851,6 +3278,7 @@ mod record_tests {
             rate: 48_000,
             takes: Vec::new(),
             new_playlists: false,
+            placed: Vec::new(),
         };
         place_recording(&mut e, &plan, takes);
         assert_eq!(passes(&e, vox), [vec![("Vox_01".into(), 500, 500, 500)]]);
@@ -2907,6 +3335,7 @@ mod record_tests {
             TakeLoad { quality: SrcQuality::Better, stream: true },
             false,
             Ended::Stopped,
+            &mut TakesOverLocked::keep(&mut LockedTakes::default()),
         );
         assert_eq!((placed.clips.len(), placed.problems), (2, Vec::new()), "the third file is outside the punch: never read");
         assert_eq!(heard(&e, vox), [vec![0.1, 0.2]]);
@@ -2927,6 +3356,7 @@ mod record_tests {
             TakeLoad { quality: SrcQuality::Better, stream: true },
             false,
             Ended::Stopped,
+            &mut TakesOverLocked::keep(&mut LockedTakes::default()),
         );
         assert_eq!(placed.clips.len(), 1, "the take ends at the file that can't be decoded");
         let problems = placed.problems;
@@ -2968,6 +3398,7 @@ mod record_tests {
                 TakeLoad { quality: SrcQuality::Better, stream: false },
                 false,
                 Ended::Stopped,
+                &mut TakesOverLocked::keep(&mut LockedTakes::default()),
             );
             assert!(placed.problems.len() == 1 && placed.problems[0].1.contains("Vox_01-2.wav"), "{:?}", placed.problems);
             let takes: Vec<_> = loop_takes(&e, "Vox_01").into_iter().map(|(n, a)| (n, a.len())).collect();
@@ -3001,6 +3432,7 @@ mod record_tests {
             rate: 48_000,
             takes: vec![],
             new_playlists: false,
+            placed: Vec::new(),
         };
         let placed = place_recording(&mut e, &plan, vec![(vox, vox_take), (gtr, dir.join("Audio Files/Gtr_01.wav"))]);
         assert_eq!(placed.loop_takes, 3, "Vox placed three takes; Gtr's file is missing");
@@ -3038,6 +3470,7 @@ mod record_tests {
             rate: 48_000,
             takes: vec![],
             new_playlists: false,
+            placed: Vec::new(),
         };
         let placed = place_recording(&mut e, &plan, vec![(vox, take)]);
         std::fs::set_permissions(&folder, std::fs::Permissions::from_mode(0o755)).unwrap();
@@ -3092,6 +3525,7 @@ mod record_tests {
             rate: 48_000,
             takes: Vec::new(),
             new_playlists: false,
+            placed: Vec::new(),
         };
         place_recording(&mut e, &plan, vec![(vox, path.clone())]);
         assert!(last_take(&e).1, "a punched take plays from its file too");
@@ -3148,6 +3582,7 @@ mod record_tests {
                 rate: 48_000,
                 takes: Vec::new(),
                 new_playlists: false,
+                placed: Vec::new(),
             };
             place_recording(&mut e, &plan, vec![(vox, path.clone())]);
             assert!(last_take(&e).1, "offset {offset}: the moved take plays from its file");
@@ -3187,6 +3622,7 @@ mod record_tests {
                 rate: 48_000,
                 takes: Vec::new(),
                 new_playlists: false,
+                placed: Vec::new(),
             };
             place_recording(&mut e, &plan, vec![(vox, path.clone())]);
             assert!(last_take(&e).1, "offset {offset}: the take plays from its file");
@@ -3195,6 +3631,128 @@ mod record_tests {
             e.execute("edit.undo", &json!({})).unwrap();
         }
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A take file of `frames` samples, silent but for one pulse at `pulse`.
+    fn write_pulse(path: &Path, frames: usize, pulse: usize) {
+        let mut bytes = craft_audio::wav_float_header(48_000, 1, frames as u64).unwrap();
+        bytes.extend((0..frames).flat_map(|i| if i == pulse { 0.5f32 } else { 0.0 }.to_le_bytes()));
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(path, bytes).unwrap();
+    }
+
+    /// Where the pulse in the first clip on `track` plays on the timeline.
+    fn pulse_at(e: &Engine, track: TrackId, pulse: Samples) -> Samples {
+        let (_, start, _, source_offset) = passes(e, track)[0][0].clone();
+        start + pulse - source_offset
+    }
+
+    /// The same sound recorded on an analog and a digital input in one pass: the digital input
+    /// has no converter delay, so its pulse is 42 samples earlier in its take. Its input offset
+    /// of 42 places that take 42 samples later, on top of the pass's placement offset, and both
+    /// pulses land where the sound was played; the analog take, with no input offset, is placed
+    /// as it was. Without input offsets both takes are placed by the plan alone.
+    #[test]
+    fn an_input_offset_moves_only_the_takes_from_its_inputs() {
+        let dir = std::env::temp_dir().join(format!("soundcraft-take-input-offset-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let (analog_file, digital_file) = (dir.join("Audio Files/Analog_01.wav"), dir.join("Audio Files/Digital_01.wav"));
+        // Placement offset 600: the analog pulse at take sample 4_600 belongs at 5_000.
+        write_pulse(&analog_file, 20_000, 4_600);
+        write_pulse(&digital_file, 20_000, 4_558);
+        let mut e = Engine::default();
+        let analog = armed(&mut e, "Analog", "mono", "In 6");
+        let digital = armed(&mut e, "Digital", "mono", "In 15");
+        let take = |track, path: &PathBuf, input_offset| Take { track, path: path.clone(), channels: 1, bus: false, input_offset };
+        let placed = |e: &mut Engine, digital_offset| {
+            let takes = vec![take(analog, &analog_file, 0), take(digital, &digital_file, digital_offset)];
+            let plan = Recording {
+                start: 1_000,
+                pass: None,
+                punch: None,
+                placement_offset: 600,
+                record_offset: 0,
+                rate: 48_000,
+                takes,
+                new_playlists: false,
+                placed: Vec::new(),
+            };
+            place_recording(e, &plan, vec![(analog, analog_file.clone()), (digital, digital_file.clone())]);
+            let at = (pulse_at(e, analog, 4_600), pulse_at(e, digital, 4_558));
+            e.execute("edit.undo", &json!({})).unwrap();
+            at
+        };
+        assert_eq!(placed(&mut e, 0), (5_000, 4_958), "one figure for both inputs: the digital take is 42 early");
+        assert_eq!(placed(&mut e, 42), (5_000, 5_000), "the digital input's offset lines it up");
+        // A negative input offset places the take earlier by as much.
+        assert_eq!(placed(&mut e, -100), (5_000, 4_858));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Two inputs with different offsets in one pass, a punch and a loop: each take moves by its
+    /// own offset, cut to the punch where it was played, and every loop pass of a take moves with it.
+    #[test]
+    fn takes_with_different_input_offsets_land_each_by_its_own() {
+        let dir = std::env::temp_dir().join(format!("soundcraft-take-input-offsets-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let (a_file, b_file) = (dir.join("Audio Files/A_01.wav"), dir.join("Audio Files/B_01.wav"));
+        write_take(&a_file, 2_000);
+        write_take(&b_file, 2_000);
+        let mut e = Engine::default();
+        let a = armed(&mut e, "A", "mono", "In 1");
+        let b = armed(&mut e, "B", "mono", "In 9");
+        let takes = vec![
+            Take { track: a, path: a_file.clone(), channels: 1, bus: false, input_offset: 30 },
+            Take { track: b, path: b_file.clone(), channels: 1, bus: false, input_offset: -20 },
+        ];
+        let files = || vec![(a, a_file.clone()), (b, b_file.clone())];
+        // A punch: take A covers 1_030.., take B 980..; the punch keeps 1_100..1_300 of each.
+        let plan = Recording {
+            start: 1_000,
+            pass: None,
+            punch: Some(Range::new(1_100, 1_300)),
+            placement_offset: 0,
+            record_offset: 0,
+            rate: 48_000,
+            takes,
+            new_playlists: false,
+            placed: Vec::new(),
+        };
+        place_recording(&mut e, &plan, files());
+        assert_eq!(passes(&e, a), [vec![("A_01".into(), 1_100, 200, 70)]]);
+        assert_eq!(passes(&e, b), [vec![("B_01".into(), 1_100, 200, 120)]]);
+        e.execute("edit.undo", &json!({})).unwrap();
+        // Loop passes of 800 from 1_000 and a placement offset of 100, each take on a playlist of
+        // its own: each take's passes start at the loop start from its own sample (100 - 30 = 70
+        // for A, 100 + 20 = 120 for B), and the second pass is 800 samples on in each.
+        let plan = Recording { start: 1_000, pass: Some(800), punch: None, placement_offset: 100, new_playlists: true, ..plan };
+        place_recording(&mut e, &plan, files());
+        assert_eq!(passes(&e, a), [vec![("A_01-02".into(), 1_000, 800, 870)], vec![("A_01-01".into(), 1_000, 800, 70)]]);
+        assert_eq!(passes(&e, b), [vec![("B_01-02".into(), 1_000, 800, 920)], vec![("B_01-01".into(), 1_000, 800, 120)]]);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A plan autosaved before input offsets existed reads with none, and one saved with them
+    /// keeps them, so a take recovered after a crash is placed as the finished pass would have.
+    #[test]
+    fn a_plan_keeps_its_input_offsets_and_an_older_one_has_none() {
+        let take = Take { track: TrackId(3), path: PathBuf::from("Vox_01.wav"), channels: 2, bus: false, input_offset: 42 };
+        let plan = Recording {
+            start: 0,
+            pass: None,
+            punch: None,
+            placement_offset: 0,
+            record_offset: 0,
+            rate: 48_000,
+            takes: vec![take],
+            new_playlists: false,
+            placed: Vec::new(),
+        };
+        let saved = serde_json::to_value(&plan).unwrap();
+        assert_eq!(serde_json::from_value::<Recording>(saved.clone()).unwrap(), plan);
+        let mut older = saved;
+        older["takes"][0].as_object_mut().unwrap().remove("input_offset");
+        assert_eq!(serde_json::from_value::<Recording>(older).unwrap().takes[0].input_offset, 0);
     }
 
     /// A take placed while the transport runs on (a punch-out) is decoded into memory, however
@@ -3219,6 +3777,7 @@ mod record_tests {
             rate: 48_000,
             takes: Vec::new(),
             new_playlists: false,
+            placed: Vec::new(),
         };
         place_recording(&mut e, &plan, vec![(vox, path.clone())]);
         let (src, streamed) = last_take(&e);
@@ -3260,6 +3819,55 @@ mod record_tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+    /// A take long enough to stream that is held over an edit-locked clip keeps its file, streamed,
+    /// through Undo, Redo, Save and Save As, and Place Held Takes places that audio: what plays is
+    /// what the same take placed over the clip at the end of its pass plays.
+    #[test]
+    fn a_held_long_take_streams_through_undo_redo_and_saves() {
+        use super::super::{OverEditLocked, place_held_takes};
+        let dir = std::env::temp_dir().join(format!("soundcraft-held-stream-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let _threshold = super::super::session::StreamThreshold::set(1 << 12);
+        let range = Range::new(0, 40_000);
+        let mut heard = Vec::new();
+        for over in [OverEditLocked::Place, OverEditLocked::Keep] {
+            let song = dir.join(over.name());
+            let mut e = Engine::default();
+            let vox = armed(&mut e, "Vox", "mono", "In 1");
+            let session = song.join("Song/Song.scraft").to_string_lossy().into_owned();
+            e.execute("session.save_as", &json!({"path": session})).unwrap();
+            let base = song.join("Song/Audio Files/Vox_01.wav");
+            write_take_of(&base, 30_000, 0.1);
+            add_recording(&mut e, 0, vec![(vox, base)], None);
+            let locked = e.session().track(vox).unwrap().clips()[0].id.0;
+            e.execute("clip.edit_lock", &json!({"clips": [locked]})).unwrap();
+            let path = song.join("Song/Audio Files/Vox_02.wav");
+            write_take(&path, 20_000);
+            e.over_edit_locked = over;
+            add_recording(&mut e, 5_000, vec![(vox, path)], None);
+            let (src, streamed) = last_take(&e);
+            assert!(streamed && src.frames == 20_000, "{over:?}: the take plays from its file: {src:?}");
+            if over == OverEditLocked::Keep {
+                assert_eq!(e.locked_takes.held.len(), 1, "the take is held");
+                for step in ["edit.undo", "edit.redo"] {
+                    e.execute(step, &json!({})).unwrap();
+                }
+                assert_eq!(save_session(&mut e, &session).unwrap(), 0, "the take is saved where it was recorded");
+                let copy = song.join("Copy/Song.scraft").to_string_lossy().into_owned();
+                e.execute("session.save_as", &json!({"path": copy})).unwrap();
+                let done = place_held_takes(&mut e);
+                assert_eq!((done.clips.len(), done.left_out), (1, 0), "{done:?}");
+                let s = e.session();
+                let placed = s.track(vox).unwrap().clips().iter().find(|c| c.start == 5_000).and_then(Clip::source).unwrap();
+                assert!(soundcraft_mix::streamed(s.pool.get(placed).unwrap()).is_some(), "the placed take still plays from its file");
+            }
+            heard.push(soundcraft_mix::render_range(e.session(), range, 1_024));
+        }
+        assert!(heard[1][0][10_000].abs() > 0.0, "the take sounds");
+        assert_eq!(heard[0], heard[1], "the held take placed plays as the take placed at the end of its pass");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     #[test]
     fn stop_repairs_a_bus_take_at_the_session_rate_when_the_input_rate_differs() {
         let mut e = Engine::default();
@@ -3267,7 +3875,7 @@ mod record_tests {
         let path = std::env::temp_dir().join(format!("soundcraft-bus-header-{}.wav", std::process::id()));
         let header = take_header(&path, e.session().sample_rate.hz(), 1, 100).unwrap();
         std::fs::write(&path, [header, vec![0; 480 * 4]].concat()).unwrap();
-        let take = Take { track, path: path.clone(), channels: 1, bus: true };
+        let take = Take { track, path: path.clone(), channels: 1, bus: true, input_offset: 0 };
         let plan = Recording {
             start: 0,
             pass: None,
@@ -3277,6 +3885,7 @@ mod record_tests {
             rate: 44_100,
             takes: vec![take],
             new_playlists: false,
+            placed: Vec::new(),
         };
         let placed = finish_recording(&mut e, &plan, vec![(track, path.clone())]);
         assert!(placed.load_errors.is_empty(), "{:?}", placed.load_errors);
@@ -3330,6 +3939,68 @@ mod record_tests {
         assert_eq!(live_span(1_000, None, punch, 500), Some((1_000, Range::new(1_200, 1_400))));
     }
 
+    #[test]
+    fn compensated_origin_is_used_before_punch_crop_and_can_precede_session_zero() {
+        let dir = std::env::temp_dir().join(format!("soundcraft-compensated-{}", std::process::id()));
+        let path = dir.join("Take.wav");
+        write_take(&path, 1_500);
+        let mut e = Engine::default();
+        let track = armed(&mut e, "Take", "mono", "In 1");
+        let mut plan = Recording {
+            start: 0,
+            pass: None,
+            punch: Some(Range::new(400, 1000)),
+            placement_offset: 128,
+            record_offset: 0,
+            rate: 48_000,
+            takes: vec![],
+            new_playlists: false,
+            placed: Vec::new(),
+        };
+        place_recording(&mut e, &plan, vec![(track, path.clone())]);
+        let clip = &e.session().track(track).unwrap().clips()[0];
+        assert_eq!((clip.start, clip.source_offset(), clip.length), (400, 528, 600));
+        e.execute("edit.undo", &json!({})).unwrap();
+        plan.punch = None;
+        place_recording(&mut e, &plan, vec![(track, path)]);
+        let clip = &e.session().track(track).unwrap().clips()[0];
+        assert_eq!((clip.start, clip.source_offset(), clip.length), (0, 128, 1372));
+        assert_eq!(live_span_placed(plan.start, plan.placement_offset, None, plan.crop(), 1500), Some((-128, Range::new(0, 1372))));
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    /// Loop recording with a measured delay: the delay is taken off the head once, and every pass
+    /// after it is whole.
+    #[test]
+    fn compensated_loop_passes_stay_whole() {
+        let passes = kept_spans(1_000, 128, 128 + 3 * 400 + 40, Some(400), None, Ended::Stopped);
+        let kept: Vec<_> = passes.iter().map(|(_, span, at)| (*at, span.start, span.len())).collect();
+        assert_eq!(kept, [(1_000, 128, 400), (1_000, 528, 400), (1_000, 928, 400)], "the 40-frame tail is under half a pass");
+    }
+
+    /// Loop recording whose take starts late (a negative correction): the first pass starts late
+    /// and ends at the loop end; every pass after it starts at the loop start.
+    #[test]
+    fn a_late_loop_take_keeps_its_passes_on_the_loop() {
+        let passes = kept_spans(1_000, -128, 272 + 2 * 400 + 40, Some(400), None, Ended::Stopped);
+        let kept: Vec<_> = passes.iter().map(|(_, span, at)| (*at, span.start, span.len())).collect();
+        assert_eq!(kept, [(1_128, 0, 272), (1_000, 272, 400), (1_000, 672, 400)], "the 40-frame tail is under half a pass");
+    }
+
+    /// The live take shows what placement keeps when the correction moves a loop take.
+    #[test]
+    fn a_compensated_loop_take_shows_the_pass_placement_keeps() {
+        // 128 frames early: the first 128 are dropped, so 500 captured frames fill [1000, 1372).
+        let crop = Some(Range::new(1_000, soundcraft_time::MAX_POSITION));
+        assert_eq!(live_span_placed(1_000, 128, Some(400), crop, 500), Some((872, Range::new(1_000, 1_372))));
+        assert_eq!(live_span_placed(1_000, 128, Some(400), crop, 600), Some((472, Range::new(1_000, 1_072))));
+        // 128 frames late: the first pass holds 272 frames from 1128, then the loop starts over.
+        assert_eq!(live_span_placed(1_000, -128, Some(400), None, 200), Some((1_128, Range::new(1_128, 1_328))));
+        assert_eq!(live_span_placed(1_000, -128, Some(400), None, 500), Some((728, Range::new(1_000, 1_228))));
+        // Without a loop a late take just starts late.
+        assert_eq!(live_span_placed(1_000, -128, None, None, 500), Some((1_128, Range::new(1_128, 1_628))));
+    }
+
     /// A loop take long enough to stream plays from its own file once it is placed with the
     /// transport stopped, and sounds as the same take held in memory; a shorter take of the same
     /// recording, and every take placed while the transport runs on, is held in memory.
@@ -3369,6 +4040,7 @@ mod record_tests {
                 rate: 48_000,
                 takes: vec![],
                 new_playlists: true,
+                placed: Vec::new(),
             };
             place_recording(&mut e, &plan, vec![(vox, path.clone())]);
             e.session_mut().track_mut(vox).unwrap().active_playlist = 1;
@@ -3400,6 +4072,7 @@ mod record_tests {
             rate: 48_000,
             takes: vec![],
             new_playlists: false,
+            placed: Vec::new(),
         };
         assert!(place_recording(&mut e, &plan, vec![(vox, take.clone())]).clips.is_empty());
         assert!(e.session().sources.is_empty(), "the take is not in the Clips list");
@@ -3412,6 +4085,131 @@ mod record_tests {
         write_take(&kept, 800);
         assert_eq!(finish_recording(&mut e, &plan, vec![(vox, kept.clone())]).clips.len(), 1);
         assert!(kept.exists());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// What is kept beside the clips a take covers, their Clip Effects and what Step Swing remembers, comes back with them.
+    #[test]
+    fn discarding_a_take_gives_back_the_settings_of_the_clips_it_covered() {
+        use super::super::midi_take::{MidiTakeEvent, add_midi_recording};
+        let dir = std::env::temp_dir().join(format!("soundcraft-discard-effects-{}", std::process::id()));
+        let mut e = Engine::default();
+        let vox = armed(&mut e, "Vox", "mono", "In 1");
+        let base = dir.join("Audio Files/Base.wav");
+        write_take(&base, 1_000);
+        let clip = add_recording(&mut e, 5_000, vec![(vox, base)], None)[0];
+        e.execute("clip.effects_set", &json!({"clip": clip.0, "params": {"gain": 6.0}})).unwrap();
+        e.execute("mix.record_arm", &json!({"tracks": [vox.0], "value": false})).unwrap();
+        let keys = e.execute("track.new", &json!({"kind": "instrument", "name": "Keys"})).unwrap()["tracks"][0].as_u64().unwrap();
+        e.execute("mix.record_arm", &json!({"tracks": [keys], "value": true})).unwrap();
+        let ev = |at, status, data1| MidiTakeEvent { at, device: 0, status, data1, data2: 100, echo: false };
+        // One note on each sixteenth of a bar.
+        let notes: Vec<_> = (0..16).flat_map(|i| [ev(i * 6_000, 0x90, 60), ev(i * 6_000 + 3_000, 0x80, 60)]).collect();
+        let part = add_midi_recording(&mut e, Range::new(0, 96_000), &notes, &[], false).clips[0];
+        e.execute("midi.step_swing", &json!({"clip": part.0, "amount": 50})).unwrap();
+        let before = e.session_arc();
+        let kept = |s: &Session| (s.edit.values.clone(), s.edit.flags.clone(), s.tracks.clone());
+
+        let take = dir.join("Audio Files/Vox_01.wav");
+        write_take(&take, 3_000);
+        finish_recording(
+            &mut e,
+            &Recording {
+                start: 4_000,
+                pass: None,
+                punch: None,
+                placement_offset: 0,
+                record_offset: 0,
+                rate: 48_000,
+                takes: vec![],
+                new_playlists: false,
+                placed: Vec::new(),
+            },
+            vec![(vox, take)],
+        );
+        let step = e.undo_step().unwrap();
+        assert!(!e.session().edit.values.keys().any(|key| key.starts_with("clip_fx.")), "the covered clip's went with it");
+        assert!(e.discard_take(step));
+        assert_eq!(kept(e.session()), kept(&before), "an audio take over a whole clip");
+
+        add_midi_recording(&mut e, Range::new(48_000, 96_000), &[ev(60_000, 0x90, 64), ev(70_000, 0x80, 64)], &[], false);
+        let step = e.undo_step().unwrap();
+        assert_ne!(e.session().edit.flags, before.edit.flags, "what the cut took from the swing is forgotten");
+        assert!(e.discard_take(step));
+        assert_eq!(kept(e.session()), kept(&before), "a MIDI take over half a clip");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// The room tone and a plugin's sample play the take's audio without changing any clip.
+    #[test]
+    fn cancel_take_keeps_a_take_the_room_tone_or_a_plugin_plays() {
+        let dir = std::env::temp_dir().join(format!("soundcraft-discard-played-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        for plugin in [false, true] {
+            let mut e = Engine::default();
+            let vox = armed(&mut e, "Vox", "mono", "In 1");
+            let take = dir.join(format!("Audio Files/Vox-{plugin}.wav"));
+            write_take(&take, 24_000);
+            let clip = add_recording(&mut e, 0, vec![(vox, take)], None)[0];
+            let step = e.undo_step().unwrap();
+            let source = e.session().find_clip(clip).unwrap().1.source().unwrap();
+            if plugin {
+                let keys = e.execute("track.new", &json!({"kind": "instrument", "name": "Keys"})).unwrap()["tracks"][0].as_u64().unwrap();
+                e.session_mut().track_mut(TrackId(keys)).unwrap().instrument.as_mut().unwrap().sample = Some(source);
+            } else {
+                e.execute("edit.room_tone_set", &json!({"clip": clip.0})).unwrap();
+                assert_eq!(e.session().room_tone.map(|t| t.source), Some(source));
+            }
+            // No clip changed: only the room tone or the plugin plays the audio besides the take.
+            let doc = e.session_arc();
+            assert!(!e.discard_take(step), "plugin: {plugin}");
+            assert!(Arc::ptr_eq(&doc, &e.session_arc()) && e.session().sources.iter().any(|s| s.id == source));
+            assert!(e.session().pool.get(source).is_some());
+            // Redo and Undo still hold what plays it.
+            assert!(e.undo());
+            assert!(!e.discard_take(step), "plugin: {plugin}");
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Only the left piece keeps its id. A setting on the other piece has nowhere to go after Cancel Take.
+    #[test]
+    fn cancel_take_protects_later_clip_settings_on_either_side_of_the_punch() {
+        let dir = std::env::temp_dir().join(format!("soundcraft-discard-pieces-{}", std::process::id()));
+        let base = dir.join("Audio Files/Base.wav");
+        write_take(&base, 6_000);
+        for (right, conform) in [(false, false), (true, false), (true, true)] {
+            let mut e = Engine::default();
+            let vox = armed(&mut e, "Vox", "mono", "In 1");
+            let clip = add_recording(&mut e, 0, vec![(vox, base.clone())], None)[0];
+            let take = dir.join(format!("Audio Files/Vox-{right}-{conform}.wav"));
+            write_take(&take, 1_000);
+            add_recording(&mut e, 2_000, vec![(vox, take)], None);
+            let step = e.undo_step().unwrap();
+            let start = if right { 3_000 } else { 0 };
+            let piece = e.session().track(vox).unwrap().clips().iter().find(|c| c.start == start).unwrap().id;
+            assert_eq!(piece == clip, !right);
+            let placed = e.session_arc();
+            if conform {
+                // At the current speed this only records the clip's tempo and lengths.
+                e.execute("clip.conform_to_tempo", &json!({"clip": piece.0})).unwrap();
+            } else {
+                e.execute("clip.effects_set", &json!({"clip": piece.0, "params": {"gain": 6.0}})).unwrap();
+            }
+            assert_eq!(placed.track(vox).unwrap().clips(), e.session().track(vox).unwrap().clips());
+            let set = e.session().edit.values.clone();
+            assert_ne!(set, placed.edit.values);
+            assert_eq!(e.discard_take(step), !right);
+            assert_eq!(e.session().edit.values, set);
+            assert!(e.undo());
+            assert_ne!(e.session().edit.values, set);
+            if right {
+                assert!(!e.discard_take(step), "Redo still holds the edit to the right piece");
+            }
+            assert!(e.redo());
+            assert_eq!(e.session().edit.values, set);
+            assert_eq!(e.session().track(vox).unwrap().clips().len(), if right { 3 } else { 1 });
+        }
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -3432,6 +4230,7 @@ mod record_tests {
             rate: 48_000,
             takes: vec![],
             new_playlists: false,
+            placed: Vec::new(),
         };
         let placed = place_recording(&mut e, &plan, vec![(vox, dir.join("Audio Files/Gone.wav"))]);
         assert!(placed.clips.is_empty());
@@ -3458,6 +4257,8 @@ mod record_tests {
         let mut with_tail = full;
         with_tail.push((3, Range::new(1_500, 1_701), 1_000));
         assert_eq!(clips(1_701), with_tail);
+        let goes_on = kept_spans(700, 0, 499, Some(400), selection, Ended::CutOff);
+        assert_eq!(goes_on, [(0, Range::new(300, 499), 1_000)], "the take goes on: recovery places the rest");
         assert_eq!(live_span(700, Some(400), selection, 200), None);
         assert_eq!(live_span(700, Some(400), selection, 310), Some((700, Range::new(1_000, 1_010))));
         assert_eq!(live_span(700, Some(400), selection, 700), None);

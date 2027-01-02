@@ -11,9 +11,15 @@ pub fn reads_bus(t: &Track) -> bool {
     matches!(t.kind, TrackKind::Aux | TrackKind::Folder)
 }
 
-/// Whether a track plays the bus that is its input, always or while it hears its input.
+/// Whether a track's input is made in the mix: a bus, or an output of another track's instrument. That one is heard like a
+/// bus only the instrument plays into.
+pub fn has_mix_input(t: &Track) -> bool {
+    matches!(t.mixer.input, Route::Bus(_) | Route::Instrument { .. })
+}
+
+/// Whether a track plays the bus (or instrument output) that is its input, always or while it hears its input.
 pub fn can_play_bus(t: &Track) -> bool {
-    reads_bus(t) || (t.kind == TrackKind::Audio && matches!(t.mixer.input, Route::Bus(_)))
+    reads_bus(t) || (t.kind == TrackKind::Audio && has_mix_input(t))
 }
 
 /// Whether the track uses its bus input during playback without recording.
@@ -56,10 +62,16 @@ fn is_audio_input_name(name: &str) -> bool {
     digits(first) && last.is_none_or(digits)
 }
 
+/// The channel, counted from zero, at which the live input of an aux or folder track on `name` starts: `None` for a name
+/// that is no audio input, which plays nothing ([`plays_live_input`]).
+pub fn live_input_start(name: &str) -> Option<usize> {
+    is_audio_input_name(name).then(|| input_channel(name)).flatten()
+}
+
 /// Whether a track plays a hardware input of the audio device at all times, without a monitor or record button: an
 /// aux or folder track that has one as its input. A name that isn't one of the device's inputs plays nothing.
 pub fn plays_live_input(t: &Track) -> bool {
-    reads_bus(t) && !t.inactive && matches!(&t.mixer.input, Route::Hardware(name) if is_audio_input_name(name) && input_channel(name).is_some())
+    reads_bus(t) && !t.inactive && matches!(&t.mixer.input, Route::Hardware(name) if live_input_start(name).is_some())
 }
 
 /// Whether a track is heard with its audio input while the transport is stopped. Record-enable alone does not do that
@@ -253,7 +265,8 @@ fn bounded_aux_depths(s: &Session, auxes: &[usize]) -> Vec<usize> {
     depths
 }
 
-/// The tracks whose sound reaches `to` (the main mix or a bus) over `range` by their output or a send,
+/// The tracks whose sound reaches `to` (the main mix or a bus) over `range` by their output, a send or an extra output of
+/// their instrument,
 /// straight or through auxes, folders and audio tracks that monitor a bus. `muted` tells which tracks are silent after
 /// their fader. A fader or send that automation mutes or turns down only for a part of the range counts as heard.
 /// Nothing is heard through a track that `frozen` says plays its render.
@@ -291,8 +304,15 @@ pub(crate) fn tracks_heard_in(
             if (!muted && reaches(&routes, &t.mixer.output)) || t.mixer.sends.iter().enumerate().filter_map(|(i, x)| Some((i, x.as_ref()?))).any(sent)
             {
                 heard.insert(t.id);
-                if plays_its_bus(t) && !frozen(t) && matches!(t.mixer.input, Route::Bus(_)) {
-                    routes.push(t.mixer.input.clone());
+                if plays_its_bus(t) && !frozen(t) {
+                    match &t.mixer.input {
+                        Route::Bus(_) => routes.push(t.mixer.input.clone()),
+                        // It leaves the instrument before the fader and mute of that track.
+                        Route::Instrument { track, .. } if s.track(*track).is_some_and(|i| !i.inactive) => {
+                            heard.insert(*track);
+                        }
+                        _ => {}
+                    }
                 }
             }
         }
@@ -342,15 +362,19 @@ fn fader_opens(s: &Session, t: &Track, range: Range) -> bool {
     ever_opens(&[volume_level(t), trim_level(t), active_vca(s, t).map_or(Level::Fixed(0.0), volume_level)], range)
 }
 
-/// Implicit solo: an aux is not muted when a soloed track feeds its input bus.
-/// The bus is looked at first: finding the VCA of a track goes through the whole session.
+/// Implicit solo: an aux is not muted when a soloed track feeds its input, a bus or an output of its instrument.
+/// The input is looked at first: finding the VCA of a track goes through the whole session.
 pub(crate) fn receives_solo(s: &Session, t: &Track, folders: &FolderSolo) -> bool {
-    matches!(t.mixer.input, Route::Bus(_)) && s.tracks.iter().enumerate().any(|(i, o)| feeds(o, t) && solo_source(s, i, o, folders))
+    has_mix_input(t) && s.tracks.iter().enumerate().any(|(i, o)| feeds(o, t) && solo_source(s, i, o, folders))
 }
 
-/// `from` plays into `to`'s input bus, by its output or a send.
+/// `from` plays into `to`'s input: into its bus by its output or a send, or from an output of the instrument on `from`.
 fn feeds(from: &Track, to: &Track) -> bool {
-    let Route::Bus(b) = &to.mixer.input else { return false };
+    let b = match &to.mixer.input {
+        Route::Bus(b) => b,
+        Route::Instrument { track, .. } => return from.id == *track,
+        _ => return false,
+    };
     from.mixer.output == Route::Bus(*b) || from.mixer.sends.iter().flatten().any(|sn| sn.target == Route::Bus(*b))
 }
 
@@ -375,7 +399,13 @@ pub fn returns_behind(s: &Session, track: TrackId, range: Range) -> HashSet<Trac
             routes.push(&from.mixer.output);
         }
         for t in s.tracks.iter().filter(|t| plays_its_bus(t) && !t.inactive) {
-            if matches!(t.mixer.input, Route::Bus(_)) && routes.contains(&&t.mixer.input) && reached.insert(t.id) {
+            // An instrument's extra output is there whatever its track's fader and mute do.
+            let fed = match &t.mixer.input {
+                Route::Bus(_) => routes.contains(&&t.mixer.input),
+                Route::Instrument { track, .. } => from.id == *track,
+                _ => false,
+            };
+            if fed && reached.insert(t.id) {
                 next.push(t.id);
             }
         }
@@ -532,13 +562,23 @@ pub(crate) fn any_solo(s: &Session) -> bool {
     s.tracks.iter().any(|t| !t.inactive && !matches!(t.kind, TrackKind::Vca | TrackKind::BasicFolder) && own_or_vca_solo(s, t))
 }
 
+/// Solo Safe keeps a return on for what still plays into it. An instrument plays into the returns of its extra outputs
+/// whatever is soloed, so one of those is only as safe as the instrument itself.
+fn solo_safe(s: &Session, t: &Track) -> bool {
+    t.mixer.solo_safe
+        && match &t.mixer.input {
+            Route::Instrument { track, .. } if reads_bus(t) => s.track(*track).is_some_and(|i| i.mixer.solo_safe),
+            _ => true,
+        }
+}
+
 /// The solo is on, and `t`, at index `i` of the session's tracks, is neither soloed, Solo Safe nor fed by a soloed
 /// track. A VCA passes no audio, so the solo never mutes it: its fader still drives the members that sound. A folder
 /// may still be heard for what is in it ([`solo_muted_tracks`]).
 fn muted_by_itself(s: &Session, i: usize, t: &Track, any_solo: bool, folders: &FolderSolo) -> bool {
     any_solo
         && !matches!(t.kind, TrackKind::Vca | TrackKind::BasicFolder)
-        && !t.mixer.solo_safe
+        && !solo_safe(s, t)
         && !soloed(s, i, t, folders)
         && !receives_solo(s, t, folders)
 }
@@ -600,6 +640,17 @@ fn muted_with_feeders(s: &Session, i: usize, t: &Track, any_solo: bool, folders:
 /// when Solo Safe; never in AFL or PFL, where a solo mutes nothing), its mute automation, and the
 /// Mute and mute automation of its VCA Master, as for its audio. An inactive track sends nothing.
 pub fn midi_output_muted(s: &Session, t: &Track, at: soundcraft_time::Samples) -> bool {
+    midi_output_muted_at(s, t, Some(at))
+}
+
+/// [`midi_output_muted`] without the mute automation. It does not change with the play position,
+/// so a track that stops being muted this way came from a change of the session, while one that
+/// is unmuted by its automation was routed and playing all along.
+pub fn midi_output_muted_fixed(s: &Session, t: &Track) -> bool {
+    midi_output_muted_at(s, t, None)
+}
+
+fn midi_output_muted_at(s: &Session, t: &Track, at: Option<soundcraft_time::Samples>) -> bool {
     if t.inactive {
         return true;
     }
@@ -607,7 +658,7 @@ pub fn midi_output_muted(s: &Session, t: &Track, at: soundcraft_time::Samples) -
     t.mixer.mute
         || vca.is_some_and(|v| v.mixer.mute)
         || super::listen::solo_shades(s, t)
-        || crate::strip::mute_automation_at(t, vca).is_some_and(|muted| muted(at))
+        || at.is_some_and(|at| crate::strip::mute_automation_at(t, vca).is_some_and(|muted| muted(at)))
 }
 
 #[cfg(test)]

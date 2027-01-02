@@ -297,7 +297,7 @@ fn keys_from_tool_windows_id() -> egui::Id {
 /// the window's controls run, as [`handle`] asks. A text field or a menu there keeps every key, any other focused
 /// control the keys it acts on itself ([`passes_focus`]); Escape closes the window and Tab moves the focus in it.
 pub(crate) fn leave_keys_to_session(ctx: &egui::Context) {
-    if text_has_keyboard(ctx) || egui::Popup::is_any_open(ctx) {
+    if text_has_keyboard(ctx) || crate::framework::any_popup_open(ctx) {
         return;
     }
     let focused = crate::framework::widget_has_keyboard(ctx);
@@ -341,6 +341,7 @@ pub(crate) fn keys_from_tool_windows(app: &SoundApp, ctx: &egui::Context) -> Opt
 
 /// Dispatch global keyboard shortcuts once no text field or dialog wants input, ignoring non-scripted auto-repeats
 /// (except the [`REPEATING`] zoom commands and the [`zoom_key`] zooms) while still running a host press alongside a scripted one.
+/// Undo or Redo right after a slider's arrow key waits for [`run_after_panels`].
 /// A press that depends on where the piano roll is waits for [`run_after_panels`], in the main window's pass only: a
 /// pass of another viewport (the separate Video window) runs its presses at once, and leaves the main window's waiting.
 pub fn handle(app: &mut SoundApp, ctx: &egui::Context) {
@@ -377,7 +378,7 @@ pub fn handle(app: &mut SoundApp, ctx: &egui::Context) {
     // (#2007), besides the chords below. Enter still presses a focused button. A Step
     // Sequencer cell, a fret and a note in the piano roll do the same, so Space plays and stops while notes are written and Enter toggles the step
     // or writes the fret; they leave Undo and Redo working too, as they have no text of their own to undo. So does a
-    // surround panner, where they take back what its arrow keys did.
+    // fader, a pan knob and a surround panner, where they take back what its arrow keys did.
     // A click on a file in the Workspace window gives its list the keyboard: the same goes for it.
     let roll = wants_keys && crate::panels::roll_has_keyboard(ctx);
     let note_grid = roll
@@ -385,8 +386,8 @@ pub fn handle(app: &mut SoundApp, ctx: &egui::Context) {
             && (crate::panels::step_grid_has_keyboard(ctx)
                 || crate::panels::fret_has_keyboard(ctx)
                 || crate::panels::workspace_list_has_keyboard(ctx)));
-    let panner = wants_keys && crate::widgets::surround_panner_has_keyboard(ctx);
-    let transport = note_grid || panner || (wants_keys && crate::panels::plugin_window_has_keyboard(app, ctx));
+    let slider = wants_keys && crate::widgets::painted_slider_has_keyboard(ctx);
+    let transport = note_grid || slider || (wants_keys && crate::panels::plugin_window_has_keyboard(app, ctx));
     // Every focused control keeps the keys it could use itself and leaves the chords (Undo, Save, a window's
     // key) to the session (#2975). A text field, and anything [`covered`] finds over the window, keeps them all.
     let chords = wants_keys && !text_has_keyboard(ctx) && !covered(app, ctx);
@@ -419,7 +420,7 @@ pub fn handle(app: &mut SoundApp, ctx: &egui::Context) {
     // Cmd and Ctrl are separate keys only on macOS (asked at runtime so the web build in a Mac browser agrees).
     let mac = ctx.os() == egui::os::OperatingSystem::Mac;
     let windows = ctx.os() == egui::os::OperatingSystem::Windows;
-    let popup_open = egui::Popup::is_any_open(ctx);
+    let popup_open = crate::framework::any_popup_open(ctx);
     // Read here, not while the input is changed below, which holds the context.
     let text = text_has_keyboard(ctx);
     if transport {
@@ -440,6 +441,8 @@ pub fn handle(app: &mut SoundApp, ctx: &egui::Context) {
     let mut list_ends = false;
     // The presses seen so far that stay in the input, for `take_key` to step over.
     let mut kept: Vec<(Key, Modifiers)> = Vec::new();
+    // An Undo or Redo of this pass waits for a slider.
+    let mut history_waits = false;
     for (n, event) in events.iter().copied().enumerate() {
         let Some((key, physical, mods, repeat)) = event else {
             may_edit = true;
@@ -478,7 +481,7 @@ pub fn handle(app: &mut SoundApp, ctx: &egui::Context) {
         }
         let named = rebound_key(key, physical, mods, mac);
         let undoes = history_key(named, mods, mac).is_some();
-        let history = (note_grid || panner) && undoes;
+        let history = (note_grid || slider) && undoes;
         let chord = passes_focus(key, mods);
         // A focused marker runs Undo and Redo itself: in turn with its nudges, and keeping itself in view.
         // Cmd+A in the piano roll selects its notes, not the session's clips, and the note edits act on them.
@@ -509,6 +512,17 @@ pub fn handle(app: &mut SoundApp, ctx: &egui::Context) {
         // focus: Clear must not remove the clip or its notes behind it.
         if popup_open && matches!(key, Key::Delete | Key::Backspace) {
             kept.push((key, mods));
+            continue;
+        }
+        // Undo or Redo after an arrow key that a fader or pan knob takes only as it is drawn waits for that, or the step
+        // would be made after it and lose Redo. The keys after it wait behind it.
+        let after_arrow = kept.iter().any(|(key, _)| matches!(key, Key::ArrowLeft | Key::ArrowRight | Key::ArrowUp | Key::ArrowDown));
+        if history_waits || slider && history && after_arrow {
+            if !repeat {
+                app.presses_after_panels.push(press);
+                history_waits = true;
+            }
+            take_key(ctx, key, mods, kept.iter().filter(|press| **press == (key, mods)).count());
             continue;
         }
         if root && !repeat && !focused && roll_pointer_decides(app, press, mac, windows) {
@@ -608,17 +622,20 @@ impl Press {
     }
 }
 
-/// Runs the presses [`handle`] left for after the panels: whether the piano roll or the Edit window takes them depends
-/// on the pointer being over the roll, and only now is the roll's place this frame's. With the pointer over it, the
-/// roll has already acted on them as it was drawn.
+/// Runs the presses [`handle`] left for after the panels. Undo and Redo waited for a slider's arrow key, and what comes
+/// after them for them. Whether the
+/// piano roll or the Edit window takes the others depends on the pointer being over the roll, and only now is the
+/// roll's place this frame's. With the pointer over it, the roll has already acted on them as it was drawn.
 pub(crate) fn run_after_panels(app: &mut SoundApp, ctx: &egui::Context) {
     let mac = ctx.os() == egui::os::OperatingSystem::Mac;
     let windows = ctx.os() == egui::os::OperatingSystem::Windows;
+    let mut history = false;
     for press in std::mem::take(&mut app.presses_after_panels) {
         if shortcuts_held(app) {
             break;
         }
-        if !(notes_take_keys(app) && roll_has_pointer(app)) {
+        history |= history_command(press.key, press.physical, press.mods, mac).is_some();
+        if history || !(notes_take_keys(app) && roll_has_pointer(app)) {
             dispatch(app, press, mac, windows);
             ctx.request_repaint();
         }
@@ -717,7 +734,8 @@ fn note_grid_key(key: Key) -> bool {
 /// The keys a focused control in a floating window keeps from the shortcuts: the plain arrows
 /// (they move a slider) and, while a value box is being typed in, the keys that edit a number
 /// (with Shift too, to select) and the box's own chords: copy, cut, paste, select all, undo and
-/// redo. Every other chord (Ctrl+Tab, Ctrl+Up, Ctrl+S) still runs its shortcut.
+/// redo, and Left and Right with any modifiers, which move the caret by a word or to the line's end. Every other chord
+/// (Ctrl+Tab, Ctrl+Up, Ctrl+S) still runs its shortcut.
 fn kept_by_focus(key: Key, mods: Modifiers, typing: bool) -> bool {
     let chord = mods.command || mods.ctrl || mods.alt;
     let arrow = matches!(key, Key::ArrowLeft | Key::ArrowRight | Key::ArrowUp | Key::ArrowDown);
@@ -742,7 +760,8 @@ fn kept_by_focus(key: Key, mods: Modifiers, typing: bool) -> bool {
             | Key::Home
             | Key::End
     );
-    (arrow && !chord) || (typing && (text_chord(key, mods) || (!chord && edits_number)))
+    let caret = matches!(key, Key::ArrowLeft | Key::ArrowRight);
+    (arrow && !chord) || (typing && (text_chord(key, mods) || caret || (!chord && edits_number)))
 }
 
 /// The chords a text field acts on itself: copy, cut, paste, select all, undo and redo.
@@ -946,6 +965,17 @@ fn space_command(m: Modifiers, mac: bool) -> Option<&'static str> {
     (!released(Key::Space, keys, mac)).then_some(id)
 }
 
+/// The transport command Space, with Shift or Ctrl (Cmd) or alone, runs from a plugin's editor: by the keys the person set,
+/// else by the defaults. Like a plugin window ([`transport_key`]), an editor passes on nothing but transport commands.
+pub(crate) fn editor_space_command(shift: bool, command: bool) -> Option<&'static str> {
+    let mac = cfg!(target_os = "macos");
+    let mods = Modifiers { shift, command, ctrl: command && !mac, mac_cmd: command && mac, alt: false };
+    match rebound_for(Key::Space, mods, mac) {
+        Some(id) => TRANSPORT.contains(&id).then_some(id),
+        None => space_command(mods, mac),
+    }
+}
+
 /// Whether a press of Space with these modifiers runs a command: the same match [`handle`] dispatches it by
 /// ([`fixed`], then the registry and UI shortcuts).
 fn space_runs_a_command(mods: Modifiers, mac: bool) -> bool {
@@ -1027,7 +1057,8 @@ fn fixed(app: &mut SoundApp, key: Key, m: Modifiers, mac: bool) -> bool {
     if key == Key::Space
         && let Some(id) = space_command(m, mac)
     {
-        let _ = app.run(id, json!({}));
+        // Record from the window asks about takes over edit-locked clips.
+        let _ = if id == "transport.record" { app.record_from_window() } else { app.run(id, json!({})) };
         return true;
     }
     let plain = !m.command && !m.alt && !m.ctrl && !m.shift;
@@ -1078,8 +1109,13 @@ fn fixed(app: &mut SoundApp, key: Key, m: Modifiers, mac: bool) -> bool {
             let _ = app.run(if m.alt { "view.nudge" } else { "view.grid" }, json!({"step": step}));
             true
         }
+        // Preferences › MIDI › Use F11 for Wait for Note.
+        Key::F11 if plain && app.ui.f11_wait_for_note => {
+            let _ = app.run("options.wait_for_note", json!({}));
+            true
+        }
         Key::F12 if plain && keeps_default("transport.record") => {
-            let _ = app.run("transport.record", json!({}));
+            let _ = app.record_from_window();
             true
         }
         Key::F1 | Key::F2 | Key::F3 | Key::F4 if plain => {
@@ -1100,8 +1136,12 @@ fn fixed(app: &mut SoundApp, key: Key, m: Modifiers, mac: bool) -> bool {
             cycle_edit_mode(app);
             true
         }
+        Key::F5 if plain => {
+            zoom_tool_key(app);
+            true
+        }
         // F10 is not a tool key: it is the menu bar's key on Windows and Linux (#2164). Pencil is Cmd+6.
-        Key::F5 | Key::F6 | Key::F7 | Key::F8 | Key::F9 if plain => {
+        Key::F6 | Key::F7 | Key::F8 | Key::F9 if plain => {
             let _ = app.run("edit.tool", json!({"tool": tool_key(app, key)}));
             true
         }
@@ -1116,8 +1156,37 @@ fn fixed(app: &mut SoundApp, key: Key, m: Modifiers, mac: bool) -> bool {
     }
 }
 
+/// Audition chords use Command on macOS and Control on other platforms.
+fn audition_part(key: Key, mods: Modifiers, mac: bool) -> Option<&'static str> {
+    if mods.shift || (mac && mods.ctrl) {
+        return None;
+    }
+    match (key, mods.alt, mods.command) {
+        (Key::ArrowLeft, true, false) => Some("pre_roll"),
+        (Key::ArrowRight, false, true) => Some("post_roll"),
+        (Key::ArrowLeft, false, true) => Some("start"),
+        (Key::ArrowLeft, true, true) => Some("start_with_pre_roll"),
+        (Key::ArrowRight, true, false) => Some("end"),
+        (Key::ArrowRight, true, true) => Some("end_with_post_roll"),
+        _ => None,
+    }
+}
+
 /// The rest of [`fixed`]'s keys.
 fn fixed_more(app: &mut SoundApp, key: Key, m: Modifiers, mac: bool) -> bool {
+    if let Some(part) = audition_part(key, m, mac) {
+        // Alt+Left and Alt+Right change the length of the notes selected in the MIDI editor, as +/- nudge them: the
+        // editor acts on the press when it is drawn, and it must not also start an audition.
+        if matches!(part, "pre_roll" | "end")
+            && notes_take_keys(app)
+            && !app.midi.selected.is_empty()
+            && crate::panels::midi_editor::target_clip(app).is_some()
+        {
+            return true;
+        }
+        let _ = app.run("transport.audition", json!({"part": part}));
+        return true;
+    }
     let plain = !m.command && !m.alt && !m.ctrl && !m.shift;
     match key {
         // `=` is what a bare press of the unlabeled +/- key reports (it has no shift held, so it
@@ -1169,10 +1238,17 @@ fn fixed_more(app: &mut SoundApp, key: Key, m: Modifiers, mac: bool) -> bool {
             let _ = app.run(id, json!({}));
             true
         }
-        // With an edit selection (a selected clip makes one), Left/Right centre the Edit window on its start/end.
-        // Over the piano roll the arrows move its notes instead.
+        // Down/Up put the left/right locator at the playhead, playing or stopped (#1969).
+        // Over the piano roll the arrows transpose its notes instead.
+        Key::ArrowUp | Key::ArrowDown if plain && edit_has_keys(app) && !piano_roll_has_pointer(app) => {
+            let id = if key == Key::ArrowDown { "edit.left_locator_at_playhead" } else { "edit.right_locator_at_playhead" };
+            let _ = app.run(id, json!({}));
+            true
+        }
+        // Left/Right centre the Edit window on the left/right locator (#1969), or on the edit selection's
+        // start/end while that locator was never set. Over the piano roll the arrows move its notes instead.
         Key::ArrowLeft | Key::ArrowRight if plain && edit_has_keys(app) && !piano_roll_has_pointer(app) => {
-            centre_on_selection(app, key == Key::ArrowRight)
+            centre_on_locator(app, key == Key::ArrowRight)
         }
         // Previous and next pattern are the MIDI Editor's: with it out of sight the keys do nothing, rather than
         // move the edit selection to another clip.
@@ -1194,6 +1270,21 @@ fn fixed_more(app: &mut SoundApp, key: Key, m: Modifiers, mac: bool) -> bool {
             }
             None => false,
         },
+    }
+}
+
+/// Select Zoom, or cycle its mode when the shortcut is pressed again. The keyboard lock keeps the
+/// current mode but does not prevent selecting Zoom from another tool.
+fn zoom_tool_key(app: &mut SoundApp) {
+    let edit = &app.engine.session().edit;
+    if edit.tool != soundcraft_model::Tool::Zoom {
+        let _ = app.run("edit.tool", json!({"tool": "zoom"}));
+    } else if !edit.flag("options.edit_tool_mode_keyboard_lock") {
+        let mode = match app.engine.zoom_mode() {
+            soundcraft_engine::ZoomMode::Normal => "single",
+            soundcraft_engine::ZoomMode::Single => "normal",
+        };
+        let _ = app.run("edit.zoom_mode", json!({"mode": mode}));
     }
 }
 
@@ -1294,14 +1385,13 @@ fn edit_mode_key(app: &mut SoundApp, pressed: Key) {
     let _ = app.run("edit.mode", json!({"mode": mode, "snap_to_grid": snap}));
 }
 
-/// F5–F9 choose the Edit tools; F7 with F6 or F8 held, in either order, chooses the Smart Tool.
+/// F6–F9 choose the Edit tools; F7 with F6 or F8 held, in either order, chooses the Smart Tool.
 fn tool_key(app: &SoundApp, pressed: Key) -> &'static str {
     let ctx = app.docking_context.as_ref();
     let held = |k: Key| ctx.is_some_and(|c| c.input(|i| i.key_down(k)));
     match pressed {
         Key::F6 | Key::F8 if held(Key::F7) => "smart",
         Key::F7 if held(Key::F6) || held(Key::F8) => "smart",
-        Key::F5 => "zoom",
         Key::F6 => "trim",
         Key::F7 => "selector",
         Key::F8 => "grabber",
@@ -1428,17 +1518,27 @@ pub(crate) fn tab_clip(app: &mut SoundApp, back: bool) {
     }
 }
 
-/// Scroll the Edit window so the edit selection's start (or `end`) is in its middle. Returns false, leaving
-/// the key unhandled, when there is only an insertion point.
-fn centre_on_selection(app: &mut SoundApp, end: bool) -> bool {
+/// Scroll the Edit window so the left locator (or the `right` one) is in its middle. While that locator was never set,
+/// the edit selection's start (or end) goes there instead; returns false then, leaving the key unhandled, when there
+/// is only an insertion point.
+fn centre_on_locator(app: &mut SoundApp, right: bool) -> bool {
     let s = app.engine.session();
-    let sel = s.edit.selection;
-    if sel.start >= sel.end {
+    let selection = s.edit.selection;
+    let [l_value, r_value] = soundcraft_engine::cmd::locator_values(&s.edit);
+    let set = if right { r_value } else { l_value }.is_some();
+    let at = if set {
+        let (l, r) = soundcraft_engine::cmd::locators(&s.edit);
+        if right { r } else { l }
+    } else if selection.start < selection.end {
+        if right { selection.end } else { selection.start }
+    } else {
         return false;
-    }
+    };
     let half = timeline_half_width(app) * s.edit.zoom.samples_per_px.max(0.01);
-    let at = if end { sel.end } else { sel.start };
-    let _ = app.run("view.scroll", json!({"to": at.saturating_sub(soundcraft_time::to_samples(half)).max(0)}));
+    if app.run("view.scroll", json!({"to": at.saturating_sub(soundcraft_time::to_samples(half)).max(0)})).is_ok() {
+        // Zoom keeps a locator brought here in the middle, as long as the edit selection stays what it is now.
+        app.edit_layout.centred_locator = set.then_some((at, selection.start, selection.end));
+    }
     true
 }
 
@@ -2268,29 +2368,60 @@ mod tests {
         }
     }
 
+    /// An Edit window 100 px wide at 10 samples/px, with L at 2000, R at 4000 and an edit selection between them.
     fn app_with_selection() -> crate::SoundApp {
         let mut app = crate::SoundApp::new(soundcraft_engine::demo::demo_engine(), None, crate::Services::default());
         app.ui.window = crate::MainWindow::Edit;
         app.edit_layout.timeline = [0.0, 0.0, 100.0, 100.0];
         app.run("view.zoom_set", serde_json::json!({"samples_per_px": 10.0})).unwrap();
+        for (at, id) in [(2000, "edit.left_locator_at_playhead"), (4000, "edit.right_locator_at_playhead")] {
+            app.run("edit.select", serde_json::json!({"start": at})).unwrap();
+            app.run(id, serde_json::json!({})).unwrap();
+        }
         app.run("edit.select", serde_json::json!({"start": 2000, "end": 4000})).unwrap();
         app
     }
 
     #[test]
-    fn plain_arrows_centre_selection_but_modified_arrows_do_not() {
-        for mac in [false, true] {
+    fn plain_arrows_centre_selection_and_unbound_arrow_chords_do_nothing() {
+        for (mac, command) in [(false, PC_CTRL), (true, MAC_CMD)] {
+            let mut app = app_with_selection();
             for (key, expected) in [(Key::ArrowLeft, 1500), (Key::ArrowRight, 3500)] {
-                let mut app = app_with_selection();
                 assert!(super::fixed_more(&mut app, key, Modifiers::NONE, mac));
                 assert_eq!(app.engine.session().edit.zoom.scroll, expected);
-                for modifiers in [Modifiers::SHIFT, Modifiers::ALT, Modifiers::CTRL, Modifiers::COMMAND, PC_CTRL, MAC_CMD] {
-                    app.run("view.scroll", serde_json::json!({"to": 123})).unwrap();
-                    assert!(!super::fixed_more(&mut app, key, modifiers, mac));
-                    assert_eq!(app.engine.session().edit.zoom.scroll, 123, "{key:?} {modifiers:?}");
+                app.run("view.scroll", serde_json::json!({"to": 123})).unwrap();
+                for modifiers in
+                    [Modifiers::SHIFT, Modifiers::CTRL, Modifiers { shift: true, ..Modifiers::ALT }, Modifiers { shift: true, ..command }]
+                {
+                    assert!(!super::fixed_more(&mut app, key, modifiers, mac), "{key:?} {modifiers:?}");
                 }
+                if mac {
+                    assert!(!super::fixed_more(&mut app, key, Modifiers { ctrl: true, ..MAC_CMD }, mac));
+                    assert!(!super::fixed_more(&mut app, key, Modifiers { ctrl: true, ..Modifiers::ALT }, mac));
+                }
+                assert_eq!(app.engine.session().edit.zoom.scroll, 123);
+                assert!(app.engine.transport_requests.is_empty());
             }
         }
+    }
+
+    #[test]
+    fn audition_in_mix_ignores_the_last_edit_piano_roll_bounds() {
+        let ctx = egui::Context::default();
+        let mut app = app_with_selection();
+        app.ui.show_midi_editor = true;
+        app.docking_context = Some(ctx.clone());
+        let body = egui::Rect::from_min_max(egui::pos2(10.0, 10.0), egui::pos2(100.0, 100.0));
+        ctx.data_mut(|d| d.insert_temp(egui::Id::unique("soundcraft-midi-body"), body));
+        app.engine.session_mut().edit.post_roll = 20;
+        app.ui.window = crate::MainWindow::Mix;
+        let mut output = ctx.run_ui(egui::RawInput { events: vec![egui::Event::PointerMoved(body.center())], ..Default::default() }, |_| {
+            assert!(super::piano_roll_has_pointer(&app), "the last Edit bounds still contain the pointer");
+            assert!(super::fixed_more(&mut app, Key::ArrowRight, PC_CTRL, false));
+            assert_eq!(app.engine.transport_requests, [soundcraft_engine::TransportRequest::AuditionRange(soundcraft_time::Range::new(4000, 4020))]);
+            assert_eq!(app.engine.session().edit.zoom.scroll, 0);
+        });
+        output.textures_delta.clear();
     }
 
     #[test]
@@ -2300,15 +2431,41 @@ mod tests {
         assert_eq!(command_for(Key::R, mods, false), Some("track.batch_rename"));
     }
 
+    /// A locator never set leaves its arrow on the edit selection's edge, and unhandled with only an insertion point.
+    /// Each arrow goes by its own locator, and one set at 0 counts as set.
     #[test]
-    fn selection_arrows_do_not_scroll_the_mix_window_or_an_insertion_point() {
+    fn arrows_of_unset_locators_centre_the_edit_selection() {
+        let mut app = crate::SoundApp::new(soundcraft_engine::demo::demo_engine(), None, crate::Services::default());
+        app.ui.window = crate::MainWindow::Edit;
+        app.edit_layout.timeline = [0.0, 0.0, 100.0, 100.0];
+        app.run("view.zoom_set", serde_json::json!({"samples_per_px": 10.0})).unwrap();
+        // The view is 100 px wide at 10 samples/px: centring on a point scrolls to 500 before it.
+        app.run("edit.select", serde_json::json!({"start": 2000, "end": 4000})).unwrap();
+        for (key, scroll) in [(Key::ArrowLeft, 1500), (Key::ArrowRight, 3500)] {
+            assert!(super::fixed_more(&mut app, key, Modifiers::NONE, false));
+            assert_eq!(app.engine.session().edit.zoom.scroll, scroll, "{key:?}");
+        }
+        app.run("edit.select", serde_json::json!({"start": 2000})).unwrap();
+        app.run("view.scroll", serde_json::json!({"to": 123})).unwrap();
+        for key in [Key::ArrowLeft, Key::ArrowRight] {
+            assert!(!super::fixed_more(&mut app, key, Modifiers::NONE, false));
+            assert_eq!(app.engine.session().edit.zoom.scroll, 123, "{key:?}");
+        }
+
+        app.run("edit.select", serde_json::json!({"start": 0})).unwrap();
+        app.run("edit.left_locator_at_playhead", serde_json::json!({})).unwrap();
+        app.run("edit.select", serde_json::json!({"start": 2000, "end": 4000})).unwrap();
+        for (key, scroll) in [(Key::ArrowLeft, 0), (Key::ArrowRight, 3500)] {
+            assert!(super::fixed_more(&mut app, key, Modifiers::NONE, false));
+            assert_eq!(app.engine.session().edit.zoom.scroll, scroll, "only L set: {key:?}");
+        }
+    }
+
+    #[test]
+    fn locator_arrows_do_not_scroll_the_mix_window() {
         for key in [Key::ArrowLeft, Key::ArrowRight] {
             let mut app = app_with_selection();
             app.ui.window = crate::MainWindow::Mix;
-            assert!(!super::fixed_more(&mut app, key, Modifiers::NONE, false));
-            assert_eq!(app.engine.session().edit.zoom.scroll, 0);
-            app.ui.window = crate::MainWindow::Edit;
-            app.run("edit.select", serde_json::json!({"start": 2000, "end": 2000})).unwrap();
             assert!(!super::fixed_more(&mut app, key, Modifiers::NONE, false));
             assert_eq!(app.engine.session().edit.zoom.scroll, 0);
         }
@@ -2402,6 +2559,57 @@ mod tests {
                 }
             });
             output.textures_delta.clear();
+        }
+    }
+
+    /// Record from a key bound to it (a rebound key, or one a plugin window or the Step Sequencer forwards) asks about
+    /// a take over an edit-locked clip, as the Record button does.
+    #[test]
+    fn a_record_shortcut_asks_about_edit_locked_clips() {
+        let mut app = crate::SoundApp::new(soundcraft_engine::Engine::default(), None, crate::Services::default());
+        app.run("track.new", serde_json::json!({"count": 1})).unwrap();
+        super::run_shortcut(&mut app, "transport.record");
+        assert_eq!(
+            app.engine.transport_requests.last(),
+            Some(&soundcraft_engine::TransportRequest::Record(soundcraft_engine::io::OverEditLocked::Ask))
+        );
+    }
+
+    /// #1969: Down puts the left locator and Up the right one at the playhead, stopped (where Play
+    /// starts) or playing (the play position), and the edit selection never moves.
+    #[test]
+    fn down_and_up_put_the_locators_at_the_playhead_without_touching_the_edit_selection() {
+        let mut app = app_with_selection();
+        let edit = app.engine.session().edit.selection;
+        app.run("edit.select", serde_json::json!({"start": 1000})).unwrap();
+        assert!(super::fixed_more(&mut app, Key::ArrowDown, Modifiers::NONE, true));
+        assert_eq!(soundcraft_engine::cmd::locators(&app.engine.session().edit), (1000, 4000), "stopped, L goes to the insertion point");
+        app.run("edit.select", serde_json::json!({"start": edit.start, "end": edit.end})).unwrap();
+
+        app.engine.transport.playing = true;
+        app.engine.transport.position = 30_000;
+        assert!(super::fixed_more(&mut app, Key::ArrowUp, Modifiers::NONE, true));
+        app.engine.transport.playing = false;
+        assert_eq!(soundcraft_engine::cmd::locators(&app.engine.session().edit), (1000, 30_000), "playing, R goes to the play position");
+        assert_eq!(app.engine.session().edit.selection, edit, "the edit selection is not the locators");
+    }
+
+    /// #1969: Left/Right centre the view on L/R, whatever the edit selection (linked to the timeline)
+    /// is, and still do so while the locators are inverted (L after R).
+    #[test]
+    fn left_and_right_centre_on_the_locators() {
+        // The view is 100 px wide at 10 samples/px: centring on a point scrolls to 500 before it.
+        for (l, r) in [(20_000, 30_000), (30_000, 20_000)] {
+            let mut app = app_with_selection();
+            for (at, id) in [(l, "edit.left_locator_at_playhead"), (r, "edit.right_locator_at_playhead")] {
+                app.run("edit.select", serde_json::json!({"start": at})).unwrap();
+                app.run(id, serde_json::json!({})).unwrap();
+            }
+            app.run("edit.select", serde_json::json!({"start": 2000, "end": 4000})).unwrap();
+            assert!(super::fixed_more(&mut app, Key::ArrowLeft, Modifiers::NONE, true));
+            assert_eq!(app.engine.session().edit.zoom.scroll, l - 500, "Left centres on L ({l}, {r})");
+            assert!(super::fixed_more(&mut app, Key::ArrowRight, Modifiers::NONE, true));
+            assert_eq!(app.engine.session().edit.zoom.scroll, r - 500, "Right centres on R ({l}, {r})");
         }
     }
 

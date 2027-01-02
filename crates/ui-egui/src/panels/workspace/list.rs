@@ -375,11 +375,20 @@ pub(super) fn show(app: &mut SoundApp, ui: &mut Ui, listing: &WorkspaceListing, 
         i.events.iter().any(|e| matches!(e, egui::Event::Key { key: Key::Enter, pressed: true, repeat: false, modifiers, .. } if modifiers.is_none()))
     });
     let stop_at = to.or(focused).or(current).unwrap_or(0);
-    let (mut chosen, mut opened) = (None, None);
+    let (mut chosen, mut opened, mut dragged) = (None, None, None);
     let mut seen = 0..0;
+    if ui.input(|i| !i.pointer.primary_down()) || crate::edit_window::file_drop::touch_cancelled(ui.ctx()) {
+        app.workspace.swiping = None;
+    }
     egui::ScrollArea::vertical().max_height(height).min_scrolled_height(height).auto_shrink([false, false]).show_viewport(ui, |ui, view| {
         ui.set_height(row_height * order.len() as f32);
         let top = ui.max_rect().min;
+        if let Some(from) = &mut app.workspace.swiping
+            && let Some(at) = ui.input(|i| i.pointer.latest_pos())
+        {
+            ui.scroll_with_delta_animation(vec2(0.0, at.y - *from), egui::style::ScrollAnimation::none());
+            *from = at.y;
+        }
         seen = (view.min.y / row_height).max(0.0) as usize..((view.max.y / row_height).ceil().max(0.0) as usize).min(order.len());
         if order.is_empty() {
             let message = match &listing.trouble {
@@ -401,6 +410,7 @@ pub(super) fn show(app: &mut SoundApp, ui: &mut Ui, listing: &WorkspaceListing, 
             let rect = Rect::from_min_size(pos2(top.x, top.y + i as f32 * row_height), vec2(width, row_height));
             let on = Some(path) == app.workspace.selected.as_ref();
             let sense = if i == stop_at { Sense::click() } else { Sense::CLICK };
+            let sense = if *is_dir { sense } else { sense | Sense::DRAG };
             let r = ui.interact(rect, id(path), sense);
             let known = app.workspace.details.get(path);
             let details = known.unwrap_or_else(|| Details { stamp: app.workspace.details.stamp(path), ..Details::default() });
@@ -417,6 +427,15 @@ pub(super) fn show(app: &mut SoundApp, ui: &mut Ui, listing: &WorkspaceListing, 
             let focused = ui.memory(|m| m.has_focus(r.id));
             if focused {
                 ui.data_mut(|d| d.insert_temp(focused_row_id(), r.id));
+            }
+            if r.drag_started_by(egui::PointerButton::Primary) {
+                // A finger that goes up or down scrolls the list, and takes a file along sideways.
+                let (from, to) = ui.input(|i| i.pointer.press_origin().zip(i.pointer.latest_pos())).unwrap_or_default();
+                if ui.input(egui::InputState::any_touches) && (to.y - from.y).abs() > (to.x - from.x).abs() {
+                    app.workspace.swiping = Some(from.y);
+                } else {
+                    dragged = Some(path);
+                }
             }
             if r.double_clicked() || (enter && focused) {
                 opened = Some((path, *is_dir));
@@ -436,6 +455,11 @@ pub(super) fn show(app: &mut SoundApp, ui: &mut Ui, listing: &WorkspaceListing, 
     let pictures = columns.iter().any(|(c, ..)| *c == Column::Waveform);
     app.workspace.thumbs.want(seen.clone().filter_map(file).filter(|_| pictures), ui.ctx());
     app.workspace.details.want(seen.filter_map(file), ui.ctx());
+    if let Some(path) = dragged {
+        // One not looked at yet may be too.
+        let online = app.workspace.details.get(path).is_none_or(|d| d.online());
+        crate::edit_window::file_drop::drag(app, path, online);
+    }
     if let Some((path, is_dir)) = chosen {
         super::click(app, path, is_dir);
     }
@@ -474,7 +498,7 @@ fn row(
     } else if r.hovered() {
         t.button_hi
     } else if odd {
-        t.playlist_alt
+        t.panel_bg2
     } else {
         egui::Color32::TRANSPARENT
     };

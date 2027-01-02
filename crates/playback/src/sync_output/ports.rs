@@ -343,7 +343,24 @@ pub(super) trait Connect<C> {
         let _ = (now, wants);
         None
     }
+    /// Whether a port is being opened elsewhere ([`Opener`]): its handle may be open already.
+    fn opening(&self) -> bool {
+        false
+    }
+    /// The worker ends: close what was opened for it, and run `settled` once nothing opened for
+    /// it is open any more. Does not wait for an open under way ([`Opener`]): its own thread
+    /// closes what it opens, and runs `settled` when it is the last.
+    fn end(self, settled: Settled)
+    where
+        Self: Sized,
+    {
+        drop(self);
+        settled();
+    }
 }
+
+/// What a worker that ended leaves to be done once nothing opened for it is open ([`Connect::end`]).
+pub(super) type Settled = Box<dyn FnOnce() + Send>;
 
 impl<C, F: FnMut(&str) -> Result<(C, Option<String>), String>> Connect<C> for F {
     fn open(&mut self, label: &str) -> Option<Result<(C, Option<String>), String>> {
@@ -367,6 +384,24 @@ pub(super) struct Opener<C> {
     /// longer asks for (its route went away) on the worker's first turn after it comes, closing
     /// its connection, and any not taken within a second.
     ready: Vec<(String, Opened<C>, std::time::Instant)>,
+    /// Shared with the opening threads, for when the worker ends before they do.
+    handoff: std::sync::Arc<std::sync::Mutex<Handoff>>,
+}
+
+/// The opens under way of an [`Opener`], and what is left to do once they have ended after its
+/// worker did ([`Connect::end`]).
+#[derive(Default)]
+struct Handoff {
+    /// Opening threads that have not handed their answer over, or closed it, yet.
+    running: usize,
+    /// The worker has ended: an opening thread closes what it opened instead of handing it over.
+    gone: bool,
+    /// Run by the last opening thread to close what it opened, after the worker ended.
+    settled: Option<Settled>,
+}
+
+fn handoff(h: &std::sync::Mutex<Handoff>) -> std::sync::MutexGuard<'_, Handoff> {
+    h.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
 }
 
 /// How often the worker looks for an open still in progress whose port it no longer wants, so
@@ -377,7 +412,7 @@ const REAP_POLL: std::time::Duration = std::time::Duration::from_millis(150);
 impl<C: Send + 'static> Opener<C> {
     pub(super) fn new(open: impl Fn(&str) -> Opened<C> + Send + Sync + 'static) -> Self {
         let (done, answers) = std::sync::mpsc::channel();
-        Self { open: std::sync::Arc::new(open), done, answers, asked: BTreeSet::new(), ready: Vec::new() }
+        Self { open: std::sync::Arc::new(open), done, answers, asked: BTreeSet::new(), ready: Vec::new(), handoff: std::sync::Arc::default() }
     }
 
     /// Whether `label` is being opened, or its outcome is waiting to be taken.
@@ -398,13 +433,38 @@ impl<C: Send + 'static> Opener<C> {
         if self.asked.contains(label) {
             return None;
         }
-        let (open, done, owned) = (self.open.clone(), self.done.clone(), label.to_owned());
-        let spawned = std::thread::Builder::new().name("MIDI output open".into()).spawn(move || {
-            let opened = open(&owned);
-            // The worker has gone: the connection closes here.
-            let _ = done.send((owned, opened));
+        let (open, done, owned, shared) = (self.open.clone(), self.done.clone(), label.to_owned(), self.handoff.clone());
+        handoff(&shared).running += 1;
+        let spawned = std::thread::Builder::new().name("MIDI output open".into()).spawn({
+            let shared = shared.clone();
+            move || {
+                // A panic is an open that failed: its answer still comes.
+                let opened = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| open(&owned)))
+                    .unwrap_or_else(|_| Err(format!("MIDI output {owned}: opening it failed")));
+                let mut h = handoff(&shared);
+                if !h.gone {
+                    // Handed over under the lock: the worker, ending, either takes it from its
+                    // channel and closes it, or has ended before and it is closed below.
+                    h.running -= 1;
+                    let _ = done.send((owned, opened));
+                    return;
+                }
+                drop(h);
+                // The worker has gone: the connection closes here, then the last thread to close
+                // what it opened does what the worker left.
+                drop(opened);
+                let mut h = handoff(&shared);
+                h.running -= 1;
+                if h.running == 0
+                    && let Some(settled) = h.settled.take()
+                {
+                    drop(h);
+                    settled();
+                }
+            }
         });
         if let Err(e) = spawned {
+            handoff(&shared).running -= 1;
             return Some(Err(format!("MIDI output {label}: {e}")));
         }
         self.asked.insert(label.to_owned());
@@ -432,6 +492,28 @@ impl<C: Send + 'static> Connect<C> for Opener<C> {
         let oldest = self.ready.iter().map(|(_, _, at)| *at + std::time::Duration::from_secs(1)).min();
         let unwanted = self.asked.iter().any(|label| !wants(label)).then_some(now + REAP_POLL);
         oldest.into_iter().chain(unwanted).min()
+    }
+
+    fn opening(&self) -> bool {
+        !self.asked.is_empty()
+    }
+
+    /// What has come is closed now; an open still under way is closed on its own thread when it
+    /// ends, and the last of them runs `settled`.
+    fn end(self, settled: Settled) {
+        let Self { answers, ready, handoff: shared, .. } = self;
+        handoff(&shared).gone = true;
+        // Nothing is handed over any more: what was is closed here.
+        drop(ready);
+        while answers.try_recv().is_ok() {}
+        drop(answers);
+        let mut h = handoff(&shared);
+        if h.running == 0 {
+            drop(h);
+            settled();
+        } else {
+            h.settled = Some(settled);
+        }
     }
 }
 
@@ -471,6 +553,14 @@ impl Connect<MidiOutputConnection> for Native {
 
     fn reap(&mut self, now: std::time::Instant, wants: impl Fn(&str) -> bool) -> Option<std::time::Instant> {
         self.opener.reap(now, wants)
+    }
+
+    fn opening(&self) -> bool {
+        self.opener.opening()
+    }
+
+    fn end(self, settled: Settled) {
+        self.opener.end(settled);
     }
 }
 

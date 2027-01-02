@@ -120,6 +120,7 @@ pub fn import_midi_bytes(e: &mut Engine, bytes: &[u8], at: Samples, tempo_map: b
         crate::edit::place_clip(s, id, Clip::midi(cid, name, origin, len.max(1), tr.sequence.clone()));
         out.push(id);
     }
+    e.new_plugin_instances(&out);
     Ok(out)
 }
 
@@ -154,7 +155,14 @@ pub fn export_midi(e: &Engine, only: Option<&[TrackId]>) -> Result<Vec<u8>> {
         tempos: s.tempo.tempos().iter().map(|t| (t.tick, t.bpm)).collect(),
         meters: s.tempo.meters().iter().map(|m| (m.tick, u8::try_from(m.numerator).unwrap_or(4), u8::try_from(m.denominator).unwrap_or(4))).collect(),
         markers: s.markers.iter().map(|m| (s.tempo.samples_to_ticks(m.start, s.sample_rate), m.name.clone())).collect(),
-        key_sigs: Vec::new(),
+        // Sessions from before unknown text was refused may hold a key that is none: it has no signature to write.
+        key_sigs: s
+            .key_signatures
+            .iter()
+            .filter_map(|(at, text)| {
+                crate::keys::Key::parse(text).map(|key| (s.tempo.samples_to_ticks(*at, s.sample_rate), key.sharps(), key.is_minor()))
+            })
+            .collect(),
     };
     let chosen: Vec<_> = s.tracks.iter().filter(|t| t.kind.is_midi() && only.is_none_or(|ids| ids.contains(&t.id))).collect();
     if only.is_some() && chosen.is_empty() {
@@ -162,12 +170,13 @@ pub fn export_midi(e: &Engine, only: Option<&[TrackId]>) -> Result<Vec<u8>> {
     }
     for t in chosen {
         let mut seq = soundcraft_midi::Sequence::default();
+        let mut notes = Vec::new();
         let mut end = 0;
         // A muted clip isn't heard, so it isn't in the file, as in the score export.
         for c in t.clips().iter().filter(|c| !c.muted) {
             if let ClipContent::Midi { sequence } = &c.content {
                 let base = s.tempo.samples_to_ticks(c.start, s.sample_rate);
-                // Only what plays: notes starting inside the clip (cut at its end), and the
+                // Only what plays: notes starting inside the clip (which ring on after it), and the
                 // controllers and SysEx inside it.
                 let clip_end = s.tempo.samples_to_ticks(c.end(), s.sample_rate);
                 for event in sequence.sysex.iter().filter(|event| event.tick.saturating_add(base) < clip_end) {
@@ -175,11 +184,13 @@ pub fn export_midi(e: &Engine, only: Option<&[TrackId]>) -> Result<Vec<u8>> {
                     event.tick = event.tick.saturating_add(base);
                     seq.sysex.push(event);
                 }
+                let last = crate::io::last_ring_tick(s, c);
                 for n in sequence.notes.iter().filter(|n| n.start.saturating_add(base) < clip_end) {
                     let mut n = *n;
                     n.start = n.start.saturating_add(base);
-                    n.length = n.length.min(clip_end - n.start).max(1);
-                    seq.notes.push(n);
+                    // No longer than the time between two events of a MIDI file can be.
+                    n.length = n.length.min(last.saturating_sub(n.start)).clamp(1, 0x0FFF_FFFF);
+                    notes.push(crate::edit::ClipNote { note: n, clip: c.id, clip_end, muted: c.muted });
                 }
                 for ev in sequence.ctrls.iter().filter(|ev| ev.tick.saturating_add(base) < clip_end) {
                     let mut ev = *ev;
@@ -189,6 +200,8 @@ pub fn export_midi(e: &Engine, only: Option<&[TrackId]>) -> Result<Vec<u8>> {
                 end = end.max(clip_end);
             }
         }
+        crate::edit::end_overlong_notes(&mut notes);
+        seq.notes = notes.into_iter().map(|n| n.note).collect();
         release_sustain(&mut seq.ctrls, end);
         crate::cmd::sort_edited_notes(&mut seq);
         play_as_the_last(&mut seq.notes);

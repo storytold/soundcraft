@@ -14,7 +14,7 @@ pub fn specs() -> Vec<CommandSpec> {
         "Clear Clips",
         [],
         Some("Cmd+Shift+B"),
-        "{clips?: [id], sources?: [id], with_clips?: bool} — removes clips and audio files from the session (files stay on disk); default: the Clip List selection. A file still used on the timeline, or played by a Sampler or an IR Reverb, needs `with_clips: true`, which removes those clips too and leaves the plugin without a file",
+        "{clips?: [id], sources?: [id], with_clips?: bool} — removes clips and audio files from the session (files stay on disk); default: the Clip List selection. A file still used on the timeline, or played by a Sampler or a Convolution Reverb, needs `with_clips: true`, which removes those clips too and leaves the plugin without a file",
         has_list_selection,
         clear
     )]
@@ -68,20 +68,22 @@ fn clear(e: &mut Engine, p: &Value) -> Result<Value> {
     for pl in s.tracks.iter_mut().flat_map(|t| t.playlists.iter_mut()) {
         pl.clips.retain(|c| !gone.contains(&c.id));
     }
-    // A Sampler or an IR Reverb that plays one of the removed files has nothing left to play.
+    crate::edit::forget_performances(s, &gone);
+    // A Sampler or a Convolution Reverb that plays one of the removed files has nothing left to play.
     for plugin in s.tracks.iter_mut().flat_map(crate::track_plugins_mut) {
         plugin.sample = plugin.sample.filter(|f| !sources.contains(f));
     }
     s.sources.retain(|f| !sources.contains(&f.id));
     // The room tone plays one of the removed files: nothing is left for it to play.
     if s.room_tone.is_some_and(|t| sources.contains(&t.source)) {
-        s.room_tone = None;
+        crate::clip_effects::clear_room_tone(s);
     }
     for f in &sources {
         s.pool.remove(*f);
     }
     s.edit.selected_clips.retain(|c| !gone.contains(c));
     s.edit.selected_sources.retain(|f| !sources.contains(f));
+    e.locked_takes.files_cleared(&sources);
     Ok(json!({"clips": gone.len(), "sources": sources.len()}))
 }
 
@@ -134,11 +136,14 @@ mod tests {
     fn removing_the_room_tones_file_forgets_the_room_tone() {
         let mut e = crate::demo::demo_engine();
         let (f, clips) = kick(&e);
+        e.execute("clip.effects_set", &json!({"clip": clips[0], "params": {"gain": -6.0}})).unwrap();
         e.execute("edit.room_tone_set", &json!({"clip": clips[0]})).unwrap();
         assert_eq!(e.session().room_tone.map(|t| t.source), Some(f));
         e.execute("clip.clear", &json!({"sources": [f], "with_clips": true})).unwrap();
         assert_eq!(e.session().room_tone, None);
+        assert!(!e.session().edit.values.keys().any(|key| key.starts_with("room_tone.fx.")));
         assert!(e.undo());
+        assert_eq!(crate::ClipEffects::for_fill(e.session(), 1).unwrap().0, crate::ClipEffects::of(e.session(), clips[0]));
         assert_eq!(e.session().room_tone.map(|t| t.source), Some(f), "undo brings it back with the file");
     }
 

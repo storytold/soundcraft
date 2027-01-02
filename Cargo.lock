@@ -2907,6 +2907,18 @@ dependencies = [
 ]
 
 [[package]]
+name = "exacl"
+version = "0.13.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "8de9e551ced9d700a31dacb8b168129640240fcd7a279a3fa4d59608b84ebcae"
+dependencies = [
+ "bitflags 2.13.2",
+ "log",
+ "scopeguard",
+ "uuid",
+]
+
+[[package]]
 name = "extended"
 version = "0.1.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -6839,6 +6851,9 @@ dependencies = [
  "libc",
  "libloading 0.9.1",
  "log",
+ "objc2 0.6.5",
+ "objc2-app-kit 0.3.2",
+ "objc2-foundation 0.3.2",
  "serde",
  "serde_json",
  "soundcraft-dsp",
@@ -6868,6 +6883,7 @@ dependencies = [
  "soundcraft-engine",
  "soundcraft-playback",
  "soundcraft-vst3-host",
+ "sysinfo 0.40.5",
  "thiserror 2.0.24",
 ]
 
@@ -6891,6 +6907,7 @@ dependencies = [
  "blake3",
  "cfb",
  "craft-aaf",
+ "craft-atomic",
  "craft-audio",
  "craft-docpath",
  "craft-media",
@@ -6898,6 +6915,8 @@ dependencies = [
  "craft-score",
  "craft-scraft-format",
  "craft-xml",
+ "exacl",
+ "getrandom 0.4.3",
  "icu_normalizer",
  "image",
  "log",
@@ -6921,6 +6940,7 @@ dependencies = [
  "soundcraft-vst3-host",
  "tempfile",
  "thiserror 2.0.24",
+ "web-time",
  "winsafe",
  "zip",
 ]
@@ -6957,6 +6977,7 @@ dependencies = [
 name = "soundcraft-mix"
 version = "0.21.0"
 dependencies = [
+ "allocation-counter",
  "craft-audio",
  "log",
  "rayon",
@@ -6986,6 +7007,7 @@ dependencies = [
  "allocation-counter",
  "asio-sys",
  "coreaudio-rs",
+ "coremidi",
  "cpal",
  "craft-audio",
  "log",
@@ -6993,6 +7015,7 @@ dependencies = [
  "objc2-core-foundation",
  "serde",
  "serde_json",
+ "soundcraft-au-host",
  "soundcraft-clap-host",
  "soundcraft-dsp",
  "soundcraft-engine",
@@ -7018,6 +7041,7 @@ version = "0.21.0"
 dependencies = [
  "chrono",
  "craft-aaf",
+ "craft-atomic",
  "craft-audio",
  "craft-automation",
  "craft-behavior",

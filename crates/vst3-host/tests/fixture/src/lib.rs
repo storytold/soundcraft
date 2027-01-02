@@ -53,7 +53,7 @@
 //! - "Fixture Any Layout" (`Fx`): "Fixture Echo", but accepts every bus arrangement it is asked for.
 //! - "Fixture CC" (`Fx`): a single-component effect whose parameters MIDI controllers drive through
 //!   `IMidiMapping`: 1 "Volume" (automatable, CC 7 on channel 1) and 2 "Expression" (not
-//!   automatable, CC 11 on channel 2 only). Both report 0, their default, while the processor
+//!   automatable, CC 11 on channel 2 only). Channel 1's Program Change has 8 programs. Both report 0, their default, while the processor
 //!   starts at 1.0: a host that sends an untouched default silences it. Output channel 0 is the
 //!   processor's Volume, channel 1 its Expression. It loads both as LE f64 but saves no state, so the
 //!   controller is not synced at creation. It reports an editor edit of Volume to 0.75.
@@ -139,6 +139,7 @@ thread_local! {
     static FORGET_GAIN_ON_ACTIVATE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
     static ECHO_MEMORY: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
     static HIDE_GAIN: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    static SHOW_DOUBLE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
     /// The last normalized Freq (12) value the Fixture Gain processor received on this thread,
     /// from the default the parameter starts at.
     static RECEIVED_FREQ: std::cell::Cell<f64> = const { std::cell::Cell::new(0.5) };
@@ -159,6 +160,14 @@ extern "C" fn fixture_set_activation_mode(fail_next_activate: bool, forget_gain:
 #[unsafe(no_mangle)]
 extern "C" fn fixture_set_echo_memory(enabled: bool) {
     ECHO_MEMORY.with(|c| c.set(enabled));
+}
+
+/// Test hook: while `doubled` on this thread, the gain controller shows a restored gain as twice
+/// what the component's state holds and plays (as a synth that shows its octave another way than
+/// it saves it).
+#[unsafe(no_mangle)]
+extern "C" fn fixture_set_gain_shown_doubled(doubled: bool) {
+    SHOW_DOUBLE.with(|c| c.set(doubled));
 }
 
 /// Test hook: whether the gain is a plugin that allows only one copy of itself at a time.
@@ -236,6 +245,8 @@ fn is_message(message: *mut IMessage, id: &std::ffi::CStr) -> bool {
 }
 
 struct GainProcessor {
+    /// Reject the first block at the test rate without consuming its parameters.
+    refuse_next: AtomicBool,
     /// Normalized gain (plain = 2 × normalized).
     gain: AtomicU64,
     /// Normalized mode (C = 1.0).
@@ -405,6 +416,7 @@ impl IAudioProcessorTrait for GainProcessor {
         let s = unsafe { &*setup };
         assert_eq!(s.symbolicSampleSize, SymbolicSampleSizes_::kSample32 as i32);
         assert!(s.maxSamplesPerBlock > 0 && s.sampleRate > 0.0);
+        self.refuse_next.store(s.sampleRate == 123_456.0, Ordering::Relaxed);
         kResultOk
     }
     unsafe fn setProcessing(&self, state: TBool) -> tresult {
@@ -414,6 +426,9 @@ impl IAudioProcessorTrait for GainProcessor {
     unsafe fn process(&self, data: *mut ProcessData) -> tresult {
         let d = unsafe { &*data };
         assert!(!d.processContext.is_null());
+        if self.refuse_next.swap(false, Ordering::Relaxed) {
+            return kResultFalse;
+        }
         // The gain at the start of the block, then each of its points, in queue order.
         let mut gains = vec![(0, f64::from_bits(self.gain.load(Ordering::Relaxed)))];
         if let Some(changes) = unsafe { ComRef::from_raw(d.inputParameterChanges) } {
@@ -708,7 +723,8 @@ impl IEditControllerTrait for GainController {
         let mut bytes = [0u8; 8];
         let mut n = 0;
         if unsafe { s.read(bytes.as_mut_ptr().cast(), 8, &mut n) } == kResultOk && n == 8 {
-            self.gain.store(f64::from_le_bytes(bytes).to_bits(), Ordering::Relaxed);
+            let shown = if SHOW_DOUBLE.with(|c| c.get()) { 2.0 } else { 1.0 };
+            self.gain.store((shown * f64::from_le_bytes(bytes)).to_bits(), Ordering::Relaxed);
         }
         kResultOk
     }
@@ -854,8 +870,12 @@ impl IEditControllerTrait for GainController {
 
 // ---- synth ---------------------------------------------------------------------------------
 
+/// A synth with two stereo outputs. The second plays a steady 0.25 while it is on, and as the API has it, it can only be
+/// switched while the plugin is inactive.
 struct Synth {
     level: AtomicU32,
+    active: AtomicBool,
+    second_out: AtomicBool,
     context_output: AtomicBool,
     /// The Program Change parameter's step count: the number of programs less one.
     programs: AtomicI32,
@@ -928,7 +948,7 @@ impl IComponentTrait for Synth {
     unsafe fn getBusCount(&self, media: MediaType, dir: BusDirection) -> i32 {
         let out = dir == BusDirections_::kOutput as BusDirection;
         if media == MediaTypes_::kAudio as MediaType && out {
-            1
+            2
         } else if media == MediaTypes_::kEvent as MediaType && !out {
             1
         } else {
@@ -936,12 +956,12 @@ impl IComponentTrait for Synth {
         }
     }
     unsafe fn getBusInfo(&self, media: MediaType, dir: BusDirection, index: i32, bus: *mut BusInfo) -> tresult {
+        if media == MediaTypes_::kAudio as MediaType && dir == BusDirections_::kOutput as BusDirection && (0..2).contains(&index) {
+            audio_bus(bus, dir, if index == 0 { "Out" } else { "Out 2" });
+            return kResultOk;
+        }
         if index != 0 {
             return kInvalidArgument;
-        }
-        if media == MediaTypes_::kAudio as MediaType && dir == BusDirections_::kOutput as BusDirection {
-            audio_bus(bus, dir, "Out");
-            return kResultOk;
         }
         if media == MediaTypes_::kEvent as MediaType && dir == BusDirections_::kInput as BusDirection {
             let b = unsafe { &mut *bus };
@@ -958,10 +978,17 @@ impl IComponentTrait for Synth {
     unsafe fn getRoutingInfo(&self, _i: *mut RoutingInfo, _o: *mut RoutingInfo) -> tresult {
         kNotImplemented
     }
-    unsafe fn activateBus(&self, _m: MediaType, _d: BusDirection, _i: i32, _s: TBool) -> tresult {
+    unsafe fn activateBus(&self, media: MediaType, _d: BusDirection, index: i32, state: TBool) -> tresult {
+        if self.active.load(Ordering::Relaxed) {
+            return kResultFalse;
+        }
+        if media == MediaTypes_::kAudio as MediaType && index == 1 {
+            self.second_out.store(state != 0, Ordering::Relaxed);
+        }
         kResultOk
     }
-    unsafe fn setActive(&self, _state: TBool) -> tresult {
+    unsafe fn setActive(&self, state: TBool) -> tresult {
+        self.active.store(state != 0, Ordering::Relaxed);
         kResultOk
     }
     unsafe fn setState(&self, state: *mut IBStream) -> tresult {
@@ -989,10 +1016,10 @@ impl IComponentTrait for Synth {
 
 impl IAudioProcessorTrait for Synth {
     unsafe fn setBusArrangements(&self, _i: *mut SpeakerArrangement, n_in: i32, outputs: *mut SpeakerArrangement, n_out: i32) -> tresult {
-        if n_in == 0 && n_out == 1 && unsafe { *outputs } == SpeakerArr::kStereo { kResultTrue } else { kResultFalse }
+        if n_in == 0 && n_out == 2 && unsafe { *outputs == SpeakerArr::kStereo && *outputs.add(1) == SpeakerArr::kStereo } { kResultTrue } else { kResultFalse }
     }
     unsafe fn getBusArrangement(&self, dir: BusDirection, index: i32, arr: *mut SpeakerArrangement) -> tresult {
-        if dir != BusDirections_::kOutput as BusDirection || index != 0 {
+        if dir != BusDirections_::kOutput as BusDirection || !(0..2).contains(&index) {
             return kInvalidArgument;
         }
         unsafe { *arr = SpeakerArr::kStereo };
@@ -1013,8 +1040,12 @@ impl IAudioProcessorTrait for Synth {
     }
     unsafe fn process(&self, data: *mut ProcessData) -> tresult {
         let d = unsafe { &*data };
-        if d.numOutputs != 1 {
+        if d.numOutputs != 2 {
             return kResultOk;
+        }
+        // A block it refuses, and leaves the outputs as they are.
+        if d.numSamples == 61 {
+            return kResultFalse;
         }
         let frames = d.numSamples.max(0) as usize;
         let mut events = Vec::new();
@@ -1046,6 +1077,10 @@ impl IAudioProcessorTrait for Synth {
         points.sort_by_key(|&(at, _, _)| at);
         let mut points = points.into_iter().peekable();
         let context = unsafe { d.processContext.as_ref() }.map(|c| [c.projectTimeSamples as f32, c.projectTimeMusic as f32]);
+        let second = if self.second_out.load(Ordering::Relaxed) { 0.25 } else { 0.0 };
+        for ch in unsafe { channels(&*d.outputs.add(1), frames) } {
+            ch.fill(second);
+        }
         let outs = unsafe { channels(&*d.outputs, frames) };
         let mut level = f32::from_bits(self.level.load(Ordering::Relaxed));
         let mut active_note = self.active_note.load(Ordering::Relaxed);
@@ -1065,6 +1100,16 @@ impl IAudioProcessorTrait for Synth {
                     }
                 } else if e.r#type == Event_::EventTypes_::kPolyPressureEvent as u16 {
                     level = unsafe { e.__field0.polyPressure.pressure };
+                } else if e.r#type == Event_::EventTypes_::kDataEvent as u16 {
+                    // The level that the test's own message gives.
+                    // SAFETY: `type` says that the union holds a `DataEvent`.
+                    let data = unsafe { e.__field0.data };
+                    assert_eq!(data.r#type, DataEvent_::DataTypes_::kMidiSysEx as u32);
+                    // SAFETY: the host keeps `size` bytes readable at `bytes` during `process`.
+                    let message = unsafe { std::slice::from_raw_parts(data.bytes, data.size as usize) };
+                    if let [0xF0, 0x7D, value, 0xF7] = message {
+                        level = f32::from(*value) / 127.0;
+                    }
                 }
             }
             while let Some((_, id, value)) = points.next_if(|&(at, _, _)| at == i) {
@@ -1386,6 +1431,9 @@ impl IEditControllerTrait for CcSynth {
 const CC_PARAMS: [(u32, &str, i32, i16, CtrlNumber); 2] =
     [(1, "Volume", ParameterInfo_::ParameterFlags_::kCanAutomate, 0, 7), (2, "Expression", 0, 1, 11)];
 
+/// Its hidden Program Change parameter, for channel 1. Neither sound nor state follows it.
+const CC_PROGRAM: u32 = 3;
+
 struct Cc {
     /// What the processor plays, per entry of `CC_PARAMS`.
     played: [AtomicU64; 2],
@@ -1409,6 +1457,10 @@ impl IMidiMappingTrait for Cc {
         match CC_PARAMS.iter().find(|p| bus == 0 && p.3 == channel && p.4 == ctrl) {
             Some(p) => {
                 unsafe { *id = p.0 };
+                kResultOk
+            }
+            None if (bus, channel, ctrl) == (0, 0, 130) => {
+                unsafe { *id = CC_PROGRAM };
                 kResultOk
             }
             None => kResultFalse,
@@ -1538,16 +1590,21 @@ impl IEditControllerTrait for Cc {
         kResultOk
     }
     unsafe fn getParameterCount(&self) -> i32 {
-        CC_PARAMS.len() as i32
+        CC_PARAMS.len() as i32 + 1
     }
     unsafe fn getParameterInfo(&self, index: i32, info: *mut ParameterInfo) -> tresult {
-        let Some(&(id, title, flags, ..)) = CC_PARAMS.get(index as usize) else { return kInvalidArgument };
+        const PROGRAM_FLAGS: i32 = ParameterInfo_::ParameterFlags_::kIsProgramChange | ParameterInfo_::ParameterFlags_::kIsHidden;
+        let (id, title, flags, steps) = match CC_PARAMS.get(index as usize) {
+            Some(&(id, title, flags, ..)) => (id, title, flags, 0),
+            None if index as usize == CC_PARAMS.len() => (CC_PROGRAM, "Program", PROGRAM_FLAGS, 7),
+            None => return kInvalidArgument,
+        };
         let i = unsafe { &mut *info };
         i.id = id;
         copy_c16(title, &mut i.title);
         copy_c16(title, &mut i.shortTitle);
         copy_c16("", &mut i.units);
-        i.stepCount = 0;
+        i.stepCount = steps;
         i.defaultNormalizedValue = 0.0;
         i.unitId = 0;
         i.flags = flags;
@@ -1873,6 +1930,7 @@ impl IPluginFactoryTrait for Factory {
             None
         } else if cid == GAIN_CID {
             ComWrapper::new(GainProcessor {
+                refuse_next: AtomicBool::new(false),
                 gain: AtomicU64::new(0.25f64.to_bits()),
                 mode: AtomicU64::new(0f64.to_bits()),
                 arrangement: AtomicU64::new(SpeakerArr::kStereo),
@@ -1903,6 +1961,8 @@ impl IPluginFactoryTrait for Factory {
             let kit = (cid == KIT_SYNTH_CID).then(messages::Kit::load);
             ComWrapper::new(Synth {
                 level: AtomicU32::new(0),
+                active: AtomicBool::new(false),
+                second_out: AtomicBool::new(false),
                 context_output: AtomicBool::new(false),
                 programs: AtomicI32::new(7),
                 mapping: AtomicU8::new(0),
@@ -2049,6 +2109,7 @@ fn os_thread() -> usize {
 }
 
 fn module_entry() -> bool {
+    hang("PLUGIN_FIXTURE_LOAD_HANG");
     if ENTERED.fetch_add(1, Ordering::SeqCst) == 0 {
         ENTRY_THREAD.store(os_thread(), Ordering::SeqCst);
     }
@@ -2058,10 +2119,21 @@ fn module_entry() -> bool {
     true
 }
 
+/// While the variable `named` names a file, takes a minute, and that file grows as long as the process lives.
+fn hang(named: &str) {
+    if let Some(path) = std::env::var_os(named) {
+        let mut beat = std::fs::OpenOptions::new().create(true).append(true).open(path).expect("fixture beat");
+        for _ in 0..1200 {
+            beat.write_all(b".").expect("fixture beat");
+            std::thread::sleep(std::time::Duration::from_millis(50));
+        }
+    }
+}
+
 /// For the tests of plugins tried in a helper process: a process that makes a plugin adds its process id to the
 /// file `PLUGIN_FIXTURE_LOG` names, and the synth crashes the process making it while `PLUGIN_FIXTURE_CRASH` is set.
 /// While `PLUGIN_FIXTURE_GATE` names a file that isn't there, making a plugin waits for it (a helper is ended after a while).
-/// While `PLUGIN_FIXTURE_HANG` names a file, making a plugin takes a minute, and the file grows as long as the process lives.
+/// While `PLUGIN_FIXTURE_HANG` is set, making a plugin hangs (see [`hang`]). Loading the file does with `PLUGIN_FIXTURE_LOAD_HANG`.
 fn note_made(synth: bool) {
     if let Some(path) = std::env::var_os("PLUGIN_FIXTURE_LOG") {
         let mut log = std::fs::OpenOptions::new().create(true).append(true).open(path).expect("fixture log");
@@ -2072,13 +2144,7 @@ fn note_made(synth: bool) {
             std::thread::sleep(std::time::Duration::from_millis(10));
         }
     }
-    if let Some(path) = std::env::var_os("PLUGIN_FIXTURE_HANG") {
-        let mut beat = std::fs::OpenOptions::new().create(true).append(true).open(path).expect("fixture beat");
-        for _ in 0..1200 {
-            beat.write_all(b".").expect("fixture beat");
-            std::thread::sleep(std::time::Duration::from_millis(50));
-        }
-    }
+    hang("PLUGIN_FIXTURE_HANG");
     if synth && std::env::var_os("PLUGIN_FIXTURE_CRASH").is_some() {
         std::process::abort();
     }

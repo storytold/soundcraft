@@ -52,6 +52,10 @@ pub struct FileDrops {
     /// when the same point on screen has become another time.
     release_time: Option<Samples>,
     hover: Option<Hover>,
+    /// The file being dragged from one of the app's own lists.
+    dragged: Option<PathBuf>,
+    /// That file is, or may be, kept online: its length isn't looked up for the ghost, which would download it.
+    dragged_online: bool,
     /// Held by the worker decoding a hovering file for as long as it runs: one at a time, however often files
     /// are dragged in and out.
     decoding: std::sync::Arc<()>,
@@ -110,6 +114,66 @@ impl FileDrops {
     pub(crate) fn release_point(&self) -> Option<Pos2> {
         self.release
     }
+}
+
+/// Starts dragging the audio file at `path` from one of the app's own lists. It goes where a file dragged in
+/// from outside would, and nowhere when it is released anywhere else. One kept `online` is downloaded only then.
+pub(crate) fn drag(app: &mut SoundApp, path: &Path, online: bool) {
+    if placeable(path) {
+        app.file_drops.dragged = Some(path.to_path_buf());
+        app.file_drops.dragged_online = online;
+    } else if is_movie(path) {
+        // A double-click reads a movie's sound, so it doesn't help with one that has none.
+        app.ui.say(crate::localization::text("Only audio files can be dragged onto a track.").to_owned());
+    } else {
+        app.ui.say(crate::localization::text("Only audio files can be dragged onto a track. Double-click this one instead.").to_owned());
+    }
+}
+
+/// Escape lets go of a file dragged from one of the app's own lists, and does nothing else then.
+pub(crate) fn cancel_on_escape(app: &mut SoundApp, ctx: &egui::Context) {
+    if app.file_drops.dragged.is_some() && crate::framework::take_escape(ctx) {
+        app.file_drops.dragged = None;
+    }
+}
+
+/// Whether the system took a touch away, for a gesture of its own. egui still counts the button as down then, and the
+/// next tap would let go of what was dragged.
+pub(crate) fn touch_cancelled(ctx: &egui::Context) -> bool {
+    ctx.input(|i| i.events.iter().any(|e| matches!(e, egui::Event::Touch { phase: egui::TouchPhase::Cancel, .. })))
+}
+
+/// Releases the file dragged from one of the app's own lists once the button is up.
+fn release_dragged(app: &mut SoundApp, ctx: &egui::Context, flip: bool) {
+    if touch_cancelled(ctx) {
+        app.file_drops.dragged = None;
+        return;
+    }
+    // Where it was let go: in the same input the pointer may have moved on, gone (a finger) or been pressed again.
+    let released = super::drag::released_at(ctx);
+    if released.is_none() && ctx.input(|i| i.pointer.primary_down()) {
+        return;
+    }
+    let Some(path) = app.file_drops.dragged.take() else { return };
+    let at = released.or_else(|| ctx.input(|i| i.pointer.latest_pos()));
+    // Released on its ghost it lands at the time the ghost stood for, also when the timeline moved since.
+    app.file_drops.release_time = app.file_drops.shown_time.filter(|_| at == app.file_drops.pointer);
+    if take(app, ctx, &path, at, flip) {
+        crate::panels::workspace::stop(app);
+    }
+}
+
+/// The name of the dragged file beside the pointer, and a pointer that says whether it can be released there.
+fn follow_pointer(app: &SoundApp, ctx: &egui::Context, path: &Path, p: Pos2, lands: bool) {
+    let home = app.ui.show_workspace && ctx.layer_id_at(p).is_some_and(|l| l.order != egui::Order::Background);
+    ctx.set_cursor_icon(if lands || home { egui::CursorIcon::Grabbing } else { egui::CursorIcon::NoDrop });
+    let Some(name) = path.file_name().map(|n| n.to_string_lossy().into_owned()) else { return };
+    let t = Tokens::current();
+    let painter = ctx.layer_painter(egui::LayerId::new(egui::Order::Tooltip, egui::Id::unique("file_drag_name")));
+    let line = painter.layout_no_wrap(name, regular(11.0), t.text);
+    let tag = Rect::from_min_size(p + egui::vec2(14.0, 10.0), line.size()).expand2(egui::vec2(6.0, 3.0));
+    painter.rect(tag, 3.0, t.panel_bg2, Stroke::new(1.0, t.accent), StrokeKind::Inside);
+    painter.galley(tag.min + egui::vec2(6.0, 3.0), line, t.text);
 }
 
 /// Where a file released at the pointer goes.
@@ -268,14 +332,16 @@ pub(crate) fn take(app: &mut SoundApp, ctx: &egui::Context, path: &Path, pos: Op
 
 impl Hover {
     #[cfg(not(target_arch = "wasm32"))]
-    /// Starts decoding `path` on a worker that holds `running` until it is done (converting at `quality`).
-    /// A `saved` session gets its own copy of a file long enough to play from disk, made when it is dropped:
-    /// until then only its header is read. A file kept online is left alone: reading it would download it,
-    /// and it may never be released here.
+    /// Starts decoding `path` on a worker that holds `running` until it is done (converting at `quality`), holding
+    /// at most `room` samples in memory ([`soundcraft_engine::io::remaining_beside_disk`]): a longer file fails
+    /// here, and is read again in its turn once dropped, which can convert it to disk. A `saved` session gets its
+    /// own copy of a file long enough to play from disk, made when it is dropped: until then only its header is read.
+    /// A file kept online is left alone: reading it would download it, and it may never be released here.
     fn start(
         path: &Path,
         rate: u32,
         quality: soundcraft_engine::SrcQuality,
+        room: u64,
         saved: bool,
         ctx: &egui::Context,
         running: std::sync::Arc<()>,
@@ -297,7 +363,7 @@ impl Hover {
                     known.store(frames, Ordering::Relaxed);
                     Err("read when it is dropped".to_owned())
                 }
-                None => soundcraft_engine::io::decode_import(&text, rate, quality).map_err(|e| e.to_string()),
+                None => soundcraft_engine::io::decode_import(&text, rate, quality, room).map_err(|e| e.to_string()),
             });
             drop(running);
             ctx.request_repaint();
@@ -307,7 +373,7 @@ impl Hover {
     }
 
     #[cfg(target_arch = "wasm32")]
-    fn start(_: &Path, _: u32, _: soundcraft_engine::SrcQuality, _: bool, _: &egui::Context, _: std::sync::Arc<()>) -> Option<Hover> {
+    fn start(_: &Path, _: u32, _: soundcraft_engine::SrcQuality, _: u64, _: bool, _: &egui::Context, _: std::sync::Arc<()>) -> Option<Hover> {
         None
     }
 
@@ -330,14 +396,20 @@ impl Hover {
     }
 }
 
-/// Draw the ghost of the file hovering over the Edit window, and keep its length ready. Call it
-/// once a frame, after the drops of the frame were routed.
+/// Draw the ghost of the file hovering over the Edit window, and keep its length ready. Places a file dragged
+/// from one of the app's own lists when it is released. Call it once a frame, after the drops of the frame were
+/// routed.
 pub(crate) fn show(app: &mut SoundApp, ctx: &egui::Context) {
     let (path, reported, flip) = ctx.input(|i| {
         let path = i.raw.hovered_files.iter().filter_map(|f| f.path.clone()).find(|p| placeable(p));
         (path, i.pointer.latest_pos().filter(|_| pointer_reported(i)), i.modifiers.command)
     });
-    let Some(path) = path else {
+    release_dragged(app, ctx, flip);
+    let dragged = app.file_drops.dragged.clone();
+    let inside = path.is_none() && dragged.is_some();
+    // The app sees the pointer all through a drag of its own.
+    let reported = if inside { ctx.input(|i| i.pointer.latest_pos()) } else { reported };
+    let Some(path) = path.or(dragged) else {
         app.file_drops.pointer = None;
         app.file_drops.shown_time = None;
         // Nothing hovers any more (dropped or taken away). Audio that is ready is let go; a decode still running
@@ -361,14 +433,20 @@ pub(crate) fn show(app: &mut SoundApp, ctx: &egui::Context) {
         app.file_drops.hover = None;
     }
     let land = p.filter(|p| !covered(app, ctx, *p)).and_then(|p| landing(app, p, flip));
+    if let Some(p) = p.filter(|_| inside) {
+        follow_pointer(app, ctx, &path, p, land.is_some());
+    }
     // What the ghost drawn below stands for, kept for the release.
     app.file_drops.shown_time = match (land, p, app.file_drops.tl) {
         (Some(_), Some(p), Some(tl)) => Some(sample_at(app.engine.session(), tl, p.x)),
         _ => None,
     };
     // Decoded only over a place that would take it, and one file at a time.
-    if land.is_some() && app.file_drops.hover.is_none() && std::sync::Arc::strong_count(&app.file_drops.decoding) == 1 {
-        app.file_drops.hover = Hover::start(&path, rate, app.engine.src_quality(), app.engine.path.is_some(), ctx, app.file_drops.decoding.clone());
+    let looked_into = !(inside && app.file_drops.dragged_online);
+    if land.is_some() && looked_into && app.file_drops.hover.is_none() && std::sync::Arc::strong_count(&app.file_drops.decoding) == 1 {
+        let room = soundcraft_engine::io::remaining_beside_disk(app.engine.session());
+        app.file_drops.hover =
+            Hover::start(&path, rate, app.engine.src_quality(), room, app.engine.path.is_some(), ctx, app.file_drops.decoding.clone());
         #[cfg(test)]
         if app.file_drops.hover.as_ref().is_some_and(|h| h.rx.is_some()) {
             app.file_drops.hover_starts += 1;
@@ -391,10 +469,10 @@ pub(crate) fn show(app: &mut SoundApp, ctx: &egui::Context) {
     let ghost = Rect::from_min_max(pos2(x0, row.min.y), pos2(x1.max(x0 + 2.0), row.max.y)).intersect(tl);
     let painter = ctx.layer_painter(egui::LayerId::new(egui::Order::Foreground, egui::Id::unique("file_drop_ghost"))).with_clip_rect(tl);
     if land.track.is_some() {
-        painter.rect_stroke(row.intersect(tl), 0.0, Stroke::new(2.0, t.accent), StrokeKind::Inside);
+        painter.rect_stroke(row.intersect(tl), 0.0, Stroke::new(2.0, super::drop_mark(&t)), StrokeKind::Inside);
     }
     painter.rect_filled(ghost, 3.0, t.accent.gamma_multiply(0.35));
-    painter.rect_stroke(ghost, 3.0, Stroke::new(1.0, t.accent), StrokeKind::Inside);
+    painter.rect_stroke(ghost, 3.0, Stroke::new(1.0, super::drop_mark(&t)), StrokeKind::Inside);
     if let Some(name) = path.file_stem().and_then(std::ffi::OsStr::to_str) {
         painter.with_clip_rect(ghost).text(pos2(ghost.min.x + 4.0, ghost.min.y + 3.0), Align2::LEFT_TOP, name, regular(10.0), t.text);
     }
@@ -427,7 +505,8 @@ mod tests {
         std::fs::write(&wav, craft_audio::encode(&buf, &craft_audio::EncodeOptions::default()).unwrap()).unwrap();
         for saved in [false, true] {
             let mut h =
-                Hover::start(&wav, 48_000, soundcraft_engine::SrcQuality::Better, saved, &egui::Context::default(), Default::default()).unwrap();
+                Hover::start(&wav, 48_000, soundcraft_engine::SrcQuality::Better, u64::MAX, saved, &egui::Context::default(), Default::default())
+                    .unwrap();
             while h.rx.is_some() {
                 std::thread::sleep(std::time::Duration::from_millis(5));
                 h.poll();

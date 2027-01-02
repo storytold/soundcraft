@@ -7,6 +7,7 @@ use super::{
     IMidiMappingTrait, IPluginBaseTrait, MAX_BUS_CHANNELS, MAX_BUSES, MAX_PARAMS, MAX_STATE_BYTES, MIDI_CHANNELS, ManuallyDrop, Mutex, Ordering,
     PARAM_QUEUE_CAP, PITCH_BEND, PROGRAM_CHANGE, PoisonError, QUEUE_POINTS, STATE_MAGIC, Transport, Vst3Error, ok, read_c16, sb, sv,
 };
+use soundcraft_dsp::SysExQueue;
 
 // ---- instances -----------------------------------------------------------------------------
 
@@ -454,6 +455,16 @@ impl Instance {
         accepts(sv::SpeakerArr::kMono, sv::SpeakerArr::kStereo)
     }
 
+    /// The plugin's name for one audio bus ("Out 2", "Kick"…), when it gives one.
+    pub fn audio_bus_name(&self, dir: sv::BusDirections, index: i32) -> Option<String> {
+        // SAFETY: plain data; all-zero is valid.
+        let mut info: sv::BusInfo = unsafe { std::mem::zeroed() };
+        // SAFETY: valid component; index below the bus count; `info` is writable.
+        let r = unsafe { self.component.getBusInfo(sv::MediaTypes_::kAudio as sv::MediaType, dir as sv::BusDirection, index, &mut info) };
+        let name = ok(r).then(|| read_c16(&info.name))?;
+        (!name.is_empty()).then_some(name)
+    }
+
     /// Stops processing, deactivates, negotiates the bus layout (main buses mono or stereo as
     /// asked, falling back to stereo, then mono in with stereo out, then the plugin's own choice), activates the main
     /// buses, sets up 32-bit processing and activates the component. A layout beyond
@@ -498,11 +509,14 @@ impl Instance {
             outputs: (0..nout).map(|i| self.bus_channels(dout, i)).collect::<Result<_, _>>()?,
             event_input: self.bus_count(event, din) > 0,
         };
-        // Main buses on, aux buses off (VST3 still gets buffers for every bus).
+        // Main buses on, aux inputs off (VST3 still gets buffers for every bus). An instrument's aux outputs are on too,
+        // routed or not: a bus may only be switched before `setActive`, from the main thread, so not when a track picks
+        // an output while the song plays.
         for (dir, n) in [(din, nin), (dout, nout)] {
             for i in 0..n {
+                let on = i == 0 || (dir == dout && layout.event_input);
                 // SAFETY: valid component; index below the bus count.
-                unsafe { self.component.activateBus(audio as sv::MediaType, dir as sv::BusDirection, i, u8::from(i == 0)) };
+                unsafe { self.component.activateBus(audio as sv::MediaType, dir as sv::BusDirection, i, u8::from(on)) };
             }
         }
         if layout.event_input {
@@ -647,7 +661,7 @@ impl Instance {
     /// offset, the one with the higher order wins, and the parameter queues are made in the order
     /// of the winning points (see [`ParamChanges::set_all`]).
     pub fn process(&mut self, input: ProcessInput<'_>) -> Result<(), Vst3Error> {
-        let ProcessInput { frames, inputs, outputs, params, controls, notes, offset, project_time, transport } = input;
+        let ProcessInput { frames, inputs, outputs, params, controls, notes, sysex, offset, project_time, transport } = input;
         if !self.active {
             return Err(Vst3Error::Process("not active".into()));
         }
@@ -680,7 +694,7 @@ impl Instance {
             v.clear();
             if event_in {
                 for n in notes.iter().take(EVENT_CAP) {
-                    v.push(n.to_raw(offset));
+                    v.push(n.to_raw(sysex, offset));
                 }
             }
         });
@@ -708,8 +722,8 @@ impl Instance {
         };
         // SAFETY: valid, active processor. Every channel pointer refers to `frames` (or more) valid
         // f32s owned by `inputs`/`outputs`, borrowed for the whole call; the bus tables, the
-        // parameter/event objects and the context are owned by `self` and untouched until the
-        // call returns.
+        // parameter/event objects and the context are owned by `self`, and the SysEx bytes by `sysex`,
+        // borrowed for the whole call: untouched until the call returns.
         let r = unsafe { p.process(&mut data) };
         if ok(r) { Ok(()) } else { Err(Vst3Error::Process(format!("process returned {r}"))) }
     }
@@ -736,6 +750,8 @@ pub(crate) struct ProcessInput<'a> {
     pub params: &'a [(u32, f64, u64)],
     pub controls: &'a [ControlPoint],
     pub notes: &'a [NoteEvent],
+    /// The bytes of the SysEx messages among `notes`.
+    pub sysex: &'a SysExQueue,
     pub offset: u32,
     pub project_time: i64,
     pub transport: Option<&'a Transport>,

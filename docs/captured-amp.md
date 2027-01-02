@@ -29,7 +29,7 @@ The session keeps a copy of the file, so the song still plays if you move or del
 
 ## 3. Add a speaker if the capture has none
 
-An amp alone sounds thin and fizzy without a speaker. Put an **IR Reverb** in the next insert, press
+An amp alone sounds thin and fizzy without a speaker. Put a **Convolution Reverb** in the next insert, press
 **Load Impulse Response…**, choose a recording of a speaker cabinet (an audio file, also shared online),
 and set **Mix** to 100 %. A capture of an amp with its speaker needs no cabinet after it.
 

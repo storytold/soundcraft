@@ -33,8 +33,8 @@ pub(crate) struct Knob<'a> {
     name: &'a str,
     color: Color32,
     radius: f32,
-    /// The arc starts at the middle of the travel, for a value that goes both ways (a gain).
-    centered: bool,
+    /// The value the arc starts at: 0 for one that goes both ways (a gain), else the lowest.
+    origin: f32,
     cap: bool,
     ticks: bool,
     lit: bool,
@@ -44,12 +44,18 @@ pub(crate) struct Knob<'a> {
 impl<'a> Knob<'a> {
     /// A knob of `radius` points for `p`, named `name` for screen readers, its arc in `color`.
     pub fn new(p: &'a ParamInfo, name: &'a str, color: Color32, radius: f32) -> Self {
-        Self { p, name, color, radius, centered: p.min < 0.0 && p.max > 0.0, cap: false, ticks: false, lit: true, skin: None }
+        Self { p, name, color, radius, origin: if p.min < 0.0 && p.max > 0.0 { 0.0 } else { p.min }, cap: false, ticks: false, lit: true, skin: None }
     }
 
     /// A cap in the knob's colour, for the control of a group that matters most.
     pub fn cap(mut self) -> Self {
         self.cap = true;
+        self
+    }
+
+    /// The arc starts at the default, for a value that says how much of what there is stays.
+    pub fn arc_from_default(mut self) -> Self {
+        self.origin = self.p.default;
         self
     }
 
@@ -75,30 +81,11 @@ impl<'a> Knob<'a> {
     pub fn show(self, ui: &mut Ui, center: Pos2, value: &mut f32) -> Response {
         let rect = Rect::from_center_size(center, Vec2::splat(2.0 * (self.radius + 4.0)));
         let id = ui.scope_id().with(("knob", self.p.id));
-        let resp = ui.interact(rect, id, Sense::click_and_drag());
-        let before = *value;
-        self.turn(ui, &resp, value);
-        let mut resp = resp;
-        if *value != before {
-            resp.mark_changed();
-        }
-        if resp.gained_focus() {
-            resp.scroll_to_me(None);
-        }
-        let shown = *value;
-        resp.widget_info(|| egui::WidgetInfo::slider(ui.is_enabled(), f64::from(shown), self.name));
-        ui.ctx().accesskit_node_builder(resp.id, |node| {
-            node.set_min_numeric_value(f64::from(self.p.min));
-            node.set_max_numeric_value(f64::from(self.p.max));
-            node.set_value(self.p.format(shown));
-            for action in [Action::SetValue, Action::Increment, Action::Decrement] {
-                node.add_action(action);
-            }
-        });
+        let resp = control(ui, (self.p, self.name), id, rect, vec2(PER_POINT, -PER_POINT), value);
         if ui.is_rect_visible(rect) {
             match self.skin {
-                Some(skin) => self.paint_skin(ui.painter(), center, shown, skin),
-                None => self.paint(ui.painter(), center, shown, &resp),
+                Some(skin) => self.paint_skin(ui.painter(), center, *value, skin),
+                None => self.paint(ui.painter(), center, *value, &resp),
             }
             if resp.has_focus() {
                 let [outer, inner] = focus_ring_colors(&Tokens::current());
@@ -107,47 +94,6 @@ impl<'a> Knob<'a> {
             }
         }
         resp.on_hover_text(self.name)
-    }
-
-    /// What the pointer, the keyboard and assistive technology did to the knob this pass.
-    fn turn(&self, ui: &Ui, resp: &Response, value: &mut f32) {
-        let (fine, alt) = ui.input(|i| (i.modifiers.command || i.modifiers.ctrl, i.modifiers.alt));
-        if resp.double_clicked() || (alt && resp.clicked()) {
-            *value = self.p.default;
-            return;
-        }
-        let mut by = 0.0;
-        if resp.dragged() && !alt {
-            let d = resp.drag_delta();
-            by += (d.x - d.y) * PER_POINT;
-        }
-        if resp.has_focus() {
-            ui.memory_mut(|m| {
-                let filter = egui::EventFilter { horizontal_arrows: true, vertical_arrows: true, ..Default::default() };
-                m.set_focus_lock_filter(resp.id, filter);
-            });
-            ui.input(|i| {
-                let presses = |keys: [egui::Key; 2]| keys.map(|k| i.num_presses(k)).into_iter().sum::<usize>() as f32;
-                by += PER_KEY * (presses([egui::Key::ArrowUp, egui::Key::ArrowRight]) - presses([egui::Key::ArrowDown, egui::Key::ArrowLeft]));
-            });
-        }
-        if fine {
-            by *= FINE;
-        }
-        ui.input(|i| {
-            let asked = |action| i.num_accesskit_action_requests(resp.id, action) as f32;
-            by += PER_KEY * (asked(Action::Increment) - asked(Action::Decrement));
-            for request in i.accesskit_action_requests(resp.id, Action::SetValue) {
-                if let Some(ActionData::NumericValue(v)) = request.data
-                    && v.is_finite()
-                {
-                    *value = self.p.clamp(v as f32);
-                }
-            }
-        });
-        if by != 0.0 {
-            *value = self.p.from_normalized(self.p.to_normalized(*value) + by);
-        }
     }
 
     fn paint(&self, painter: &Painter, c: Pos2, value: f32, resp: &Response) {
@@ -173,7 +119,7 @@ impl<'a> Knob<'a> {
         }
         let track = if light { t.panel_bg } else { t.fader_track };
         painter.add(Shape::line(arc(0.0, 1.0, ring), Stroke::new(width, track)));
-        let from = if self.centered { self.p.to_normalized(0.0) } else { 0.0 };
+        let from = self.p.to_normalized(self.origin);
         if (at - from).abs() > 0.004 {
             let color = if self.lit { self.color } else { t.text_dim };
             painter.add(Shape::line(arc(from, at, ring), Stroke::new(width, color)));
@@ -200,7 +146,7 @@ impl<'a> Knob<'a> {
 
     fn paint_skin(&self, painter: &Painter, c: Pos2, value: f32, skin: &Skin) {
         let t = Tokens::current();
-        let from = if self.centered { self.p.to_normalized(0.0) } else { 0.0 };
+        let from = self.p.to_normalized(self.origin);
         let color = if self.lit { self.color } else { t.text_dim };
         if skin.flat {
             skin.disc(painter, (c, self.radius), [from, self.p.to_normalized(value)], self.lit.then_some(self.color));
@@ -208,6 +154,76 @@ impl<'a> Knob<'a> {
         }
         let cap = (self.cap && self.lit).then_some(self.color);
         skin.knob(painter, (c, self.radius), [from, self.p.to_normalized(value)], [color, t.text], cap);
+    }
+}
+
+/// Makes `rect` a slider of the parameter `p`, called `name`, that moves `value`. A point of a drag moves it the share
+/// `drag` of its travel, across and down.
+pub(crate) fn control(ui: &Ui, (p, name): (&ParamInfo, &str), id: egui::Id, rect: Rect, drag: Vec2, value: &mut f32) -> Response {
+    let mut resp = ui.interact(rect, id, Sense::click_and_drag());
+    let before = *value;
+    turn(ui, p, &resp, drag, value);
+    if *value != before {
+        resp.mark_changed();
+    }
+    if resp.gained_focus() {
+        resp.scroll_to_me(None);
+    }
+    let shown = *value;
+    resp.widget_info(|| egui::WidgetInfo::slider(ui.is_enabled(), f64::from(shown), name));
+    // The field beside it writes the region's decimal mark, so it says that too.
+    let decimal = craft_ui::runtime::env::Env::of(ui).units().reader(None).decimal_separator();
+    ui.ctx().accesskit_node_builder(resp.id, |node| {
+        node.set_min_numeric_value(f64::from(p.min));
+        node.set_max_numeric_value(f64::from(p.max));
+        node.set_value(p.format(shown).replace('.', decimal.encode_utf8(&mut [0; 4])));
+        for action in [Action::SetValue, Action::Increment, Action::Decrement] {
+            node.add_action(action);
+        }
+    });
+    resp
+}
+
+/// What the pointer, the keyboard and assistive technology did to a [`control`] this pass.
+fn turn(ui: &Ui, p: &ParamInfo, resp: &Response, drag: Vec2, value: &mut f32) {
+    if !ui.is_enabled() {
+        return;
+    }
+    let (fine, alt) = ui.input(|i| (i.modifiers.command || i.modifiers.ctrl, i.modifiers.alt));
+    if resp.double_clicked() || (alt && resp.clicked()) {
+        *value = p.default;
+        return;
+    }
+    let mut by = 0.0;
+    if resp.dragged() && !alt {
+        by += resp.drag_delta().dot(drag);
+    }
+    if resp.has_focus() {
+        ui.memory_mut(|m| {
+            let filter = egui::EventFilter { horizontal_arrows: true, vertical_arrows: true, ..Default::default() };
+            m.set_focus_lock_filter(resp.id, filter);
+        });
+        ui.input(|i| {
+            let presses = |keys: [egui::Key; 2]| keys.map(|k| i.num_presses(k)).into_iter().sum::<usize>() as f32;
+            by += PER_KEY * (presses([egui::Key::ArrowUp, egui::Key::ArrowRight]) - presses([egui::Key::ArrowDown, egui::Key::ArrowLeft]));
+        });
+    }
+    if fine {
+        by *= FINE;
+    }
+    ui.input(|i| {
+        let asked = |action| i.num_accesskit_action_requests(resp.id, action) as f32;
+        by += PER_KEY * (asked(Action::Increment) - asked(Action::Decrement));
+        for request in i.accesskit_action_requests(resp.id, Action::SetValue) {
+            if let Some(ActionData::NumericValue(v)) = request.data
+                && v.is_finite()
+            {
+                *value = p.clamp(v as f32);
+            }
+        }
+    });
+    if by != 0.0 {
+        *value = p.from_normalized(p.to_normalized(*value) + by);
     }
 }
 
@@ -230,4 +246,41 @@ fn scalloped(painter: &Painter, c: Pos2, r: f32, lobes: u16, [top, bottom]: [Col
     }
     painter.add(mesh);
     painter.add(Shape::closed_line(edge, Stroke::new(1.0, rim)));
+}
+
+#[cfg(test)]
+mod tests {
+    use crate::{Services, SoundApp};
+    use egui_kittest::Harness;
+    use egui_kittest::kittest::{NodeT, Queryable};
+    use serde_json::json;
+    use std::sync::Arc;
+
+    /// Where numbers have a decimal comma, a plugin's knob says one, as the field beside it shows one.
+    #[test]
+    fn a_plugin_knob_says_the_regions_decimal_mark() {
+        let mut app = SoundApp::new(soundcraft_engine::demo::demo_engine(), None, Services::default());
+        // The region is the app's own here, not the computer's.
+        let (words, _) = craft_i18n::I18n::from_owned(std::iter::empty(), &["en"]);
+        words.set_region(&craft_i18n::Region::from_tag("de-DE"), craft_i18n::Digits::Locale);
+        let info = craft_host::AppInfo { id: "soundcraft", name: "SoundCraft", version: "0" };
+        app.framework_host = Arc::new(craft_host::Host::builder(info).i18n(Arc::new(words)).build());
+        let track = app.engine.session().tracks.iter().find(|t| t.clips().iter().any(soundcraft_model::Clip::is_audio)).unwrap();
+        let (track, slot) = (track.id.0, track.mixer.inserts.iter().position(Option::is_none).expect("a free insert slot"));
+        app.run("mix.insert", json!({"track": track, "slot": slot, "plugin": "compressor"})).unwrap();
+        app.run("window.plugin", json!({"track": track, "slot": slot})).unwrap();
+        let mut h = Harness::builder().with_context_setup(crate::framework::install_headless).with_size(egui::vec2(1600.0, 1000.0)).build_ui_state(
+            |ui, app: &mut SoundApp| {
+                app.logic(&ui.ctx().clone());
+                app.ui(ui);
+            },
+            app,
+        );
+        let ctx = h.ctx.clone();
+        h.state_mut().before_input(&ctx, &egui::RawInput::default());
+        h.run_steps(6);
+        let threshold = soundcraft_dsp::plugin_info("compressor").unwrap().params.iter().find(|p| p.unit == soundcraft_dsp::Unit::Db).unwrap();
+        let said = h.get_by_role_and_label(egui::accesskit::Role::Slider, threshold.name).accesskit_node().value().unwrap();
+        assert!(said.contains(',') && !said.contains('.'), "{said}");
+    }
 }

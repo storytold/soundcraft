@@ -23,7 +23,7 @@ const HEADER: f32 = 25.0;
 const KIND: f32 = 43.0;
 const GAP: f32 = 6.0;
 /// The least widths of the levels' panel, a cut's and a band's.
-const LEVELS: f32 = 82.0;
+pub(super) const LEVELS: f32 = 82.0;
 const CUT: f32 = 110.0;
 const BAND: f32 = 118.0;
 
@@ -74,7 +74,8 @@ pub(super) fn eq_panel(app: &mut SoundApp, ui: &mut Ui, at: &ParamAt<'_>, info: 
             left = rect.right() + GAP;
             rect
         };
-        let mut panel = Panel { app, at, info, params, rect: next(LEVELS), color: Tokens::current().text_dim, lit: true, skin, left: false };
+        let mut panel =
+            Panel { app, at, info, params, rect: next(LEVELS), color: Tokens::current().text_dim, lit: true, skin, left: false, instead: None };
         panel.levels(ui);
         let colors = Tokens::current().eq_bands;
         for (n, band) in view.bands.iter().enumerate() {
@@ -89,10 +90,10 @@ pub(super) fn eq_panel(app: &mut SoundApp, ui: &mut Ui, at: &ParamAt<'_>, info: 
 
 impl Panel<'_> {
     /// The levels in and out.
-    fn levels(&mut self, ui: &mut Ui) {
+    pub(super) fn levels(&mut self, ui: &mut Ui) {
         self.face(ui);
         let (w, t) = (self.rect.width(), Tokens::current());
-        for (id, top) in [("input_gain", 0.0), ("output_gain", HEIGHT / 2.0)] {
+        for (id, top) in [("input_gain", 0.0), ("output_gain", self.rect.height() / 2.0)] {
             let Some(p) = self.info.param(id) else { continue };
             // The switch stands beside the first name.
             let (at, align, room) = if top == 0.0 { (8.0 - w / 2.0, Align2::LEFT_CENTER, w - 38.0) } else { (0.0, Align2::CENTER_CENTER, w - 12.0) };
@@ -109,7 +110,9 @@ impl Panel<'_> {
     /// Band `n`'s panel; `q` is its width, when it has one now.
     fn band(&mut self, ui: &mut Ui, n: usize, band: &EqBand, q: Option<&ParamInfo>) {
         self.face(ui);
-        self.header(ui, n, band);
+        // Past the short name, which has two letters on a cut.
+        let start = if band.slope.is_some() { 32.0 } else { 41.0 };
+        self.header(ui, [band.label, NAMES.get(n).copied().unwrap_or_default()], start, band.on.and_then(|on| self.info.param(on)));
         let w = self.rect.width();
         if let Some(kind) = band.kind.and_then(|id| self.info.param(id)) {
             self.segments(ui, kind, Rect::from_center_size(self.spot(0.0, KIND), vec2(w - 14.0, 20.0)));
@@ -155,8 +158,8 @@ impl Panel<'_> {
         }
     }
 
-    /// The band's names on its colour, and its switch.
-    fn header(&mut self, ui: &mut Ui, n: usize, band: &EqBand) {
+    /// A band's names on its colour, the longer one `start` points in, and its switch.
+    pub(super) fn header(&mut self, ui: &mut Ui, [short_name, name]: [&str; 2], start: f32, on: Option<&ParamInfo>) {
         let t = Tokens::current();
         let bar = Rect::from_min_size(self.rect.min, vec2(self.rect.width(), HEADER)).shrink2(vec2(1.0, 0.0)).with_min_y(self.rect.top() + 1.0);
         let fill = if self.lit { self.color } else { t.button };
@@ -176,18 +179,17 @@ impl Panel<'_> {
         self.words(
             ui,
             (bar.left_center() + vec2(8.0 + aside, 0.0), Align2::LEFT_CENTER),
-            text(band.label),
+            text(short_name),
             bold(if flat { 14.5 } else { 12.5 }),
             short,
             40.0,
         );
-        if let Some(name) = NAMES.get(n) {
-            // Past the short name, which has two letters on a cut.
+        if !name.is_empty() {
             let start = if flat {
-                let short = ui.painter().layout_no_wrap(text(band.label).to_owned(), self.font(bold(14.5)), ink);
+                let short = ui.painter().layout_no_wrap(text(short_name).to_owned(), self.font(bold(14.5)), ink);
                 11.0 + short.size().x
             } else {
-                aside + if band.slope.is_some() { 32.0 } else { 41.0 }
+                aside + start
             };
             let room = bar.width()
                 - start
@@ -207,7 +209,7 @@ impl Panel<'_> {
                 room,
             );
         }
-        if let Some(p) = band.on.and_then(|on| self.info.param(on)) {
+        if let Some(p) = on {
             let at = if on_plate { bar.left_center() + vec2(12.0, 0.0) } else { bar.right_center() - vec2(14.0, 0.0) };
             self.power(ui, p, text(p.name), at);
         }
