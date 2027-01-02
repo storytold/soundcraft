@@ -423,6 +423,7 @@ impl SoundApp {
                 self.default_input_unchecked = false;
             }
         }
+        self.engine.device_inputs = None;
     }
 
     /// Stops a bounce, a freeze or a command running in the background, and removes what it had written: the
@@ -678,11 +679,13 @@ impl SoundApp {
         // through the audio system that has not answered, and would hold the window up as the
         // output did (#2222). It opens on the first frame after the output is settled.
         let output_pending = self.player.as_ref().is_some_and(Player::output_pending);
+        self.learn_input_width();
         // Here too and not only where the window is drawn: a hidden SoundCraft draws nothing, and an agent can close it.
         if !self.ui.show_tuner {
             self.release_tuner_input();
         }
-        if !output_pending && self.input_wanted_now() {
+        // Nor while the input is still being asked for its channels, for the same reason.
+        if !output_pending && !self.input_width.asking() && self.input_wanted_now() {
             self.ensure_input();
         }
         self.tell_plugin_trouble();
@@ -694,9 +697,11 @@ impl SoundApp {
         let soon = self.finishing.is_some() || self.player.as_ref().is_some_and(Player::any_editor_open);
         // A covered window gets no other frames, and a playing plugin may change its latency.
         let plugins_play = self.is_playing() && self.player.as_ref().is_some_and(Player::has_hosted_plugins);
+        // An input that is to be heard opens on the frame that finds the answer.
+        let asking = self.input_width.asking();
         ctx.request_repaint_after_secs(if soon {
             0.03
-        } else if plugins_play {
+        } else if plugins_play || asking {
             0.1
         } else {
             1.0

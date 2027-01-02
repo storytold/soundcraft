@@ -1402,9 +1402,11 @@ fn monitor_input_span(t: &Track, strip: &mut Strip, live: &LiveInput<'_>, from: 
         Route::Hardware(h) => Some(crate::routing::input_channel(h).unwrap_or(0)),
         _ => Some(0),
     };
-    let n_in = live.input.len().max(1);
+    // As recording does: a one-channel input is heard on every channel of a track that starts at In 1, and an input the
+    // interface doesn't have is silent, never another one.
+    let one = live.input.len() == 1 && first == Some(0);
     for (k, dst) in strip.buf.iter_mut().enumerate() {
-        let src = first.and_then(|f| f.checked_add(k)).and_then(|c| live.input.get(c % n_in)).map_or(&[][..], Vec::as_slice);
+        let src = first.and_then(|f| f.checked_add(if one { 0 } else { k })).and_then(|c| live.input.get(c)).map_or(&[][..], Vec::as_slice);
         for (i, d) in dst.iter_mut().enumerate().take(to).skip(from) {
             *d = src.get(i).copied().unwrap_or(0.0);
         }

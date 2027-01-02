@@ -5,8 +5,8 @@ use crate::controls::EditorUi as _;
 use crate::theme::{Tokens, bold, regular, rgb};
 use crate::widgets::{
     PannerEdit, PannerSpeaker, SelectorLabels, db_text, fader, fader_slot, groove, inset, meter, meter_scale, multi_meter, pan_knob, pan_text,
-    raised_key, rec_toggle, record_safe_button, selector_box_hovering, selector_box_named, shade, surround_panner, text_toggle, track_fader,
-    vgradient,
+    raised_key, rec_toggle, record_safe_button, selector_box_hovering, selector_box_named, shade, show_focus, surround_panner, text_toggle,
+    track_fader, vgradient,
 };
 use egui::{Align2, Color32, CornerRadius, Rect, Sense, Stroke, StrokeKind, Ui, pos2, vec2};
 use serde_json::json;
@@ -39,8 +39,8 @@ pub(crate) use plugin_menu::{held_name, held_text};
 pub use plugin_menu::{instrument_menu, plugin_failure, plugin_info, plugin_menu};
 pub(crate) use route_context::path_context_menu;
 pub(crate) use routing::{
-    channel_span, free_bus_name, input_name, main_span, midi_output_popup, midi_output_selector, output_available, output_name, route_popup,
-    selector_tooltip, strip_output,
+    channel_span, frame_unavailable, free_bus_name, input_missing, input_name, main_span, midi_output_popup, midi_output_selector,
+    names_hardware_input, output_available, output_missing, output_name, route_popup, selector_tooltip, strip_output,
 };
 #[cfg(test)]
 use sends::dragged_send_db;
@@ -1287,8 +1287,9 @@ fn io_section(app: &mut SoundApp, ui: &mut Ui, cx: &StripCtx<'_>, mut y: f32) ->
         let out_r = if has_input { Rect::from_min_size(pos2(x0 + 2.0, sec.min.y + 33.0), vec2(inner_w - 4.0, 16.0)) } else { in_r };
         if has_input {
             let mut c = ui.new_child(egui::UiBuilder::new().id_salt(("mix-input", id.0)).max_rect(in_r));
-            let input = input_name(app, track);
-            let tooltip = selector_tooltip(app, &c, in_r, track, true, crate::localization::text("Input"));
+            let (input, missing) = (input_name(app, track), input_missing(app, track));
+            let fallback = if missing { input.as_str() } else { crate::localization::text("Input") };
+            let tooltip = selector_tooltip(app, &c, in_r, track, true, fallback);
             let resp = selector_box_named(
                 &mut c,
                 in_r.width(),
@@ -1297,6 +1298,10 @@ fn io_section(app: &mut SoundApp, ui: &mut Ui, cx: &StripCtx<'_>, mut y: f32) ->
                 t.text,
                 SelectorLabels { name: &crate::localized_format!("Input for {}", track.name), value: &input, tooltip: &tooltip },
             );
+            if missing {
+                frame_unavailable(ui.painter(), in_r);
+                show_focus(ui.painter(), in_r, &resp);
+            }
             route_popup(app, &resp, id, true);
             path_context_menu(app, &resp, id, true);
         }
@@ -1311,6 +1316,10 @@ fn io_section(app: &mut SoundApp, ui: &mut Ui, cx: &StripCtx<'_>, mut y: f32) ->
             color,
             SelectorLabels { name: &crate::localized_format!("Output for {}", track.name), value: &output.text, tooltip: &output.tooltip },
         );
+        if output.audio_missing {
+            frame_unavailable(ui.painter(), out_r);
+            show_focus(ui.painter(), out_r, &resp);
+        }
         route_popup(app, &resp, id, false);
         path_context_menu(app, &resp, id, false);
         // Automation mode.

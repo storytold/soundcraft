@@ -1020,8 +1020,9 @@ pub struct SoundApp {
     /// device stopped it, and when, for the idle recovery's status to keep saying so (see
     /// `SoundApp::watch_output`).
     clock_stop: Option<(bool, bool, std::time::Instant)>,
-    /// How many channels the audio input of the open player has, probed off the UI thread only when
-    /// `track.new` (or the New Tracks dialog) asks for audio tracks with no recorder open.
+    /// How many channels the audio input of the open player has, probed off the UI thread once a
+    /// track shows a hardware input, or `track.new` (or the New Tracks dialog) asks for audio tracks,
+    /// with no recorder open.
     input_width: app::InputWidth,
     /// What the status line last said about Low Latency Monitoring, while that still holds.
     low_latency_said: Option<app::LowLatency>,

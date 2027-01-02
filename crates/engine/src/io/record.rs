@@ -135,14 +135,11 @@ pub(super) fn recorded_loop<'a>(s: &'a Session, t: &Track) -> Option<&'a Bus> {
 /// silence. A track that would record its own output is left out ([`refused_takes`]).
 pub fn take_inputs(s: &Session, input_channels: usize) -> impl Iterator<Item = (&Track, TakePlan)> {
     audio_takes(s).filter(|t| recorded_loop(s, t).is_none()).map(move |t| {
-        let first = super::input_start(t);
         let from = match &t.mixer.input {
             Route::Bus(bus) if s.bus(*bus).is_some() => TakePlan::Bus(*bus, t.format),
             // A bus that is gone is no input either.
-            Route::None | Route::Bus(_) => TakePlan::Input(vec![crate::no_input::NO_INPUT_CHANNEL; t.channels()]),
-            // A one-channel microphone goes to every channel of the track.
-            _ if input_channels == 1 && first == 0 => TakePlan::Input(vec![0; t.channels()]),
-            _ => TakePlan::Input((0..t.channels()).map(|k| first.saturating_add(k)).collect()),
+            Route::Bus(_) => TakePlan::Input(crate::no_input::recorded_inputs(&Route::None, t.channels(), input_channels)),
+            input => TakePlan::Input(crate::no_input::recorded_inputs(input, t.channels(), input_channels)),
         };
         (t, from)
     })

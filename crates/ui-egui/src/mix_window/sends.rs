@@ -1,5 +1,5 @@
 use super::plugin_menu::{MenuSearch, menu_row};
-use super::routing::{free_bus_name, output_name, output_path_choices, route_name};
+use super::routing::{frame_unavailable, free_bus_name, output_missing, output_name, output_path_choices, route_name};
 use super::slot_copy::{SlotKind, keyboard};
 use super::slots::{COMPACT_SLOT, Mark, dimmed, empty_slot, level_icon, used_slot};
 use super::{
@@ -102,6 +102,9 @@ pub(crate) fn send_slot(app: &mut SoundApp, ui: &mut Ui, track: &Track, slot: us
             let faces = t.slot_face.map(|f| dimmed(f, t.slot_empty, enabled));
             let color = dimmed(if muted { t.muted_send } else { t.text }, t.text_dim, enabled);
             used_slot(ui.painter(), r, faces, mark, &name, color, Some(level));
+            if output_missing(app, &s.target) {
+                frame_unavailable(ui.painter(), r);
+            }
             let shown = app.ui.send_window == Some((id, slot));
             let level_sense = if enabled { Sense::click_and_drag() } else { Sense::hover() };
             let level_resp = ui.interact(level_r, ui.scope_id().with(("send-value", id.0, slot)), level_sense);
@@ -856,7 +859,10 @@ fn send_route_menu(app: &mut SoundApp, ui: &Ui, field: &egui::Response, id: Trac
             }
         }
         let search = MenuSearch::show(ui, egui::Id::unique(("send-bus-search", id.0, slot)), crate::localization::text("Search outputs and buses…"));
-        let outputs = output_path_choices(app).into_iter().filter(|(label, _)| search.matches(label)).map(|(l, v)| SendRow::Output(l, v));
+        let outputs = output_path_choices(app, current.as_ref().map(|(route, _)| route))
+            .into_iter()
+            .filter(|(label, _)| search.matches(label))
+            .map(|(l, v)| SendRow::Output(l, v));
         let busses = app.engine.session().busses.iter().filter(|bus| search.matches(&bus.name)).map(|bus| SendRow::Bus(bus.id, bus.name.clone()));
         let mut visible = Vec::new();
         if search.typing() {

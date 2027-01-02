@@ -27,29 +27,71 @@ pub(crate) fn route_name(app: &SoundApp, r: &Route) -> String {
 pub(crate) fn output_name(app: &SoundApp, r: &Route) -> String {
     let name = route_name(app, r);
     let Route::Hardware(path) = r else { return name };
-    let found = app.engine.session().outputs.iter().enumerate().find(|(_, p)| p.name.eq_ignore_ascii_case(path));
-    let Some((index, p)) = found else { return format!("{name} ({})", crate::localization::text("Unavailable")) };
-    if index == 0 {
-        return name;
+    if output_missing(app, r) {
+        return unavailable(&name);
     }
-    let (first, count) = (usize::from(p.first_channel), p.format.channels());
-    if !crate::panels::more_outputs::connected(app, first, count) {
-        format!("{name} ({})", crate::localization::text("Unavailable"))
-    } else if !crate::panels::more_outputs::confirmed(app, first, count) {
-        // Its device was asked for but has not answered yet: it may still be refused.
-        format!("{name} ({})", crate::localization::text("Opening"))
-    } else {
-        name
-    }
+    let paths = &app.engine.session().outputs;
+    let opening = paths.iter().position(|p| p.name.eq_ignore_ascii_case(path)).is_some_and(|index| output_opening(app, index));
+    if opening { still_opening(&name) } else { name }
+}
+
+/// Whether `r` goes to an output path that the session or the interface doesn't have.
+pub(crate) fn output_missing(app: &SoundApp, r: &Route) -> bool {
+    matches!(r, Route::Hardware(path) if !output_available(app, path))
 }
 
 /// Whether this session has the output path `path` and it belongs to a connected output device.
 /// With no device open, every path does.
 pub(crate) fn output_available(app: &SoundApp, path: &str) -> bool {
-    let paths = &app.engine.session().outputs;
-    paths.iter().position(|p| p.name.eq_ignore_ascii_case(path)).is_some_and(|index| {
-        index == 0 || crate::panels::more_outputs::connected(app, usize::from(paths[index].first_channel), paths[index].format.channels())
-    })
+    app.engine.session().outputs.iter().position(|p| p.name.eq_ignore_ascii_case(path)).is_some_and(|index| output_connected(app, index))
+}
+
+/// Frames the selector of a route that is unavailable: a narrow one cuts the word off after a long name.
+pub(crate) fn frame_unavailable(p: &egui::Painter, r: egui::Rect) {
+    p.rect_stroke(r.shrink(1.0), 2.0, egui::Stroke::new(2.0, crate::theme::Tokens::current().mute), egui::StrokeKind::Inside);
+}
+
+/// Whether output path `index` belongs to a connected output device. The main path always plays, on the first channels if
+/// its own aren't there, and with no device open nothing is known to be missing.
+fn output_connected(app: &SoundApp, index: usize) -> bool {
+    index == 0 || on_path(app, index, crate::panels::more_outputs::connected)
+}
+
+/// Whether the device of output path `index` was asked for but has not answered yet: it may still be refused.
+fn output_opening(app: &SoundApp, index: usize) -> bool {
+    output_connected(app, index) && index != 0 && !on_path(app, index, crate::panels::more_outputs::confirmed)
+}
+
+/// `check` for the first channel and the channel count of output path `index`; false with no such path.
+fn on_path(app: &SoundApp, index: usize, check: fn(&SoundApp, usize, usize) -> bool) -> bool {
+    app.engine.session().outputs.get(index).is_some_and(|p| check(app, usize::from(p.first_channel), p.format.channels()))
+}
+
+/// The name of an input or output that this session uses and the interface doesn't have.
+fn unavailable(name: &str) -> String {
+    format!("{name} ({})", crate::localization::text("Unavailable"))
+}
+
+/// The name of an output whose device has not answered yet.
+fn still_opening(name: &str) -> String {
+    format!("{name} ({})", crate::localization::text("Opening"))
+}
+
+/// Whether `track` records (an audio track) or plays (an aux or folder) a hardware input: whether the interface has it is
+/// then to be shown.
+pub(crate) fn names_hardware_input(track: &Track) -> bool {
+    (track.kind == soundcraft_model::TrackKind::Audio || soundcraft_mix::plays_live_input(track))
+        && matches!(track.mixer.input, soundcraft_model::Route::Hardware(_))
+}
+
+/// Whether the interface lacks an input that the audio track `track` records, or that an aux or folder plays. A bus is
+/// never missing, however wide the track is.
+pub(crate) fn input_missing(app: &SoundApp, track: &Track) -> bool {
+    names_hardware_input(track)
+        && app
+            .engine
+            .device_inputs
+            .is_some_and(|available| !soundcraft_engine::no_input::missing_inputs(&track.mixer.input, track.channels(), available).is_empty())
 }
 
 /// The first "Bus N" from the bus count on that no bus, track or output path is called, for New
@@ -166,6 +208,8 @@ pub(crate) struct MidiOutputSelector {
     /// The chosen port is unavailable: the selector takes the warning colour the Playback Engine
     /// window gives a MIDI device that could not be opened, so it shows without opening the menu.
     pub missing: bool,
+    /// The selector shows an audio output that isn't there: it is framed ([`frame_unavailable`]).
+    pub audio_missing: bool,
     /// The full text on hover, for a strip too narrow to show it: "MIDI output: Gone ch 3
     /// (unavailable)".
     pub tooltip: String,
@@ -184,7 +228,7 @@ pub(crate) fn midi_output_selector(app: &SoundApp, track: &Track) -> MidiOutputS
     } else {
         crate::localization::text("MIDI output").to_string()
     };
-    MidiOutputSelector { text, missing, tooltip }
+    MidiOutputSelector { text, missing, audio_missing: false, tooltip }
 }
 
 /// The output selector of a Mix strip: the track's audio output, and after it the port and channel a MIDI or instrument
@@ -195,14 +239,15 @@ pub(crate) fn strip_output(app: &SoundApp, track: &Track, hovered: bool) -> Midi
     if plays_out && track.kind == TrackKind::Midi && track.instrument.is_none() {
         return midi_output_selector(app, track);
     }
+    let audio_missing = output_missing(app, &track.mixer.output);
     let details = app.player.as_ref().filter(|_| hovered).and_then(|player| route_details(app, track, false, player.device_channel_names()));
     if !plays_out {
-        let tooltip = details.unwrap_or_else(|| crate::localization::text("Output").to_string());
-        return MidiOutputSelector { text: audio, missing: false, tooltip };
+        let tooltip = details.unwrap_or_else(|| if audio_missing { audio.clone() } else { crate::localization::text("Output").to_string() });
+        return MidiOutputSelector { text: audio, missing: false, audio_missing, tooltip };
     }
     let midi = midi_output_selector(app, track);
     let tooltip = format!("{}\n{}", crate::localized_format!("Output: {output}", output = details.as_deref().unwrap_or(&audio)), midi.tooltip);
-    MidiOutputSelector { text: format!("{audio} + {}", midi.text), missing: midi.missing, tooltip }
+    MidiOutputSelector { text: format!("{audio} + {}", midi.text), missing: midi.missing, audio_missing, tooltip }
 }
 
 /// The row of a MIDI or instrument track's output menu that opens its MIDI output menu, with the port and channel now
@@ -295,7 +340,8 @@ pub(crate) fn input_name(app: &SoundApp, track: &Track) -> String {
     } else if track.mixer.input == Route::None {
         crate::localization::text("no input").to_string()
     } else {
-        route_name(app, &track.mixer.input)
+        let name = route_name(app, &track.mixer.input);
+        if input_missing(app, track) { unavailable(&name) } else { name }
     }
 }
 
@@ -366,26 +412,32 @@ pub(crate) fn route_popup(app: &mut SoundApp, resp: &egui::Response, id: TrackId
 }
 
 /// The output paths a track output or send selector lists, as (label, the name `track.output` or
-/// `mix.send` is given): the main path, then the other paths in I/O Setup. Only the paths I/O
-/// Setup holds are offered; Default there makes one for every pair of the device. A path whose
-/// device has not answered yet is labelled "Opening", and can still be chosen.
-pub(crate) fn output_path_choices(app: &SoundApp) -> Vec<(String, String)> {
-    output_path_rows(app).into_iter().map(|(label, value, ..)| (label, value)).collect()
+/// `mix.send` is given): the main path, then the other paths in I/O Setup that a connected device
+/// has the channels for. Only the paths I/O Setup holds are offered; Default there makes one for
+/// every pair of the device. The path in use (`current`) stays when it doesn't fit, marked
+/// unavailable. A path whose device has not answered yet is labelled "Opening", and can still be
+/// chosen.
+pub(crate) fn output_path_choices(app: &SoundApp, current: Option<&Route>) -> Vec<(String, String)> {
+    output_path_rows(app, current).into_iter().map(|(label, value, ..)| (label, value)).collect()
 }
 
 /// [`output_path_choices`], each with the first hardware output (from 0) and the number of outputs
 /// it plays on.
-fn output_path_rows(app: &SoundApp) -> Vec<(String, String, usize, usize)> {
+fn output_path_rows(app: &SoundApp, current: Option<&Route>) -> Vec<(String, String, usize, usize)> {
     let session = app.engine.session();
     let main_name = session.outputs.first().map_or_else(|| "Out 1-2".to_string(), |o| o.name.clone());
     let (main_first, main_width) = main_span(app);
     let mut rows = vec![(main_name, "main".to_string(), main_first, main_width)];
-    rows.extend(session.outputs.iter().skip(1).map(|path| {
-        let (first, count) = (usize::from(path.first_channel), path.format.channels());
-        // A path on a device that has not answered yet may still be refused: say so, as I/O Setup does.
-        let opening = crate::panels::more_outputs::connected(app, first, count) && !crate::panels::more_outputs::confirmed(app, first, count);
-        let label = if opening { format!("{} ({})", path.name, crate::localization::text("Opening")) } else { path.name.clone() };
-        (label, path.name.clone(), first, count)
+    rows.extend(session.outputs.iter().enumerate().skip(1).filter_map(|(index, path)| {
+        let used = matches!(current, Some(Route::Hardware(name)) if name.eq_ignore_ascii_case(&path.name));
+        let label = match (output_connected(app, index), used) {
+            // It may still be refused: say so, as I/O Setup does.
+            (true, _) if output_opening(app, index) => still_opening(&path.name),
+            (true, _) => path.name.clone(),
+            (false, true) => unavailable(&path.name),
+            (false, false) => return None,
+        };
+        Some((label, path.name.clone(), usize::from(path.first_channel), path.format.channels()))
     }));
     rows
 }
@@ -634,10 +686,13 @@ fn route_menu(app: &mut SoundApp, ui: &mut Ui, id: TrackId, input: bool, channel
             && let Route::Hardware(name) = &track.mixer.input
             && !fixed.iter().any(|(_, value, _)| value.eq_ignore_ascii_case(name) || same_inputs(value, name, width))
         {
-            fixed.push((format!("{name} ({})", crate::localization::text("Unavailable")), name.clone(), String::new()));
+            fixed.push((unavailable(name), name.clone(), String::new()));
         }
     } else {
-        fixed.extend(output_path_rows(app).into_iter().map(|(label, value, first, width)| named_row(label, value, names, first, width)));
+        let current = app.engine.session().track(id).map(|track| track.mixer.output.clone());
+        fixed.extend(
+            output_path_rows(app, current.as_ref()).into_iter().map(|(label, value, first, width)| named_row(label, value, names, first, width)),
+        );
     }
     let to_tracks = !input && app.engine.session().track(id).is_some_and(|track| soundcraft_engine::cmd::output_routes_to_track(track.kind));
     let (used_paths, used_busses) = used_by_others(app.engine.session(), id, input);
@@ -1063,6 +1118,13 @@ mod tests {
         let gone = shown(&app);
         assert!(gone.iter().all(|text| text.starts_with("Phones (Unavailable)")), "{gone:?}");
         assert!(gone[1].contains("Synth"), "{gone:?}");
+        // The selector is framed for the output path it shows. A MIDI track with no instrument shows only its port.
+        app.run("track.new", json!({"kind": "midi", "name": "Keys"})).unwrap();
+        let keys = app.engine.session().tracks[2].id;
+        app.engine.session_mut().track_mut(keys).unwrap().mixer.output = soundcraft_model::Route::Hardware("Phones".into());
+        app.run("track.midi_output", json!({"tracks": ["Keys"], "output": "MIDI:3:Synth"})).unwrap();
+        let framed: Vec<_> = app.engine.session().tracks.iter().map(|t| super::strip_output(&app, t, false).audio_missing).collect();
+        assert_eq!(framed, [true, true, false]);
     }
 
     /// A headphone mix on an output the device in use doesn't have is made, and the status line and the result say that
@@ -1256,6 +1318,125 @@ mod tests {
         h.run();
         assert!(h.query_by_label("In 1-6").is_none());
         assert!(h.query_by_label("In 1-6 (Unavailable)").is_some());
+    }
+
+    /// An app with a device of `channels` outputs and as many inputs.
+    fn app_on(engine: soundcraft_engine::Engine, channels: u16) -> SoundApp {
+        let mut player = soundcraft_playback::Player::new(engine.session_arc());
+        (player.device_channels, player.main_device_channels) = (channels, channels);
+        let mut app = SoundApp::new(engine, Some(player), Services::default());
+        app.input_width.know(usize::from(channels));
+        app.engine.device_inputs = Some(usize::from(channels));
+        app
+    }
+
+    /// The output and send menus leave out the paths the interface has no channels for. The main path stays, and so does
+    /// the one in use, said to be missing.
+    #[test]
+    fn output_menus_offer_only_the_paths_the_interface_has() {
+        use soundcraft_model::Route;
+        let mut engine = soundcraft_engine::Engine::default();
+        for (name, first) in [("Phones", 2), ("Outboard", 4)] {
+            engine.execute("setup.io", &json!({"action": "create_output", "name": name, "first_channel": first})).unwrap();
+        }
+        let outboard = Route::Hardware("Outboard".into());
+        let labels = |app: &SoundApp, current: Option<&Route>| -> Vec<String> {
+            super::output_path_choices(app, current).into_iter().map(|(label, _)| label).collect()
+        };
+        let mut app = app_on(engine, 4);
+        assert_eq!(labels(&app, None), ["Out 1-2", "Phones"]);
+        assert_eq!(labels(&app, Some(&outboard)), ["Out 1-2", "Phones", "Outboard (Unavailable)"]);
+        app.player.as_mut().unwrap().device_channels = 0;
+        assert_eq!(labels(&app, None), ["Out 1-2", "Phones", "Outboard"], "nothing is known to be missing with no device open");
+    }
+
+    /// A song set to an input this interface lacks keeps it, and the track says so. It is told apart only by what
+    /// recording it would do.
+    #[test]
+    fn a_track_says_when_the_interface_lacks_its_input() {
+        for (format, input, channels, missing) in [
+            ("mono", "In 3", 2, true),
+            ("mono", "In 2", 2, false),
+            ("stereo", "In 2-3", 2, true),
+            ("stereo", "In 1-2", 1, false),
+            ("mono", "none", 1, false),
+        ] {
+            let mut engine = soundcraft_engine::Engine::default();
+            engine.execute("track.new", &json!({"format": format})).unwrap();
+            let id = engine.session().tracks[0].id.0;
+            engine.execute("track.input", &json!({"tracks": [id], "input": input})).unwrap();
+            engine.execute("mix.record_arm", &json!({"tracks": [id], "value": true})).unwrap();
+            let refused = soundcraft_engine::io::plan_takes(&engine, std::path::Path::new("unused"), channels).is_err();
+            let app = app_on(engine, channels as u16);
+            let shown = input_name(&app, &app.engine.session().tracks[0]);
+            assert_eq!((shown.ends_with("(Unavailable)"), refused), (missing, missing), "{format} {input} on {channels}: {shown}");
+        }
+        let mut engine = soundcraft_engine::Engine::default();
+        engine.execute("track.new", &json!({"format": "5.1"})).unwrap();
+        engine.session_mut().tracks[0].mixer.input = soundcraft_model::Route::Bus(soundcraft_model::BusId(7));
+        let app = app_on(engine, 2);
+        assert_eq!(input_name(&app, &app.engine.session().tracks[0]), "bus?", "a bus is never a missing input");
+
+        // An aux plays its input all the time, and is silent on one that isn't there.
+        let mut engine = soundcraft_engine::Engine::default();
+        engine.execute("track.new", &json!({"kind": "aux", "format": "mono"})).unwrap();
+        engine.session_mut().tracks[0].mixer.input = soundcraft_model::Route::Hardware("In 3".into());
+        for (channels, missing) in [(2, true), (4, false)] {
+            let app = app_on(soundcraft_engine::Engine::new(engine.session().clone()), channels);
+            let shown = input_name(&app, &app.engine.session().tracks[0]);
+            assert_eq!(shown.ends_with("(Unavailable)"), missing, "aux on {channels}: {shown}");
+        }
+    }
+
+    /// The keyboard focus on an input or output that isn't there shows on top of its orange frame, not under it, in both
+    /// windows and themes, and leaves some of the frame to see.
+    #[test]
+    fn the_focus_outline_is_painted_over_the_frame_of_a_missing_input_or_output() {
+        use crate::{MainWindow, theme::ThemeMode};
+        let _palette = crate::theme::lock_test_palette();
+        for (window, light) in [(MainWindow::Mix, true), (MainWindow::Mix, false), (MainWindow::Edit, true), (MainWindow::Edit, false)] {
+            let mut engine = soundcraft_engine::Engine::default();
+            engine.execute("setup.io", &json!({"action": "create_output", "name": "Phones", "first_channel": 2})).unwrap();
+            engine.execute("track.new", &json!({"name": "Vox"})).unwrap();
+            engine.execute("track.input", &json!({"track": "Vox", "input": "In 3"})).unwrap();
+            engine.execute("track.output", &json!({"track": "Vox", "output": "Phones"})).unwrap();
+            let mut app = app_on(engine, 2);
+            app.ui.window = window;
+            app.ui.theme = if light { ThemeMode::Light } else { ThemeMode::Dark };
+            app.run("view.edit_io", json!({"value": true})).unwrap();
+            let mut h =
+                Harness::builder().with_size(egui::vec2(1200.0, 900.0)).with_context_setup(crate::framework::install_headless).build_ui_state(
+                    |ui, app: &mut SoundApp| {
+                        app.logic(ui.ctx());
+                        app.ui(ui);
+                    },
+                    app,
+                );
+            h.run_steps(4);
+            assert_eq!(crate::theme::is_light(), light);
+            for selector in ["Input for Vox", "Output for Vox"] {
+                let at = format!("{selector}, {window:?} window, light: {light}");
+                h.get_by_label(selector).focus();
+                h.run_steps(3);
+                let node = h.get_by_label(selector);
+                assert!(node.is_focused(), "{at}");
+                let control = node.rect().expand(0.5);
+                let t = crate::theme::Tokens::current();
+                let [outer, inner] = crate::widgets::focus_ring_colors(&t);
+                // The last outline of this colour painted inside the selector, in painting order.
+                let last = |colour: egui::Color32| {
+                    h.output().shapes.iter().enumerate().rev().find_map(|(order, c)| match &c.shape {
+                        egui::Shape::Rect(r) if r.stroke.color == colour && r.stroke.width > 0.0 && control.contains_rect(r.rect) => {
+                            Some((order, r.rect.shrink(r.stroke.width)))
+                        }
+                        _ => None,
+                    })
+                };
+                let (frame, outer, inner) = (last(t.mute).expect(&at), last(outer).expect(&at), last(inner).expect(&at));
+                assert!(frame.0 < outer.0 && frame.0 < inner.0, "{at}: the frame is painted over the outline");
+                assert!(inner.1.contains_rect(frame.1) && inner.1 != frame.1, "{at}: the outline leaves none of the frame");
+            }
+        }
     }
 
     #[test]

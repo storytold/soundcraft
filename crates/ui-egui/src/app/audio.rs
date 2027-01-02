@@ -24,8 +24,9 @@ impl Default for InputDriver {
     }
 }
 
-/// Cached hardware input width and channel names, read off the UI thread with no recorder open:
-/// for `track.new` (and the New Tracks dialog with an audio row), the input menu, the input
+/// Cached hardware input width and channel names, read off the UI thread with no recorder open, as
+/// a driver that doesn't answer would hold the window up (#2222): once a track shows a hardware
+/// input, for `track.new` (and the New Tracks dialog with an audio row), the input menu, the input
 /// selectors' tooltips and `ui.audio_device`.
 #[derive(Default)]
 pub(crate) struct InputWidth {
@@ -36,6 +37,10 @@ pub(crate) struct InputWidth {
     pub(crate) driver: InputDriver,
 }
 
+/// How long opening a device waits for the question to the input: a driver may not take both at once.
+#[cfg(not(target_arch = "wasm32"))]
+const INPUT_ANSWER_WAIT: std::time::Duration = std::time::Duration::from_secs(1);
+
 impl InputWidth {
     /// Clears the cached answer for a new player or device; any in-flight answer from the previous
     /// generation is discarded when it finishes.
@@ -44,28 +49,30 @@ impl InputWidth {
         self.known = None;
     }
 
+    /// As if the open device had answered.
+    #[cfg(test)]
+    pub(crate) fn know(&mut self, channels: usize) {
+        self.known = Some((channels, Vec::new()));
+    }
+
+    /// Whether the open device is still being asked. A question to the device before it, which may
+    /// never answer, doesn't count.
+    pub(crate) fn asking(&self) -> bool {
+        #[cfg(not(target_arch = "wasm32"))]
+        return self.in_flight.as_ref().is_some_and(|(generation, _)| *generation == self.generation);
+        #[cfg(target_arch = "wasm32")]
+        false
+    }
+
     /// Collects a finished background probe, returning the cached width if known for the current
     /// generation.
     pub(crate) fn poll(&mut self) -> Option<usize> {
         #[cfg(not(target_arch = "wasm32"))]
-        if let Some((probe_gen, rx)) = &self.in_flight {
-            match rx.try_recv() {
-                Ok(layout) => {
-                    let probe_gen = *probe_gen;
-                    self.in_flight = None;
-                    if probe_gen == self.generation {
-                        self.known = Some(layout);
-                    }
-                }
-                Err(std::sync::mpsc::TryRecvError::Disconnected) => {
-                    let probe_gen = *probe_gen;
-                    self.in_flight = None;
-                    if probe_gen == self.generation {
-                        // The probe thread died without answering; don't respawn in a tight loop.
-                        // An earlier answer stays.
-                        self.known.get_or_insert_default();
-                    }
-                }
+        if let Some((_, answer)) = &self.in_flight {
+            match answer.try_recv() {
+                Ok(layout) => self.take_up(Some(layout)),
+                // The probe thread died without answering; don't respawn in a tight loop.
+                Err(std::sync::mpsc::TryRecvError::Disconnected) => self.take_up(None),
                 Err(std::sync::mpsc::TryRecvError::Empty) => {}
             }
         }
@@ -85,6 +92,32 @@ impl InputWidth {
         return self.in_flight.is_some();
         #[cfg(target_arch = "wasm32")]
         false
+    }
+
+    /// Waits a moment for an outstanding answer, so that the question and what opens a device next don't meet: a
+    /// system may load one driver at a time (ASIO). The answer of a device that is slower stays outstanding.
+    fn finish(&mut self) {
+        // The browser has answered at once, and has no clock to wait by.
+        #[cfg(not(target_arch = "wasm32"))]
+        if let Some((_, answer)) = &self.in_flight {
+            match answer.recv_timeout(INPUT_ANSWER_WAIT) {
+                Ok(layout) => self.take_up(Some(layout)),
+                Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => self.take_up(None),
+                Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {}
+            }
+        }
+    }
+
+    /// The probe ended with `layout`, which is kept unless the devices were opened again since. With none (its thread
+    /// died) an earlier answer stays.
+    #[cfg(not(target_arch = "wasm32"))]
+    fn take_up(&mut self, layout: Option<(usize, Vec<String>)>) {
+        if self.in_flight.take().is_some_and(|(generation, _)| generation == self.generation) {
+            match layout {
+                Some(layout) => self.known = Some(layout),
+                None => _ = self.known.get_or_insert_default(),
+            }
+        }
     }
 
     /// Returns the cached width if ready, otherwise starts at most one background probe (so a
@@ -141,6 +174,19 @@ impl InputWidth {
 }
 
 impl SoundApp {
+    /// Once a track shows a hardware input, keeps the engine told how many of them the interface has
+    /// (`device_inputs`): by that the track says that its input isn't there. Asked in the background,
+    /// and not while a device has failed or is to be opened again.
+    pub(super) fn learn_input_width(&mut self) {
+        let known = self.input_width.poll();
+        if self.recorder.is_none() && self.player.is_none() || !self.engine.session().tracks.iter().any(crate::mix_window::names_hardware_input) {
+            return;
+        }
+        let settled = !self.recorder_failed && self.reopen_pending.is_none() && !self.player.as_ref().is_some_and(Player::awaiting_asio_output);
+        let channels = if settled { self.probe_input_width() } else { known.unwrap_or(0) };
+        self.engine.device_inputs = (channels > 0).then_some(channels);
+    }
+
     /// Whether the audio input can be asked about now: one is open, or the output device has
     /// answered.
     pub(crate) fn input_answers(&self) -> bool {
@@ -306,6 +352,7 @@ impl SoundApp {
         }
         // With no track or take asking, it is the tuner that does.
         (self.tuner_opened_input, self.tuner_only_input) = (!wanted, !wanted);
+        self.input_width.finish();
         let Some(player) = &self.player else { return };
         match player.open_input(&self.ui.audio) {
             Ok(r) => {
@@ -313,6 +360,7 @@ impl SoundApp {
                 self.recorder = Some(r);
                 self.signal_measured_anew();
                 self.input_back();
+                self.learn_input_width();
             }
             Err(e) => {
                 self.input_open_failed(&e, |app| {
@@ -1064,6 +1112,8 @@ impl SoundApp {
         let captured = self.stored_plugin_states();
         let own = self.player.as_ref().map(Player::own_values).unwrap_or_default();
         self.retire_player();
+        // Before a driver is closed too: the question may be to it.
+        self.input_width.finish();
         // The device opened here replaces one a device reset would have reopened, and answers the
         // stop a clock failure noted.
         self.reopen_pending = None;
@@ -2053,6 +2103,109 @@ mod tests {
             assert!(said.contains(NOT_LOADED), "{said}");
             assert_eq!(app.ui.status, said.replace(NOT_LOADED, "").replace("  ", " ").trim_start());
         }
+    }
+
+    /// Asks the input of the device `app` has open for its channels. It answers once a layout is sent.
+    fn asked(app: &mut crate::SoundApp) -> std::sync::mpsc::Sender<(usize, Vec<String>)> {
+        let (device, answer) = std::sync::mpsc::channel();
+        app.input_width.in_flight = Some((app.input_width.generation, answer));
+        device
+    }
+
+    /// An input that hasn't said how many channels it has holds nothing up: the menus offer the usual inputs until it
+    /// answers. What it says is dropped once the devices are opened again, and it is asked anew.
+    #[test]
+    fn an_input_that_does_not_answer_is_not_waited_for() {
+        let mut app = crate::SoundApp::new(soundcraft_engine::Engine::default(), None, crate::Services::default());
+        app.engine.execute("track.new", &serde_json::json!({"name": "Vox"})).unwrap();
+        app.set_player(Some(soundcraft_playback::Player::new(app.engine.session_arc())));
+        let device = asked(&mut app);
+        assert!(app.read_input(true), "an answer is still to come");
+        assert_eq!(app.available_input_layout().0, 0);
+        assert!(app.input_width.known.is_none(), "the device isn't asked a second time");
+        app.learn_input_width();
+        assert!(app.input_width.asking() && app.engine.device_inputs.is_none());
+        device.send((2, Vec::new())).unwrap();
+        app.learn_input_width();
+        assert!(!app.input_width.asking());
+        assert_eq!((app.engine.device_inputs, app.probe_input_width()), (Some(2), 2), "the names of the inputs and new tracks go by one count");
+
+        app.input_width.reset();
+        let device = asked(&mut app);
+        app.set_player(Some(soundcraft_playback::Player::new(app.engine.session_arc())));
+        app.learn_input_width();
+        assert!(app.input_width.in_flight.is_some() && app.engine.device_inputs.is_none(), "one question at a time");
+        assert!(!app.input_width.asking(), "a device that is gone and never answers doesn't keep the input of the next one closed");
+        device.send((2, Vec::new())).unwrap();
+        app.learn_input_width();
+        assert_eq!((app.input_width.known.clone(), app.engine.device_inputs), (None, None), "that was the device before");
+    }
+
+    /// A track shows whether the interface has its input, so the window asks for the count as soon as there is such a
+    /// track, and not before.
+    #[test]
+    fn the_input_is_asked_once_a_track_shows_one() {
+        let mut app = crate::SoundApp::new(soundcraft_engine::Engine::default(), None, crate::Services::default());
+        app.set_player(Some(soundcraft_playback::Player::new(app.engine.session_arc())));
+        app.engine.execute("track.new", &serde_json::json!({"kind": "midi"})).unwrap();
+        app.engine.execute("track.new", &serde_json::json!({"name": "Idle"})).unwrap();
+        app.engine.execute("track.input", &serde_json::json!({"tracks": ["Idle"], "input": "none"})).unwrap();
+        app.learn_input_width();
+        assert!(app.input_width.known.is_none() && app.input_width.in_flight.is_none(), "no track shows a hardware input");
+        app.engine.execute("track.input", &serde_json::json!({"tracks": ["Idle"], "input": "In 2"})).unwrap();
+        app.recorder_failed = true;
+        app.learn_input_width();
+        assert!(app.input_width.in_flight.is_none(), "an input that has failed isn't asked");
+        app.recorder_failed = false;
+        app.reopen_pending = Some(super::PendingReopen { cause: "reset".into(), side: super::ResetSide::Output, recording: false, playing: false });
+        app.learn_input_width();
+        assert!(app.input_width.in_flight.is_none(), "nor a device that waits to be opened again");
+        app.reopen_pending = None;
+        app.learn_input_width();
+        assert!(app.input_width.asking());
+    }
+
+    /// An input that is to be heard opens on the frame that finds the answer, and that frame comes soon.
+    #[test]
+    fn a_monitored_input_waits_for_the_answer() {
+        let mut app = crate::SoundApp::new(soundcraft_engine::Engine::default(), None, crate::Services::default());
+        app.engine.execute("track.new", &serde_json::json!({"name": "Vox"})).unwrap();
+        app.engine.session_mut().tracks[0].mixer.input_monitor = true;
+        let ctx = egui::Context::default();
+        let frame = |app: &mut crate::SoundApp| {
+            let mut output = ctx.run_ui(egui::RawInput::default(), |ui| app.logic(&ui.ctx().clone()));
+            output.textures_delta.clear();
+            output.viewport_output.get(&egui::ViewportId::ROOT).map(|root| root.repaint_delay)
+        };
+        for _ in 0..3 {
+            frame(&mut app);
+        }
+        // Without a player no device is opened, but a track that asks for the input forgets a failure only the tuner met.
+        (app.ui.show_tuner, app.recorder_failed, app.tuner_only_input) = (true, true, true);
+        let device = asked(&mut app);
+        let next = frame(&mut app);
+        assert!(app.recorder_failed, "not while the device is still being asked");
+        assert!(next.is_some_and(|delay| delay < std::time::Duration::from_secs(1)), "the next frame is {next:?} away");
+        device.send((2, Vec::new())).unwrap();
+        frame(&mut app);
+        assert!(!app.recorder_failed, "on the frame that finds the answer");
+    }
+
+    /// A question still out as the devices are opened again could keep the old driver loaded, and the new one from
+    /// opening.
+    #[test]
+    fn the_devices_are_opened_again_once_the_input_has_answered() {
+        let mut app = crate::SoundApp::new(soundcraft_engine::Engine::default(), None, crate::Services::default());
+        app.set_player(Some(soundcraft_playback::Player::new(app.engine.session_arc())));
+        let device = asked(&mut app);
+        let answering = std::thread::spawn(move || {
+            std::thread::sleep(std::time::Duration::from_millis(100));
+            device.send((2, Vec::new()))
+        });
+        app.reconnect_audio();
+        assert!(app.input_width.in_flight.is_none(), "opened while the input was still being asked");
+        answering.join().unwrap().unwrap();
+        assert_eq!((app.input_width.known.clone(), app.engine.device_inputs), (None, None), "that was the device before");
     }
 
     /// The message of a Separate that left a locked clip whole goes once a later Separate leaves nothing whole, also
@@ -3491,7 +3644,7 @@ mod audio_input_tests {
         wait_for_width(&mut width, Some(1));
     }
 
-    /// Opening or running a session without creating an audio track never starts an input probe;
+    /// Running a session in which no track shows a hardware input never starts an input probe;
     /// `track.new` reads the open recorder for audio tracks without spawning a probe and leaves
     /// `device_inputs` untouched for MIDI tracks.
     #[test]
