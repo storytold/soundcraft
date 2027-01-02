@@ -3284,6 +3284,10 @@ impl Side {
                 let params = ids.iter().filter_map(|&id| Some((id, e.param(id)?))).collect();
                 self.refused.insert(key, Refused::Opened { state, params, edited: false, before_close: None });
                 first_open = true;
+            } else if asks && !e.shown_confirmed() {
+                // Without a state, and with an editor the plugin didn't say it showed: the user may have had
+                // nothing to edit, so what the plugin gives later can't be told from its defaults. The slot stays
+                // as it was until an opening that reads the state.
             } else {
                 // Without it, what the user does can't be told from the plugin's defaults: saves read it from now on.
                 self.refused.remove(&key);

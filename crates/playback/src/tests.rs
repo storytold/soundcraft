@@ -2993,6 +2993,57 @@ fn a_plugin_that_gives_no_state_as_its_editor_opens_is_read_again_by_saves() {
     assert_eq!(side.capture_states(), vec![(TrackId(1), 0, b"the user's".to_vec())]);
 }
 
+/// An open window of which the plugin didn't say that its editor shows in it (a CLAP editor in our window).
+struct Unconfirmed(Window, bool);
+
+impl PluginEditor for Unconfirmed {
+    fn open(&mut self) -> Result<(), String> {
+        self.0.open()
+    }
+    fn close(&mut self) {
+        self.0.close();
+    }
+    fn is_open(&self) -> bool {
+        self.0.is_open()
+    }
+    fn shown_confirmed(&self) -> bool {
+        self.1
+    }
+    fn idle(&mut self) -> Vec<(String, f32)> {
+        Vec::new()
+    }
+}
+
+/// With no state to compare with, an editor that may have shown nothing is no chance for the user to edit.
+#[test]
+fn a_refused_state_stays_unopened_when_no_state_is_read_and_the_editor_was_not_confirmed_shown() {
+    let k = (TrackId(1), 0);
+    for (confirmed, stays) in [(false, true), (true, false)] {
+        let mut side = Side::new(48_000.0, channel().1);
+        let state = Arc::new(Mutex::new(None));
+        let live = Arc::clone(&state);
+        side.states.insert(k, Box::new(move || live.lock().unwrap().clone()));
+        side.editors.insert(k, Box::new(Unconfirmed(Window(false), confirmed)));
+        side.refused.insert(k, callback::Refused::Unopened(Vec::new()));
+        side.open_editor(k).unwrap();
+        *state.lock().unwrap() = Some(b"defaults".to_vec());
+        assert_eq!(side.capture_states().is_empty(), stays, "confirmed: {confirmed}");
+    }
+    // A later opening that reads the state takes it from there.
+    let mut side = Side::new(48_000.0, channel().1);
+    let state = Arc::new(Mutex::new(None));
+    let live = Arc::clone(&state);
+    side.states.insert(k, Box::new(move || live.lock().unwrap().clone()));
+    side.editors.insert(k, Box::new(Unconfirmed(Window(false), false)));
+    side.refused.insert(k, callback::Refused::Unopened(Vec::new()));
+    side.open_editor(k).unwrap();
+    *state.lock().unwrap() = Some(b"defaults".to_vec());
+    side.open_editor(k).unwrap();
+    assert!(side.capture_states().is_empty(), "opened, and not yet changed");
+    *state.lock().unwrap() = Some(b"the user's".to_vec());
+    assert_eq!(side.capture_states(), vec![(TrackId(1), 0, b"the user's".to_vec())]);
+}
+
 #[test]
 fn preparing_an_inactive_track_closes_only_its_hosted_editors() {
     use soundcraft_model::{ChannelFormat, TrackKind};

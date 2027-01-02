@@ -492,6 +492,13 @@ pub trait PluginEditor: Send {
     /// Closes the editor window.
     fn close(&mut self);
     fn is_open(&self) -> bool;
+    /// Whether the last [`PluginEditor::open`] is known to have put the plugin's editor in its window.
+    /// `false` when the window is open but the plugin said it could not show its editor there (CLAP
+    /// plugins made with nih-plug say so also when it shows): what the user sees may be an empty
+    /// window, so that opening says nothing about the user having had a chance to edit.
+    fn shown_confirmed(&self) -> bool {
+        true
+    }
     /// Hides the open editor window for a while (`true`), or shows it again (`false`) without
     /// giving it the keyboard. It stays open meanwhile, and saying the same twice does nothing. For
     /// windows the system keeps above SoundCraft's, which would cover a question asked there; an
