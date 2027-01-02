@@ -281,6 +281,17 @@ pub struct TransportStatus {
     /// while stopped; the host clears it when a pass or playback starts.
     pub record_ready: bool,
     pub position: Samples,
+    /// True after Pause: the next Play continues from `position` instead of the edit selection.
+    /// It holds only while the edit selection is still the one Pause left ([`Engine::is_paused`]);
+    /// `edit.select` with a start or clips clears it, even onto the same selection. So does a
+    /// locate that lands on the start of the edit selection (the usual locate, which moves the
+    /// insertion there): Play then starts at that point in the normal way, with its pre-roll.
+    /// A locate inside a range that stays selected keeps the pause and moves the playhead.
+    pub paused: bool,
+    /// The edit selection at the moment of Pause, updated by a locate that keeps the pause. A
+    /// different selection since then ends the pause. The host clears it with `paused`.
+    #[serde(skip)]
+    pub paused_selection: Option<soundcraft_time::Range>,
 }
 
 /// Clipboard contents: per-track clip copies relative to the copied range start.
@@ -1557,10 +1568,22 @@ impl Engine {
         &self.doc
     }
 
+    /// Whether Play would continue from the paused playhead: Pause left the transport stopped and
+    /// the selection that is played has not changed since and was not set again (`edit.select`). A click
+    /// or new range makes the selection the place to play from again.
+    pub fn is_paused(&self) -> bool {
+        self.transport.paused && !self.transport.playing && self.transport.paused_selection == Some(playback_range(&self.doc))
+    }
+
+    /// Where the transport is: the playhead while playing or paused, else where Play starts.
+    pub fn transport_position(&self) -> Samples {
+        if self.transport.playing || self.is_paused() { self.transport.position } else { playback_range(&self.doc).start }
+    }
+
     /// Position shown by the transport counters and used for the next Main Counter step.
     /// A stopped step inside the selection that is played moves the playhead without moving where Play starts.
     pub fn counter_position(&self) -> Samples {
-        if self.transport.playing {
+        if self.transport.playing || self.is_paused() {
             self.transport.position
         } else if self.stopped_step_revision == Some(self.revision) {
             self.session().edit.playhead

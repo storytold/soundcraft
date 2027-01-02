@@ -45,7 +45,12 @@ pub fn specs() -> Vec<CommandSpec> {
             let at = position_param(e, "transport.locate", p, "at")?.ok_or_else(|| bad("transport.locate", "`at` required"))?.max(0);
             if bool_or(p, "cue", false) { move_to(e, at, TransportRequest::Cue(at)) } else { locate(e, at) }
         }),
-        cmd!(noundo "transport.status", "Transport Status", [], None, "{}", always, |e, _| Ok(json!(e.transport))),
+        cmd!(noundo "transport.status", "Transport Status", [], None, "{}", always, |e, _| {
+            // `paused` as Play would act on it: a pause ends when the selection changes.
+            let mut status = json!(e.transport);
+            status["paused"] = json!(e.is_paused());
+            Ok(status)
+        }),
     ]
 }
 
@@ -124,8 +129,9 @@ fn step(e: &mut Engine, params: &Value, forward: bool) -> Result<Value> {
     let session = e.session();
     let counter = params.get("seconds").is_none().then_some(session.edit.main_counter);
     let stopped_step = counter.is_some() && !e.transport.playing;
-    // An explicit duration still starts where Play would.
-    let position = if counter.is_none() && !e.transport.playing { crate::playback_range(session).start } else { e.counter_position() };
+    // An explicit duration still starts where Play would, which after a Pause is the playhead.
+    let position =
+        if counter.is_none() && !e.transport.playing && !e.is_paused() { crate::playback_range(session).start } else { e.counter_position() };
     let sr = session.sample_rate;
     let rate = session.frame_rate;
     let at = match counter {
