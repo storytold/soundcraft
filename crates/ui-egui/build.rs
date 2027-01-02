@@ -21,6 +21,11 @@ const MONO_TABLE: &str = "mono_face.rs";
 
 fn main() {
     write_mono_face();
+    // The optional shared translations (<https://github.com/storytold/craft-i18n>): with
+    // `CRAFT_I18N_DIR=<absolute checkout>` its SoundCraft catalogs are embedded for `localization::shared`.
+    if let Err(e) = craft_i18n_build::Catalogs::new("soundcraft").write("craft_i18n.rs") {
+        println!("cargo::error=craft-i18n: {e}");
+    }
     let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../contributors");
     let json = read(&dir.join("contributors.json"), "the About window shows no contributors", |t| {
         serde_json::from_str::<Value>(t).map_err(|e| e.to_string())

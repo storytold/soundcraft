@@ -141,6 +141,20 @@ egui's bundled faces carry no Han glyphs, so the interface needs a CJK fallback
 ## Relation to `storytold/craft-i18n`
 
 The org keeps shared translations in `craft-i18n` and reads them through an optional `CRAFT_I18N_DIR`
-build input. SoundCraft has not cut over (roadmap stage 3d): like pt-BR, this catalog lives in the
-repository, and its TSV is the pre-cutover file the sync script consumes, so a later migration only
-moves data.
+build input, an absolute path to a checkout:
+
+```sh
+git clone https://github.com/storytold/craft-i18n ../craft-i18n
+git -C ../craft-i18n checkout "$(cat craft-i18n.rev)"
+CRAFT_I18N_DIR=$PWD/../craft-i18n cargo run --release -p soundcraft
+```
+
+The build embeds the catalogs of each locale that has a `soundcraft.tsv`, with that locale's
+`common.tsv`. SoundCraft's own catalogs answer first; craft-i18n fills the strings and engine errors
+they lack; the rest show in English. It adds no language to the menu. Without the variable the build
+has SoundCraft's own catalogs only. CI and releases check out the commit in
+[`craft-i18n.rev`](../craft-i18n.rev) and set `CRAFT_I18N_REQUIRED=1`, which makes a missing checkout
+a build error.
+
+SoundCraft has not cut over (roadmap stage 3d): its own catalogs stay in this repository, and the
+zh-Hans TSV is the pre-cutover file the sync script consumes, so a later migration only moves data.

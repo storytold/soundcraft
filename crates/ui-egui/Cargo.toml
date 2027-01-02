@@ -76,5 +76,6 @@ workspace = true
 
 [build-dependencies]
 craft-fonts-build = { workspace = true }
+craft-i18n-build = { workspace = true }
 serde_json = { workspace = true }
 toml = "1"
