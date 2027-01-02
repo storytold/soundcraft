@@ -61,9 +61,9 @@ bus/send routing, undo/redo, session save/reopen and float WAV export, including
 speaker mask.
 
 Mono uses a two-channel frame limit because the existing renderer temporarily targets stereo
-before folding back to mono. This frame limit does not bound total process memory. The shared
-mono renderer’s -3 dB center-pan gain followed by `SQRT_2` compensation produces approximately
-+0.0103 dB gain; the signal fixture accounts for that existing processing behavior.
+before folding back to mono. This frame limit does not bound total process memory. Folding back
+divides by the center gain of the pan law the track was rendered with, so a committed mono track keeps
+its level.
 
 Session track metadata retains the exact layout. Generic source WAV saving still infers its
 channel mask from channel count. This change preserves the shared renderer
