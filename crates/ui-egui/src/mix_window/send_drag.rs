@@ -8,21 +8,28 @@
 //! announces, and on the status line. Without a pointer, the send's menu has the same moves
 //! (`Move to` and `Copy to`).
 
+use super::slot_copy::{drag_copies, note_drag_copy, show_copy_label};
 use super::{SoundApp, Stroke, Tokens, TrackId, Ui, json};
 use crate::SendDrag;
+use crate::controls::EditorUi as _;
 use egui::{Rect, Response, StrokeKind};
 
 /// Starts a drag from a used send's letter (`handle`), marks the send slot `r` under a dragged
 /// send, and moves or copies the send dropped on it.
-pub(super) fn drag_and_drop(app: &mut SoundApp, ui: &Ui, handle: &Response, r: Rect, here: SendDrag, used: bool) {
+pub(super) fn drag_and_drop(app: &mut SoundApp, ui: &Ui, handle: &Response, r: Rect, here: SendDrag, name: Option<&str>) {
     let mods = ui.input(|i| i.modifiers);
-    if used && !mods.command && !mods.shift {
+    if let Some(name) = name.filter(|_| !mods.command && !mods.shift) {
+        note_drag_copy(ui, handle);
         if handle.drag_started_by(egui::PointerButton::Primary) {
             handle.dnd_set_drag_payload(here);
             app.drag_origin = Some((app.doc_epoch, picked_up(app, here)));
         }
         if handle.dragged_by(egui::PointerButton::Primary) {
-            ui.ctx().set_cursor_icon(if mods.alt { egui::CursorIcon::Copy } else { egui::CursorIcon::Grabbing });
+            if drag_copies(ui) {
+                show_copy_label(ui, name);
+            } else {
+                ui.ctx().set_cursor_icon(egui::CursorIcon::Grabbing);
+            }
         }
     }
     super::drop_notice::show(ui, r, notice_at(here));
@@ -36,7 +43,7 @@ pub(super) fn drag_and_drop(app: &mut SoundApp, ui: &Ui, handle: &Response, r: R
     if ui.input(|i| i.pointer.primary_released()) {
         egui::DragAndDrop::clear_payload(ui.ctx());
         let unchanged = app.drag_origin.take() == Some((app.doc_epoch, picked_up(app, from)));
-        let done = if unchanged { drop_send(app, from, here, mods.alt) } else { Err(super::insert_drag::changed_under_drag(app)) };
+        let done = if unchanged { drop_send(app, from, here, drag_copies(ui)) } else { Err(super::insert_drag::changed_under_drag(app)) };
         if let Err(e) = done {
             super::drop_notice::refuse(ui, notice_at(here), super::drop_notice::reason(&e));
         }
@@ -104,7 +111,7 @@ pub(super) fn move_or_copy_menus(app: &mut SoundApp, ui: &mut Ui, id: TrackId, s
                                 Some(bus) => crate::localized_format!("Send {letter}: {bus}", letter = letter(k), bus = bus),
                                 None => crate::localized_format!("Send {letter}", letter = letter(k)),
                             };
-                            if ui.button(text).clicked() {
+                            if ui.action(text).clicked() {
                                 let to = SendDrag { track: *t, slot: k };
                                 // The refusal shows under the send whose menu this is: the slot moved
                                 // to may be in a section the Mix window hides.

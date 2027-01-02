@@ -43,7 +43,10 @@ pub(super) fn save_session_bundle(e: &mut Engine, path: &str) -> Result<usize> {
     let file = format!("{}.{BUNDLE_EXTENSION}", sanitize_name(&fresh.name));
     write_file(&file, &bytes)?;
     let written = fresh.sources.iter().filter(|x| fresh.pool.get(x.id).is_some()).count();
-    *e.session_mut() = fresh;
+    let before = std::mem::replace(e.session_mut(), fresh);
+    let mut held = std::mem::take(&mut e.locked_takes);
+    held.follow_save(&before, e.session());
+    e.locked_takes = held;
     e.path = Some(file);
     e.mark_clean();
     Ok(written)
@@ -62,15 +65,23 @@ pub fn open_session_bytes(e: &mut Engine, name: &str, bytes: &[u8]) -> Result<Ve
     let mut missing = Vec::new();
     // Several sources may share one file (native sessions do): decode each path once and share the result.
     let mut decoded: std::collections::HashMap<String, Option<Arc<SourceAudio>>> = std::collections::HashMap::new();
+    let mut held = super::DecodedAudioUse::default();
+    let quality = e.src_quality();
     for src in &s.sources {
         let audio = decoded.entry(src.path.clone()).or_insert_with(|| match files.remove(&src.path) {
-            Some(bytes) => match decode_source(&bytes, Path::new(&src.path).extension().and_then(OsStr::to_str), s.sample_rate.hz()) {
-                Ok(audio) => Some(audio),
-                Err(err) => {
-                    missing.push(format!("{}: {err}", src.path));
-                    None
+            Some(bytes) => {
+                let ext = Path::new(&src.path).extension().and_then(OsStr::to_str);
+                match decode_source(&bytes, ext, s.sample_rate.hz(), quality, held.remaining()) {
+                    Ok(audio) => {
+                        held.charge_source(&audio);
+                        Some(audio)
+                    }
+                    Err(err) => {
+                        missing.push(format!("{}: {err}", src.path));
+                        None
+                    }
                 }
-            },
+            }
             None => {
                 missing.push(src.path.clone());
                 None

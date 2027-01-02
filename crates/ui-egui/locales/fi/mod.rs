@@ -15,6 +15,12 @@ pub(super) fn translate(source: &str) -> Option<&'static str> {
         "⬆" => "⬆",
         "<factory default>" => "<tehdasasetus>",
         "About SoundCraft" => "Tietoja SoundCraftista",
+        "Hide Others" => "Piilota muut",
+        "Hide SoundCraft" => "Piilota SoundCraft",
+        "Quit SoundCraft" => "Lopeta SoundCraft",
+        "Services" => "Palvelut",
+        "Settings..." => "Asetukset...",
+        "Show All" => "Näytä kaikki",
         "Add" => "Lisää",
         "Add a row below" => "Lisää rivi alle",
         "Adds ±1 LSB triangular dither when writing 16- or 24-bit files. Leave it off when the master chain already dithers." => {
@@ -190,7 +196,6 @@ pub(super) fn translate(source: &str) -> Option<&'static str> {
         "Quit" => "Lopeta",
         "Recall" => "Hae",
         "Reconnect audio device" => "Yhdistä äänilaite uudelleen",
-        "Record (F12 or Cmd+Space)" => "Nauhoita (F12 tai Cmd+Space)",
         "Recover" => "Palauta",
         "Recover Unsaved Work" => "Palauta tallentamaton työ",
         "Reduce motion" => "Vähennä liikettä",
@@ -258,8 +263,8 @@ pub(super) fn translate(source: &str) -> Option<&'static str> {
         "Text for naming the clips that editing makes from the selected clips:" => {
             "Teksti, jolla nimetään klipit, jotka editointi luo valituista klipeistä:"
         }
-        "The mix runs in 512-sample blocks; the buffer size sets the device's own latency." => {
-            "Miksaus ajetaan 512 näytteen lohkoissa; puskurin koko määrää laitteen oman viiveen."
+        "Mix blocks follow the device callback at the session sample rate, up to 512 samples. Larger callbacks are handled in multiple blocks." => {
+            "Miksauslohkot seuraavat laitteen callbackia session näytetaajuudella, enintään 512 näytettä. Suuremmat callbackit käsitellään useassa lohkossa."
         }
         "Theme" => "Teema",
         "Thin All" => "Harvenna kaikki",

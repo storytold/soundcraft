@@ -3,7 +3,7 @@
 //! `mjpeg` encoder, muxed with the bundled MP4/MOV writer. When `ffmpeg` with libx264 is on PATH,
 //! real High-profile streams with B-frames are checked too (skipped otherwise).
 
-use crate::isobmff::{Brand, ByteSource, Mp4Writer, SampleEntry, TrackConfig, WriteSample, WriterOptions};
+use crate::isobmff::{Brand, ByteSource, Edit, FragmentedWriter, Mp4Writer, SampleEntry, TrackConfig, WriteSample, WriterOptions};
 use crate::synth::{frame_color, h264_mp4, h264_mp4_with, mjpeg_mov, prores_mov};
 use crate::{Movie, VideoError};
 use std::io::Cursor;
@@ -45,6 +45,92 @@ fn h264_info_and_exact_frames() {
     }
     assert!(m.decoded <= 31, "sequential decode re-decoded frames: {}", m.decoded);
     assert!(m.frame_at(1.25).is_err() && m.frame_at(-0.1).is_err() && m.frame_at(f64::NAN).is_err());
+}
+
+/// An edit list entry: how long it lasts in thousandths of a second, and where in the media it starts (-1: nowhere).
+fn edit(segment_duration: u64, media_time: i64) -> Edit {
+    Edit { segment_duration, media_time, media_rate: 0x1_0000 }
+}
+
+/// Seven pictures of 512 ticks, `scale` ticks a second, stored the way B-pictures are: the last one comes before the
+/// one shown after it, and everything is shown two frames later than it is decoded. macOS stores the last one `held`
+/// frames long.
+fn reordered(scale: u32, held: u32, edits: Vec<Edit>) -> (TrackConfig, [(u32, i32); 7]) {
+    let mut track = TrackConfig::new(SampleEntry::jpeg(32, 24), scale);
+    track.edits = edits;
+    let mut samples = [0, 3, 1, 2, 6, 4, 5].map(|shown| (512, shown));
+    for (decoded, (_, offset)) in samples.iter_mut().enumerate() {
+        *offset = (*offset - decoded as i32 + 2) * 512;
+    }
+    samples[6].0 = held * 512;
+    (track, samples)
+}
+
+fn reordered_movie(scale: u32, held: u32, edits: Vec<Edit>) -> Movie {
+    let (track, samples) = reordered(scale, held, edits);
+    let mut mw = Mp4Writer::new(Cursor::new(Vec::new()), WriterOptions::new(Brand::Mov)).unwrap();
+    let t = mw.add_track(track).unwrap();
+    for (duration, composition_offset) in samples {
+        mw.write_sample(t, WriteSample { data: &[0; 8], duration, composition_offset, is_sync: true }).unwrap();
+    }
+    Movie::open(mw.finish().unwrap().into_inner()).unwrap()
+}
+
+#[test]
+fn a_movie_is_as_long_as_its_edit_list_says() {
+    let frames = |held, edits| {
+        let movie = reordered_movie(25 * 512, held, edits);
+        (movie.info().duration * 25.0, movie)
+    };
+    let is = |found: f64, frames: f64| assert!((found - frames).abs() < 1e-9, "{found} frames instead of {frames}");
+
+    // Rewrapped by macOS: the picture stored last is held for two frames more, and the edit ends with the movie.
+    let (length, movie) = frames(3, vec![edit(280, 1_024)]);
+    is(length, 7.0);
+    assert_eq!([0.0, 0.041, 0.279].map(|at| movie.frame_index_at(at)), [Some(0), Some(1), Some(6)]);
+    // A clip from an older version is a frame longer. It keeps the last picture, as it did.
+    is(movie.info().untrimmed_duration * 25.0, 8.0);
+    assert_eq!([0.281, 0.321].map(|at| movie.frame_index_at(at)), [Some(6), None]);
+
+    // Cut by macOS without encoding again: three pictures before the start and two after the end stay in the file.
+    let (length, movie) = frames(3, vec![edit(80, 1_024 + 3 * 512)]);
+    is(length, 2.0);
+    assert_eq!([0.0, 0.079].map(|at| movie.frame_index_at(at)), [Some(3), Some(4)]);
+    is(movie.info().untrimmed_duration * 25.0, 8.0);
+
+    // The picture starts half a second into the movie.
+    is(frames(3, vec![edit(500, -1), edit(280, 1_024)]).0, 12.5 + 7.0);
+    // An edit that runs past the pictures ends with them.
+    is(frames(1, vec![edit(9_000, 1_024)]).0, 7.0);
+
+    // Seven pictures at 24 frames a second last 291.67 ms. A whole number of thousandths can't say so.
+    for (thousandths, seconds) in [(292, 7.0 / 24.0), (291, 7.0 / 24.0), (290, 0.290)] {
+        let movie = reordered_movie(24 * 512, 1, vec![edit(thousandths, 1_024)]);
+        assert!((movie.info().duration - seconds).abs() < 1e-9, "{thousandths}: {}", movie.info().duration);
+    }
+}
+
+#[test]
+fn an_edit_list_that_does_not_tell_the_length_leaves_it_alone() {
+    let length = |edits| {
+        let movie = reordered_movie(25 * 512, 1, edits);
+        assert_eq!(movie.info().duration, movie.info().untrimmed_duration);
+        (movie.info().duration * 25.0).round()
+    };
+    assert_eq!(length(vec![]), 9.0, "shown two frames late");
+    assert_eq!(length(vec![edit(0, 1_024)]), 7.0, "no length");
+    assert_eq!(length(vec![edit(40, 1_024), edit(40, 2_048)]), 7.0, "two parts");
+    assert_eq!(length(vec![Edit { media_rate: 0, ..edit(40, 1_024) }]), 7.0, "a still picture");
+    assert_eq!(length(vec![edit(40, 512_000)]), 7.0, "after the last picture");
+
+    // The edit list of a fragmented file can be from before its fragments.
+    let (track, samples) = reordered(25 * 512, 1, vec![edit(40, 1_024)]);
+    let mut mw = FragmentedWriter::new(Vec::new(), WriterOptions::new(Brand::Mp4));
+    let t = mw.add_track(track).unwrap();
+    for (duration, composition_offset) in samples {
+        mw.write_sample(t, WriteSample { data: &[0; 8], duration, composition_offset, is_sync: true }).unwrap();
+    }
+    assert!((Movie::open(mw.finish().unwrap()).unwrap().info().duration - 0.28).abs() < 1e-9);
 }
 
 #[test]
@@ -340,6 +426,49 @@ fn a_request_over_unreadable_samples_stops_at_the_no_picture_budget() {
     src.failing.store(true, Ordering::Relaxed);
     let r = m.frame(399);
     assert!(matches!(&r, Err(VideoError::Decode(e)) if e.contains("no picture in 256 samples")), "{r:?}");
+}
+
+/// A source that gives zeros for one read, as for a damaged part of a file, and counts the reads.
+struct OneDamagedRead {
+    bytes: Vec<u8>,
+    damaged: AtomicUsize,
+    reads: AtomicUsize,
+}
+
+impl ByteSource for OneDamagedRead {
+    fn len(&self) -> u64 {
+        self.bytes.len() as u64
+    }
+    fn read_at(&self, offset: u64, buf: &mut [u8]) -> std::io::Result<()> {
+        let start = usize::try_from(offset).unwrap_or(usize::MAX);
+        let kept = self.bytes.get(start..start.saturating_add(buf.len())).ok_or_else(|| std::io::Error::other("past the end"))?;
+        if self.reads.fetch_add(1, Ordering::Relaxed) == self.damaged.load(Ordering::Relaxed) {
+            buf.fill(0);
+        } else {
+            buf.copy_from_slice(kept);
+        }
+        Ok(())
+    }
+}
+
+/// One damaged picture never comes out of the decoder. The request for it used to decode the rest of the movie.
+#[test]
+fn a_damaged_picture_does_not_decode_the_rest_of_the_movie() {
+    let src = Arc::new(OneDamagedRead { bytes: h264_mp4(600, 1).unwrap(), damaged: usize::MAX.into(), reads: 0.into() });
+    let mut m = Movie::open_source(src.clone()).unwrap();
+    for _ in 0..2 {
+        // Every picture is a keyframe here, so the first sample read is the one of picture 10.
+        src.damaged.store(src.reads.load(Ordering::Relaxed), Ordering::Relaxed);
+        let before = src.reads.load(Ordering::Relaxed);
+        let r = m.frame(10);
+        assert!(matches!(&r, Err(VideoError::Decode(_))), "{r:?}");
+        let read = src.reads.load(Ordering::Relaxed) - before;
+        assert!(read < 30, "{read} samples read for one picture");
+        // The picture after it is there, already decoded on the way.
+        let before = src.reads.load(Ordering::Relaxed);
+        assert_solid(&m.frame(11).unwrap(), expected_rgb(11), 1);
+        assert_eq!(src.reads.load(Ordering::Relaxed), before, "nothing is read again for the next picture");
+    }
 }
 
 #[test]

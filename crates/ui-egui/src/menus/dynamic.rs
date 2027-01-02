@@ -1,5 +1,5 @@
-//! The menu bar's submenus whose entries change while the app runs, File › Open Recent and
-//! Track › Instrument, as data for a host that draws its own menu bar: the macOS system menu
+//! The menu bar's submenus whose entries change while the app runs, File › Open Recent,
+//! Track › Instrument and Track › Recall Track Preset, as data for a host that draws its own menu bar: the macOS system menu
 //! (`apps/soundcraft/src/native_menu.rs`). The egui menu bar draws the same submenus itself
 //! (`menus::menu_bar`); both act through the same commands.
 use crate::SoundApp;
@@ -8,7 +8,11 @@ use soundcraft_model::TrackId;
 
 /// The submenus, each shown right after the menu leaf at `after`, in the order [`submenus`]
 /// returns them.
-pub const SUBMENUS: [Submenu; 2] = [Submenu { after: "File > Open", label: "Open Recent" }, Submenu { after: "Track > New...", label: "Instrument" }];
+pub const SUBMENUS: [Submenu; 3] = [
+    Submenu { after: "File > Open", label: "Open Recent" },
+    Submenu { after: "Track > New...", label: "Instrument" },
+    Submenu { after: "Track > Save Track Preset...", label: "Recall Track Preset" },
+];
 
 /// Where one of [`SUBMENUS`] goes and its English label (a translation key).
 #[derive(Clone, Copy, Debug)]
@@ -65,6 +69,15 @@ pub enum Action {
         document: u64,
         track: TrackId,
     },
+    /// Recalls the preset file at `path` onto `tracks`, the selection the submenu was built for, in
+    /// the session `document` (`SoundApp::doc_epoch`).
+    RecallTrackPreset {
+        document: u64,
+        tracks: Vec<TrackId>,
+        path: String,
+    },
+    /// Opens the path prompt for a preset file (Recall Track Preset from File...).
+    RecallTrackPresetFromFile,
     ScanClap,
     ScanVst3,
 }
@@ -80,14 +93,19 @@ pub struct Contents {
 
 /// Each of [`SUBMENUS`], in the interface language. A host calls this outside
 /// [`SoundApp::logic`], whose language scope has ended by then, so it enters its own.
-pub fn submenus(app: &mut SoundApp) -> [Contents; 2] {
+pub fn submenus(app: &mut SoundApp) -> [Contents; 3] {
     let _language = crate::localization::enter(app.ui.language);
     // The egui menu bar disables every entry while Preferences is open; so does this one.
     let open = !app.ui.show_preferences;
     let recent = crate::recent::entries(app);
     let (has_track, instrument) = instrument(app);
-    let [r, i] = SUBMENUS.map(|d| text(d.label).to_string());
-    [Contents { title: r, enabled: open, entries: recent }, Contents { title: i, enabled: open && has_track, entries: instrument }]
+    let (has_selection, presets) = recall_presets(app);
+    let [r, i, p] = SUBMENUS.map(|d| text(d.label).to_string());
+    [
+        Contents { title: r, enabled: open, entries: recent },
+        Contents { title: i, enabled: open && has_track, entries: instrument },
+        Contents { title: p, enabled: open && has_selection, entries: presets },
+    ]
 }
 
 /// Carries out a picked entry; a failure goes to the status line, as from the egui menus.
@@ -95,10 +113,12 @@ pub fn submenus(app: &mut SoundApp) -> [Contents; 2] {
 /// A host's menu can be up to one refresh behind the app, so the pick is checked against the
 /// app as it is now. While Preferences is open nothing runs, as for every other menu entry then
 /// disabled. An instrument entry names the session and track that were selected when the submenu
-/// was built; if either has changed, the pick is refused rather than applied to a track the user
-/// no longer has selected, or to a MIDI track that has since been left with its instrument only in an insert, and
-/// the status line says so.
+/// was built, and a preset entry the session and tracks; if either has changed, the pick is refused
+/// rather than applied to a track the user no longer has selected, or (for an instrument) to a MIDI
+/// track that has since been left with its instrument only in an insert, and the status line says so.
 pub fn run(app: &mut SoundApp, action: &Action) {
+    // As in [`super::invoke_menu`].
+    let _no_wait = soundcraft_mix::TryWaiting::set(false);
     if app.ui.show_preferences {
         return;
     }
@@ -113,10 +133,22 @@ pub fn run(app: &mut SoundApp, action: &Action) {
         app.ui.say(text("The selected track changed: choose the instrument again").to_string());
         return;
     }
+    if let Action::RecallTrackPreset { document, tracks, .. } = action
+        && (*document != app.doc_epoch || app.engine.session().edit.selected_tracks != *tracks)
+    {
+        app.ui.say(text("The selected tracks changed: choose the preset again").to_string());
+        return;
+    }
     match action {
         Action::OpenRecent(path) => crate::recent::open_session(app, path),
         Action::ClearRecent => crate::recent::clear(app),
         Action::SetInstrument { track, plugin, .. } => crate::mix_window::pick_instrument(app, *track, plugin),
+        Action::RecallTrackPreset { tracks, path, .. } => {
+            // A refusal is on the status line already (`SoundApp::run`).
+            let tracks: Vec<u64> = tracks.iter().map(|t| t.0).collect();
+            let _ = app.run("track.load_preset", serde_json::json!({"path": path, "tracks": tracks}));
+        }
+        Action::RecallTrackPresetFromFile => crate::track_presets::open_recall(app),
         Action::EditInstrument { track, .. } => {
             let instrument = app.engine.session().track(*track).and_then(|t| t.instrument.as_ref());
             if instrument.is_some_and(|i| can_edit_instrument(&i.plugin)) {
@@ -139,8 +171,8 @@ pub fn run(app: &mut SoundApp, action: &Action) {
 /// Which plugin scans the native menu bar started and that have not finished yet.
 #[derive(Clone, Copy, Debug, Default)]
 pub(crate) struct MenuScans {
-    clap: bool,
-    vst3: bool,
+    pub(crate) clap: bool,
+    pub(crate) vst3: bool,
 }
 
 /// Once per frame: forgets a scan once it stops running (its list cached, or none if it failed,
@@ -176,6 +208,28 @@ fn before_scan(running: bool, progress: impl FnOnce() -> Option<(usize, usize)>,
         None if in_process => vec![Entry::disabled(crate::mix_window::in_process_scan_note()), Entry::item(label, action)],
         None => vec![Entry::item(label, action)],
     }
+}
+
+/// Track › Recall Track Preset for the selected tracks: a row for each preset in the Track Presets
+/// folder (or the line saying why there are none), then Recall Track Preset from File.... Enabled with
+/// a track selected, as the in-window menu is. The folder is listed through a short cache
+/// (`track_presets::native_listing`), since the host refreshes this several times a second.
+fn recall_presets(app: &mut SoundApp) -> (bool, Vec<Entry>) {
+    let tracks = app.engine.session().edit.selected_tracks.clone();
+    let document = app.doc_epoch;
+    let mut out = match crate::track_presets::native_listing(app) {
+        Ok((dir, names)) => names
+            .iter()
+            .map(|n| {
+                let path = dir.join(format!("{n}.json")).to_string_lossy().into_owned();
+                Entry::item(n, Action::RecallTrackPreset { document, tracks: tracks.clone(), path })
+            })
+            .collect(),
+        Err(why) => vec![Entry::disabled(&why)],
+    };
+    out.push(Entry::Separator);
+    out.push(Entry::item(text("Recall Track Preset from File..."), Action::RecallTrackPresetFromFile));
+    (!tracks.is_empty(), out)
 }
 
 /// The native menu exposes parameter editing for built-in instruments only.
@@ -319,7 +373,7 @@ mod tests {
         let mut app = app();
         let audio = app.run("track.new", json!({"kind": "audio"})).unwrap()["tracks"][0].as_u64().unwrap();
         app.run("edit.select", json!({"tracks": [audio]})).unwrap();
-        let [_, Contents { enabled, entries, .. }] = submenus(&mut app);
+        let [_, Contents { enabled, entries, .. }, _] = submenus(&mut app);
         assert!(!enabled && entries.is_empty());
         app.ui.show_preferences = true;
         let inst = app.run("track.new", json!({"kind": "instrument"})).unwrap()["tracks"][0].as_u64().unwrap();
@@ -339,7 +393,7 @@ mod tests {
         let mut app = app();
         let inst = app.run("track.new", json!({"kind": kind})).unwrap()["tracks"][0].as_u64().unwrap();
         app.run("edit.select", json!({"tracks": [inst]})).unwrap();
-        let [_, Contents { enabled, entries, .. }] = submenus(&mut app);
+        let [_, Contents { enabled, entries, .. }, _] = submenus(&mut app);
         assert!(enabled);
         let before: Vec<_> = picks(&entries).into_iter().filter(|p| p.1).map(|p| p.0.to_string()).collect();
         assert_eq!(before.len(), checked, "exactly the current instrument is checked");
@@ -348,7 +402,7 @@ mod tests {
         run(&mut app, &sampler);
         let track = app.engine.session().tracks.iter().find(|t| t.id.0 == inst).unwrap();
         assert_eq!(track.instrument.as_ref().map(|i| i.plugin.as_str()), Some("sampler"));
-        let [_, Contents { entries, .. }] = submenus(&mut app);
+        let [_, Contents { entries, .. }, _] = submenus(&mut app);
         let now: Vec<_> = picks(&entries).into_iter().filter(|p| p.1).map(|p| p.0).collect();
         assert_eq!(now, ["Sampler"], "the check follows the pick");
         let revision = app.engine.revision;
@@ -366,12 +420,12 @@ mod tests {
         let instrument = soundcraft_dsp::plugins().iter().find(|p| p.is_instrument).unwrap();
         // `mix.insert` refuses an instrument now; a session saved before it did can still hold one.
         app.engine.session_mut().track_mut(TrackId(midi)).unwrap().mixer.inserts[0] = Some(soundcraft_model::Insert::new(instrument.id));
-        let [_, Contents { enabled, entries, .. }] = submenus(&mut app);
+        let [_, Contents { enabled, entries, .. }, _] = submenus(&mut app);
         assert!(enabled);
         assert!(picks(&entries).is_empty());
         assert!(matches!(entries.as_slice(), [Entry::Item { label, enabled: false, action: None, .. }] if label == instrument.name), "{entries:?}");
         app.run("mix.instrument", json!({"track": midi, "plugin": "sampler"})).unwrap();
-        let [_, Contents { entries, .. }] = submenus(&mut app);
+        let [_, Contents { entries, .. }, _] = submenus(&mut app);
         assert!(!picks(&entries).is_empty(), "with an instrument of its own, the menu picks again");
     }
 
@@ -386,7 +440,7 @@ mod tests {
         app.run("mix.instrument", json!({"track": midi, "plugin": "sampler"})).unwrap();
         let instrument = soundcraft_dsp::plugins().iter().find(|p| p.is_instrument).unwrap();
         app.engine.session_mut().track_mut(TrackId(midi)).unwrap().mixer.inserts[0] = Some(soundcraft_model::Insert::new(instrument.id));
-        let [_, Contents { entries, .. }] = submenus(&mut app);
+        let [_, Contents { entries, .. }, _] = submenus(&mut app);
         let pick = picks(&entries).into_iter().find(|p| p.0 == "Sampler").map(|p| p.2.clone()).expect("the own instrument's menu picks");
         app.run("mix.instrument_transfer", json!({"track": midi, "to_track": other})).unwrap();
         run(&mut app, &pick);
@@ -398,11 +452,12 @@ mod tests {
     #[test]
     fn open_recent_lists_sessions_and_clears() {
         let mut app = app();
-        let [Contents { enabled, entries, .. }, _] = submenus(&mut app);
+        let [Contents { enabled, entries, .. }, _, _] = submenus(&mut app);
         assert!(enabled);
         assert!(matches!(entries.as_slice(), [Entry::Item { enabled: false, action: None, .. }]), "only a disabled note");
         app.ui.recent_sessions = vec!["/nowhere/Song.scraft".into()];
-        let [Contents { entries, .. }, _] = submenus(&mut app);
+        app.finish_recent_check();
+        let [Contents { entries, .. }, _, _] = submenus(&mut app);
         assert!(
             entries
                 .iter()
@@ -421,7 +476,8 @@ mod tests {
         let _ = std::fs::remove_file(&path);
         app.ui.recent_sessions = vec![path.to_string_lossy().into_owned()];
         let enabled = |app: &mut SoundApp| {
-            let [Contents { entries, .. }, _] = submenus(app);
+            app.finish_recent_check();
+            let [Contents { entries, .. }, _, _] = submenus(app);
             entries.iter().any(|e| matches!(e, Entry::Item { action: Some(Action::OpenRecent(_)), enabled: true, .. }))
         };
         app.advance_test_clock(std::time::Duration::ZERO);
@@ -445,7 +501,7 @@ mod tests {
         app.run("track.new", json!({"kind": "audio"})).unwrap();
         app.ui.recent_sessions = vec![path.to_string_lossy().into_owned()];
         let entry = |app: &mut SoundApp| {
-            let [Contents { entries, .. }, _] = submenus(app);
+            let [Contents { entries, .. }, _, _] = submenus(app);
             entries
                 .into_iter()
                 .find_map(|e| match e {
@@ -475,7 +531,7 @@ mod tests {
         let track = app.run("track.new", json!({"kind": "instrument"})).unwrap()["tracks"][0].as_u64().unwrap();
         app.run("edit.select", json!({"tracks": [track]})).unwrap();
         app.run("mix.instrument", json!({"track": track, "plugin": "sampler"})).unwrap();
-        let [_, Contents { entries, .. }] = submenus(&mut app);
+        let [_, Contents { entries, .. }, _] = submenus(&mut app);
         let action = entries
             .iter()
             .find_map(|entry| match entry {
@@ -500,7 +556,7 @@ mod tests {
         let new = |app: &mut SoundApp| app.run("track.new", json!({"kind": "instrument"})).unwrap()["tracks"][0].as_u64().unwrap();
         let (a, b) = (new(&mut app), new(&mut app));
         app.run("edit.select", json!({"tracks": [a]})).unwrap();
-        let [_, Contents { entries, .. }] = submenus(&mut app);
+        let [_, Contents { entries, .. }, _] = submenus(&mut app);
         let sampler = picks(&entries).into_iter().find(|p| p.0 == "Sampler").map(|p| p.2.clone()).unwrap();
         let instrument =
             |app: &SoundApp, t: u64| app.engine.session().tracks.iter().find(|x| x.id.0 == t).and_then(|x| x.instrument.clone()).map(|i| i.plugin);
@@ -520,7 +576,7 @@ mod tests {
         let mut app = app();
         let first = app.run("track.new", json!({"kind": "instrument"})).unwrap()["tracks"][0].as_u64().unwrap();
         app.run("edit.select", json!({"tracks": [first]})).unwrap();
-        let [_, Contents { entries, .. }] = submenus(&mut app);
+        let [_, Contents { entries, .. }, _] = submenus(&mut app);
         let sampler = picks(&entries).into_iter().find(|p| p.0 == "Sampler").map(|p| p.2.clone()).unwrap();
         app.run("session.new", json!({"replace": true})).unwrap();
         let second = app.run("track.new", json!({"kind": "instrument"})).unwrap()["tracks"][0].as_u64().unwrap();
@@ -545,6 +601,98 @@ mod tests {
         app.ui.show_preferences = false;
         run(&mut app, &Action::ClearRecent);
         assert!(app.ui.recent_sessions.is_empty());
+    }
+
+    /// The folder with a Track Presets folder in it, for the Recall Track Preset submenu.
+    fn with_presets(test: &str) -> (SoundApp, std::path::PathBuf) {
+        let root = std::env::temp_dir().join(format!("sc-dynamic-presets-{test}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(root.join("Track Presets")).unwrap();
+        let mut app = app();
+        app.preset_dir = Some(root.clone());
+        (app, root)
+    }
+
+    fn recall_entries(app: &mut SoundApp) -> Contents {
+        let [_, _, recall] = submenus(app);
+        recall
+    }
+
+    /// The actions that recall a preset, with their labels.
+    fn recalls(entries: &[Entry]) -> Vec<(&str, &Action)> {
+        entries
+            .iter()
+            .filter_map(|e| match e {
+                Entry::Item { label, action: Some(a @ Action::RecallTrackPreset { .. }), .. } => Some((label.as_str(), a)),
+                _ => None,
+            })
+            .collect()
+    }
+
+    #[test]
+    fn recall_track_preset_needs_a_selected_track_and_lists_the_folder() {
+        let (mut app, root) = with_presets("list");
+        let new = |app: &mut SoundApp, name: &str| app.run("track.new", json!({"name": name})).unwrap()["tracks"][0].as_u64().unwrap();
+        let (vox, kick) = (new(&mut app, "Vox"), new(&mut app, "Kick"));
+        app.run("edit.select", json!({"tracks": []})).unwrap();
+        assert!(!recall_entries(&mut app).enabled, "no track is selected");
+        app.run("edit.select", json!({"tracks": [kick]})).unwrap();
+        // The listing is kept for a short while: the host asks for it several times a second.
+        app.advance_test_clock(std::time::Duration::ZERO);
+        let none = recall_entries(&mut app);
+        assert!(none.enabled);
+        assert!(matches!(none.entries.first(), Some(Entry::Item { enabled: false, action: None, label, .. }) if label == "No Track Presets"));
+        assert!(matches!(none.entries.last(), Some(Entry::Item { action: Some(Action::RecallTrackPresetFromFile), .. })));
+        app.run("mix.insert", json!({"track": vox, "slot": 0, "plugin": "gain"})).unwrap();
+        let path = root.join("Track Presets").join("Gain Pad.json");
+        app.run("track.save_preset", json!({"path": path.to_string_lossy(), "track": vox})).unwrap();
+        assert!(recalls(&recall_entries(&mut app).entries).is_empty(), "the folder is not read again within the cache's time");
+        app.advance_test_clock(std::time::Duration::from_secs(60));
+        let listed = recall_entries(&mut app);
+        let [(label, action)] = recalls(&listed.entries)[..] else { panic!("{:?}", listed.entries) };
+        assert_eq!(label, "Gain Pad");
+        let inserted = |app: &SoundApp, t: u64| app.engine.session().track(TrackId(t)).unwrap().mixer.inserts[0].is_some();
+        assert!(!inserted(&app, kick));
+        run(&mut app, action);
+        assert!(inserted(&app, kick), "recalled onto the selected track");
+        app.ui.show_preferences = true;
+        assert!(!recall_entries(&mut app).enabled, "disabled while Preferences is open, as the egui menu bar is");
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// A pick from a submenu one refresh behind is refused when the selection or the session has changed since.
+    #[test]
+    fn a_recall_from_a_menu_built_for_other_tracks_or_another_session_is_refused() {
+        let (mut app, root) = with_presets("stale");
+        let new = |app: &mut SoundApp, name: &str| app.run("track.new", json!({"name": name})).unwrap()["tracks"][0].as_u64().unwrap();
+        let (vox, kick, snare) = (new(&mut app, "Vox"), new(&mut app, "Kick"), new(&mut app, "Snare"));
+        app.run("mix.insert", json!({"track": vox, "slot": 0, "plugin": "gain"})).unwrap();
+        let path = root.join("Track Presets").join("Gain Pad.json");
+        app.run("track.save_preset", json!({"path": path.to_string_lossy(), "track": vox})).unwrap();
+        app.run("edit.select", json!({"tracks": [kick]})).unwrap();
+        let pick = recalls(&recall_entries(&mut app).entries)[0].1.clone();
+        let inserted = |app: &SoundApp, t: u64| app.engine.session().track(TrackId(t)).unwrap().mixer.inserts[0].is_some();
+        app.run("edit.select", json!({"tracks": [snare]})).unwrap();
+        app.ui.status.clear();
+        run(&mut app, &pick);
+        assert!(!inserted(&app, kick) && !inserted(&app, snare), "neither track changed");
+        assert!(!app.ui.status.is_empty(), "the refusal is reported");
+        app.run("edit.select", json!({"tracks": [kick]})).unwrap();
+        app.doc_epoch += 1;
+        run(&mut app, &pick);
+        assert!(!inserted(&app, kick), "another session's track is untouched");
+        app.doc_epoch -= 1;
+        run(&mut app, &pick);
+        assert!(inserted(&app, kick), "applied while the selection and the session still match");
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn recall_track_preset_from_file_opens_the_path_prompt() {
+        let (mut app, root) = with_presets("file");
+        run(&mut app, &Action::RecallTrackPresetFromFile);
+        assert!(matches!(app.dialogs.open, Some(crate::dialogs::Dialog::PathPrompt { .. })));
+        let _ = std::fs::remove_dir_all(&root);
     }
 
     #[test]

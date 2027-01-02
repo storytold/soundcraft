@@ -1,5 +1,5 @@
 //! Track menu commands.
-use super::more_util::{activate_playlist, midi_settings_of_copy, new_playlist_name};
+use super::more_util::{activate_playlist, drop_settings_without_a_track, midi_settings_of_copy, new_playlist_name};
 use super::{
     CommandSpec, always, bad, bool_or, comments_param, has_selection, has_tracks, i64_or, range_param, str_param, track_param, tracks_param,
     tracks_required, validate_automation_target,
@@ -8,9 +8,13 @@ use super::{
 use crate::no_input::NewTrackInputs;
 use crate::{Engine, Result, cmd};
 use serde_json::{Value, json};
+use soundcraft_dsp::follow::part;
 use soundcraft_model::{
-    AutoParam, AutomationLane, ChannelFormat, ClipContent, Group, GroupId, Playlist, Route, Session, Track, TrackHeight, TrackId, TrackKind,
+    AutoParam, AutomationLane, ChannelFormat, ClipContent, ClipId, Group, GroupId, Playlist, Route, Session, Track, TrackHeight, TrackId, TrackKind,
 };
+
+/// The instrument a new instrument track gets when none is named.
+pub(crate) const DEFAULT_INSTRUMENT: &str = "subtractive_synth";
 
 /// Returns the track command specifications exposed to UI and automation clients.
 pub fn specs() -> Vec<CommandSpec> {
@@ -20,7 +24,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "New...",
             ["Track"],
             Some("Cmd+Shift+N"),
-            "{count?: 1, format?: mono|stereo|5.1…, kind?: audio|aux|master|midi|instrument|vca|folder, name?, timebase?: samples|ticks, instrument?: plugin id, rows?: [objects with the same fields] (1–128 tracks total)}",
+            "{count?: 1, format?: mono|stereo|5.1…, kind?: audio|aux|master|midi|instrument|vca|folder (sums its members through a bus)|basic_folder (only groups them), name?, timebase?: samples|ticks, instrument?: plugin id, rows?: [objects with the same fields] (1–128 tracks total)}",
             always,
             new_track
         ),
@@ -35,7 +39,15 @@ pub fn specs() -> Vec<CommandSpec> {
         ),
         cmd!("track.ungroup", "Delete Group", [], None, "{group: id|name}", always, delete_group),
         cmd!("track.groups_delete_active", "Delete Active Groups", [], None, "{} — inactive groups stay", has_active_groups, delete_active_groups),
-        cmd!("track.group_toggle", "Toggle Group Active", [], None, "{group: id|name}", always, toggle_group),
+        cmd!(
+            "track.group_toggle",
+            "Toggle Group Active",
+            [],
+            None,
+            "{group: id|name, resume?: false} (`resume`: when this turns the group off while all groups are suspended, resuming them brings it back)",
+            always,
+            toggle_group
+        ),
         cmd!(
             "track.group_modify",
             "Modify Group",
@@ -106,7 +118,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Duplicate...",
             ["Track"],
             Some("Alt+Shift+D"),
-            "{tracks?, playlists?: true, automation?: true, inserts?: true, sends?: true}",
+            "{tracks?, playlists?: true, automation?: true, inserts?: true, sends?: true, groups?: false (join the source tracks' Edit/Mix groups)}",
             has_selection,
             duplicate
         ),
@@ -172,7 +184,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Track Height",
             [],
             None,
-            "{tracks?, height: micro|mini|small|medium|large|jumbo|extreme | points}",
+            "{tracks?, height: micro|mini|small|medium|large|jumbo|extreme | points, fit?: bool}",
             has_selection,
             height
         ),
@@ -200,23 +212,24 @@ pub fn specs() -> Vec<CommandSpec> {
             has_tracks,
             move_track
         ),
-        cmd!("track.freeze", "Freeze", ["Track"], None, "{tracks?}", has_selection, |e, p| flag(
-            e,
-            p,
+        cmd!(
             "track.freeze",
-            |t, v| t.frozen = v,
-            |t| t.frozen
-        )),
+            "Freeze",
+            ["Track"],
+            None,
+            "{tracks?, value?: bool} (toggles when omitted) — plays the tracks from a render of their clips and plugins; editing those unfreezes them",
+            has_selection,
+            crate::freeze::command
+        ),
         cmd!(
             "track.commit",
             "Commit...",
             ["Track"],
             Some("Alt+Shift+C"),
-            "{tracks?} → tracks; a warning and failed_plugins as file.bounce_mix gives them",
+            "{tracks?} → tracks; a warning, failed_plugins, missing_plugins and left_out as file.bounce_mix gives them",
             has_selection,
             commit
         ),
-        cmd!("track.bounce", "Bounce...", ["Track"], Some("Cmd+Alt+Shift+B"), "{tracks?} → as track.commit", has_selection, commit),
         cmd!("track.bypass_inserts", "All", ["Track", "Bypass Inserts"], Some("Shift+A"), "{tracks?, bypass?: bool}", has_selection, bypass_inserts),
         cmd!(
             "track.mute_sends",
@@ -331,14 +344,22 @@ pub fn specs() -> Vec<CommandSpec> {
                     tr.active_playlist = idx;
                 }
                 let clips = crate::edit::copy_range(s, t, r);
+                let performances = crate::edit::copied_performances(s, t, r, &clips);
                 if let Some(tr) = s.track_mut(t) {
                     tr.active_playlist = active;
                 }
                 // From the first clip copied to the last, the main playlist takes what the source holds,
                 // its gaps included. The empty edges of the range, before the first clip and after the
                 // last, leave the main playlist's material where it is.
+                let first = clips.iter().map(|c| c.start).min().unwrap_or(0);
+                let last = clips.iter().map(|c| c.end()).max().unwrap_or(0);
+                let part = soundcraft_time::Range::new(r.start + first, r.start + last);
+                // Neither playlist's held notes ring into the other's material.
+                crate::edit::end_held_notes(s, t, part.start, true);
                 let ids = crate::edit::paste(s, t, r.start, &clips, r.len(), false).unwrap_or_default();
-                crate::clip_effects::share(s, clips.iter().map(|c| c.id).zip(ids.iter().copied()));
+                crate::clip_effects::share_copy(s, clips.iter().zip(ids.iter().copied()), r.start);
+                crate::edit::keep_performances(s, &ids, performances);
+                crate::edit::end_held_notes(s, t, part.end, true);
                 Ok(json!({"clips": ids}))
             }
         ),
@@ -347,13 +368,28 @@ pub fn specs() -> Vec<CommandSpec> {
             "Track Input",
             [],
             None,
-            "{tracks?, input: none|bus name|hardware name, hardware?: true takes a hardware name even if a bus has it, cascade?: bool (`In N`, N up to 1024, on the first track, the channels after it on the next; the reply's `tracks` lists each {track, input}); MIDI and instrument tracks: none|MIDI:<channel 1-16 or *>:<device or *>}",
+            "{tracks?, input: none|existing bus name|In N[-M] (N >= 1, M >= N)|inst:<track>:<output> (an output of an instrument: 0 is its main one)|MIDI:<channel 1-16 or *>:<device or *> (MIDI and instrument tracks), hardware?: true takes a hardware name even if a bus has it, cascade?: bool (`In N`, N up to 1024, on the first track, the channels after it on the next; the reply's `tracks` lists each {track, input}), create_bus?: bool (default false)}",
             has_selection,
             |e, p| route(e, p, true)
         ),
-        cmd!("track.output", "Track Output", [], None, "{tracks?, output: main|none|output path or bus name}", has_selection, |e, p| route(
-            e, p, false
-        )),
+        cmd!(
+            "track.output",
+            "Track Output",
+            [],
+            None,
+            "{tracks?, output: main|none|existing bus name|output path name, create_bus?: bool (default false)}",
+            has_selection,
+            |e, p| route(e, p, false)
+        ),
+        cmd!(
+            "track.midi_output",
+            "Track MIDI Output",
+            [],
+            None,
+            "{tracks?, output: MIDI:<channel 1-16>:<device>|none} — MIDI and instrument tracks; a device that is unavailable (not listed) stays chosen",
+            has_selection,
+            midi_output
+        ),
         cmd!("track.timebase", "Track Timebase", [], None, "{tracks?, ticks: bool}", has_selection, |e, p| flag(
             e,
             p,
@@ -424,13 +460,13 @@ fn new_track(e: &mut Engine, p: &Value) -> Result<Value> {
 }
 
 /// All rows run inside one command, so failures roll back and Undo covers the whole creation.
-fn new_track_row(e: &mut Engine, p: &Value, inputs: &mut NewTrackInputs) -> Result<Vec<TrackId>> {
+pub(super) fn new_track_row(e: &mut Engine, p: &Value, inputs: &mut NewTrackInputs) -> Result<Vec<TrackId>> {
     let count = i64_or(p, "count", 1).clamp(1, 128) as usize;
     let kind = match str_param(p, "kind") {
         Some(k) => TrackKind::from_id(k).ok_or_else(|| bad("track.new", format!("unknown kind `{k}`")))?,
         None => TrackKind::Audio,
     };
-    let default_fmt = if matches!(kind, TrackKind::Master | TrackKind::Aux | TrackKind::Instrument | TrackKind::Folder) {
+    let default_fmt = if matches!(kind, TrackKind::Master | TrackKind::Aux | TrackKind::Instrument) || kind.is_folder() {
         ChannelFormat::Stereo
     } else {
         ChannelFormat::Mono
@@ -448,7 +484,7 @@ fn new_track_row(e: &mut Engine, p: &Value, inputs: &mut NewTrackInputs) -> Resu
         Some(value) => {
             let id = value.as_str().ok_or_else(|| bad("track.new", "`instrument` must be a plugin id string"))?;
             if kind == TrackKind::Instrument {
-                let info = super::clap::plugin_info(id).ok_or_else(|| bad("track.new", format!("unknown plugin `{id}`")))?;
+                let info = super::clap::plugin_info(id).ok_or_else(|| super::clap::unknown_plugin("track.new", id))?;
                 if !info.is_instrument {
                     return Err(bad("track.new", format!("`{id}` is not an instrument")));
                 }
@@ -458,8 +494,9 @@ fn new_track_row(e: &mut Engine, p: &Value, inputs: &mut NewTrackInputs) -> Resu
             }
         }
     };
+    let device_inputs = e.device_inputs;
     let s = e.session_mut();
-    let mut inputs = (kind == TrackKind::Audio).then(|| inputs.for_row(s, format, count)).into_iter().flatten();
+    let mut inputs = (kind == TrackKind::Audio).then(|| inputs.for_row(s, format, count, device_inputs)).into_iter().flatten();
     let mut ids = Vec::new();
     for _ in 0..count {
         let id = s.add_track(kind, format, name.as_deref());
@@ -473,7 +510,7 @@ fn new_track_row(e: &mut Engine, p: &Value, inputs: &mut NewTrackInputs) -> Resu
                 t.ticks_timebase = tb;
             }
             if kind == TrackKind::Instrument {
-                t.instrument = Some(soundcraft_model::Insert::new(instrument.clone().unwrap_or_else(|| "subtractive_synth".into())));
+                t.instrument = Some(soundcraft_model::Insert::new(instrument.clone().unwrap_or_else(|| DEFAULT_INSTRUMENT.into())));
             }
             // A new Aux is usually an effect return or a submix: a solo elsewhere keeps it audible.
             t.mixer.solo_safe = kind == TrackKind::Aux;
@@ -488,6 +525,7 @@ fn new_track_row(e: &mut Engine, p: &Value, inputs: &mut NewTrackInputs) -> Resu
         }
         ids.push(id);
     }
+    e.new_plugin_instances(&ids);
     Ok(ids)
 }
 
@@ -510,6 +548,7 @@ fn group(e: &mut Engine, p: &Value) -> Result<Value> {
         active: true,
         color,
         attributes: attributes.clone(),
+        use_defaults: false,
     });
     Ok(json!({"group": id, "attributes": attributes}))
 }
@@ -543,13 +582,21 @@ fn delete_active_groups(e: &mut Engine, _: &Value) -> Result<Value> {
 }
 
 fn toggle_group(e: &mut Engine, p: &Value) -> Result<Value> {
-    let g = find_group(e, p, "track.group_toggle")?;
+    const CMD: &str = "track.group_toggle";
+    let g = find_group(e, p, CMD)?;
+    let resume = match p.get("resume") {
+        None => false,
+        Some(v) => v.as_bool().ok_or_else(|| bad(CMD, "`resume` must be a bool"))?,
+    };
     let s = e.session_mut();
     let mut active = false;
     if let Some(gr) = s.groups.iter_mut().find(|x| x.id == g) {
         gr.active = !gr.active;
         active = gr.active;
     }
+    // Chosen by hand during a suspension: resuming leaves the group as it is now, unless it is asked to bring it back.
+    let back = resume && !active && groups_suspended(s);
+    s.edit.set_flag(&suspended_flag(g), back);
     Ok(json!({"active": active}))
 }
 
@@ -565,6 +612,13 @@ pub(super) fn suspended_flag(group: soundcraft_model::GroupId) -> String {
 /// Whether Suspend All Groups is on. A group turned on since then is active all the same.
 pub fn groups_suspended(s: &Session) -> bool {
     s.edit.flag(GROUPS_SUSPENDED)
+}
+
+impl Engine {
+    /// Whether resuming the suspended groups turns `group` on.
+    pub fn group_resumes(&self, group: soundcraft_model::GroupId) -> bool {
+        self.session().edit.flag(&suspended_flag(group))
+    }
 }
 
 /// Suspend All Groups (#1991), as in Pro Tools: every group goes inactive at once, and the next press
@@ -660,9 +714,18 @@ fn modify_group(e: &mut Engine, p: &Value) -> Result<Value> {
     gr.mix = bool_or(p, "mix", gr.mix);
     // Omitted, a group keeps its saved attributes, also any this build does not know.
     if let Some(a) = attributes {
-        gr.attributes = a;
+        set_group_attributes(gr, a);
     }
     Ok(json!({"group": g, "name": gr.name, "tracks": gr.members, "edit": gr.edit, "mix": gr.mix, "color": gr.color, "attributes": gr.attributes}))
+}
+
+/// Link the controls `attributes` names. A group that followed the session's default attributes stops
+/// following them once it links others, or saving would put the defaults back.
+fn set_group_attributes(group: &mut Group, attributes: Vec<String>) {
+    if group.attributes != attributes {
+        group.attributes = attributes;
+        group.use_defaults = false;
+    }
 }
 
 /// The `format` of a group attribute preset file.
@@ -826,7 +889,7 @@ fn duplicate_group(e: &mut Engine, p: &Value) -> Result<Value> {
     copy.mix = bool_or(p, "mix", copy.mix);
     // Omitted, the copy keeps the source's attributes, also any this build does not know.
     if let Some(a) = super::mix::attributes_param(p, CMD)? {
-        copy.attributes = a;
+        set_group_attributes(&mut copy, a);
     }
     let s = e.session_mut();
     let id = GroupId(s.alloc());
@@ -1077,12 +1140,18 @@ fn duplicate(e: &mut Engine, p: &Value) -> Result<Value> {
     let tracks = tracks_required(e, "track.duplicate", p)?;
     let (pl, auto, ins, snd) =
         (bool_or(p, "playlists", true), bool_or(p, "automation", true), bool_or(p, "inserts", true), bool_or(p, "sends", true));
+    let groups = bool_or(p, "groups", false);
     let s = e.session_mut();
+    let folders = summing_folders(s, &tracks);
     let mut out = Vec::new();
+    let mut copies = Vec::new();
+    let mut copied_clips = Vec::new();
     for t in tracks {
         let Some(idx) = s.track_index(t) else { continue };
         let Some(mut nt) = s.tracks.get(idx).cloned() else { continue };
         nt.id = soundcraft_model::TrackId(s.alloc());
+        nt.frozen = false;
+        copies.push((t, nt.id));
         nt.name = s.unique_track_name(&format!("{}.dup", nt.name));
         if !pl {
             for p in &mut nt.playlists {
@@ -1091,7 +1160,9 @@ fn duplicate(e: &mut Engine, p: &Value) -> Result<Value> {
         } else {
             for p in &mut nt.playlists {
                 for c in &mut p.clips {
-                    c.id = s.new_clip_id();
+                    let copied_id = s.new_clip_id();
+                    copied_clips.push((c.id, copied_id));
+                    c.id = copied_id;
                 }
             }
         }
@@ -1107,16 +1178,89 @@ fn duplicate(e: &mut Engine, p: &Value) -> Result<Value> {
                 super::mix::empty_send_slot(&mut nt, slot);
             });
         }
+        if groups {
+            for group in &mut s.groups {
+                if group.members.contains(&t) {
+                    group.members.push(nt.id);
+                }
+            }
+        }
         out.push(nt.id);
         let midi = midi_settings_of_copy(&s.edit, t, nt.id, 1.0);
         s.edit.values.extend(midi);
+        let key_names = super::key_names::key_names_of_copy(&s.edit, t, nt.id);
+        s.edit.flags.extend(key_names);
+        // The copy plays to the same MIDI output as the original.
+        if let Some(midi) = soundcraft_model::MidiOutput::of(&s.edit, t).map(|o| (o.device.to_string(), o.channel)) {
+            soundcraft_model::MidiOutput::store(&mut s.edit, nt.id, Some(soundcraft_model::MidiOutput { device: &midi.0, channel: midi.1 }));
+        }
         let safe = crate::record_safe::is_on(s, t);
         crate::record_safe::set(s, nt.id, safe);
         // A folder's copy lands after the folder's members: `Engine::execute` restores folder order.
         s.tracks.insert((idx + 1).min(s.tracks.len()), nt);
     }
+    separate_copied_folders(s, &folders, &copies);
+    crate::selection_repeat::duplicate_whole_clip_metadata(s, &copied_clips)?;
     s.edit.selected_tracks = out.clone();
+    e.new_plugin_instances(&out);
     Ok(json!({"tracks": out}))
+}
+
+/// The routing folders among `tracks` that hear a bus one of them sums its members on, each with that bus. A folder that
+/// only tracks outside it feed, such as a converted effect return, sums nothing on its bus: unless another of `tracks`
+/// does, it isn't among them, and its copy hears these tracks too, like the copy of an Aux Input. Of the folders that
+/// hear one bus, the one that it has its name from comes first.
+pub(super) fn summing_folders(s: &Session, tracks: &[TrackId]) -> Vec<(TrackId, soundcraft_model::BusId)> {
+    let feeds = |t: &Track, bus: &Route| t.mixer.output == *bus || t.mixer.sends.iter().flatten().any(|send| send.target == *bus);
+    let sums = |folder: TrackId, bus: soundcraft_model::BusId| {
+        s.tracks.iter().any(|t| feeds(t, &Route::Bus(bus)) && in_folder(s, t.id, folder)) || !bus_used_beyond_folder(s, bus, &[folder], folder)
+    };
+    let names = |folder: TrackId, bus: soundcraft_model::BusId| {
+        s.track(folder).zip(s.bus(bus)).is_some_and(|(folder, bus)| bus_named_after(&bus.name, &folder.name))
+    };
+    let owned: Vec<_> = tracks.iter().filter_map(|t| Some((*t, owned_folder_bus(s, *t)?))).collect();
+    let summed: Vec<_> = owned.iter().filter(|(folder, bus)| sums(*folder, *bus)).map(|(_, bus)| *bus).collect();
+    let mut folders: Vec<_> = owned.into_iter().filter(|(_, bus)| summed.contains(bus)).collect();
+    folders.sort_by_key(|(folder, bus)| !names(*folder, *bus));
+    folders
+}
+
+/// Gives the copy of each of `folders` a bus of its own, and puts the copies of its members into it: on the original's
+/// bus it would play the members a second time. The copies of folders that hear one bus still do. `copies` holds each
+/// duplicated track with its copy.
+fn separate_copied_folders(s: &mut Session, folders: &[(TrackId, soundcraft_model::BusId)], copies: &[(TrackId, TrackId)]) {
+    let copy_of = |track: TrackId| copies.iter().find(|(original, _)| *original == track).map(|(_, copy)| *copy);
+    for (_, copy) in copies {
+        if let Some(track) = s.track_mut(*copy)
+            && let Some(folder) = track.folder.and_then(copy_of)
+        {
+            track.folder = Some(folder);
+        }
+    }
+    let mut busses: std::collections::BTreeMap<u64, soundcraft_model::BusId> = Default::default();
+    for (folder, bus) in folders {
+        let Some(copy) = copy_of(*folder) else { continue };
+        let Some(name) = s.track(copy).map(|track| track.name.clone()) else { continue };
+        let own = busses.entry(bus.0).or_insert_with(|| {
+            let format = s.bus(*bus).map_or(ChannelFormat::Stereo, |bus| bus.format);
+            let bus_name = unique_folder_bus_name(s, &format!("{name} Bus"), None);
+            s.add_bus(&bus_name, format)
+        });
+        let own = Route::Bus(*own);
+        for (_, member) in copies {
+            let inside = in_folder(s, *member, copy);
+            let Some(track) = s.track_mut(*member).filter(|_| inside) else { continue };
+            let sends = track.mixer.sends.iter_mut().flatten().map(|send| &mut send.target);
+            for route in [&mut track.mixer.input, &mut track.mixer.output].into_iter().chain(sends) {
+                if *route == Route::Bus(*bus) {
+                    *route = own.clone();
+                }
+            }
+        }
+        if let Some(track) = s.track_mut(copy) {
+            track.mixer.input = own;
+        }
+    }
 }
 
 fn set_record_input(e: &mut Engine, input_only: bool) -> usize {
@@ -1156,7 +1300,8 @@ impl Drop for SplitBudget {
         TEST_SPLIT_BUDGET.with(|l| l.set(None));
     }
 }
-fn split_preflight(s: &Session, tracks: &[TrackId]) -> Result<()> {
+/// Refuses a split that would copy too much audio. Returns how many channels it copies.
+fn split_preflight(s: &Session, tracks: &[TrackId]) -> Result<usize> {
     let id = "track.split_into_mono";
     let budget = split_budget();
     let mut seen = std::collections::BTreeSet::new();
@@ -1184,8 +1329,30 @@ fn split_preflight(s: &Session, tracks: &[TrackId]) -> Result<()> {
             }
         }
     }
-    Ok(())
+    Ok(seen.len())
 }
+
+/// Hands channel `ch` of `audio` to `out` a block at a time.
+fn one_channel(audio: &soundcraft_model::SourceAudio, ch: usize, out: &mut crate::io::RenderOut) -> Result<()> {
+    let missing = || bad("track.split_into_mono", "source channel unavailable");
+    let Some(st) = soundcraft_mix::streamed(audio) else {
+        return crate::io::copy_blocks(std::slice::from_ref(audio.buffer.channels.get(ch).ok_or_else(missing)?), out);
+    };
+    let mut stopped = None;
+    let read = st.for_each_block(&mut |block| {
+        let one = block.get(ch).ok_or_else(|| "source channel unavailable".to_string())?;
+        out(std::slice::from_ref(one), one.len()).map_err(|err| {
+            let why = err.to_string();
+            stopped = Some(err);
+            why
+        })
+    });
+    match stopped {
+        Some(err) => Err(err),
+        None => read.map_err(|err| bad("track.split_into_mono", err)),
+    }
+}
+
 /// The two mono audio tracks to merge out of `tracks`, upper one first; at least one has a clip that sounds.
 fn mono_pair(s: &Session, tracks: &[TrackId]) -> std::result::Result<(TrackId, TrackId), String> {
     let mut found = s.tracks.iter().filter(|t| tracks.contains(&t.id));
@@ -1303,7 +1470,7 @@ fn keep_strip_of_channel(new: &mut Track, src: &Track, ch: usize) {
 
 fn split_mono(e: &mut Engine, p: &Value) -> Result<Value> {
     let tracks = tracks_required(e, "track.split_into_mono", p)?;
-    split_preflight(e.session(), &tracks)?;
+    let copies = split_preflight(e.session(), &tracks)?.max(1) as f32;
     let folder = crate::io::RenderFolder::for_session(e);
     let s = e.session_mut();
     let mut out = Vec::new();
@@ -1341,20 +1508,23 @@ fn split_mono(e: &mut Engine, p: &Value) -> Result<Value> {
                         let mono = if let Some(&id) = mono_sources.get(&key) {
                             id
                         } else {
-                            let full = soundcraft_mix::whole(audio).map_err(|err| bad("track.split_into_mono", err))?;
-                            let samples =
-                                full.buffer.channels.get(key.1).ok_or_else(|| bad("track.split_into_mono", "source channel unavailable"))?;
+                            // (the channels of audio held in memory needn't be equally long)
+                            let frames = audio.buffer.channels.get(key.1).map(Vec::len).filter(|&n| n > 0);
+                            let frames = frames.unwrap_or_else(|| soundcraft_mix::source_frames(audio));
                             copied_samples = copied_samples
-                                .checked_add(samples.len())
+                                .checked_add(frames)
                                 .filter(|&n| n <= split_budget())
                                 .ok_or_else(|| bad("track.split_into_mono", "split would copy too much audio"))?;
                             // Keep the full channel: the cloned clips retain their offsets, stretch,
                             // gain and fades, and every reader sees genuine mono media (including saves).
-                            let buf = craft_audio::AudioBuffer { sample_rate: s.sample_rate.hz(), channels: vec![samples.clone()] };
+                            let run = |out: &mut crate::io::RenderOut| one_channel(audio, key.1, out);
                             let original = s.source(*source);
                             let name = format!("{}.{suffix}.wav", original.map_or(c.name.as_str(), |source| source.name.as_str()));
                             let time_reference = original.map_or(0, |source| source.time_reference);
-                            let id = crate::io::add_rendered(s, folder.as_ref(), &name, buf);
+                            let render = crate::io::Render { name: &name, channels: 1, frames, run: &run };
+                            let done = mono_sources.len() as f32;
+                            let mono = part(done / copies, (done + 1.0) / copies, || crate::io::render_audio(s, folder.as_ref(), &render))?;
+                            let id = crate::io::add_rendered(s, &name, mono);
                             if let Some(source) = s.sources.iter_mut().find(|source| source.id == id) {
                                 source.time_reference = time_reference;
                             }
@@ -1397,15 +1567,22 @@ fn flag(
     Ok(json!({"value": target, "tracks": tracks}))
 }
 
-/// A routing folder owns its summing bus; never reuse a user bus with the same name.
+/// A routing folder owns its summing bus; never reuse a user bus with the same name, which [`Session::add_bus`] compares
+/// without case.
 pub(super) fn unique_folder_bus_name(s: &Session, base: &str, own: Option<soundcraft_model::BusId>) -> String {
-    for suffix in 1..=s.busses.len().saturating_add(2) {
+    let used = |name: &str| s.busses.iter().any(|bus| bus.name.eq_ignore_ascii_case(name) && Some(bus.id) != own);
+    unused_bus_name(base, s.busses.len(), used)
+}
+
+/// `base`, or that with the first number from 2 on, whichever is the first that isn't `used`. At most `count` names are.
+pub(super) fn unused_bus_name(base: &str, count: usize, used: impl Fn(&str) -> bool) -> String {
+    for suffix in 1..=count.saturating_add(2) {
         let candidate = if suffix == 1 { base.to_string() } else { format!("{base} {suffix}") };
-        if !s.busses.iter().any(|bus| bus.name == candidate && Some(bus.id) != own) {
+        if !used(&candidate) {
             return candidate;
         }
     }
-    format!("{base} {}", s.busses.len().saturating_add(3))
+    format!("{base} {}", count.saturating_add(3))
 }
 
 fn move_to_folder(e: &mut Engine, p: &Value) -> Result<Value> {
@@ -1451,8 +1628,10 @@ fn move_to_folder(e: &mut Engine, p: &Value) -> Result<Value> {
         let old_bus = s.track(*t).and_then(|track| track.folder).and_then(|parent| folder_bus(s, parent));
         if let Some(tr) = s.track_mut(*t) {
             tr.folder = Some(fid);
-            if tr.mixer.output == Route::Main || Some(&tr.mixer.output) == old_bus.as_ref() {
-                tr.mixer.output = Route::Bus(bus);
+        }
+        for id in summed_with(s, *t) {
+            if let Some(tr) = s.track_mut(id) {
+                follow_folder_bus(tr, old_bus.as_ref(), Some(&Route::Bus(bus)));
             }
         }
     }
@@ -1519,8 +1698,55 @@ fn place_after_selection(s: &mut Session, created: &[TrackId]) {
     }
 }
 
-fn folder_bus(s: &Session, folder: TrackId) -> Option<Route> {
-    s.track(folder).map(|folder| folder.mixer.input.clone()).filter(|route| matches!(route, Route::Bus(_)))
+/// The bus the members of `folder` sum through: a routing folder's own. A basic folder has none,
+/// whatever its input says, so its members play into the nearest routing folder around it (walks at
+/// most 64 levels), and through their own outputs when there is none.
+pub(super) fn folder_bus(s: &Session, folder: TrackId) -> Option<Route> {
+    let mut folder = s.track(folder)?;
+    for _ in 0..64 {
+        if folder.kind != TrackKind::BasicFolder {
+            break;
+        }
+        folder = s.track(folder.folder?)?;
+    }
+    Some(&folder.mixer.input).filter(|route| folder.kind == TrackKind::Folder && matches!(route, Route::Bus(_))).cloned()
+}
+
+/// `head` and the tracks that play into the same folder bus as it: a basic folder has no bus of
+/// its own, so its members, also through further basic folders, go where it goes.
+fn summed_with(s: &Session, head: TrackId) -> Vec<TrackId> {
+    let basic = |id: TrackId| s.track(id).is_some_and(|track| track.kind == TrackKind::BasicFolder);
+    let mut out = vec![head];
+    if !basic(head) {
+        return out;
+    }
+    let mut members: std::collections::HashMap<TrackId, Vec<TrackId>> = std::collections::HashMap::new();
+    for track in &s.tracks {
+        if let Some(folder) = track.folder {
+            members.entry(folder).or_default().push(track.id);
+        }
+    }
+    let mut open = vec![head];
+    while let Some(folder) = open.pop() {
+        // Taken out, so a folder cycle ends.
+        for id in members.remove(&folder).unwrap_or_default() {
+            if id != head {
+                out.push(id);
+            }
+            if basic(id) {
+                open.push(id);
+            }
+        }
+    }
+    out
+}
+
+/// Route a track whose folder bus changed from `old` to `new`: an output on the old bus follows,
+/// to Main without a new one, and one on Main joins the new bus. Any other output is the user's own.
+fn follow_folder_bus(track: &mut Track, old: Option<&Route>, new: Option<&Route>) {
+    if old != new && (old == Some(&track.mixer.output) || track.mixer.output == Route::Main) {
+        track.mixer.output = new.cloned().unwrap_or(Route::Main);
+    }
 }
 
 /// The summing bus owned by a routing folder.
@@ -1569,10 +1795,10 @@ fn move_into_folder(e: &mut Engine, p: &Value) -> Result<Value> {
         let old_bus = session.track(*track).and_then(|track| track.folder).and_then(|parent| folder_bus(session, parent));
         if let Some(moved) = session.track_mut(*track) {
             moved.folder = Some(folder);
-            if let Some(bus) = &bus
-                && (moved.mixer.output == Route::Main || Some(&moved.mixer.output) == old_bus.as_ref())
-            {
-                moved.mixer.output = bus.clone();
+        }
+        for id in summed_with(session, *track) {
+            if let Some(moved) = session.track_mut(id) {
+                follow_folder_bus(moved, old_bus.as_ref(), bus.as_ref());
             }
         }
     }
@@ -1592,10 +1818,13 @@ fn remove_from_folder(e: &mut Engine, p: &Value) -> Result<Value> {
         let parent_bus = parent.and_then(|parent| folder_bus(session, parent));
         if let Some(moved) = session.track_mut(*track) {
             moved.folder = parent;
-            if bus.as_ref() == Some(&moved.mixer.output) {
-                moved.mixer.output = parent_bus.unwrap_or(Route::Main);
-            }
             removed += 1;
+        }
+        for id in summed_with(session, *track) {
+            // Only what played into the folder moves up: an output on Main stays there.
+            if let Some(moved) = session.track_mut(id).filter(|moved| bus.as_ref() == Some(&moved.mixer.output)) {
+                follow_folder_bus(moved, bus.as_ref(), parent_bus.as_ref());
+            }
         }
         let moved: Vec<_> =
             session.tracks.iter().filter(|candidate| candidate.id == *track || in_folder(session, candidate.id, *track)).cloned().collect();
@@ -1710,18 +1939,43 @@ fn delete(e: &mut Engine, p: &Value) -> Result<Value> {
             }
         }
     }
+    let deleted = s.tracks.iter().filter(|t| tracks.contains(&t.id));
+    let clips: Vec<ClipId> = deleted.flat_map(|t| &t.playlists).flat_map(|p| &p.clips).map(|c| c.id).collect();
     s.tracks.retain(|t| !tracks.contains(&t.id));
+    crate::edit::forget_performances(s, &clips);
     s.edit.selected_tracks.retain(|t| !tracks.contains(t));
+    drop_settings_without_a_track(s);
     for g in &mut s.groups {
         g.members.retain(|t| !tracks.contains(t));
     }
-    // A track's own markers go with it.
+    // An input from one of its instrument's outputs goes with it.
+    for t in &mut s.tracks {
+        if matches!(&t.mixer.input, Route::Instrument { track, .. } if tracks.contains(track)) {
+            t.mixer.input = Route::None;
+        }
+    }
+    // So do its own markers.
     s.markers.retain(|m| m.track.is_none_or(|t| !tracks.contains(&t)));
     for (bus, replacement) in removed_busses {
         s.busses.retain(|candidate| candidate.id != bus);
         reroute_deleted_bus(s, bus, &replacement);
     }
     Ok(json!({"deleted": tracks.len()}))
+}
+
+/// Whether `bus`, which `folder` hears, is renamed with it. If another folder hears it too, as with the copy of an effect
+/// return, that takes a name that it has from this one.
+fn bus_name_follows(s: &Session, bus: soundcraft_model::BusId, folder: TrackId) -> bool {
+    let (Some(bus), Some(track)) = (s.bus(bus), s.track(folder)) else { return false };
+    let shared = s.tracks.iter().any(|t| t.id != folder && t.kind == TrackKind::Folder && t.mixer.input == Route::Bus(bus.id));
+    !shared || bus_named_after(&bus.name, &track.name)
+}
+
+/// Whether a bus called `bus` has its name from a folder called `folder`: `<folder> Bus`, or that with a number.
+pub(super) fn bus_named_after(bus: &str, folder: &str) -> bool {
+    let (bus, own) = (bus.to_ascii_lowercase(), format!("{} bus", folder.to_ascii_lowercase()));
+    let number = |rest: &str| rest.strip_prefix(' ').is_some_and(|n| n.parse::<u64>().is_ok());
+    bus.strip_prefix(&own).is_some_and(|rest| rest.is_empty() || number(rest))
 }
 
 fn rename(e: &mut Engine, p: &Value) -> Result<Value> {
@@ -1733,10 +1987,7 @@ fn rename(e: &mut Engine, p: &Value) -> Result<Value> {
     if s.tracks.iter().any(|x| x.name == name && x.id != t) {
         return Err(bad("track.rename", format!("a track named `{name}` already exists")));
     }
-    let bus = s.track(t).and_then(|track| match (track.kind, &track.mixer.input) {
-        (TrackKind::Folder, Route::Bus(bus)) => Some(*bus),
-        _ => None,
-    });
+    let bus = owned_folder_bus(s, t).filter(|bus| bus_name_follows(s, *bus, t));
     let track = s.track(t).ok_or_else(|| bad("track.rename", "unknown track"))?;
     if track.name == name
         && bus.is_none_or(|id| {
@@ -1822,9 +2073,12 @@ fn default_track_color(s: &Session, track: TrackId) -> [u8; 3] {
 
 fn height(e: &mut Engine, p: &Value) -> Result<Value> {
     let tracks = tracks_required(e, "track.height", p)?;
-    let h = match p.get("height").and_then(Value::as_f64) {
-        Some(points) => TrackHeight::from_points(points as f32),
-        None => str_param(p, "height").and_then(TrackHeight::from_id).ok_or_else(|| bad("track.height", "unknown height"))?,
+    let fit = p.get("fit").and_then(Value::as_bool).unwrap_or(false);
+    let h = match (fit, p.get("height").and_then(Value::as_f64)) {
+        (true, Some(points)) if points.is_finite() => TrackHeight::Fit(points.clamp(16.0, f64::from(u16::MAX)).round() as u16),
+        (true, _) => return Err(bad("track.height", "fit requires a finite height in points")),
+        (false, Some(points)) => TrackHeight::from_points(points as f32),
+        (false, None) => str_param(p, "height").and_then(TrackHeight::from_id).ok_or_else(|| bad("track.height", "unknown height"))?,
     };
     e.zoom_fit.release(&tracks);
     // Ending a fit alone is a view change: no undo step when no stored height changes.
@@ -1870,12 +2124,20 @@ fn height_step(e: &mut Engine, p: &Value, taller: bool) -> Result<Value> {
 }
 
 fn view(e: &mut Engine, p: &Value) -> Result<Value> {
-    let tracks = tracks_required(e, "track.view", p)?;
+    let mut tracks = tracks_required(e, "track.view", p)?;
     let v = str_param(p, "view").ok_or_else(|| bad("track.view", "`view` required"))?.to_string();
     let ok = matches!(v.as_str(), "waveform" | "blocks" | "notes" | "regions" | "clip_gain" | "playlists")
         || soundcraft_model::parse_auto_param(&v).is_some();
     if !ok {
         return Err(bad("track.view", format!("unknown view `{v}`")));
+    }
+    // A basic folder has no audio path, so no automation lane to show or edit.
+    if soundcraft_model::parse_auto_param(&v).is_some() {
+        let all = tracks.len();
+        tracks.retain(|t| e.session().track(*t).is_none_or(|tr| tr.kind != TrackKind::BasicFolder));
+        if tracks.is_empty() && all > 0 {
+            return Err(bad("track.view", "a Basic Folder Track has no audio path to automate"));
+        }
     }
     let views = tracks
         .iter()
@@ -1971,17 +2233,16 @@ fn move_track(e: &mut Engine, p: &Value) -> Result<Value> {
     let mut buses: std::collections::HashMap<TrackId, Option<Route>> = std::collections::HashMap::new();
     let changes: std::collections::HashMap<TrackId, Option<Route>> =
         changes.into_iter().map(|(h, old)| (h, old.and_then(|f| buses.entry(f).or_insert_with(|| folder_bus(s, f)).clone()))).collect();
+    let rerouted: std::collections::HashMap<TrackId, Option<Route>> =
+        changes.iter().flat_map(|(head, old)| summed_with(s, *head).into_iter().map(move |id| (id, old.clone()))).collect();
     let s = e.session_mut();
     crate::folders::apply_order(s, &new_order);
     for moved in &mut s.tracks {
-        let Some(old_bus) = changes.get(&moved.id) else { continue };
-        moved.folder = folder;
-        if old_bus.is_some() && Some(&moved.mixer.output) == old_bus.as_ref() {
-            moved.mixer.output = new_bus.clone().unwrap_or(Route::Main);
-        } else if let Some(bus) = &new_bus
-            && moved.mixer.output == Route::Main
-        {
-            moved.mixer.output = bus.clone();
+        if changes.contains_key(&moved.id) {
+            moved.folder = folder;
+        }
+        if let Some(old_bus) = rerouted.get(&moved.id) {
+            follow_folder_bus(moved, old_bus.as_ref(), new_bus.as_ref());
         }
     }
     // A move that breaks a folder cycle can leave a folder before its new parent: put the order right here, so the
@@ -1991,16 +2252,45 @@ fn move_track(e: &mut Engine, p: &Value) -> Result<Value> {
     Ok(json!({"moved": true, "index": index, "folder": folder.map(|f| f.0)}))
 }
 
+/// Whether `track.commit` would play one of the tracks through a hosted plugin.
+pub(crate) fn commit_runs_hosted_plugins(e: &Engine, p: &Value) -> bool {
+    tracks_required(e, "track.commit", p).is_ok_and(|tracks| tracks.iter().filter_map(|t| e.session().track(*t)).any(has_hosted_plugins))
+}
+
+pub(crate) fn has_hosted_plugins(t: &Track) -> bool {
+    t.mixer.inserts.iter().flatten().chain(&t.instrument).any(|i| soundcraft_mix::is_third_party(&i.plugin))
+}
+
 fn commit(e: &mut Engine, p: &Value) -> Result<Value> {
     let tracks = tracks_required(e, "track.commit", p)?;
-    let (mut out, mut failed) = (Vec::new(), Vec::new());
-    for t in tracks {
-        if let Some(id) = crate::io::commit_track(e, t, &mut failed)? {
+    let all = tracks.len().max(1) as f32;
+    let (mut out, mut held, mut failed, mut missing) = (Vec::new(), std::collections::BTreeSet::new(), Vec::new(), Vec::new());
+    let mut committed = Vec::new();
+    for (i, t) in tracks.into_iter().enumerate() {
+        // Asked first: committing leaves the track inactive.
+        let without = e.switched_off_on(t);
+        if let Some(id) = part(i as f32 / all, (i + 1) as f32 / all, || crate::io::commit_track(e, t, &mut failed, &mut missing))? {
             out.push(id);
+            committed.push(t);
+            held.extend(without.into_iter().map(|(name, _)| name));
         }
     }
     let mut reply = json!({"tracks": out});
     crate::io::report_failed_plugins(&mut reply, &failed);
+    crate::io::report_missing_plugins(&mut reply, &missing);
+    crate::io::name_left_out(&mut reply, &held);
+    // The new track has the main output only.
+    let silent: Vec<&str> = (e.session().tracks.iter())
+        .filter(|t| !t.inactive && matches!(&t.mixer.input, Route::Instrument { track, .. } if committed.contains(track)))
+        .map(|t| t.name.as_str())
+        .collect();
+    if !silent.is_empty() {
+        crate::io::add_warning(
+            &mut reply,
+            format!("the instrument no longer plays into {}: record or bounce them first to keep that sound", silent.join(", ")),
+        );
+        reply["silent_inputs"] = json!(silent);
+    }
     Ok(reply)
 }
 
@@ -2040,9 +2330,7 @@ fn new_playlist(e: &mut Engine, p: &Value, dup: bool) -> Result<Value> {
         if dup && let Some(tr) = s.track(*t) {
             clips = tr.clips().to_vec();
         }
-        for c in &mut clips {
-            c.id = crate::clip_effects::id_for_copy(s, c.id);
-        }
+        crate::edit::renew_ids(s, &mut clips);
         if let Some(tr) = s.track_mut(*t) {
             let n = name.clone().unwrap_or_else(|| new_playlist_name(tr));
             tr.playlists.push(Playlist { name: n, clips });
@@ -2086,10 +2374,18 @@ fn delete_unused_playlists(e: &mut Engine, p: &Value) -> Result<Value> {
     doomed.sort_unstable_by_key(|(t, i)| (t.0, std::cmp::Reverse(*i)));
     doomed.dedup();
     if !doomed.is_empty() {
+        // A take held off the timeline follows its playlist to its new place, or is left out.
+        for of_track in doomed.chunk_by(|a, b| a.0 == b.0) {
+            if let Some(&(t, _)) = of_track.first() {
+                let gone: Vec<usize> = of_track.iter().map(|(_, i)| *i).collect();
+                e.locked_takes.playlists_deleted(t, &gone);
+            }
+        }
         let s = e.session_mut();
+        let mut clips: Vec<ClipId> = Vec::new();
         for (t, i) in &doomed {
             if let Some(tr) = s.track_mut(*t).filter(|tr| *i < tr.playlists.len()) {
-                tr.playlists.remove(*i);
+                clips.extend(tr.playlists.remove(*i).clips.iter().map(|c| c.id));
                 if *i < tr.active_playlist {
                     tr.active_playlist -= 1;
                 }
@@ -2103,6 +2399,7 @@ fn delete_unused_playlists(e: &mut Engine, p: &Value) -> Result<Value> {
                 }
             }
         }
+        crate::edit::forget_performances(s, &clips);
     }
     Ok(json!({"deleted": doomed.len()}))
 }
@@ -2152,11 +2449,11 @@ pub(crate) fn output_path_route(s: &soundcraft_model::Session, name: &str) -> Op
 }
 
 /// Whether the name `v` is one the input menus and the MIDI input selector submit for a hardware input ("In 3",
-/// "In 1-2") or a MIDI device and channel ("MIDI:…"). `track.input` takes a bus of that name before the hardware path,
+/// "In 1-2"), an instrument's output ("inst:…") or a MIDI device and channel ("MIDI:…"). `track.input` takes a bus of that name before the hardware path,
 /// and the MIDI reader takes any bus there for every device and channel, so a bus must not get such a name on its own.
 /// Busses are found by name ignoring ASCII case, so the prefixes are compared the same way.
 pub(crate) fn reads_as_hardware_selector(v: &str) -> bool {
-    ["in ", "MIDI:"].iter().any(|prefix| v.get(..prefix.len()).is_some_and(|p| p.eq_ignore_ascii_case(prefix)))
+    ["in ", "MIDI:", "inst:"].iter().any(|prefix| v.get(..prefix.len()).is_some_and(|p| p.eq_ignore_ascii_case(prefix)))
 }
 
 /// The error for a bus or output name `parse_route` reads as a built-in route.
@@ -2168,7 +2465,27 @@ pub(crate) fn parse_route(s: &soundcraft_model::Session, v: &str) -> Route {
     if v.is_empty() {
         return Route::None;
     }
+    if let Some(rest) = instrument_output(v) {
+        return instrument_route(s, rest);
+    }
     built_in_route(v).unwrap_or_else(|| s.bus_by_name(v).map_or_else(|| Route::Hardware(v.to_string()), |b| Route::Bus(b.id)))
+}
+
+/// What follows `inst:`, in any case: a bus of such a name could not be told from an instrument's output.
+fn instrument_output(v: &str) -> Option<&str> {
+    v.get(..5).filter(|prefix| prefix.eq_ignore_ascii_case("inst:")).and_then(|_| v.get(5..))
+}
+
+/// The route for `<track name or id>:<output bus>`: a multi-out instrument's auxiliary output
+/// picked as an input (soundcraft#1549). [`Route::None`] when it names no track that plays an instrument, or no bus.
+fn instrument_route(s: &soundcraft_model::Session, v: &str) -> Route {
+    let Some((name, bus)) = v.rsplit_once(':') else { return Route::None };
+    let track = name.parse::<u64>().ok().map(TrackId).filter(|id| s.track(*id).is_some()).or_else(|| s.track_by_name(name).map(|t| t.id));
+    let track = track.filter(|id| s.track(*id).is_some_and(|t| t.kind.is_midi()));
+    match (track, bus.parse::<u8>()) {
+        (Some(track), Ok(bus)) => Route::Instrument { track, bus },
+        _ => Route::None,
+    }
 }
 
 /// Refuses the input `r` when it is an audio input or a bus and one of `tracks` is a MIDI or
@@ -2188,38 +2505,79 @@ fn midi_tracks_take_midi_inputs(s: &soundcraft_model::Session, tracks: &[TrackId
     }
 }
 
+fn decimal(text: &str) -> Option<usize> {
+    if text.is_empty() || !text.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    let n = text.parse::<usize>().ok()?;
+    (n.to_string() == text).then_some(n)
+}
+
+/// Whether `name` is a numbered hardware input channel or contiguous channel range ("In 1",
+/// "In 1-2", …). There is no upper bound: the picker lists the first
+/// [`NUMBERED_INPUT_COUNT`](crate::no_input::NUMBERED_INPUT_COUNT), but an interface can have more
+/// inputs and `plan_takes` records whichever channel the route names.
+fn numbered_input(name: &str) -> bool {
+    // The prefix is case-sensitive: `plan_takes` and the input monitor read the channel number
+    // after exactly "In ", so another spelling would silently take channel 1.
+    let Some(rest) = name.strip_prefix("In ") else { return false };
+    let (first, last) = match rest.split_once('-') {
+        Some((first, last)) if !last.contains('-') => (first, last),
+        Some(_) => return false,
+        None => (rest, rest),
+    };
+    let (Some(first), Some(last)) = (decimal(first), decimal(last)) else { return false };
+    first >= 1 && first <= last
+}
+
+/// A route the MIDI input selector can express. Device names are runtime port names rather than
+/// session objects, so validation fixes the selector's channel and wildcard shape; the device
+/// part itself only has to be present (`*` or a name, which may contain further colons).
+fn midi_input(name: &str) -> bool {
+    let Some((channel, device)) = name.strip_prefix("MIDI:").and_then(|rest| rest.split_once(':')) else { return false };
+    !device.is_empty() && (channel == "*" || decimal(channel).is_some_and(|c| (1..=16).contains(&c)))
+}
+
+fn known_hardware_route(s: &soundcraft_model::Session, name: &str, input: bool) -> bool {
+    if input { numbered_input(name) || midi_input(name) } else { s.outputs.iter().any(|o| o.name.eq_ignore_ascii_case(name)) }
+}
+
 fn route(e: &mut Engine, p: &Value, input: bool) -> Result<Value> {
     let key = if input { "input" } else { "output" };
+    let id = if input { "track.input" } else { "track.output" };
     let tracks = tracks_required(e, "track.route", p)?;
+    // An audio track being recorded keeps its input to the end of the pass (as Undo and Redo do).
+    let records_audio = |t: &TrackId| e.session().track(*t).is_some_and(|tr| crate::keeps_input_in_pass(tr, e.safe_takes()));
+    if input && e.transport.recording && tracks.iter().any(records_audio) {
+        return Err(crate::EngineError::Disabled("track.input".into(), "can't change an input while recording".into()));
+    }
     let v = str_param(p, key).ok_or_else(|| bad("track.route", format!("`{key}` required")))?.to_string();
-    let create_bus = bool_or(p, "create_bus", true);
-    let cascade = crate::cmd::flag_param(p, if input { "track.input" } else { "track.output" }, "cascade")?;
+    let create_bus = bool_or(p, "create_bus", false);
+    let cascade = crate::cmd::flag_param(p, id, "cascade")?;
     // `hardware` says the name is a hardware input, so a bus of the same name does not take it.
     let hardware = input && bool_or(p, "hardware", false) && !v.is_empty() && built_in_route(&v).is_none();
+    // Validate against the shared session first: taking `session_mut` copies the document, which
+    // would end an active undo-merge gesture even when the route is then refused.
     let mut r = if hardware { Route::Hardware(v.clone()) } else { parse_route(e.session(), &v) };
     if input {
         midi_tracks_take_midi_inputs(e.session(), &tracks, &r)?;
     }
-    let s = e.session_mut();
+    if !hardware && instrument_output(&v).is_some() && !matches!(r, Route::Instrument { .. }) {
+        return Err(bad("track.route", format!("`{v}` is not an instrument output (inst:<track>:<bus>)")));
+    }
+    // An instrument's output bus is only ever an input (it can feed an aux, folder or an
+    // audio track that monitors or records it): it is never an output or send target.
+    if matches!(r, Route::Instrument { .. }) && !input {
+        return Err(bad("track.route", "an instrument output can only be a track input"));
+    }
+    let s = e.session();
     if !input
         && matches!(r, Route::Hardware(_) | Route::Bus(_))
         && (!create_bus || !matches!(r, Route::Bus(_)))
         && let Some((index, path)) = s.outputs.iter().enumerate().find(|(_, path)| path.name.eq_ignore_ascii_case(&v))
     {
+        // The path's configured spelling is stored, so renaming the path still finds the track.
         r = if index == 0 { Route::Main } else { Route::Hardware(path.name.clone()) };
-    }
-    // A route names a bus or an output path, so no bus is made with an output path's name; an
-    // input cannot come from an output path either. A hardware input ("In 1") or MIDI input name
-    // is an input whatever an output path is called.
-    if let Route::Hardware(name) = &r
-        && input
-        && create_bus
-        && !hardware
-        && !name.to_ascii_lowercase().starts_with("in ")
-        && !name.starts_with("MIDI:")
-        && s.outputs.iter().any(|path| path.name.eq_ignore_ascii_case(name))
-    {
-        return Err(bad("track.route", format!("`{name}` is an output path, not an input or a bus")));
     }
     if cascade {
         // Checked before anything changes: a bus or "none" has no next channel.
@@ -2228,14 +2586,12 @@ fn route(e: &mut Engine, p: &Value, input: bool) -> Result<Value> {
             _ => None,
         };
         let mut next = first.ok_or_else(|| {
-            bad(
-                if input { "track.input" } else { "track.output" },
-                "`cascade` needs a hardware input such as `In 3`: the first track gets it, each next track the channels after it",
-            )
+            bad(id, "`cascade` needs a hardware input such as `In 3`: the first track gets it, each next track the channels after it")
         })?;
         if next > crate::no_input::MAX_HARDWARE_INPUT {
             return Err(bad("track.input", format!("`cascade` can start at `In {}` at most, not `In {next}`", crate::no_input::MAX_HARDWARE_INPUT)));
         }
+        let s = e.session_mut();
         let mut assigned = Vec::new();
         for t in &tracks {
             if let Some(tr) = s.track_mut(*t) {
@@ -2248,19 +2604,33 @@ fn route(e: &mut Engine, p: &Value, input: bool) -> Result<Value> {
         let first = assigned.first().map(|t| t["input"].clone());
         return Ok(json!({"input": first, "tracks": assigned}));
     }
-    if let Route::Hardware(name) = &r
-        && create_bus
-        && !hardware
-        && !name.to_ascii_lowercase().starts_with("in ")
-        && !s.outputs.iter().any(|path| path.name.eq_ignore_ascii_case(name))
-        // A MIDI input (device and channel) of a MIDI or instrument track, see `MidiInput`.
-        && !name.starts_with("MIDI:")
-    {
+    let mut new_bus = None;
+    if let Route::Hardware(name) = &r {
+        // Only a route the session exposes may be assigned: a numbered input or MIDI selector
+        // input for inputs, an I/O-setup output path for outputs. Anything else is either an
+        // explicitly requested new bus or an error; it is never stored as a dangling route.
+        if !known_hardware_route(s, name, input) {
+            // `hardware` names an input, never a bus; a name that reads as a hardware input or MIDI
+            // selector (`in 9x`, `MIDI:99:*`) must not become a bus that would shadow one.
+            if !create_bus || hardware || name.to_ascii_lowercase().starts_with("in ") || name.starts_with("MIDI:") {
+                return Err(bad(id, format!("no {} or bus named \"{name}\"", if input { "input" } else { "output path" })));
+            }
+            // An input cannot come from an output path, and no bus takes an output path's name.
+            if s.outputs.iter().any(|path| path.name.eq_ignore_ascii_case(name)) {
+                return Err(bad(id, format!("`{name}` is an output path, not an input or a bus")));
+            }
+            new_bus = Some(name.clone());
+        }
+    }
+    let mut created_bus = None;
+    let s = e.session_mut();
+    if let Some(name) = new_bus {
         let fmt = tracks
             .first()
             .and_then(|t| s.track(*t))
             .map_or(ChannelFormat::Stereo, |t| if t.kind == TrackKind::Aux { t.format } else { ChannelFormat::Stereo });
-        r = Route::Bus(s.add_bus(&name.clone(), fmt));
+        r = Route::Bus(s.add_bus(&name, fmt));
+        created_bus = Some(name);
     }
     for t in &tracks {
         if let Some(tr) = s.track_mut(*t) {
@@ -2271,53 +2641,217 @@ fn route(e: &mut Engine, p: &Value, input: bool) -> Result<Value> {
             }
         }
     }
-    Ok(json!({key: r}))
+    let mut out = json!({key: r});
+    if let Some(n) = created_bus {
+        out["created_bus"] = json!(n);
+    }
+    Ok(out)
+}
+
+/// Longest MIDI output port label `track.midi_output` accepts.
+const MAX_MIDI_PORT_CHARS: usize = 256;
+
+/// Where MIDI and instrument tracks play their clips outside SoundCraft: one port and one
+/// channel (`MidiOutput`), or none. Every value is checked; a bad one changes nothing.
+fn midi_output(e: &mut Engine, p: &Value) -> Result<Value> {
+    use soundcraft_model::MidiOutput;
+    let id = "track.midi_output";
+    let tracks = tracks_required(e, id, p)?;
+    let value = p.get("output").ok_or_else(|| bad(id, "`output` required: MIDI:<channel 1-16>:<device> or none"))?;
+    let value = value.as_str().ok_or_else(|| bad(id, format!("`output` must be a string, not {value}")))?;
+    let output = if value == "none" {
+        None
+    } else {
+        let text = value.strip_prefix("MIDI:").ok_or_else(|| bad(id, format!("`{value}` is not MIDI:<channel 1-16>:<device> or none")))?;
+        let output = MidiOutput::parse(text).map_err(|e| bad(id, e))?;
+        if output.device.chars().count() > MAX_MIDI_PORT_CHARS {
+            return Err(bad(id, format!("the MIDI output device name is longer than {MAX_MIDI_PORT_CHARS} characters")));
+        }
+        Some(output)
+    };
+    let s = e.session_mut();
+    for t in &tracks {
+        let track = s.track(*t).ok_or_else(|| bad(id, format!("no track {}", t.0)))?;
+        if !track.kind.is_midi() {
+            return Err(bad(id, format!("{} is not a MIDI or instrument track", track.name)));
+        }
+    }
+    for t in &tracks {
+        MidiOutput::store(&mut s.edit, *t, output);
+    }
+    let outputs: Vec<Value> =
+        tracks.iter().map(|t| json!({"track": t, "output": MidiOutput::of(&s.edit, *t).map_or_else(|| "none".to_string(), |o| o.route())})).collect();
+    Ok(json!({"outputs": outputs}))
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
 
+    /// #1859: a typo or any name that is not `none`/`main`, a bus or a known input/output path is
+    /// refused, and nothing changes — no route, no bus, no undo step.
+    #[test]
+    fn an_unknown_route_name_is_refused_and_nothing_changes() {
+        let mut e = Engine::default();
+        let id = e.execute("track.new", &json!({"name": "Gtr", "kind": "audio", "format": "stereo"})).unwrap()["tracks"][0].as_u64().unwrap();
+        let depth = e.undo_history().len();
+        let before = {
+            let t = e.session().track(soundcraft_model::TrackId(id)).unwrap();
+            (t.mixer.input.clone(), t.mixer.output.clone())
+        };
+        for (cmd, key, name) in [
+            ("track.output", "output", "Mian"),
+            ("track.input", "input", "Inn 3"),
+            ("track.input", "input", "in 9"),
+            ("track.input", "input", "In 0"),
+            ("track.input", "input", "In 3-2"),
+            ("track.input", "input", "MIDI:99:*"),
+            ("track.input", "input", "Mic 1"),
+            ("track.output", "output", "Out 3-4"),
+        ] {
+            let err = e.execute(cmd, &json!({"tracks": [id], key: name, "create_bus": false})).unwrap_err();
+            assert!(err.to_string().contains(name), "{cmd} {name}: {err}");
+            assert!(e.session().busses.is_empty(), "{name}: no bus was made");
+            assert_eq!(e.undo_history().len(), depth, "{name}: no undo step was pushed");
+        }
+        let t = e.session().track(soundcraft_model::TrackId(id)).unwrap();
+        assert_eq!((t.mixer.input.clone(), t.mixer.output.clone()), before, "the routes did not move");
+    }
+
+    /// A refused route leaves the document alone, so it does not end the gesture being merged.
+    #[test]
+    fn a_refused_route_keeps_the_active_undo_merge() {
+        let mut e = Engine::default();
+        let id = e.execute("track.new", &json!({"name": "Gtr", "kind": "audio", "format": "stereo"})).unwrap()["tracks"][0].as_u64().unwrap();
+        e.execute_merged("track.input", &json!({"tracks": [id], "input": "In 2"}), "route-gesture").unwrap();
+        assert_eq!(e.merge_key(), Some("route-gesture"));
+        let depth = e.undo_history().len();
+        e.execute("track.output", &json!({"tracks": [id], "output": "Mian"})).unwrap_err();
+        assert_eq!(e.merge_key(), Some("route-gesture"), "the gesture is still being merged");
+        assert_eq!(e.undo_history().len(), depth);
+    }
+
+    /// #1859: `create_bus: true` is the explicit opt-in — it makes the bus and the result says so;
+    /// known names (existing bus, In N, an I/O-setup output path) never make one.
+    #[test]
+    fn create_bus_is_opt_in_and_known_names_never_make_one() {
+        let mut e = Engine::default();
+        let id = e.execute("track.new", &json!({"name": "Gtr", "kind": "audio", "format": "stereo"})).unwrap()["tracks"][0].as_u64().unwrap();
+        e.session_mut().outputs.push(soundcraft_model::OutputPath { name: "ADAT 3-4".into(), first_channel: 2, format: ChannelFormat::Stereo });
+        let r = e.execute("track.output", &json!({"tracks": [id], "output": "Mian", "create_bus": true})).unwrap();
+        assert_eq!(r["created_bus"], json!("Mian"), "the result says a bus was made");
+        assert_eq!(e.session().busses.len(), 1);
+        // Now "Mian" exists, it routes without the flag.
+        let r = e.execute("track.output", &json!({"tracks": [id], "output": "Mian"})).unwrap();
+        assert!(r.get("created_bus").is_none_or(|v| v.is_null()), "no second bus is made");
+        assert_eq!(e.session().busses.len(), 1);
+        // An I/O-setup output path stays a hardware route; an In N input stays a hardware input.
+        e.execute("track.output", &json!({"tracks": [id], "output": "ADAT 3-4"})).unwrap();
+        e.execute("track.input", &json!({"tracks": [id], "input": "In 3"})).unwrap();
+        e.execute("track.input", &json!({"tracks": [id], "input": "In 7-8"})).unwrap();
+        let t = e.session().track(soundcraft_model::TrackId(id)).unwrap();
+        assert_eq!((t.mixer.input.clone(), t.mixer.output.clone()), (Route::Hardware("In 7-8".into()), Route::Hardware("ADAT 3-4".into())));
+        assert_eq!(e.session().busses.len(), 1, "no extra bus was made");
+    }
+
+    /// An output path typed in another case is stored under its configured name, so a rename of
+    /// the path carries the track along.
+    #[test]
+    fn an_output_path_typed_in_another_case_is_stored_as_configured() {
+        let mut e = Engine::default();
+        let id = e.execute("track.new", &json!({"name": "Gtr", "kind": "audio", "format": "stereo"})).unwrap()["tracks"][0].as_u64().unwrap();
+        e.session_mut().outputs.push(soundcraft_model::OutputPath { name: "ADAT 3-4".into(), first_channel: 2, format: ChannelFormat::Stereo });
+        e.execute("track.output", &json!({"tracks": [id], "output": "adat 3-4"})).unwrap();
+        let out = |e: &Engine| e.session().track(soundcraft_model::TrackId(id)).unwrap().mixer.output.clone();
+        assert_eq!(out(&e), Route::Hardware("ADAT 3-4".into()));
+        e.execute("setup.io", &json!({"action": "rename_output", "name": "ADAT 3-4", "new_name": "ADAT 5-6"})).unwrap();
+        assert_eq!(out(&e), Route::Hardware("ADAT 5-6".into()));
+    }
+
+    #[test]
+    fn midi_output_names_each_bad_value_and_survives_undo_duplicate_delete_and_save() {
+        use soundcraft_model::{MidiOutput, TrackId};
+        let mut e = Engine::default();
+        let keys = e.execute("track.new", &json!({"name": "Keys", "kind": "midi"})).unwrap()["tracks"][0].as_u64().unwrap();
+        let vox = e.execute("track.new", &json!({"name": "Vox", "format": "mono"})).unwrap()["tracks"][0].as_u64().unwrap();
+        // (output, what the error must name)
+        for (output, named) in [
+            (json!(null), "`output` required"),
+            (json!(3), "must be a string"),
+            (json!("MIDI:0:UM-ONE"), "`0`"),
+            (json!("MIDI:17:UM-ONE"), "`17`"),
+            (json!("MIDI:*:UM-ONE"), "`*`"),
+            (json!("MIDI:1:"), "must name one port"),
+            (json!("MIDI:1:*"), "must name one port"),
+            (json!("UM-ONE"), "`UM-ONE`"),
+            (json!(format!("MIDI:1:{}", "x".repeat(300))), "longer than"),
+        ] {
+            let mut p = json!({"tracks": [keys]});
+            if !output.is_null() {
+                p["output"] = output.clone();
+            }
+            let err = e.execute("track.midi_output", &p).unwrap_err().to_string();
+            assert!(err.contains(named), "{output}: {err}");
+        }
+        let err = e.execute("track.midi_output", &json!({"tracks": [keys, vox], "output": "MIDI:1:UM-ONE"})).unwrap_err().to_string();
+        assert!(err.contains("Vox"), "{err}");
+        assert!(MidiOutput::all(&e.session().edit).next().is_none(), "a rejected call changes nothing");
+        let done = e.execute("track.midi_output", &json!({"tracks": [keys], "output": "MIDI:10:UM-ONE"})).unwrap();
+        assert_eq!(done["outputs"][0]["output"], "MIDI:10:UM-ONE");
+        let routed = |e: &Engine, t: u64| MidiOutput::of(&e.session().edit, TrackId(t)).map(|o| o.route());
+        assert!(e.undo());
+        assert_eq!(routed(&e, keys), None);
+        assert!(e.redo());
+        assert_eq!(routed(&e, keys).as_deref(), Some("MIDI:10:UM-ONE"));
+        let copy = e.execute("track.duplicate", &json!({"tracks": [keys]})).unwrap()["tracks"][0].as_u64().unwrap();
+        assert_eq!(routed(&e, copy), routed(&e, keys), "a duplicate plays to the same output");
+        let reloaded = Session::from_json(&e.session().to_json().unwrap()).unwrap();
+        assert_eq!(MidiOutput::of(&reloaded.edit, TrackId(keys)).map(|o| o.route()).as_deref(), Some("MIDI:10:UM-ONE"));
+        e.execute("track.delete", &json!({"tracks": [copy]})).unwrap();
+        assert_eq!(routed(&e, copy), None, "a deleted track leaves no output behind");
+        e.execute("track.midi_output", &json!({"tracks": [keys], "output": "none"})).unwrap();
+        assert_eq!(routed(&e, keys), None);
+    }
+
     #[test]
     fn a_midi_input_is_kept_as_typed_and_never_becomes_a_bus() {
         use soundcraft_model::MidiInput;
         let mut e = Engine::default();
         let id = e.execute("track.new", &json!({"name": "Keys", "kind": "instrument"})).unwrap()["tracks"][0].as_u64().unwrap();
-        let mut set = |input: &str| {
+        fn set(e: &mut Engine, id: u64, input: &str) -> Route {
             e.execute("track.input", &json!({"tracks": [id], "input": input})).unwrap();
             assert_eq!(e.session().busses.len(), 0, "{input}: no bus is made for a MIDI input");
             e.session().track(soundcraft_model::TrackId(id)).unwrap().mixer.input.clone()
-        };
+        }
         // (what is typed, the device and channel the track listens to)
-        let cases: [(&str, Option<&str>, Option<u8>); 12] = [
+        let cases: [(&str, Option<&str>, Option<u8>); 5] = [
             ("MIDI:*:*", None, None),
             ("MIDI:1:*", None, Some(0)),
             ("MIDI:16:Pad", Some("Pad"), Some(15)),
             ("MIDI:*:Keys", Some("Keys"), None),
             // A device name may hold colons (ALSA names do): only the first one after the channel splits.
             ("MIDI:3:Launchkey MK3:MIDI 1", Some("Launchkey MK3:MIDI 1"), Some(2)),
-            // An empty device means every device.
-            ("MIDI:5:", None, Some(4)),
-            ("MIDI:*:", None, None),
-            // Channels outside 1–16 and other junk mean every channel; nothing fails.
-            ("MIDI:0:Pad", Some("Pad"), None),
-            ("MIDI:17:Pad", Some("Pad"), None),
-            ("MIDI:-1:Pad", Some("Pad"), None),
-            ("MIDI:abc:Pad", Some("Pad"), None),
-            // Without the second colon it is not a device choice: everything.
-            ("MIDI:7", None, None),
         ];
         for (typed, device, channel) in cases {
-            let route = set(typed);
+            let route = set(&mut e, id, typed);
             assert_eq!(route, Route::Hardware(typed.to_string()), "kept as typed");
             assert_eq!(MidiInput::of(&route), MidiInput { device, channel }, "{typed}");
+        }
+        // A malformed MIDI route, an empty device or a channel outside 1-16 is not a silent
+        // "all MIDI" choice: the command refuses it and leaves the track where it was.
+        for typed in ["MIDI:5:", "MIDI:*:", "MIDI:0:Pad", "MIDI:17:Pad", "MIDI:-1:Pad", "MIDI:abc:Pad", "MIDI:7"] {
+            let before = set(&mut e, id, "MIDI:2:*");
+            let err = e.execute("track.input", &json!({"tracks": [id], "input": typed})).unwrap_err();
+            assert!(err.to_string().contains(typed), "{typed}: {err}");
+            assert_eq!(e.session().track(soundcraft_model::TrackId(id)).unwrap().mixer.input, before, "{typed}");
+            assert_eq!(e.session().busses.len(), 0, "{typed}: no bus is made");
         }
         // The route a choice is stored as reads back as the same choice.
         let stored = MidiInput { device: Some("Launchkey MK3:MIDI 1"), channel: Some(9) }.route();
         let Route::Hardware(text) = &stored else { panic!("not a hardware route") };
-        assert_eq!(MidiInput::of(&set(text)), MidiInput { device: Some("Launchkey MK3:MIDI 1"), channel: Some(9) });
+        assert_eq!(MidiInput::of(&set(&mut e, id, text)), MidiInput { device: Some("Launchkey MK3:MIDI 1"), channel: Some(9) });
         // "none" takes the choice away: all devices, all channels.
-        assert_eq!(MidiInput::of(&set("none")), MidiInput::default());
+        assert_eq!(MidiInput::of(&set(&mut e, id, "none")), MidiInput::default());
     }
 
     #[test]
@@ -2358,11 +2892,13 @@ mod tests {
         let mut e = Engine::default();
         e.execute("track.new", &json!({"name": "Vox", "format": "mono"})).unwrap();
         let output = |e: &Engine| e.session().track_by_name("Vox").unwrap().mixer.output.clone();
-        e.execute("track.output", &json!({"track": "Vox", "output": "out 9-10", "create_bus": false})).unwrap();
+        let before = output(&e);
+        e.execute("track.output", &json!({"track": "Vox", "output": "out 9-10"})).unwrap_err();
+        assert_eq!(output(&e), before, "the route did not move");
         assert_eq!(e.session().outputs.len(), 1, "no output path is made");
         assert!(e.session().busses.is_empty());
-        // The protocol's default (`create_bus: true`) makes a bus of an unknown name, as on `main`.
-        e.execute("track.output", &json!({"track": "Vox", "output": "Out 3-4"})).unwrap();
+        // Only `create_bus: true` makes a bus of an unknown name.
+        e.execute("track.output", &json!({"track": "Vox", "output": "Out 3-4", "create_bus": true})).unwrap();
         assert!(matches!(output(&e), Route::Bus(_)));
         assert_eq!(e.session().outputs.len(), 1, "no output path is made");
 
@@ -2408,11 +2944,17 @@ mod tests {
         for (input, hardware, expected) in [
             ("In 4", true, Route::Hardware("In 4".into())),
             ("In 4", false, Route::Bus(bus)),
-            ("Mic", true, Route::Hardware("Mic".into())),
+            ("In 9", true, Route::Hardware("In 9".into())),
             ("none", true, Route::None),
         ] {
             e.execute("track.input", &json!({"tracks": [t], "input": input, "hardware": hardware})).unwrap();
             assert_eq!(e.session().track(TrackId(t)).unwrap().mixer.input, expected, "{input}, hardware: {hardware}");
+        }
+        // `hardware` takes only an input the session exposes: an unknown name is refused, never made a bus.
+        for create_bus in [false, true] {
+            let before = e.session().track(TrackId(t)).unwrap().mixer.input.clone();
+            assert!(e.execute("track.input", &json!({"tracks": [t], "input": "Mic", "hardware": true, "create_bus": create_bus})).is_err());
+            assert_eq!(e.session().track(TrackId(t)).unwrap().mixer.input, before, "create_bus: {create_bus}");
         }
         assert_eq!(e.session().busses.len(), 1, "no bus is made for a hardware input");
     }
@@ -2449,6 +2991,270 @@ mod tests {
         e.execute("track.playlist_promote", &json!({"track": kick, "playlist": 0, "start": {"seconds": 10.0}, "end": {"seconds": 12.0}})).unwrap();
         assert!(!gap(&e));
         assert!(e.execute("track.playlist_promote", &json!({"track": kick, "playlist": 1, "start": 0, "end": 10})).is_err());
+    }
+
+    fn assert_default_track_duplicate_and_undo(e: &mut Engine, before: &Session, pad: &Track) {
+        let undo = e.undo_history().len();
+        let default = e.execute("track.duplicate", &json!({"track": pad.id})).unwrap();
+        let id = TrackId(default["tracks"][0].as_u64().unwrap());
+        let default = e.session().track(id).unwrap();
+        assert_ne!(pad.id, default.id);
+        assert_eq!(default.name, "Pad.dup");
+        assert_eq!(default.active_playlist, pad.active_playlist);
+        assert_eq!(default.automation, pad.automation);
+        assert_eq!(default.mixer, pad.mixer);
+        for (original, copied) in pad.playlists.iter().zip(&default.playlists) {
+            assert_eq!(copied.name, original.name);
+            assert_eq!(copied.clips.len(), original.clips.len());
+            for (clip, copy) in original.clips.iter().zip(&copied.clips) {
+                assert_ne!(clip.id, copy.id);
+                assert_eq!(clip.content, copy.content);
+            }
+        }
+        assert_eq!(e.session().groups, before.groups);
+        assert_eq!(e.undo_history().len(), undo + 1);
+        assert!(e.undo());
+    }
+
+    #[test]
+    fn track_duplicate_options_keep_group_membership_opt_in_and_undo_together() {
+        let mut e = crate::demo::demo_engine();
+        e.execute("track.playlist_duplicate", &json!({"track": "Pad"})).unwrap();
+        e.execute("track.new", &json!({"kind": "vca", "name": "Pad VCA"})).unwrap();
+        e.execute("track.vca", &json!({"track": "Pad", "vca": "Pad VCA"})).unwrap();
+        e.execute("track.group", &json!({"tracks": ["Pad", "Keys"], "name": "Music", "edit": false})).unwrap();
+        let inactive = e.execute("track.group", &json!({"tracks": ["Pad"], "name": "Pad edits", "mix": false})).unwrap();
+        e.execute("track.group_toggle", &json!({"group": inactive["group"]})).unwrap();
+        e.execute("track.group", &json!({"tracks": ["Snare"], "name": "Drums"})).unwrap();
+
+        let before = e.session_arc();
+        let pad = before.track_by_name("Pad").unwrap();
+        let keys = before.track_by_name("Keys").unwrap();
+        assert_eq!(pad.playlists.len(), 2);
+        assert!(pad.playlists.iter().all(|playlist| !playlist.clips.is_empty()));
+        assert!(!pad.automation.is_empty() && pad.mixer.inserts.iter().any(Option::is_some) && pad.mixer.sends.iter().any(Option::is_some));
+        assert!(keys.instrument.is_some() && pad.mixer.vca.is_some());
+        let undo = e.undo_history().len();
+
+        assert_default_track_duplicate_and_undo(&mut e, &before, pad);
+
+        let result = e
+            .execute(
+                "track.duplicate",
+                &json!({
+                    "tracks": [pad.id, keys.id, pad.id], "playlists": false, "automation": false, "inserts": false, "sends": false, "groups": true
+                }),
+            )
+            .unwrap();
+        let ids: Vec<TrackId> = serde_json::from_value(result["tracks"].clone()).unwrap();
+        assert_eq!(ids.len(), 2);
+        assert_eq!(e.session().edit.selected_tracks, ids);
+        for (id, original) in ids.iter().zip([pad, keys]) {
+            let copy = e.session().track(*id).unwrap();
+            assert_ne!(copy.id, original.id);
+            assert_eq!(copy.playlists.len(), original.playlists.len());
+            assert_eq!(copy.active_playlist, original.active_playlist);
+            assert!(copy.playlists.iter().zip(&original.playlists).all(|(a, b)| a.name == b.name && a.clips.is_empty()));
+            assert!(copy.automation.is_empty());
+            assert!(copy.mixer.inserts.iter().all(Option::is_none));
+            assert!(copy.mixer.sends.iter().all(Option::is_none));
+            assert_eq!(copy.instrument, original.instrument);
+            assert_eq!(copy.mixer.vca, original.mixer.vca);
+            assert_eq!(e.session().track(original.id), Some(original));
+        }
+        let mut expected = before.groups.clone();
+        expected[0].members.extend_from_slice(&ids);
+        expected[1].members.push(ids[0]);
+        assert_eq!(e.session().groups, expected);
+        assert_eq!(e.session().markers, before.markers);
+        assert_eq!(e.undo_history().len(), undo + 1);
+        assert!(e.undo());
+        assert_eq!(e.session().groups, before.groups);
+        assert_eq!(e.session().edit.selected_tracks, before.edit.selected_tracks);
+        assert!(ids.iter().all(|id| e.session().track(*id).is_none()));
+        assert!(e.redo());
+        assert_eq!(e.session().groups, expected);
+        assert_eq!(e.session().edit.selected_tracks, ids);
+    }
+
+    fn assert_copied_audio_metadata(s: &Session, originals: &[soundcraft_model::ClipId], copies: &[soundcraft_model::ClipId]) {
+        assert_eq!(copies.len(), originals.len());
+        for (idx, (old, new)) in originals.iter().zip(copies).enumerate() {
+            assert_ne!(old, new);
+            for (key, value) in [
+                (format!("clip_fx.{}.gain", new.0), -6.0 - idx as f64),
+                (format!("elastic.{}.test", new.0), 2.0),
+                (format!("elastic.{}.literal.{{id}}", new.0), 3.0),
+                (format!("clip.bpm.{}", new.0), 120.0),
+            ] {
+                assert_eq!(s.edit.values.get(&key), Some(&value), "{key}");
+            }
+            assert_eq!(s.edit.flag(&format!("clip_fx.bypass.{}", new.0)), idx == 1);
+            assert_eq!(s.edit.values.get(&format!("clip_fx.0{}.legacy", old.0)), Some(&17.0));
+            assert!(!s.edit.values.contains_key(&format!("clip_fx.{}.legacy", new.0)));
+        }
+    }
+
+    #[test]
+    fn duplicate_playlists_keep_clip_settings_and_midi_restore_data_on_fresh_ids() {
+        let mut e = crate::demo::demo_engine();
+        e.execute("track.playlist_duplicate", &json!({"track": "Pad"})).unwrap();
+        let s = e.session_mut();
+        let pad = s.track_by_name("Pad").unwrap();
+        let old_audio: Vec<_> = pad.playlists.iter().map(|playlist| playlist.clips[0].id).collect();
+        let old_midi = s.track_by_name("Keys").unwrap().clips()[0].id;
+        let ClipContent::Midi { sequence } = &mut s.find_clip_mut(old_midi).unwrap().content else {
+            panic!("instrument fixture needs a MIDI performance");
+        };
+        let original = sequence.clone();
+        sequence.notes[0].velocity = if sequence.notes[0].velocity == 1 { 2 } else { 1 };
+        let edited = sequence.clone();
+        s.midi_originals.insert(old_midi.0, original.clone());
+        for (idx, id) in old_audio.iter().enumerate() {
+            s.edit.values.insert(format!("clip_fx.{}.gain", id.0), -6.0 - idx as f64);
+            s.edit.values.insert(format!("elastic.{}.test", id.0), 2.0);
+            s.edit.values.insert(format!("elastic.{}.literal.{{id}}", id.0), 3.0);
+            s.edit.values.insert(format!("clip.bpm.{}", id.0), 120.0);
+            s.edit.values.insert(format!("clip_fx.0{}.legacy", id.0), 17.0);
+        }
+        s.edit.set_flag(&format!("clip_fx.bypass.{}", old_audio[1].0), true);
+        let before = e.session_arc();
+        let undo = e.undo_history().len();
+
+        e.execute("track.duplicate", &json!({"tracks": ["Pad", "Keys"], "playlists": true})).unwrap();
+        let s = e.session();
+        let pad_copy = s.track_by_name("Pad.dup").unwrap();
+        let midi_copy = s.track_by_name("Keys.dup").unwrap().clips()[0].id;
+        let copied_audio: Vec<_> = pad_copy.playlists.iter().map(|playlist| playlist.clips[0].id).collect();
+        assert_ne!(midi_copy, old_midi);
+        assert_eq!(s.midi_originals.get(&old_midi.0), Some(&original));
+        assert_copied_audio_metadata(s, &old_audio, &copied_audio);
+        assert_eq!(e.undo_history().len(), undo + 1);
+        assert!(e.undo());
+        assert_eq!(e.session().edit.values, before.edit.values);
+        assert_eq!(e.session().edit.flags, before.edit.flags);
+        assert_eq!(e.session().midi_originals, before.midi_originals);
+        assert!(e.redo());
+        assert_eq!(&e.session().find_clip(midi_copy).unwrap().1.content, &ClipContent::Midi { sequence: edited.clone() });
+        let restored = e.execute("event.restore_performance", &json!({"clips": [midi_copy.0]})).unwrap();
+        assert_eq!(restored["clips"], 1, "the copied clip can restore its saved performance after redo");
+        assert_eq!(e.session().midi_originals.get(&midi_copy.0), Some(&original));
+        assert_eq!(&e.session().find_clip(midi_copy).unwrap().1.content, &ClipContent::Midi { sequence: original });
+        assert_eq!(&e.session().find_clip(old_midi).unwrap().1.content, &ClipContent::Midi { sequence: edited.clone() });
+        assert!(e.undo());
+        assert_eq!(&e.session().find_clip(midi_copy).unwrap().1.content, &ClipContent::Midi { sequence: edited });
+        assert!(e.undo());
+
+        e.execute("track.duplicate", &json!({"tracks": ["Pad", "Keys"], "playlists": false})).unwrap();
+        let s = e.session();
+        assert!(s.track_by_name("Pad.dup").unwrap().playlists.iter().all(|playlist| playlist.clips.is_empty()));
+        assert!(s.track_by_name("Keys.dup").unwrap().clips().is_empty());
+        assert_eq!(s.edit.values, before.edit.values);
+        assert_eq!(s.edit.flags, before.edit.flags);
+        assert_eq!(s.midi_originals, before.midi_originals);
+    }
+
+    #[test]
+    fn copied_inactive_playlist_keeps_its_saved_midi_performance_after_reopen() {
+        use soundcraft_midi::{Note, Sequence};
+        use soundcraft_model::{ChannelFormat, Clip, Session, TrackKind};
+
+        let mut session = Session::default();
+        let source = session.add_track(TrackKind::Midi, ChannelFormat::Mono, Some("MIDI source"));
+        let mut e = crate::Engine::new(session);
+        e.execute("track.playlist_new", &json!({"track": source.0, "name": "Second take"})).unwrap();
+        let mut performance = Sequence::default();
+        performance.notes.push(Note { pitch: 60, velocity: 96, release_velocity: 64, channel: 0, start: 0, length: 960 });
+        let mut edited = performance.clone();
+        edited.notes[0].velocity = 32;
+        let session = e.session_mut();
+        let old_clip = session.new_clip_id();
+        let alternate = session.track_mut(source).unwrap().playlist_mut().unwrap();
+        alternate.clips.push(Clip::midi(old_clip, "Second take", 0, 48_000, edited.clone()));
+        session.midi_originals.insert(old_clip.0, performance.clone());
+
+        e.execute("track.playlist_select", &json!({"track": source.0, "index": 0})).unwrap();
+        e.execute("track.duplicate", &json!({"tracks": [source.0], "playlists": true})).unwrap();
+        let duplicate = e.session().track_by_name("MIDI source.dup").unwrap();
+        assert_eq!(duplicate.active_playlist, 0);
+        assert!(duplicate.clips().is_empty());
+        let (copied_track, copied_clip) = (duplicate.id, duplicate.playlists[1].clips[0].id);
+        assert_ne!(copied_clip, old_clip);
+
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("copied.scraft");
+        e.execute("session.save", &json!({"path": file})).unwrap();
+        let mut reopened = crate::Engine::default();
+        reopened.execute("session.open", &json!({"path": file})).unwrap();
+        let duplicate = reopened.session().track(copied_track).unwrap();
+        assert_eq!(duplicate.active_playlist, 0);
+        assert_eq!(duplicate.playlists[1].clips[0].id, copied_clip);
+        assert!(reopened.undo_history().is_empty());
+
+        reopened.execute("track.playlist_select", &json!({"track": copied_track.0, "index": 1})).unwrap();
+        let restored = reopened.execute("event.restore_performance", &json!({"clips": [copied_clip.0]})).unwrap();
+        assert_eq!(restored["clips"], 1, "the saved inactive playlist must retain the copied backup");
+        assert_eq!(&reopened.session().find_clip(copied_clip).unwrap().1.content, &ClipContent::Midi { sequence: performance.clone() });
+        let original = reopened.session().track(source).unwrap();
+        assert_eq!(&original.playlists[1].clips[0].content, &ClipContent::Midi { sequence: edited });
+        assert_eq!(reopened.session().midi_originals.get(&old_clip.0), Some(&performance));
+    }
+
+    #[test]
+    fn declining_a_duplicate_at_the_clip_metadata_limit_keeps_the_active_gesture() {
+        let mut e = crate::demo::demo_engine();
+        let target = e.session().track_by_name("Kick").unwrap();
+        let old_id = target.clips()[0].id;
+        let original_volume = target.mixer.volume_db;
+        let gain_key = format!("clip_fx.{}.gain", old_id.0);
+        let s = e.session_mut();
+        s.edit.values.insert(gain_key, -6.0);
+        // More settings on the clip than Duplicate and Repeat copy: a track copy has no such limit.
+        let own = |key: &String| key.ends_with(&format!(".{}", old_id.0)) || key.contains(&format!(".{}.", old_id.0));
+        let held = s.edit.values.keys().chain(s.edit.flags.iter()).filter(|key| own(key)).count();
+        let extra = 65_537 - held;
+        s.edit.values.extend((0..extra).map(|i| (format!("elastic.{}.{i}", old_id.0), 0.0)));
+
+        let moved_volume = original_volume - 1.0;
+        e.execute_merged("mix.volume", &json!({"track": "Kick", "db": moved_volume}), "fader").unwrap();
+        assert_eq!(e.session().track_by_name("Kick").unwrap().mixer.volume_db, moved_volume);
+        assert_eq!(e.merge_key(), Some("fader"));
+        let before = e.session_arc();
+        let history = e.undo_history();
+        // A refused duplicate changes nothing and leaves the gesture open.
+        e.execute("track.duplicate", &json!({"tracks": ["No such track"], "playlists": true})).unwrap_err();
+        assert!(std::sync::Arc::ptr_eq(&before, &e.session_arc()));
+        assert_eq!(e.undo_history(), history);
+        assert_eq!(e.merge_key(), Some("fader"));
+        assert!(e.cancel_merge("fader"));
+        assert_eq!(e.session().track_by_name("Kick").unwrap().mixer.volume_db, original_volume);
+
+        // The track with more settings than the limit is copied whole.
+        let held_before = e.session().edit.values.len() + e.session().edit.flags.len();
+        e.execute("track.duplicate", &json!({"tracks": ["Kick"], "playlists": true})).unwrap();
+        let s = e.session();
+        let new = s.track_by_name("Kick.dup").unwrap().clips()[0].id;
+        assert_eq!(s.edit.values.get(&format!("clip_fx.{}.gain", new.0)), Some(&-6.0));
+        assert_eq!(s.edit.values.get(&format!("elastic.{}.0", new.0)), Some(&0.0));
+        assert_eq!(s.edit.values.len() + s.edit.flags.len(), held_before + 65_537);
+    }
+
+    #[test]
+    fn duplicating_a_track_counts_only_the_settings_the_copy_adds() {
+        let mut e = crate::demo::demo_engine();
+        let old_id = e.session().track_by_name("Kick").unwrap().clips()[0].id;
+        let s = e.session_mut();
+        s.edit.values.insert(format!("clip_fx.{}.gain", old_id.0), -6.0);
+        let extra = 65_536 - s.edit.values.len().min(65_536) - s.edit.flags.len().min(65_536);
+        s.edit.values.extend((0..extra).map(|i| (format!("other-setting-{i}"), 0.0)));
+        let held = s.edit.values.len() + s.edit.flags.len();
+        assert!(held >= 65_536);
+
+        e.execute("track.duplicate", &json!({"tracks": ["Kick"], "playlists": true})).unwrap();
+        let s = e.session();
+        let new = s.track_by_name("Kick.dup").unwrap().clips()[0].id;
+        assert_eq!(s.edit.values.get(&format!("clip_fx.{}.gain", new.0)), Some(&-6.0));
+        assert_eq!(s.edit.values.len() + s.edit.flags.len(), held + 1);
     }
 
     /// Copying a range of an alternate playlist to the main one: between the first and the last clip
@@ -2941,6 +3747,44 @@ mod tests {
     }
 
     #[test]
+    fn an_instrument_output_routes_to_a_track_input_only() {
+        // #1549: `inst:<track>:<bus>` picks a multi-out instrument's auxiliary output as an
+        // aux, folder or audio-track input; it is rejected as an output or send target.
+        let mut e = crate::demo::demo_engine();
+        let inst = e.execute("track.new", &json!({"kind": "instrument", "name": "Kit"})).unwrap();
+        let inst = TrackId(inst["tracks"][0].as_u64().unwrap());
+        let aux = e.execute("track.new", &json!({"kind": "aux", "name": "KickAux"})).unwrap();
+        let aux = TrackId(aux["tracks"][0].as_u64().unwrap());
+
+        e.execute("track.input", &json!({"tracks": [aux.0], "input": format!("inst:{}:1", inst.0)})).unwrap();
+        assert_eq!(e.session().track(aux).unwrap().mixer.input, Route::Instrument { track: inst, bus: 1 });
+        // The source can be named instead of numbered.
+        e.execute("track.input", &json!({"tracks": [aux.0], "input": "inst:Kit:2"})).unwrap();
+        assert_eq!(e.session().track(aux).unwrap().mixer.input, Route::Instrument { track: inst, bus: 2 });
+
+        // An audio track takes it too: it monitors or records that output.
+        let kick = e.session().track_by_name("Kick").unwrap().id;
+        e.execute("track.input", &json!({"tracks": [kick.0], "input": format!("inst:{}:1", inst.0)})).unwrap();
+        assert_eq!(e.session().track(kick).unwrap().mixer.input, Route::Instrument { track: inst, bus: 1 });
+
+        assert!(e.execute("track.output", &json!({"tracks": [aux.0], "output": format!("inst:{}:1", inst.0)})).is_err());
+        assert!(e.execute("track.input", &json!({"tracks": [aux.0], "input": "inst:nosuch:1"})).is_err());
+        assert!(e.execute("track.input", &json!({"tracks": [aux.0], "input": "inst:Kick:1"})).is_err(), "Kick has no instrument");
+
+        // The prefix is read in any case, and makes no bus of that name.
+        let busses = e.session().busses.len();
+        e.execute("track.input", &json!({"tracks": [aux.0], "input": "Inst:Kit:1"})).unwrap();
+        assert_eq!(e.session().track(aux).unwrap().mixer.input, Route::Instrument { track: inst, bus: 1 });
+        assert_eq!(e.session().busses.len(), busses);
+
+        e.execute("track.delete", &json!({"tracks": [inst.0]})).unwrap();
+        assert_eq!(e.session().track(aux).unwrap().mixer.input, Route::None, "its instrument is gone");
+        assert_eq!(e.session().track(kick).unwrap().mixer.input, Route::None);
+        assert!(e.undo());
+        assert_eq!(e.session().track(aux).unwrap().mixer.input, Route::Instrument { track: inst, bus: 1 });
+    }
+
+    #[test]
     fn heights_take_points_and_step_through_the_presets() {
         let mut e = crate::demo::demo_engine();
         let height = |e: &Engine, name: &str| e.session().track_by_name(name).map(|t| t.height);
@@ -2954,6 +3798,11 @@ mod tests {
         assert_eq!(e.undo_history().len(), steps);
         e.execute("track.height_down", &json!({"tracks": ["Kick"]})).unwrap();
         assert_eq!(height(&e, "Kick"), Some(TrackHeight::Jumbo));
+        e.execute("track.height", &json!({"tracks": ["Kick"], "height": 631, "fit": true})).unwrap();
+        assert_eq!(height(&e, "Kick"), Some(TrackHeight::Fit(631)));
+        assert!(e.execute("track.height", &json!({"tracks": ["Kick"], "height": "large", "fit": true})).is_err());
+        e.execute("track.height_down", &json!({"tracks": ["Kick"]})).unwrap();
+        assert_eq!(height(&e, "Kick"), Some(TrackHeight::Extreme));
     }
 
     #[test]
@@ -3101,6 +3950,29 @@ mod tests {
         assert_eq!(e.session().groups.iter().map(|g| g.active).collect::<Vec<_>>(), [true, true]);
     }
 
+    /// #4020: a group the suspension turned off, and the user then switched on and off again, stays off. One undo brings
+    /// back both the group and what resuming does with it.
+    #[test]
+    fn resuming_leaves_a_group_off_that_was_switched_on_and_off_during_the_suspension() {
+        let mut e = crate::demo::demo_engine();
+        let drums = e.execute("track.group", &json!({"tracks": ["Kick", "Snare"], "name": "Drums"})).unwrap()["group"].clone();
+        e.execute("track.group", &json!({"tracks": ["Bass", "Pad"], "name": "Low"})).unwrap();
+        let active = |e: &Engine| e.session().groups.iter().map(|g| g.active).collect::<Vec<_>>();
+        e.execute("track.group_suspend_all", &json!({})).unwrap();
+        for on in [true, false] {
+            assert_eq!(e.execute("track.group_toggle", &json!({"group": drums})).unwrap()["active"], on);
+        }
+        e.execute("track.group_suspend_all", &json!({})).unwrap();
+        assert_eq!(active(&e), [false, true]);
+        // Back to before the group was touched: the resume, the click off and the click on.
+        for _ in 0..3 {
+            assert!(e.undo());
+        }
+        assert_eq!(active(&e), [false, false]);
+        e.execute("track.group_suspend_all", &json!({})).unwrap();
+        assert_eq!(active(&e), [true, true]);
+    }
+
     /// Chosen playlists go from any tracks in one undo step, the active ones stay active, and a list that no longer
     /// matches the session deletes nothing (#1974).
     #[test]
@@ -3142,6 +4014,48 @@ mod tests {
         assert_eq!(e.execute("track.playlist_delete_unused", &json!({"track": "A"})).unwrap()["deleted"], 3);
         assert_eq!(target(&e), None, "a deleted playlist is no target");
         assert_eq!((names(&e, "A").len(), names(&e, "B").len()), (1, 4), "without a list, the track's own");
+    }
+
+    /// Undo gives the number of a copied or imported track free, and the next one gets it. The player tells their
+    /// plugins apart by the generation.
+    #[test]
+    fn the_plugins_of_a_copied_track_are_not_those_of_a_copy_that_was_undone() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("donor.scraft").to_string_lossy().into_owned();
+        let mut e = Engine::default();
+        for name in ["X", "Y"] {
+            e.execute("track.new", &json!({"name": name, "format": "stereo"})).unwrap();
+            e.execute("mix.insert", &json!({"track": name, "slot": "a", "plugin": "gain"})).unwrap();
+        }
+        e.execute("session.save_as", &json!({"path": path})).unwrap();
+        for (command, x, y) in [
+            ("track.duplicate", json!({"tracks": ["X"]}), json!({"tracks": ["Y"]})),
+            ("file.import_session_data", json!({"path": path, "tracks": ["X"]}), json!({"path": path, "tracks": ["Y"]})),
+        ] {
+            let [first, second] = [x, y].map(|p| {
+                let track = TrackId(e.execute(command, &p).unwrap()["tracks"][0].as_u64().unwrap());
+                let generation = e.state_generation(track, 0);
+                e.execute("edit.undo", &json!({})).unwrap();
+                (track, generation)
+            });
+            assert_eq!(first.0, second.0, "{command}: the same number");
+            assert_ne!(first.1, second.1, "{command}: another plugin");
+        }
+    }
+
+    /// The same for the instrument a new track comes with.
+    #[test]
+    fn the_instrument_of_a_new_track_is_not_that_of_a_track_that_was_undone() {
+        let mut e = Engine::default();
+        let [first, second] = [(); 2].map(|()| {
+            let made = e.execute("track.new", &json!({"kind": "instrument"})).unwrap();
+            let track = TrackId(made["tracks"][0].as_u64().unwrap());
+            let generation = e.state_generation(track, soundcraft_mix::INSTRUMENT_SLOT);
+            e.execute("edit.undo", &json!({})).unwrap();
+            (track, generation)
+        });
+        assert_eq!(first.0, second.0, "the same number");
+        assert_ne!(first.1, second.1, "another instrument");
     }
 
     #[test]
