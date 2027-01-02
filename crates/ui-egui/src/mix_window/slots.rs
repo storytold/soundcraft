@@ -192,7 +192,7 @@ pub(crate) fn edit_column_info(tint: Option<(Color32, f32)>) -> egui::UiStackInf
     egui::UiStackInfo::default().with_tag_value(EDIT_COLUMN, tint)
 }
 
-pub(super) fn edit_slot_tint(ui: &Ui) -> Option<(Color32, f32)> {
+fn edit_slot_tint(ui: &Ui) -> Option<(Color32, f32)> {
     ui.stack().iter().find_map(|s| s.info.tags.get_downcast::<Option<(Color32, f32)>>(EDIT_COLUMN)).and_then(|tint| *tint)
 }
 
@@ -284,9 +284,7 @@ pub(crate) fn insert_slot(app: &mut SoundApp, ui: &mut Ui, track: &Track, slot: 
     match &ins {
         None => empty_slot(ui, r, enabled && resp.hovered(), Mark::Dot, app.surface_brightness().empty_slots),
         Some(i) => {
-            let tint = edit_slot_tint(ui);
-            let faces = if i.bypass || held.is_some() { t.slot_bypassed } else { t.slot_face }
-                .map(|f| dimmed(crate::theme::surface_color(f, tint, 0, 0), t.slot_empty, enabled));
+            let faces = if i.bypass || held.is_some() { t.slot_bypassed } else { t.slot_face }.map(|f| dimmed(f, t.slot_empty, enabled));
             let color = if enabled { t.text } else { t.text_dim };
             let (faces, color) = if enabled && i.active && !i.bypass && held.is_none() {
                 brighten_active_slot(faces, color, app.surface_brightness().active_slots)

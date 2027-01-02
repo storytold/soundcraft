@@ -1669,7 +1669,7 @@ fn slot_rows(height: f32) -> usize {
 /// squares, again no more than the columns need.
 pub(super) fn insert_list_columns(app: &mut SoundApp, ui: &mut Ui, track: &Track, cols: usize, r: Rect) {
     let t = Tokens::current();
-    let tint = app.insert_send_tint(track.color);
+    let tint = app.insert_send_tint(rgb(track.color));
     let fill = crate::theme::surface_color(t.column_bg, tint, 0, app.surface_brightness().inserts);
     let background = (fill != t.column_bg).then_some(fill);
     ui.painter().rect_filled(r, 0.0, fill);
@@ -1701,7 +1701,7 @@ fn plugin_column(app: &mut SoundApp, ui: &mut Ui, track: &Track, col: &str, r: R
     let (tint, brightness) = if col == "instruments" {
         (None, app.surface_brightness().tcp)
     } else {
-        (app.insert_send_tint(track.color), app.surface_brightness().inserts)
+        (app.insert_send_tint(rgb(track.color)), app.surface_brightness().inserts)
     };
     let fill = crate::theme::surface_color(t.column_bg, tint, 0, brightness);
     ui.painter().rect_filled(r, 0.0, fill);

@@ -224,15 +224,12 @@ impl SoundApp {
     }
 
     pub(crate) fn insert_send_background(&self, base: Color32, tint: Color32) -> Color32 {
-        let mix = f32::from(self.ui.theme_adjustments.insert_tint.min(100)) / 100.0;
-        crate::theme::surface_color(base, Some((tint, mix)), 0, self.surface_brightness().inserts)
+        crate::theme::surface_color(base, self.insert_send_tint(tint), 0, self.surface_brightness().inserts)
     }
 
-    pub(crate) fn insert_send_tint(&self, color: [u8; 3]) -> Option<(Color32, f32)> {
-        let track = self.ui.track_tint.clamp(0.0, 1.0) * 0.55;
-        let insert = f32::from(self.ui.theme_adjustments.insert_tint.min(100)) / 100.0;
-        let mix = track + (1.0 - track) * insert;
-        (mix > 0.0).then(|| (crate::theme::rgb(color), mix))
+    pub(crate) fn insert_send_tint(&self, color: Color32) -> Option<(Color32, f32)> {
+        let mix = f32::from(self.ui.theme_adjustments.insert_tint.min(100)) / 100.0;
+        (mix > 0.0).then_some((color, mix))
     }
 }
 
