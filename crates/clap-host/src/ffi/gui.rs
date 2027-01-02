@@ -325,7 +325,7 @@ impl GuiLink {
             if self.host.gui_closed.load(Ordering::Relaxed) == GUI_DESTROYED {
                 return false;
             }
-            let shown = GuiLink::show(plugin, vt, !floating);
+            let shown = self.show(plugin, vt, !floating);
             // A request from inside `show` is met; kept, it would hide and show the editor at every idle.
             self.host.gui_show.store(false, Ordering::Relaxed);
             let mut g = self.lock();
@@ -342,15 +342,17 @@ impl GuiLink {
 
     /// Calls `show` on a created GUI. Whether the editor is on screen now: as the plugin says for a
     /// floating one. An embedded one is in our window, which is open, so a "no" is only logged:
-    /// every plugin made with nih-plug answers that, also when its editor shows (#4230). Main thread
-    /// only, without the lock: the caller counts it in `calls`.
-    fn show(plugin: *const clap_plugin, vt: clap_plugin_gui, embedded: bool) -> bool {
+    /// every plugin made with nih-plug answers that, also when its editor shows (#4230). Unless the
+    /// plugin told from inside `show` that it lost its GUI: that one is no editor in our window, and
+    /// its "no" stays a "no". Main thread only, without the lock: the caller counts it in `calls`.
+    fn show(&self, plugin: *const clap_plugin, vt: clap_plugin_gui, embedded: bool) -> bool {
         // SAFETY: live plugin with a created GUI, parented if it is embedded.
         let shown = vt.show.is_none_or(|show| unsafe { show(plugin) });
-        if !shown && embedded {
-            log::warn!("clap: the plugin says it could not show its editor in the host window; leaving it open");
+        if shown || !embedded || self.host.gui_closed.load(Ordering::Relaxed) == GUI_DESTROYED {
+            return shown;
         }
-        shown || embedded
+        log::warn!("clap: the plugin says it could not show its editor in the host window; leaving it open");
+        true
     }
 
     /// Builds a GUI and hands it to the link, for `open`, which counts it in `calls`. One that
@@ -444,7 +446,9 @@ impl GuiLink {
         if !unsafe { set_parent(plugin, &parent) } {
             return Err("the editor could not attach to its window".into());
         }
-        GuiLink::show(plugin, vt, true);
+        if !self.show(plugin, vt, true) {
+            return Err("the plugin could not show its editor".into());
+        }
         self.host.gui_show.store(false, Ordering::Relaxed); // asked for from inside `show`
         // The window follows `can_resize`: a sizing border, with user resizes negotiated through
         // `adjust_size` and `set_size`.
@@ -1983,5 +1987,19 @@ mod tests {
             .expect("spawn")
             .join()
             .expect("test thread");
+    }
+
+    /// Needs no screen: an embedded editor's "no" is only a warning, unless the plugin lost its GUI meanwhile.
+    #[test]
+    fn a_no_from_show_is_kept_for_a_floating_editor_and_an_embedded_one_that_lost_its_gui() {
+        let link = GuiLink::default();
+        let plugin = std::ptr::NonNull::<clap_plugin>::dangling().as_ptr().cast_const();
+        assert!(link.show(plugin, NEVER_SHOWN, true), "an embedded editor stays in our window");
+        assert!(!link.show(plugin, NEVER_SHOWN, false), "a floating one is as the plugin says");
+        assert!(link.show(plugin, clap_plugin_gui { show: Some(says_yes), ..NEVER_SHOWN }, true));
+        link.host.gui_closed.store(GUI_CLOSED, Ordering::Relaxed);
+        assert!(link.show(plugin, NEVER_SHOWN, true), "a closed window is the user's, not a lost GUI");
+        link.host.gui_closed.store(GUI_DESTROYED, Ordering::Relaxed);
+        assert!(!link.show(plugin, NEVER_SHOWN, true), "a GUI the plugin reported destroyed is not shown");
     }
 }
