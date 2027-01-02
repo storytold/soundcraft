@@ -29,6 +29,7 @@ pub(super) fn plugin_menu_with_search(app: &mut SoundApp, ui: &mut Ui, id: Track
                 pick_insert(app, ui, id, slot, &plugin);
             }
         }
+        marks.didnt_load(app, ui, &search);
         return;
     }
     // The full browser, aimed at this slot: what is picked there goes here.
@@ -99,6 +100,7 @@ pub(super) fn plugin_menu_with_search(app: &mut SoundApp, ui: &mut Ui, id: Track
     if let Some(plugin) = hosted_menus(ui, false, &marks) {
         pick_insert(app, ui, id, slot, &plugin);
     }
+    marks.didnt_load(app, ui, &search);
 }
 
 /// The user's favorite and hidden plugins as the menus use them, looked up by id from the engine's marks each frame
@@ -140,6 +142,8 @@ struct HostLists {
     clap: Option<Vec<Hosted>>,
     vst3: Option<Vec<Hosted>>,
     au: Vec<Hosted>,
+    /// The files that couldn't be loaded.
+    failed: std::sync::Arc<Vec<crate::didnt_load::Failed>>,
     generations: (u64, u64),
 }
 
@@ -161,7 +165,7 @@ impl HostLists {
     }
 
     /// The hosts' lists; Audio Units only while `au_on` (listing them reads the system's component list).
-    fn read(au_on: bool) -> Self {
+    fn read(au_on: bool, failed: std::sync::Arc<Vec<crate::didnt_load::Failed>>) -> Self {
         let au = if cfg!(target_os = "macos") && au_on {
             soundcraft_au_host::scan()
                 .into_iter()
@@ -172,7 +176,7 @@ impl HostLists {
         };
         // Read before the lists, so a scan that lands in between is read again next frame.
         let generations = generations();
-        Self { clap: Self::clap(), vst3: Self::vst3(), au, generations }
+        Self { clap: Self::clap(), vst3: Self::vst3(), au, failed, generations }
     }
 
     /// Every hosted plugin listed so far.
@@ -186,6 +190,8 @@ impl MenuMarks {
     /// `plugins.list`, so the automation roots apply) and the hosts' lists are taken. While it stays open a host's
     /// list is taken again only when that host has scanned since (two atomic loads a frame otherwise).
     fn for_menu(app: &mut SoundApp, ui: &Ui, id: egui::Id, opened: bool) -> Self {
+        let failed =
+            |app: &mut SoundApp| app.engine.execute("plugins.list", &json!({})).map(|list| crate::didnt_load::read(&list)).unwrap_or_default();
         let key = id.with("hosts");
         let kept = if opened { None } else { ui.data(|d| d.get_temp::<std::sync::Arc<HostLists>>(key)) };
         let now = generations();
@@ -194,14 +200,14 @@ impl MenuMarks {
             Some(h) => {
                 let clap = if h.generations.0 == now.0 { h.clap.clone() } else { HostLists::clap() };
                 let vst3 = if h.generations.1 == now.1 { h.vst3.clone() } else { HostLists::vst3() };
-                let h = std::sync::Arc::new(HostLists { clap, vst3, au: h.au.clone(), generations: now });
+                let h = std::sync::Arc::new(HostLists { clap, vst3, au: h.au.clone(), failed: failed(app), generations: now });
                 ui.data_mut(|d| d.insert_temp(key, h.clone()));
                 h
             }
             None => {
-                let _ = app.engine.execute("plugins.list", &json!({}));
+                let failed = failed(app);
                 let au_on = app.engine.plugin_marks().format_on(soundcraft_engine::plugin_catalog::Format::Au);
-                let h = std::sync::Arc::new(HostLists::read(au_on));
+                let h = std::sync::Arc::new(HostLists::read(au_on, failed));
                 ui.data_mut(|d| d.insert_temp(key, h.clone()));
                 h
             }
@@ -228,6 +234,16 @@ impl MenuMarks {
     /// The hosted plugins listed so far whose format is switched on.
     fn hosted(&self) -> impl Iterator<Item = &Hosted> {
         self.hosts.all().filter(|d| self.on(d.format))
+    }
+
+    /// The line that says what didn't load, in a menu whose search is `search`: while something is typed, what matches it.
+    fn didnt_load(&self, app: &mut SoundApp, ui: &mut Ui, search: &MenuSearch) {
+        if search.typing() {
+            let found: Vec<_> = self.hosts.failed.iter().filter(|f| search.matches(&f.name)).cloned().collect();
+            crate::didnt_load::menu(app, ui, &found);
+        } else {
+            crate::didnt_load::menu(app, ui, &self.hosts.failed);
+        }
     }
 
     fn hidden(&self, id: &str) -> bool {
@@ -347,6 +363,7 @@ pub fn instrument_menu(app: &mut SoundApp, ui: &mut Ui, id: TrackId) {
             pick_instrument(app, id, &plugin);
             ui.close();
         }
+        marks.didnt_load(app, ui, &search);
         return;
     }
     if let Some(i) = &current {
@@ -394,6 +411,7 @@ pub fn instrument_menu(app: &mut SoundApp, ui: &mut Ui, id: TrackId) {
     if let Some(p) = hosted_menus(ui, true, &marks) {
         picked = Some(p);
     }
+    marks.didnt_load(app, ui, &search);
     if let Some(plugin) = picked {
         pick_instrument(app, id, &plugin);
         ui.close();

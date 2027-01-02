@@ -1370,6 +1370,17 @@ pub fn run_ui_command(app: &mut SoundApp, id: &str, p: &Value) -> Option<Result<
         "window.memory_locations" => toggle(&mut app.ui.show_memory_locations),
         "window.undo_history" => toggle(&mut app.ui.show_undo_history),
         "window.plugins" => {
+            if let Some(show) = p.get("show").filter(|v| !v.is_null()) {
+                let Some(show) = show.as_str().and_then(crate::plugin_manager::Show::parse) else {
+                    return Some(Err("window.plugins: `show` must be all, new, failed or hidden".into()));
+                };
+                app.plugin_manager.show = show;
+                app.plugin_manager.search.clear();
+                if app.ui.show_plugins {
+                    app.plugin_manager.come_forward();
+                    return Some(Ok(json!(true)));
+                }
+            }
             let shown = toggle(&mut app.ui.show_plugins);
             if app.ui.show_plugins {
                 app.plugin_manager.opened();

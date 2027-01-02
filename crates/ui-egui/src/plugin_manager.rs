@@ -168,6 +168,18 @@ pub enum Show {
     Hidden,
 }
 
+impl Show {
+    pub(crate) fn parse(name: &str) -> Option<Self> {
+        match name {
+            "all" => Some(Self::All),
+            "new" => Some(Self::New),
+            "failed" => Some(Self::Failed),
+            "hidden" => Some(Self::Hidden),
+            _ => None,
+        }
+    }
+}
+
 /// One format's switch and folders, as `plugins.settings` gave them.
 #[derive(Debug, Clone, PartialEq)]
 struct FormatSettings {
