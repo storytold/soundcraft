@@ -349,34 +349,35 @@ fn send_window_contents(app: &mut SoundApp, ctx: &egui::Context) {
                 // for stereo and multichannel sends.
                 if destination_channels(app, &send.target) > 1 {
                     let mut pan = send.pan;
-                    ui.add_enabled_ui(is_panned(app, id), |ui| {
-                        let response = pan_knob(ui, 32.0, &mut pan, "Send pan (drag; double-click centres)");
+                    let pass = ui.add_enabled_ui(is_panned(app, id), |ui| {
+                        let (knob, pass) = pan_knob(ui, 32.0, &mut pan, "Send pan (drag; double-click centres)");
                         if let Route::Bus(bus) = send.target {
-                            app.midi_learn_menu(&response, Target { track: id, parameter: Parameter::SendPan { slot, bus } });
+                            app.midi_learn_menu(&knob, Target { track: id, parameter: Parameter::SendPan { slot, bus } });
                         }
-                        say_why_off(response);
+                        say_why_off(knob);
+                        pass
                     });
-                    if (pan - send.pan).abs() > f32::EPSILON {
-                        let _ = app.engine.execute_merged(
-                            "mix.send_level",
-                            &json!({"track": id.0, "slot": slot, "pan": pan}),
-                            &format!("send-pan:{}:{slot}", id.0),
-                        );
-                    }
+                    let key = format!("send-pan:{}:{slot}", id.0);
+                    super::slider_edit(app, &pass.inner, &key, |app| {
+                        if (pan - send.pan).abs() > f32::EPSILON {
+                            let _ = app.engine.execute_merged("mix.send_level", &json!({"track": id.0, "slot": slot, "pan": pan}), &key);
+                        }
+                    });
                     ui.caption(egui::RichText::new(pan_text(send.pan)).color(t.counter_text).small());
                 }
-                let (fr, fresp) = ui.allocate_exact_size(vec2(56.0, 220.0), Sense::hover());
-                fresp.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Slider, true, crate::localization::text("Send level")));
-                // Distinct from the strip's "Send A level for <track>" icon and from the slot's "Send level", so a
-                // label query while the window is open still picks one node.
+                let (fr, _) = ui.allocate_exact_size(vec2(56.0, 220.0), Sense::hover());
+                // Distinct from the strip's "Send A level for <track>" icon, so a label query while the window is open
+                // still picks one node.
                 let shown_db = app.engine.session().track(id).map_or(send.level_db, |t| displayed_send_db(app, t, slot, send.level_db));
-                let (response, moved) = fader_response(ui, fr, shown_db, ui.scope_id().with("send_fader"), "Send level fader");
+                let (response, db, pass) = fader_response(ui, fr, shown_db, ui.scope_id().with("send_fader"), "Send level fader");
                 if let Route::Bus(bus) = send.target {
                     app.midi_learn_menu(&response, Target { track: id, parameter: Parameter::SendLevel { slot, bus } });
                 }
-                if let Some(db) = moved {
-                    move_send_fader(app, id, slot, db);
-                }
+                super::fader_edit(app, ui, &pass, &format!("send:{}:{slot}", id.0), |app| {
+                    if let Some(db) = db {
+                        move_send_fader(app, id, slot, db);
+                    }
+                });
                 let (rr, _) = ui.allocate_exact_size(vec2(64.0, 15.0), Sense::hover());
                 ui.painter().rect_filled(rr, 1.0, t.counter_bg);
                 let shown = db_text(shown_db);
@@ -449,7 +450,9 @@ pub(crate) fn move_send_fader(app: &mut SoundApp, id: TrackId, slot: usize, db: 
         // The held send itself is listed too: the ride the others join is the one of this send, not of what takes its slot.
         .chain([(id, super::control_instance(app, id, Some(slot)))])
         .collect();
-    let params = send_level_params(app, id, slot, db, linked_levels(app, id, slot, true));
+    let lead = app.engine.session().track(id).and_then(|t| Some((t, t.mixer.sends.get(slot)?.as_ref()?.level_db)));
+    let back = lead.map_or(0.0, |(t, stored)| super::move_back_to_stored(t, stored, displayed_send_db(app, t, slot, stored), db));
+    let params = send_level_params(app, id, slot, db, linked_levels(app, id, slot, true, back));
     let before = app.engine.session_arc();
     let moved = app.engine.execute_merged("mix.send_level", &params, &format!("send:{}:{slot}", id.0)).is_ok();
     if moved {
@@ -461,8 +464,8 @@ pub(crate) fn move_send_fader(app: &mut SoundApp, id: TrackId, slot: usize, db: 
 }
 
 /// The levels the curves of the linked sends play, for those that a move takes on from there: not one that was set while
-/// stopped, nor one that the held send (`held`) already carries along.
-fn linked_levels(app: &SoundApp, id: TrackId, slot: usize, held: bool) -> Vec<serde_json::Value> {
+/// stopped, nor one that the held send (`held`) already carries along. `back` is added to each (see [`super::move_back_to_stored`]).
+fn linked_levels(app: &SoundApp, id: TrackId, slot: usize, held: bool, back: f32) -> Vec<serde_json::Value> {
     let position = app.position();
     let stopped = !app.is_playing();
     super::ridden_members(app, id, Some(slot))
@@ -472,7 +475,7 @@ fn linked_levels(app: &SoundApp, id: TrackId, slot: usize, held: bool) -> Vec<se
         .filter_map(|t| {
             let stored = t.mixer.sends.get(slot)?.as_ref()?.level_db;
             let lane = t.lane(&soundcraft_model::AutoParam::SendLevel(slot.try_into().ok()?)).filter(|l| !l.points.is_empty())?;
-            Some(json!({"track": t.id.0, "db": lane.value_at(position, stored).clamp(-144.0, 12.0)}))
+            Some(json!({"track": t.id.0, "db": (lane.value_at(position, stored) + back).clamp(-144.0, 12.0)}))
         })
         .collect()
 }
@@ -480,7 +483,7 @@ fn linked_levels(app: &SoundApp, id: TrackId, slot: usize, held: bool) -> Vec<se
 /// A send level that was typed or picked, not dragged. While stopped the linked sends move from the level their curves
 /// play, as in a drag; during playback nothing is written along, so they keep moving from their stored one.
 fn picked_send_level(app: &SoundApp, id: TrackId, slot: usize, db: f32) -> serde_json::Value {
-    let linked = if app.is_playing() { Vec::new() } else { linked_levels(app, id, slot, false) };
+    let linked = if app.is_playing() { Vec::new() } else { linked_levels(app, id, slot, false, 0.0) };
     send_level_params(app, id, slot, db, linked)
 }
 

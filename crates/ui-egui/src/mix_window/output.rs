@@ -68,17 +68,11 @@ fn output_window_contents(app: &mut SoundApp, ctx: &egui::Context) {
                             ui.vertical(|ui| {
                                 let mut v = track.mixer.pan.get(i).copied().unwrap_or(0.0);
                                 let before = v;
-                                let resp = pan_knob(ui, 32.0, &mut v, &format!("{name} output pan {} (drag; double-click centres)", i + 1));
+                                let (resp, pass) = pan_knob(ui, 32.0, &mut v, &format!("{name} output pan {} (drag; double-click centres)", i + 1));
                                 if resp.dragged() {
                                     app.gesture = Some(crate::Gesture::Pan { track: id, index: i });
                                 }
-                                if (v - before).abs() > f32::EPSILON {
-                                    let _ = app.engine.execute_merged(
-                                        "mix.pan",
-                                        &json!({"track": id.0, "pan": v, "index": i}),
-                                        &format!("pan:{}:{i}", id.0),
-                                    );
-                                }
+                                super::pan_edit(app, id, i, (v - before).abs() > f32::EPSILON, v, &pass);
                                 let (pr, _) = ui.allocate_exact_size(vec2(32.0, 13.0), egui::Sense::hover());
                                 ui.painter().rect_filled(pr, 1.0, t.counter_bg);
                                 let (_, typed) = editable_readout(
@@ -110,9 +104,8 @@ fn output_window_contents(app: &mut SoundApp, ctx: &egui::Context) {
                 let record = app.engine.on_record_level(&track);
                 // Distinct from the strip's "<track> level", so a label query while the Mix window
                 // is open still picks one node.
-                if let Some(db) = track_fader(ui, fr, display_db, ui.scope_id().with("output_fader"), &format!("{name} output level"), record) {
-                    super::move_track_fader(app, id, display_db, db);
-                }
+                let (db, pass) = track_fader(ui, fr, display_db, ui.scope_id().with("output_fader"), &format!("{name} output level"), record);
+                super::track_fader_edit(app, ui, id, display_db, db, &pass);
                 let (rr, _) = ui.allocate_exact_size(vec2(64.0, 15.0), egui::Sense::hover());
                 ui.painter().rect_filled(rr, 1.0, t.counter_bg);
                 let (_, typed) = editable_readout(

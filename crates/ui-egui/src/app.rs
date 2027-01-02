@@ -30,6 +30,7 @@ pub(crate) use midi::MidiPreview;
 pub(crate) use midi::MidiTakeChanges;
 pub(crate) use midi_learn::context_menu;
 pub(crate) use param_touch::ParamTouches;
+pub(crate) use playback::PASS;
 #[cfg(test)]
 pub(crate) use playback::automation_step_due;
 #[cfg(test)]
@@ -313,6 +314,8 @@ impl SoundApp {
             write_start: 0,
             touched: HashSet::new(),
             keep_merge: false,
+            key_hold: None,
+            key_visit: None,
             touched_sends: Default::default(),
             touched_params: ParamTouches::default(),
             last_write_at: i64::MIN,
@@ -561,6 +564,7 @@ impl SoundApp {
         self.window_hidden = hidden;
         if hidden {
             self.pointer_down = false;
+            self.end_key_hold();
             self.wants_keyboard = false;
             if matches!(self.gesture, Some(Gesture::Fader { .. } | Gesture::SendFader { .. } | Gesture::Pan { .. })) {
                 self.gesture = None;
@@ -627,11 +631,14 @@ impl SoundApp {
         }
         self.expire_midi_moves();
         let keep_merge = std::mem::take(&mut self.keep_merge);
+        self.expire_key_hold(ctx);
         if !self.pointer_down {
             // The Edit window ends its own drags at the release, but it isn't drawn while the Mix window is shown: a
             // drag let go there is over, and would otherwise hold back a take waiting to be placed.
             let edit_shown = self.ui.mix_separate || self.ui.window == MainWindow::Edit;
-            if !edit_shown || matches!(self.gesture, Some(Gesture::Fader { .. } | Gesture::SendFader { .. } | Gesture::Pan { .. })) {
+            if self.key_hold.is_none()
+                && (!edit_shown || matches!(self.gesture, Some(Gesture::Fader { .. } | Gesture::SendFader { .. } | Gesture::Pan { .. })))
+            {
                 self.gesture = None;
             }
             // The CleanQ editor's wheel or key gesture goes on: it stays one undo step.
@@ -840,8 +847,12 @@ impl SoundApp {
         let was_down = self.pointer_down;
         self.pointer_down =
             ctx.input(|i| i.pointer.any_down()) || windows.into_iter().any(|window| ctx.input_for(window, |i| i.focused && i.pointer.any_down()));
-        if self.pointer_down && !was_down {
-            self.end_plugin_turn();
+        if self.pointer_down {
+            // Before the widgets: a fader the mouse grabs in this pass is the mouse's.
+            self.end_key_hold();
+            if !was_down {
+                self.end_plugin_turn();
+            }
         }
         self.typing = ctx.memory(|m| m.focused()).is_some() && ctx.text_edit_focused();
         self.wants_keyboard = crate::framework::widget_has_keyboard(&ctx);

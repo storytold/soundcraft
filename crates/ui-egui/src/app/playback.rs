@@ -563,6 +563,7 @@ impl SoundApp {
         let recording = self.engine.transport.recording;
         let midi_pass = if recording { self.end_capture() } else { None };
         self.write_automation();
+        self.end_key_hold();
         if recording {
             self.finish_recording_as(midi_pass, unasked);
         } else {
@@ -2476,10 +2477,26 @@ impl SoundApp {
     /// was there, this pass's ride included (see [`Self::leave_pass`]). Before its first written
     /// point a lane keeps the curve, or for a lane with no points the level, it had before the pass.
     pub(crate) fn write_automation(&mut self) {
+        self.write_pass_now(false);
+    }
+
+    /// Undo or Redo comes: a fader the keyboard still holds is let go, and what that writes goes in the ride's step.
+    /// Written only later, it would be a new step, which Redo would be lost to.
+    pub(crate) fn let_go_before_history(&mut self) {
+        if self.key_hold.is_some() {
+            self.end_key_hold();
+            if self.is_playing() && self.write_pass.wrote {
+                self.write_pass_now(true);
+            }
+        }
+    }
+
+    /// [`Self::write_automation`], also when the next point isn't due yet (`early`).
+    fn write_pass_now(&mut self, early: bool) {
         let playing = self.is_playing();
         let may_write = self.prepare_automation_merge();
         self.release_retargeted_sends();
-        if !self.pointer_down {
+        if !self.fader_held() {
             self.write_pass.held_over_wrap = false;
         }
         self.release_panel_params();
@@ -2513,7 +2530,7 @@ impl SoundApp {
         }
         let pos = self.engine.transport.position;
         let step = self.engine.session().sample_rate.samples(0.02);
-        if playing && !automation_step_due(pos, self.last_write_at, step) {
+        if playing && !early && !automation_step_due(pos, self.last_write_at, step) {
             return;
         }
         let mut from = std::mem::replace(&mut self.last_write_at, if playing { pos } else { i64::MIN });
@@ -2637,7 +2654,7 @@ impl SoundApp {
             _ => None,
         };
         let riding: Vec<TrackId> = lead
-            .filter(|_| self.pointer_down && !self.write_pass.held_over_wrap)
+            .filter(|_| self.fader_held() && !self.write_pass.held_over_wrap)
             .map_or_else(Vec::new, |t| crate::mix_window::carried_members(self, t, send).map(|m| m.id).collect());
         // Those a move has carried along since the last write are not in the pass yet.
         let mut lanes = self.write_pass.carried.clone();
@@ -2775,7 +2792,7 @@ impl SoundApp {
     fn pass_points(&mut self) -> Vec<(TrackId, String, f32, soundcraft_model::AutomationMode)> {
         use soundcraft_model::AutomationMode as M;
         // The gesture state cached from the known UI phase, never hidden-tick stale input.
-        let dragging = self.pointer_down && !self.write_pass.held_over_wrap;
+        let dragging = self.fader_held() && !self.write_pass.held_over_wrap;
         // A group rides with the held fader on either level; only the play level of the lead itself is a touch.
         let fader_lead = match &self.gesture {
             Some(Gesture::Fader { track, .. }) => Some(*track),
@@ -3207,7 +3224,8 @@ impl SoundApp {
         self.touched.retain(|t| mode(s, *t) == Some(M::Write));
         self.touched_sends.retain(|(t, _), _| mode(s, *t) == Some(M::Write));
         self.wrap_params();
-        self.write_pass.held_over_wrap = self.pointer_down && matches!(self.gesture, Some(Gesture::Fader { .. } | Gesture::SendFader { .. }));
+        self.end_key_rest();
+        self.write_pass.held_over_wrap = self.fader_held() && matches!(self.gesture, Some(Gesture::Fader { .. } | Gesture::SendFader { .. }));
     }
 
     /// The playhead leaves `at` while playing (a locate, Play From, or Play Edit or Half-Speed
@@ -3256,6 +3274,7 @@ impl SoundApp {
             }
             self.write_pass.writing.remove(&(t, param));
         }
+        self.end_key_rest();
     }
 
     /// Stop ended the pass at `pos`: Touch and Latch lanes step back to the curve they had just
@@ -4164,7 +4183,7 @@ fn punch_tail(
 }
 
 /// The merge key that makes an automation pass, and what is dragged during it, one undo step.
-pub(super) const PASS: &str = "automation_pass";
+pub(crate) const PASS: &str = "automation_pass";
 
 /// Seconds a lane let go of in Touch takes to glide back to the curve it had before the pass.
 const TOUCH_RETURN: f64 = 0.25;

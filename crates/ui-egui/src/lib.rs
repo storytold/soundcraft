@@ -1555,6 +1555,10 @@ pub struct SoundApp {
     /// Set by a panel for each frame a gesture with no button held (a run of wheel turns) is
     /// live, so the next frame keeps it one undo step; taken every frame, so it lapses by itself.
     keep_merge: bool,
+    /// The fader that the keyboard or assistive technology holds, until its keys rest.
+    key_hold: Option<mix_window::KeyHold>,
+    /// The fader or pan knob whose arrow keys made an undo step, and that step (the engine's `merge_step`).
+    key_visit: Option<(egui::Id, u64)>,
     /// Destination touched in each send slot during this pass. Retargeting a send releases the latch.
     touched_sends: std::collections::HashMap<(TrackId, usize), soundcraft_model::Route>,
     /// Plugin parameters moved by hand, for the same passes.

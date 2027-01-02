@@ -39,6 +39,7 @@ mod edit_window_headers;
 mod empty_session_hint;
 mod event_list;
 mod export_clips_prompt;
+mod fader_keys;
 mod floating_escape;
 mod focused_control_keys;
 mod focused_dialog_buttons;
