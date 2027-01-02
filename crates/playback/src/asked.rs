@@ -129,6 +129,7 @@ mod tests {
                 device_buffer_range: None,
                 device_buffer_running: None,
                 silent: false,
+                opened_input: Mutex::new(None),
             };
             Late { player, sent, to_callback, callback }
         }
