@@ -110,6 +110,7 @@ pub enum Dialog {
         name: String,
     },
     BatchRenameTracks(Box<crate::batch_rename::BatchRename>),
+    BatchRenameClips(Box<crate::batch_rename::BatchRename>),
     // A memory location: a new one OK adds (`id: None`), or an existing one to edit.
     MemoryLocation(Box<memory_location::Location>),
     // An Input or Output selector's Rename…: `bus` renames the bus called `old`, otherwise the output path.
@@ -479,7 +480,7 @@ impl Dialogs {
             Dialog::ScrollToTrack(_) => "scroll_to_track",
             Dialog::RenameTrack { .. } => "rename_track",
             Dialog::SaveTrackPreset { .. } => "save_track_preset",
-            Dialog::BatchRenameTracks(_) => "batch_rename_tracks",
+            Dialog::BatchRenameTracks(d) | Dialog::BatchRenameClips(d) => d.id(),
             Dialog::RenameClip { .. } => "rename_clip",
             Dialog::NameKey { .. } => "name_key",
             Dialog::MemoryLocation(l) if l.id.is_none() => "new_memory_location",
@@ -561,6 +562,7 @@ impl Dialogs {
                     | Dialog::RenameTrack { .. }
                     | Dialog::SaveTrackPreset { .. }
                     | Dialog::BatchRenameTracks(_)
+                    | Dialog::BatchRenameClips(_)
                     | Dialog::RenameClip { .. }
                     | Dialog::NameKey { .. }
                     | Dialog::MemoryLocation(_)
@@ -590,7 +592,7 @@ impl Dialogs {
     }
 
     pub(crate) fn batch_rename_open(&self) -> bool {
-        matches!(self.open, Some(Dialog::BatchRenameTracks(_)))
+        matches!(self.open, Some(Dialog::BatchRenameTracks(_) | Dialog::BatchRenameClips(_)))
     }
 
     pub(crate) fn open_clip_gain(&mut self, session: &Session, id: ClipId) {
@@ -887,6 +889,14 @@ impl Dialogs {
         true
     }
 
+    /// Open Batch Rename Clips for these clips; false when none of them is on a track.
+    pub(crate) fn open_batch_rename_clips(&mut self, e: &Engine, clips: &[ClipId]) -> bool {
+        let Some(dialog) = crate::batch_rename::BatchRename::for_clips(e, clips) else { return false };
+        self.after_save = None;
+        self.set(Dialog::BatchRenameClips(Box::new(dialog)));
+        true
+    }
+
     /// Clip › Elastic Properties for the audio clips among the selected ones, filled in with their ratio when they share
     /// one. False when there is no audio clip.
     fn open_elastic(&mut self, e: &Engine) -> bool {
@@ -942,6 +952,9 @@ impl Dialogs {
             let Some(dialog) = crate::batch_rename::BatchRename::new(e) else { return false };
             self.set(Dialog::BatchRenameTracks(Box::new(dialog)));
             return true;
+        }
+        if id == "clip.batch_rename" {
+            return self.open_batch_rename_clips(e, &e.target_clips());
         }
         let mut home = default_dir();
         // Save As Template starts in the templates folder New Session lists, made the first time it is needed.
@@ -1733,7 +1746,7 @@ fn dialog_title(d: &Dialog) -> &str {
         Dialog::ScrollToTrack(_) => "Scroll to Track",
         Dialog::RenameTrack { .. } => "Rename Track",
         Dialog::SaveTrackPreset { .. } => "Save Track Preset",
-        Dialog::BatchRenameTracks(_) => "Batch Rename Tracks",
+        Dialog::BatchRenameTracks(d) | Dialog::BatchRenameClips(d) => d.title(),
         Dialog::RenameClip { .. } => "Rename Clip",
         Dialog::NameKey { .. } => "Name Key",
         Dialog::MemoryLocation(l) if l.id.is_none() => "New Memory Location",
@@ -1782,9 +1795,13 @@ fn warn_of_unsaved_recording(ui: &mut egui::Ui, e: &Engine) {
 
 fn show_batch_rename(app: &mut SoundApp, ctx: &egui::Context, mut dialog: Box<crate::batch_rename::BatchRename>, first_frame: bool) {
     if dialog.modal(app, ctx, first_frame) {
-        app.dialogs.open = Some(Dialog::BatchRenameTracks(dialog));
+        app.dialogs.open = Some(if dialog.is_clips() { Dialog::BatchRenameClips(dialog) } else { Dialog::BatchRenameTracks(dialog) });
     } else {
+        // For one more frame egui takes the focus from whatever is under a modal, so the next frame gives it back again.
+        let opener = app.dialogs.return_focus;
         no_dialog_open(app, ctx);
+        app.dialogs.return_focus = opener;
+        ctx.request_repaint();
     }
 }
 
@@ -1879,7 +1896,7 @@ pub fn show(app: &mut SoundApp, ui: &mut egui::Ui) {
     // On the first frame a dialog is drawn, clear the keyboard focus a widget outside it may still hold, and ignore Enter:
     // an Enter in that frame is the one that opened the dialog from a menu item or the command palette.
     let first_frame = prepare_first_dialog_frame(app, ctx, &d);
-    if let Dialog::BatchRenameTracks(dialog) = d {
+    if let Dialog::BatchRenameTracks(dialog) | Dialog::BatchRenameClips(dialog) = d {
         show_batch_rename(app, ctx, dialog, first_frame);
         return;
     }
@@ -2033,8 +2050,8 @@ pub fn show(app: &mut SoundApp, ui: &mut egui::Ui) {
             Dialog::SaveTrackPreset { name, dir, confirm, error, .. } => {
                 save_preset = crate::track_presets::save_form(ui, name, dir, confirm, error, enter);
             }
-            Dialog::BatchRenameTracks(_) => {} // Drawn as its own modal above.
-            Dialog::ClipGain { .. } => {}      // Drawn as its own modal above.
+            Dialog::BatchRenameTracks(_) | Dialog::BatchRenameClips(_) => {} // Drawn as its own modal above.
+            Dialog::ClipGain { .. } => {}                                    // Drawn as its own modal above.
             Dialog::RenamePath { bus, bus_id, old, name, .. } => {
                 // A bus picked by id is renamed by the name it has now; one that is gone closes the dialog.
                 let current = match bus_id {

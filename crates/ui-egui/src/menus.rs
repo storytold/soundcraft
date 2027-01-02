@@ -245,6 +245,7 @@ const DIALOG_COMMANDS: &[&str] = &[
     "track.new",
     "track.duplicate",
     "track.batch_rename",
+    "clip.batch_rename",
     "file.bounce_mix",
     "session.new",
     "file.import_audio",
@@ -346,6 +347,7 @@ pub fn tree() -> Vec<MenuNode> {
     }
     insert_path(&mut roots, "Window > Reset Panel Layout");
     insert_path(&mut roots, "Track > Batch Rename Tracks");
+    insert_path(&mut roots, "Clip > Batch Rename Clips");
     // Our own windows: one looks after the plugins installed, the other picks plugins to use in the session.
     insert_path(&mut roots, "Window > Plugin Manager");
     insert_path(&mut roots, "Window > Plugin Browser");
