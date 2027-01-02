@@ -1530,6 +1530,9 @@ struct Patch {
 
 /// When the clips moved, [`drop_patch_it_has`] for each channel. What is left is sent, and takes the place of the program
 /// and the banks of live input on the channel that it plays (on all, if the instrument has one part).
+///
+/// A hosted instrument may have one part for all channels, which can't be known here. So when a program is sent, the
+/// latest one of all channels is sent too, after it, unless live input's is on top there.
 fn drop_patches_it_has(
     s: &Session,
     t: &Track,
@@ -1540,11 +1543,17 @@ fn drop_patches_it_has(
 ) {
     let Some((played_to, delay)) = moved_from else { return };
     let played = patches_before_move(s, t, played_to, delay);
-    let live_on_top = live.has_patch_on_top();
-    for (channel, (row, played)) in last.as_chunks_mut::<CHASE_PER_CHANNEL>().0.iter_mut().zip(&played).enumerate() {
-        let live_plays = channel == 0 || !multichannel;
-        drop_patch_it_has(row, played, live_on_top && live_plays);
-        for event in row.iter().filter(|event| live_plays && event.order != 0) {
+    let rows = last.as_chunks_mut::<CHASE_PER_CHANNEL>().0;
+    let live_plays = |channel: usize| channel == 0 || !multichannel;
+    let has_patch_on_top = live.has_patch_on_top();
+    let live_on_top = |channel| has_patch_on_top && live_plays(channel);
+    let any_sent = rows.iter().zip(&played).enumerate().any(|(channel, (row, played))| needs_program(row, played, live_on_top(channel)));
+    let latest = rows.iter().map(|row| row[PROGRAM].place()).filter(|(_, order)| any_sent && *order != 0).max();
+    for (channel, (row, played)) in rows.iter_mut().zip(&played).enumerate() {
+        if live_on_top(channel) || latest != Some(row[PROGRAM].place()) {
+            drop_patch_it_has(row, played, live_on_top(channel));
+        }
+        for event in row.iter().filter(|event| live_plays(channel) && event.order != 0) {
             let [status, data1, _] = event.message;
             if ctrl_kind(status, data1).is_some_and(chooses_patch) {
                 live.clip_controller(event.message, 0);
@@ -1593,13 +1602,11 @@ fn patches_before_move(s: &Session, t: &Track, played_to: Samples, delay: i64) -
     patches
 }
 
-/// After a move, leave out of a channel's `row` the program and the banks that the instrument has already: the clips gave
-/// it the same ones before (`played`), and a program that comes again can cut notes. Another program, or the same one in
-/// another bank, is sent with its banks and then the waiting ones. So is one that the move skipped, as playback would
-/// have sent it.
+/// Whether a channel needs the program of its `row` after a move: another one than the clips gave it before (`played`), the
+/// same one in another bank, or one that the move skipped, as playback would have sent it.
 ///
 /// With `live_on_top`, what live input chose stays, and only what the move skipped goes over it.
-fn drop_patch_it_has(row: &mut [ChaseEvent; CHASE_PER_CHANNEL], played: &Patch, live_on_top: bool) {
+fn needs_program(row: &[ChaseEvent; CHASE_PER_CHANNEL], played: &Patch, live_on_top: bool) -> bool {
     let program = row[PROGRAM];
     // Where a newer bank waits, the bank of the program is in a slot of its own.
     let other_bank = [[PROGRAM_BANK_MSB, 0], [PROGRAM_BANK_LSB, 32]].into_iter().zip(&played.banks).any(|(slots, played)| {
@@ -1607,7 +1614,13 @@ fn drop_patch_it_has(row: &mut [ChaseEvent; CHASE_PER_CHANNEL], played: &Patch, 
         bank.is_some_and(|bank| bank.place() < program.place() && bank.message != played.message)
     });
     let other = other_bank || program.message != played.program.message;
-    if program.order != 0 && (program.skipped || other && !live_on_top) {
+    program.order != 0 && (program.skipped || other && !live_on_top)
+}
+
+/// After a move, leave out of a channel's `row` the program and the banks that the instrument has already, as a program
+/// that comes again can cut notes. One that it needs ([`needs_program`]) is sent with its banks and then the waiting ones.
+fn drop_patch_it_has(row: &mut [ChaseEvent; CHASE_PER_CHANNEL], played: &Patch, live_on_top: bool) {
+    if needs_program(row, played, live_on_top) {
         return;
     }
     for slot in [PROGRAM, PROGRAM_BANK_MSB, PROGRAM_BANK_LSB] {
