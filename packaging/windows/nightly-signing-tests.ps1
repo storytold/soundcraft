@@ -40,6 +40,22 @@ try {
   Write-Output 'PASS: explicit-build-phase-required'
   if ($PhaseGuardOnly) { return }
 
+  # A local stable build must not silently skip signing when any signing credential is present.
+  $previousSignScript = $env:CRAFT_SIGN_SCRIPT
+  try {
+    $env:CRAFT_SIGN_SCRIPT = $null
+    foreach ($name in $names) {
+      Clear-SigningFixtures
+      [Environment]::SetEnvironmentVariable($name, 'generated-fixture-not-a-secret')
+      Invoke-Refusal { & (Join-Path $PackagingRoot 'package.ps1') -Arch x64 } 'Signing credentials are configured but CRAFT_SIGN_SCRIPT is not set'
+      Assert-Policy ($global:SigningFixtureCargoCalls -eq 0) 'misconfigured stable signing reached Cargo'
+    }
+    Write-Output 'PASS: stable signing configuration rejected before compilation'
+  } finally {
+    $env:CRAFT_SIGN_SCRIPT = $previousSignScript
+    Clear-SigningFixtures
+  }
+
   foreach ($name in @('WINDOWS_CERTIFICATE','WINDOWS_CERTIFICATE_PASSWORD','AZURE_CLIENT_SECRET')) {
     Clear-SigningFixtures
     [Environment]::SetEnvironmentVariable($name, 'generated-fixture-not-a-secret')

@@ -142,6 +142,13 @@ nor the portable zip needs the Visual C++ redistributable.
 Locally on Windows: `dotnet tool install -g wix --version 5.0.2`, then
 `pwsh packaging/windows/package.ps1 -Arch x64`.
 
+
+For local Windows signing, set `CRAFT_SIGN_SCRIPT` to `actions/setup-windows-signing/sign.ps1`
+in a trusted craft-common-actions checkout, `CRAFT_SIGN_PRODUCT` to `SoundCraft`, and
+`CRAFT_SIGN_URL` to `https://github.com/storytold/soundcraft` before running the packaging command.
+A build with no signing credentials may remain unsigned; credentials without the shared script
+are refused before building.
+
 ### Linux
 
 `packaging/linux/package.sh` stages one FHS tree and makes every format from it: both binaries,
