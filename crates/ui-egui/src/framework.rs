@@ -522,11 +522,45 @@ impl SoundApp {
         FrameInput::new(root).commands(commands).host(host).app_modal(modal)
     }
 
+    /// Whether a native background clip export is currently running.
+    pub fn clip_export_busy(&self) -> bool {
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            self.clip_export.busy()
+        }
+        #[cfg(target_arch = "wasm32")]
+        {
+            false
+        }
+    }
+
+    /// Wait for any running native clip export worker to finish writing before process exit.
+    pub fn wait_for_clip_export(&mut self) {
+        #[cfg(not(target_arch = "wasm32"))]
+        self.clip_export.wait_for_export();
+    }
+
     /// The framework's part of `App::logic`, after SoundCraft's own: the root window's close path. A close the app
     /// asked for itself goes through. One during a pass is refused, and the take goes on. Otherwise unsaved changes hold
     /// the window open while Save Changes asks, and its answer quits the app.
     pub fn close_path(&mut self, ctx: &egui::Context) {
         embed::logic(ctx, || {
+            #[cfg(not(target_arch = "wasm32"))]
+            {
+                if self.clip_export.defer_close() {
+                    // The export will send a single close when it finishes. Keep any approval
+                    // bound to the document Quit saw, even if another close callback arrives.
+                    self.quit_requested = false;
+                    return CloseDecision::Hold;
+                }
+                if self.clip_export.needs_quit_snapshot() {
+                    self.finish_waiting_pass();
+                    self.apply_last_editor_edits();
+                }
+                if let Some(approved) = self.clip_export.take_deferred_approval(&self.engine, self.doc_epoch) {
+                    self.quit_requested = approved && self.editor_states.is_empty() && self.editor_instrument_params.is_empty();
+                }
+            }
             if crate::bounce::defer_close(self) {
                 return CloseDecision::Hold;
             }
@@ -550,6 +584,7 @@ impl SoundApp {
         // A setup form's OK runs its command in the pass that pressed it.
         crate::dialogs::setup_forms::finish(self);
         crate::panels::keyboard_shortcuts::finish(self);
+        crate::dialogs::wake_due_place_takes(self, ui.ctx());
     }
 }
 

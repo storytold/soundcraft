@@ -448,7 +448,7 @@ fn every_track_soloed_at_the_limits() {
         s.track_mut(track).unwrap().mixer.inserts[0] = Some(Insert::new("clap:test.latent"));
         let mut latent = Latent(soundcraft_dsp::create("gain").unwrap(), latency, Vec::new());
         soundcraft_dsp::Plugin::prepare(&mut latent, 48_000.0, MAX_BLOCK, slot_ch);
-        eng.adopt(vec![PreparedInstance { track, slot: 0, id: "clap:test.latent".into(), ch: slot_ch, plugin: Box::new(latent) }]);
+        eng.adopt(vec![PreparedInstance { track, slot: 0, id: "clap:test.latent".into(), ch: slot_ch, plugin: Box::new(latent), values: None }]);
     }
     let (mut main, mut path) = (Vec::new(), Vec::new());
     for b in 0..80 {
@@ -542,8 +542,8 @@ fn recording_punching_and_offline_renders_while_soloed() {
     }
     let range = Range::new(0, 4096);
     assert_eq!(render_range(&s, range, 1024), render_range(&unsoloed(&s), range, 1024), "a bounce is the full mix");
-    let pre = render_track_pre_fader(&s, s.tracks[2].id, range);
-    let plain = render_track_pre_fader(&unsoloed(&s), s.tracks[2].id, range);
+    let pre = render_track_pre_fader(&s, s.tracks[2].id, range, range.len());
+    let plain = render_track_pre_fader(&unsoloed(&s), s.tracks[2].id, range, range.len());
     assert_eq!(pre.audio, plain.audio, "a track's own render doesn't hear the solos");
 }
 

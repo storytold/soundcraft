@@ -187,7 +187,7 @@ pub(crate) fn for_mcp() -> Box<dyn soundcraft_automation::DeviceCommands> {
     #[cfg(feature = "devices")]
     {
         SERVES.store(true, Ordering::Release);
-        Box::new(McpDevices { devices: new().at_most(MCP_SECONDS) })
+        Box::new(McpDevices { devices: Devices::default().stopped_by(STOP.clone()).at_most(MCP_SECONDS) })
     }
     #[cfg(not(feature = "devices"))]
     {

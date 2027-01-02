@@ -149,9 +149,14 @@ fn a_plugin_hangs() {
     std::thread::sleep(std::time::Duration::from_secs(60));
 }
 
-/// The app is killed while a helper tries a plugin that hangs: the helper ends too.
-fn a_killed_app_leaves_no_helper(dir: &Path, cache: &Path) {
-    let beat = cache.join("beat");
+/// Has the plugins scanned while one hangs as it loads, until this process is killed.
+fn a_scan_hangs() {
+    start();
+}
+
+/// The app is killed while a plugin hangs in a helper (`hangs` tells the fixture where): the helper ends too.
+fn a_killed_app_leaves_no_helper(case: &str, hangs: &str, dir: &Path, cache: &Path) {
+    let beat = cache.join(format!("{case}.beat"));
     let beats = || std::fs::metadata(&beat).map_or(0, |m| m.len());
     // Checks once a second, for half a minute, what the beats have come to.
     let wait_for = |what: &str, done: &dyn Fn(u64, u64) -> bool| {
@@ -166,8 +171,8 @@ fn a_killed_app_leaves_no_helper(dir: &Path, cache: &Path) {
         }
         panic!("{what}");
     };
-    let mut app = app("a-plugin-hangs", dir, cache).env("PLUGIN_FIXTURE_HANG", &beat).spawn().expect("run the child");
-    wait_for("the helper makes the plugin", &|before, now| now > before);
+    let mut app = app(case, dir, cache).env(hangs, &beat).spawn().expect("run the child");
+    wait_for("the helper gets to where the plugin hangs", &|before, now| now > before);
     app.kill().expect("kill the app");
     let _ = app.wait();
     wait_for("the helper ends with the app", &|before, now| now == before);
@@ -253,6 +258,7 @@ fn main() {
         Some("a-window-goes-on") => a_window_goes_on(),
         Some("a-window-takes-turns") => a_window_takes_turns(),
         Some("a-plugin-hangs") => a_plugin_hangs(),
+        Some("a-scan-hangs") => a_scan_hangs(),
         _ => {
             let folder = Folder(std::env::temp_dir().join(format!("soundcraft-vst3-first-use-{}", std::process::id())));
             let _ = std::fs::remove_dir_all(&folder.0);
@@ -269,7 +275,10 @@ fn main() {
             launch("a-window-goes-on", &dir, &cache);
             launch("a-window-takes-turns", &dir, &cache);
             touch(&dir);
-            a_killed_app_leaves_no_helper(&dir, &cache);
+            a_killed_app_leaves_no_helper("a-plugin-hangs", "PLUGIN_FIXTURE_HANG", &dir, &cache);
+            // Without the kept results, the next launch reads the file again.
+            let _ = std::fs::remove_file(cache.join("scan.json"));
+            a_killed_app_leaves_no_helper("a-scan-hangs", "PLUGIN_FIXTURE_LOAD_HANG", &dir, &cache);
             println!("first_use: ok");
         }
     }

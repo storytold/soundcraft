@@ -142,7 +142,7 @@ fn footer(app: &mut SoundApp, ui: &mut egui::Ui, section: &LookSection) {
     ui.horizontal(|ui| {
         let import =
             file_button(ui, "Import…", app.services.pick_open.is_some(), "No file chooser here: import a look with the ui.theme.import command");
-        if import.clicked()
+        if crate::panels::plugin_native::file_dialog_due(app, ui.ctx(), egui::Id::unique("ui.theme.import"), import.clicked())
             && commit_drafts(app, ui.ctx())
             && let Some(pick) = &app.services.pick_open
             && let Some(path) = pick("ui.theme.import", &["json"])
@@ -152,7 +152,7 @@ fn footer(app: &mut SoundApp, ui: &mut egui::Ui, section: &LookSection) {
         }
         let export =
             file_button(ui, "Export…", app.services.pick_save.is_some(), "No file chooser here: export the look with the ui.theme.export command");
-        if export.clicked()
+        if crate::panels::plugin_native::file_dialog_due(app, ui.ctx(), egui::Id::unique("ui.theme.export"), export.clicked())
             && commit_drafts(app, ui.ctx())
             && let Some(pick) = &app.services.pick_save
             && let Some(path) = pick("ui.theme.export", std::path::Path::new("SoundCraft look.json"))
@@ -559,8 +559,8 @@ fn preview_general(p: &egui::Painter, r: Rect, t: &Tokens) {
     p.text(card.center(), Align2::CENTER_CENTER, text("Raised panel"), regular(11.0), t.text);
 }
 
-/// The Tracks list, where Selected rows shows, beside the track headers and lanes, which have selected colours of
-/// their own (`theme::track_backgrounds`).
+/// The Tracks list, where Selected rows shows, beside the track headers, where the selected
+/// track has its name plate lit.
 fn preview_edit(p: &egui::Painter, r: Rect, t: &Tokens) {
     let track = |i: usize| crate::localized_format!("Track {}", i + 1);
     let list = Rect::from_min_size(r.min, vec2(74.0, r.height()));
@@ -570,7 +570,13 @@ fn preview_edit(p: &egui::Painter, r: Rect, t: &Tokens) {
         if i == 1 {
             p.rect_filled(row, 0.0, t.row_selected);
         }
-        p.text(pos2(row.min.x + 6.0, row.center().y), Align2::LEFT_CENTER, track(i), regular(10.0), t.text);
+        p.text(
+            pos2(row.min.x + 6.0, row.center().y),
+            Align2::LEFT_CENTER,
+            track(i),
+            regular(10.0),
+            if i == 1 { t.on_row(t.text, 4.5) } else { t.text },
+        );
     }
     let r = Rect::from_min_max(pos2(list.max.x + 6.0, r.min.y), r.max);
     let header_w = 84.0;
@@ -581,9 +587,19 @@ fn preview_edit(p: &egui::Painter, r: Rect, t: &Tokens) {
         let selected = i == 1;
         let header = Rect::from_min_size(row.min, vec2(header_w, row_h - 1.0));
         let lane = Rect::from_min_max(pos2(header.max.x + 1.0, row.min.y), pos2(row.max.x, row.max.y - 1.0));
-        p.rect_filled(header, 0.0, if selected { t.header_selected } else { t.panel_bg2 });
-        p.rect_filled(lane, 0.0, if selected { t.playlist_alt } else { t.playlist_bg });
-        p.text(pos2(header.min.x + 6.0, header.center().y), Align2::LEFT_CENTER, track(i), regular(10.0), t.text);
+        p.rect_filled(header, 0.0, t.track_head);
+        p.rect_filled(lane, 0.0, t.playlist_bg);
+        if selected {
+            let plate = Rect::from_center_size(header.center(), vec2(header_w - 6.0, 15.0));
+            p.rect(plate, CornerRadius::ZERO, t.name_field_sel, Stroke::new(1.0, t.border), StrokeKind::Inside);
+        }
+        p.text(
+            pos2(header.min.x + 6.0, header.center().y),
+            Align2::LEFT_CENTER,
+            track(i),
+            regular(10.0),
+            if selected { t.name_sel_text } else { t.text },
+        );
         p.line_segment([pos2(r.min.x, row.max.y - 0.5), pos2(r.max.x, row.max.y - 0.5)], Stroke::new(1.0, t.border));
     }
     let lanes = Rect::from_min_max(pos2(r.min.x + header_w + 1.0, r.min.y), r.max);
@@ -1020,6 +1036,29 @@ mod tests {
             let h = customization_window(SoundApp::new(soundcraft_engine::demo::demo_engine(), None, services));
             for button in ["Import…", "Export…"] {
                 assert_eq!(h.get_by_role_and_label(Role::Button, button).accesskit_node().is_disabled(), off, "{button}");
+            }
+        }
+    }
+
+    #[test]
+    fn a_selected_track_and_an_active_group_read_in_the_classic_look() {
+        let _palette = lock_test_palette();
+        let _builtin = BuiltinAfter;
+        let mut app = SoundApp::new(soundcraft_engine::demo::demo_engine(), None, Services::default());
+        let first = app.engine.session().tracks[0].clone();
+        app.run("track.group", json!({"name": "Rhythm", "tracks": [first.id.0]})).unwrap();
+        app.run("edit.select", json!({"tracks": [first.id.0], "exact": true})).unwrap();
+        app.run("ui.theme.look", json!({"id": "craft.classic"})).unwrap();
+        let mut h = customization_window(app);
+        h.state_mut().extra.show_ui_customization = false;
+        for mode in ["light", "dark"] {
+            h.state_mut().run("ui.theme", json!({"mode": mode})).unwrap();
+            h.run_steps(4);
+            let row = crate::theme::Tokens::current().row_selected;
+            for (role, name) in [(Role::Button, first.name.as_str()), (Role::CheckBox, "Rhythm")] {
+                let rect = h.get_by_role_and_label(role, name).rect();
+                assert_eq!(ink_and_fill(&h, name, rect).1, row, "{mode}: `{name}` is on a selected row");
+                assert_reads(&h, name, rect);
             }
         }
     }

@@ -1,13 +1,15 @@
 use super::plugin_menu::{MenuSearch, menu_row};
 use super::routing::{free_bus_name, output_name, output_path_choices, route_name};
+use super::slot_copy::{SlotKind, keyboard};
 use super::slots::{COMPACT_SLOT, Mark, dimmed, empty_slot, level_icon, used_slot};
 use super::{
-    Align2, Rect, Route, Sense, SoundApp, Stroke, StrokeKind, Tokens, Track, TrackId, Ui, db_text, fader, json, pan_knob, pan_text, pos2, regular,
-    text_toggle, vec2,
+    Align2, Rect, Route, Sense, SoundApp, Stroke, StrokeKind, Tokens, Track, TrackId, Ui, db_text, fader_response, json, pan_knob, pan_text, pos2,
+    regular, text_toggle, vec2,
 };
 use crate::controls::EditorUi as _;
 use crate::widgets::show_focus;
 use craft_ui::contract::{Politeness, announce};
+use soundcraft_engine::midi_learn::{Parameter, Target};
 
 fn pre_fader_focus_key(ctx: &egui::Context) -> egui::Id {
     egui::Id::unique(("send-pre-fader-focus", ctx.viewport_id()))
@@ -91,7 +93,7 @@ pub(crate) fn send_slot(app: &mut SoundApp, ui: &mut Ui, track: &Track, slot: us
     if !enabled {
         egui::Popup::close_id(ui.ctx(), egui::Popup::default_response_id(&route_resp));
     }
-    let mark = Mark::Send { letter: (!compact).then_some(letter), pre_fader, muted };
+    let mark = Mark::Send { letter: (!compact).then_some(letter), pre_fader, muted, enabled };
     match &snd {
         Some(s) => {
             let name = output_name(app, &s.target);
@@ -121,6 +123,9 @@ pub(crate) fn send_slot(app: &mut SoundApp, ui: &mut Ui, track: &Track, slot: us
                 ui.painter().rect_stroke(mark_r.shrink(0.5), 1.0, Stroke::new(1.5, t.accent), StrokeKind::Inside);
             }
             show_focus(ui.painter(), level_r, &level_resp);
+            if compact {
+                keyboard(app, ui, &level_resp, SlotKind::Send, id, slot, Some(&name));
+            }
             let level_mute = mute_click(&level_resp);
             if level_mute {
                 let _ = app.run("track.mute_send", json!({"track": id.0, "slot": slot}));
@@ -155,19 +160,32 @@ pub(crate) fn send_slot(app: &mut SoundApp, ui: &mut Ui, track: &Track, slot: us
             };
             let _ = level_resp.clone().on_hover_text(tip);
             if !level_mute {
-                level_resp.context_menu(|ui| send_options_menu(app, ui, id, slot, s, shown_db));
+                crate::app::context_menu(&level_resp, |ui| {
+                    send_options_menu(app, ui, id, slot, s, shown_db);
+                    if !cfg!(target_arch = "wasm32")
+                        && let Route::Bus(bus) = s.target
+                    {
+                        for (label, parameter) in [("Send level", Parameter::SendLevel { slot, bus }), ("Send pan", Parameter::SendPan { slot, bus })]
+                        {
+                            ui.menu_button(crate::localization::text(label), |ui| app.midi_learn_options(ui, Target { track: id, parameter }));
+                        }
+                    }
+                });
             }
         }
-        None => empty_slot(ui.painter(), r, enabled && ui.rect_contains_pointer(r), mark),
+        None => empty_slot(ui, r, enabled && ui.rect_contains_pointer(r), mark),
     }
     if !enabled {
         return;
     }
     show_focus(ui.painter(), route_resp.rect, &route_resp);
-    super::send_drag::drag_and_drop(app, ui, &route_resp, r, crate::SendDrag { track: id, slot }, snd.is_some() && !compact);
+    let name = snd.as_ref().map(|send| output_name(app, &send.target));
+    keyboard(app, ui, &route_resp, SlotKind::Send, id, slot, name.as_deref());
+    super::send_drag::drag_and_drop(app, ui, &route_resp, r, crate::SendDrag { track: id, slot }, name.as_deref().filter(|_| !compact));
     let route_resp = if snd.is_some() && !compact {
         let alt = if ui.ctx().os().is_mac() { "⌥" } else { "Alt+" };
         let tip = crate::localized_format!("Click to change or remove the send · drag to move it · {alt}drag to copy it", alt = alt);
+        let tip = format!("{tip}\n{}", crate::localization::text("Alt+C copies · Alt+V pastes"));
         match pre_fader_description {
             Some(description) => route_resp.on_hover_text(format!("{description}\n{tip}")),
             None => route_resp.on_hover_text(tip),
@@ -332,7 +350,11 @@ fn send_window_contents(app: &mut SoundApp, ctx: &egui::Context) {
                 if destination_channels(app, &send.target) > 1 {
                     let mut pan = send.pan;
                     ui.add_enabled_ui(is_panned(app, id), |ui| {
-                        say_why_off(pan_knob(ui, 32.0, &mut pan, "Send pan (drag; double-click centres)"));
+                        let response = pan_knob(ui, 32.0, &mut pan, "Send pan (drag; double-click centres)");
+                        if let Route::Bus(bus) = send.target {
+                            app.midi_learn_menu(&response, Target { track: id, parameter: Parameter::SendPan { slot, bus } });
+                        }
+                        say_why_off(response);
                     });
                     if (pan - send.pan).abs() > f32::EPSILON {
                         let _ = app.engine.execute_merged(
@@ -348,7 +370,11 @@ fn send_window_contents(app: &mut SoundApp, ctx: &egui::Context) {
                 // Distinct from the strip's "Send A level for <track>" icon and from the slot's "Send level", so a
                 // label query while the window is open still picks one node.
                 let shown_db = app.engine.session().track(id).map_or(send.level_db, |t| displayed_send_db(app, t, slot, send.level_db));
-                if let Some(db) = fader(ui, fr, shown_db, ui.scope_id().with("send_fader"), "Send level fader") {
+                let (response, moved) = fader_response(ui, fr, shown_db, ui.scope_id().with("send_fader"), "Send level fader");
+                if let Route::Bus(bus) = send.target {
+                    app.midi_learn_menu(&response, Target { track: id, parameter: Parameter::SendLevel { slot, bus } });
+                }
+                if let Some(db) = moved {
                     move_send_fader(app, id, slot, db);
                 }
                 let (rr, _) = ui.allocate_exact_size(vec2(64.0, 15.0), Sense::hover());
@@ -384,7 +410,7 @@ fn displayed_send_db(app: &SoundApp, track: &Track, slot: usize, stored: f32) ->
     let id = track.id;
     let grabbed = matches!(app.gesture, Some(crate::Gesture::SendFader { track: lead, slot: held })
         if held == slot && (lead == id || super::carried_members(app, lead, Some(slot)).any(|t| t.id == id)));
-    let overrides = super::fader_overrides_automation(grabbed, track.mixer.automation_mode, app.touched_sends.contains(&(id, slot)))
+    let overrides = super::fader_overrides_automation(grabbed, track.mixer.automation_mode, app.touched_sends.contains_key(&(id, slot)))
         || !app.is_playing() && app.stopped_send_overrides.contains(&(id, slot, super::control_instance(app, id, Some(slot))));
     super::displayed_db(track, &param, stored, app.position(), overrides).clamp(-144.0, 12.0)
 }
@@ -441,7 +467,7 @@ fn linked_levels(app: &SoundApp, id: TrackId, slot: usize, held: bool) -> Vec<se
     let stopped = !app.is_playing();
     super::ridden_members(app, id, Some(slot))
         .filter(|t| !held || !super::carried_members(app, id, Some(slot)).any(|m| m.id == t.id))
-        .filter(|t| t.mixer.automation_mode == soundcraft_model::AutomationMode::Touch || !app.touched_sends.contains(&(t.id, slot)))
+        .filter(|t| t.mixer.automation_mode == soundcraft_model::AutomationMode::Touch || !app.touched_sends.contains_key(&(t.id, slot)))
         .filter(|t| !stopped || !app.stopped_send_overrides.contains(&(t.id, slot, super::control_instance(app, t.id, Some(slot)))))
         .filter_map(|t| {
             let stored = t.mixer.sends.get(slot)?.as_ref()?.level_db;
@@ -1892,5 +1918,46 @@ mod tests {
         crate::theme::set_custom_look(&crate::look::CustomLook::default());
         let ratio = crate::theme::contrast_ratio(ink.expect("the letter"), Color32::BLACK);
         assert!(ratio >= 4.5, "the letter is {ratio:.2} to 1 on its black field");
+    }
+
+    /// Making a track inactive dims the letter of its muted pre-fader send with the rest of the slot; it still reads.
+    #[test]
+    fn a_muted_pre_fader_letter_is_dimmed_on_an_inactive_track() {
+        use egui::{Color32, Shape};
+        let _palette = crate::theme::lock_test_palette();
+        for theme in [crate::theme::ThemeMode::Dark, crate::theme::ThemeMode::Light] {
+            let mut app = SoundApp::new(soundcraft_engine::demo::demo_engine(), None, Services::default());
+            app.ui.theme = theme;
+            app.ui.window = crate::MainWindow::Mix;
+            let kick = app.engine.session().track_by_name("Kick").unwrap().id.0;
+            app.run("mix.new_bus", json!({"name": "Verb"})).unwrap();
+            app.run("mix.send", json!({"track": kick, "slot": 0, "bus": "Verb"})).unwrap();
+            app.run("mix.send_level", json!({"track": kick, "slot": 0, "pre_fader": true, "mute": true})).unwrap();
+            let mut h = Harness::builder().with_context_setup(crate::framework::install_headless).with_size(vec2(1400.0, 1000.0)).build_ui_state(
+                |ui, app: &mut SoundApp| {
+                    app.logic(ui.ctx());
+                    app.ui(ui);
+                },
+                app,
+            );
+            h.run_steps(4);
+            let letter = |h: &Harness<'_, SoundApp>| {
+                let slot = h.get_by_label("a, Send A for Kick").rect();
+                let ink = h.output().shapes.iter().find_map(|s| match &s.shape {
+                    Shape::Text(t) if t.galley.text() == "a" && slot.contains(t.visual_bounding_rect().center()) => {
+                        Some(t.override_text_color.unwrap_or(t.galley.job.sections[0].format.color))
+                    }
+                    _ => None,
+                });
+                ink.expect("the letter")
+            };
+            let active = letter(&h);
+            h.state_mut().run("track.make_inactive", json!({"tracks": [kick], "inactive": true})).unwrap();
+            h.run_steps(4);
+            let inactive = letter(&h);
+            assert_ne!(active, inactive, "{theme:?}");
+            let ratio = crate::theme::contrast_ratio(inactive, Color32::BLACK);
+            assert!(ratio >= 4.5, "{theme:?}: the dimmed letter is {ratio:.2} to 1 on its black field");
+        }
     }
 }

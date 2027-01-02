@@ -91,6 +91,10 @@ pub fn draw(painter: &Painter, r: Rect, name: &str, c: Color32) {
         "play" => {
             solid(painter, &[p(r, 0.26, 0.14), p(r, 0.86, 0.5), p(r, 0.26, 0.86)], r.width() * 0.1, c);
         }
+        "pause" => {
+            painter.rect_filled(Rect::from_min_max(p(r, 0.26, 0.22), p(r, 0.42, 0.78)), 1.0, c);
+            painter.rect_filled(Rect::from_min_max(p(r, 0.58, 0.22), p(r, 0.74, 0.78)), 1.0, c);
+        }
         "stop" => {
             painter.rect_filled(Rect::from_min_max(p(r, 0.2, 0.2), p(r, 0.8, 0.8)), r.width() * 0.08, c);
         }
@@ -124,6 +128,12 @@ pub fn draw(painter: &Painter, r: Rect, name: &str, c: Color32) {
         "zoom" => {
             painter.circle_stroke(p(r, 0.42, 0.42), r.width() * 0.26, s);
             line(painter, vec![p(r, 0.64, 0.64), p(r, 0.84, 0.84)], Stroke::new(s.width * 1.5, c));
+        }
+        "zoom_single" => {
+            painter.circle_stroke(p(r, 0.4, 0.35), r.width() * 0.19, s);
+            painter.line_segment([p(r, 0.53, 0.49), p(r, 0.7, 0.66)], Stroke::new(s.width * 1.6, c));
+            painter.add(Shape::line(vec![p(r, 0.72, 0.61), p(r, 0.72, 0.81), p(r, 0.5, 0.81)], s));
+            painter.add(Shape::convex_polygon(vec![p(r, 0.5, 0.7), p(r, 0.32, 0.81), p(r, 0.5, 0.92)], c, Stroke::NONE));
         }
         "zoom_toggle" => {
             // The corners of a view, around a waveform that fills it.

@@ -41,7 +41,7 @@
 //!   creates third-party plugins itself, synchronously, restores their stored state before the
 //!   first `process`, and drops retired instances at the end of `sync`.
 //!
-//! A built-in insert that plays an impulse response (the IR Reverb with a response loaded, see
+//! A built-in insert that plays an impulse response (the Convolution Reverb with a response loaded, see
 //! [`made_outside`]) is kept off the audio thread the same way, because working a response out
 //! takes far longer than an audio block: the host makes it with [`create_spec_instance`], which
 //! loads the response, and `sync` adopts it. Offline, `sync` loads the response itself.
@@ -93,6 +93,7 @@ pub use path_pdc::PreparedPathPdc;
 mod priority;
 mod routing;
 mod send_automation;
+mod settled;
 pub use send_automation::PreparedSendSession;
 #[cfg(not(target_arch = "wasm32"))]
 mod stream;
@@ -109,8 +110,8 @@ use automation::{
 };
 pub use clips::{clip_gain_bypassed, without_bypassed_gain};
 pub use freeze::{
-    FreezeError, FreezeRender, can_freeze, feeds as freeze_feeds, frozen_source, has_render, plays_render, same_freeze, set_frozen_late,
-    set_frozen_source,
+    FreezeError, FreezeRender, MAX_TAIL_SECS, can_freeze, feeds as freeze_feeds, frozen_source, has_render, plays_render, same_freeze,
+    set_frozen_late, set_frozen_source,
 };
 pub use instances::{
     INSTRUMENT_SLOT, InstanceSpec, NewInstance, PluginFailures, PreparedInstance, TryWaiting, create_instance, create_spec_instance,
@@ -124,10 +125,13 @@ pub use listen::{
 };
 pub use live_midi::{
     AUDITION_QUIET_SECS, AUDITION_RING_CAP_SECS, AUDITION_SILENT, AUDITION_TAIL_SECS, Audition, AuditionEvent, LiveMidi, MAX_MIDI_PORTS, MAX_OWNERS,
-    MONITOR_ARMED_INPUT, MidiPorts, midi_port_bit, midi_thru, monitors_armed_input,
+    MONITOR_ARMED_INPUT, MidiPorts, NO_MIDI_THRU, midi_port_bit, midi_thru, midi_thru_enabled, monitors_armed_input, own_echo,
 };
 pub use meter::{InsertLevels, Late, Loudness, StripMeter};
-pub use midi::{ClipEvent, chase_events, clip_events, delayed_tick, midi_offset, rtp_delay};
+pub use midi::{
+    ClipEvent, MOST_RING_SECS, chase_events, clip_events, delayed_tick, end_note_at, midi_offset, notes_end, notes_ringing_at, notes_ringing_up_to,
+    rtp_delay,
+};
 use midi::{sync_impulse, sync_sample};
 pub use offline::{
     Alignment, ClipsRender, MAX_RENDER_SAMPLES, PreFader, PreFaderRender, RangeRender, fold_down_stereo, render_bus, render_clips, render_one_clip,
@@ -144,12 +148,14 @@ use parts::{Offered, bus_channels, new_bus, structure_key};
 pub use priority::{PriorityRefused, lower_audio_priority, raise_audio_priority};
 use routing::{FolderSolo, active_vca, any_solo, processing_order, solo_muted_tracks};
 pub use routing::{
-    can_play_bus, feeds_itself, hears_audio_input, midi_output_muted, plays_its_bus, plays_live_input, reads_bus, returns_behind, solo_mutes,
+    can_play_bus, feeds_itself, hears_audio_input, live_input_start, midi_output_muted, midi_output_muted_fixed, plays_its_bus, plays_live_input,
+    reads_bus, returns_behind, solo_mutes,
 };
+pub use settled::{LiveValues, SETTLED_FLAG, note_settled, settled_flag, settled_flags, settled_values};
 pub use stream::disk_trouble;
 pub use stream::playback_reading;
 #[cfg(not(target_arch = "wasm32"))]
-pub use stream::{MAX_STREAM_CHANNELS, Scan, can_stream, open_streamed_audio, open_streamed_kept, open_streamed_mono};
+pub use stream::{MAX_STREAM_CHANNELS, Scan, can_stream, open_streamed_audio, open_streamed_kept, open_streamed_mono, open_streamed_mono_until};
 pub use stream::{
     OVERVIEW_FRAMES, STREAM_BLOCK, STREAM_CACHE_BLOCKS, STREAM_CACHE_MAX, STREAM_CACHE_MIN, StreamedAudio, cue_streams, hand_over, open_streamed,
     open_streamed_until, prime_streams, read_failures, read_failures_by_source, read_failures_in, read_failures_since, registry_misses,
@@ -216,27 +222,40 @@ pub(crate) struct Wait {
     waited: std::time::Duration,
     /// Whether the log says that the limit was reached.
     warned: bool,
-    /// How often the process had read from files, and when that was last seen to go up.
+    /// How much the process had read from files, and when it was last seen to load something.
     reads: Option<u64>,
     read: Option<std::time::Instant>,
+    /// How much memory it took up at the last sign of loading, or the least since.
+    memory: Option<u64>,
 }
+
+/// How much more memory is a sign of loading: more than what drawing the window makes it go up and down by (some 6 MB).
+const LOADED_BYTES: u64 = 16 << 20;
 
 impl Wait {
     pub(crate) fn new(settle: std::time::Duration, quiet: std::time::Duration, limit: std::time::Duration) -> Self {
-        Wait { settle, quiet, for_files: true, limit, waited: std::time::Duration::ZERO, warned: false, reads: None, read: None }
+        Wait { settle, quiet, for_files: true, limit, waited: std::time::Duration::ZERO, warned: false, reads: None, read: None, memory: None }
     }
 
     /// Files read from now on count.
     pub(crate) fn watch_files(&mut self) {
         self.reads = soundcraft_vst3_host::reads_of_process();
+        self.memory = soundcraft_vst3_host::memory_of_process();
+        // Where memory is counted, a file that the system still had in it isn't, and a plugin's second copy may load into
+        // what the first let go of. So making the plugins counts as loading there, as it nearly always does on Windows.
+        self.read = self.memory.map(|_| std::time::Instant::now());
     }
 
     /// Whether a wait that began at `round` goes on.
     fn goes_on(&mut self, round: std::time::Instant) -> bool {
         let reads = soundcraft_vst3_host::reads_of_process();
-        if reads != self.reads {
+        let memory = soundcraft_vst3_host::memory_of_process();
+        let grew = memory.zip(self.memory).is_some_and(|(now, before)| now >= before.saturating_add(LOADED_BYTES));
+        if reads != self.reads || grew {
             (self.reads, self.read) = (reads, Some(std::time::Instant::now()));
+            self.memory = memory;
         }
+        self.memory = self.memory.min(memory);
         match self.read.filter(|_| self.for_files) {
             Some(read) => read.max(round).elapsed() < self.quiet,
             None => round.elapsed() < self.settle,
@@ -425,7 +444,8 @@ pub struct MixEngine {
     pub monitor_only: bool,
     /// Recording: plug-ins see a recording transport. Input-monitored tracks hear their input;
     /// record-armed tracks do too with Options > Monitor Input on Record-Enabled Tracks, and are
-    /// silent where they record with it off (see `punch`).
+    /// silent where they record with it off (see `punch`), except the audio tracks of a
+    /// [`Self::midi_only`] pass.
     pub recording: bool,
     /// Recording into this range (a punch with pre/post-roll). Record-armed tracks play their clips
     /// before and after it and never the take it replaces inside it: with Options > Monitor Input
@@ -435,6 +455,9 @@ pub struct MixEngine {
     /// naturally into the punch. `None`: they hear their input for the whole
     /// recording with the option on, and are silent with it off (input captured, never the old take).
     pub punch: Option<Range>,
+    /// The record pass records MIDI only (no audio track is punched in): record-armed audio tracks
+    /// play their clips as during playback instead of hearing their input.
+    pub midi_only: bool,
     /// Mix the metronome (Options > Click) into the output. Playback turns this on; offline renders
     /// (bounces, stems, exports) leave it off so the click is never printed into a file.
     pub metronome: bool,
@@ -632,6 +655,7 @@ impl MixEngine {
             audition_lost: false,
             monitor_only: false,
             recording: false,
+            midi_only: false,
             punch: None,
             metronome: false,
             external: false,
@@ -703,6 +727,17 @@ impl MixEngine {
         }
         self.unload.extend_from_slice(slots);
         self.synced = (usize::MAX, usize::MAX, usize::MAX);
+    }
+
+    /// Sends a plugin its own value of a parameter the session no longer stores. A plugin whose
+    /// window shares its values with this instance can have one that was set and undone before the
+    /// next block, so no session this engine rendered held it. Does not allocate.
+    pub fn give_own(&mut self, track: TrackId, slot: usize, id: &str) {
+        let Some(strip) = self.strips.get_mut(&track) else { return };
+        let live = if slot == INSTRUMENT_SLOT { strip.instrument.as_mut() } else { strip.plugins.get_mut(slot).and_then(Option::as_mut) };
+        if let Some(live) = live {
+            strip::give_own(live, id);
+        }
     }
 
     /// Sends the value `s` stores for a parameter to its plugin again in the next block. A plugin that
@@ -868,7 +903,7 @@ impl MixEngine {
                     i.retried = true;
                 }
             }
-            s.held.fill(0);
+            s.held.clear();
             s.chase = true;
             s.forget_faders();
             s.live.clear();
@@ -891,6 +926,20 @@ impl MixEngine {
         self.main_meter.reset_levels();
         self.listen.reset();
         self.fresh = true;
+    }
+
+    /// Start playback at `pos` from a stopped transport without [`Self::reset`]: the instruments
+    /// are not silenced and the notes played live go on sounding, as do the plugins. A record
+    /// pass that the first note played starts this way, with that key still down. The rest is as
+    /// after a seek to `pos`: clip notes are chased from there and faders start at their level.
+    pub fn start_at(&mut self, pos: Samples) {
+        for s in self.strips.values_mut() {
+            s.chase = true;
+            s.forget_faders();
+            (s.running, s.joins_frozen, s.held_latency) = (false, false, 0);
+        }
+        self.moved_to = pos;
+        self.last_end = pos;
     }
 
     /// While stopped: lets one hosted plugin that isn't processing start ([`Plugin::start_ahead`]), whether
@@ -1116,6 +1165,35 @@ impl MixEngine {
         }
     }
 
+    /// Lets every plugin that asked for it apply its own parameter changes without processing any
+    /// audio (`Plugin::flush`, CLAP `request_flush`): what a plugin that `render` does not process
+    /// needs (nothing is rendered, or it is bypassed or inactive). A plugin processed since the
+    /// last call is left alone, as processing answers its request. Audio thread, at most once per
+    /// callback; no allocation, never blocks (at most a `try_lock` on a CLAP plugin's editor-edit
+    /// queue). Call it outside `render` (which takes strips out of the map while it runs). Covers
+    /// the instruments and inserts of every track, aux and master strip.
+    pub fn flush_requested(&mut self) {
+        for strip in self.strips.values_mut() {
+            strip.flush_plugins();
+        }
+    }
+
+    /// Sends each hosted (third-party) insert's stored parameter values to its plugin where they
+    /// changed since the last send. `render` does that only for the inserts it processes; a host
+    /// calls this after it swaps sessions so that the others follow an Undo or a control too, as
+    /// their own editor may have moved them since (see [`MixEngine::flush_requested`]). `pos` is
+    /// where automation is read. Call it after [`MixEngine::ensure_synced`] with the same session.
+    /// Instruments are left out: edits in their editors are not written back to their stored
+    /// values. Built-in inserts are left out too: they have no editor to reconcile and get their
+    /// values from `render`, at the position it plays from.
+    pub fn apply_insert_params(&mut self, s: &Session, pos: Samples) {
+        for t in &s.tracks {
+            if let Some(strip) = self.strips.get_mut(&t.id) {
+                strip.apply_insert_params(t, pos);
+            }
+        }
+    }
+
     /// Bring plugin instances in line with the session (creates/destroys as needed). Allocates;
     /// call outside the realtime thread when the document changes, or let `render` do it.
     pub fn sync(&mut self, s: &Session) {
@@ -1139,6 +1217,7 @@ impl MixEngine {
             mb,
             external: self.external,
             offline: self.offline,
+            session: s,
             adopt: &mut self.adopt,
             unload: &self.unload,
             retired: &mut self.retired,
@@ -1244,7 +1323,7 @@ impl MixEngine {
                 cx.offered.hand_back_sample(strip.sample_source.take());
                 // The notes sounding went with the old instance: the new one is struck with the
                 // clip notes held where it starts, and given their controllers, as after a seek.
-                strip.held.fill(0);
+                strip.held.clear();
                 strip.chase = true;
             }
             sync_sample(t.id, strip, want, s, cx.offered);
@@ -1458,7 +1537,7 @@ impl MixEngine {
 
     /// Where record-armed tracks hear their input in the block of `frames` at `pos`.
     fn armed_input(&self, pos: Samples, frames: usize) -> ArmedInput {
-        ArmedInput::of_block(self.recording, self.punch, pos, frames)
+        ArmedInput::of_block(self.recording && !self.midi_only, self.punch, pos, frames)
     }
 
     /// Render `frames` (≤ max_block) samples starting at `pos` into `out` (≥ 2 channels).
@@ -1487,7 +1566,7 @@ impl MixEngine {
             self.solo_muted.iter_mut().for_each(|muted| *muted = false);
         }
         let main_device = self.main_device_outputs(self.device_channels);
-        self.listen.armed_hear = self.monitor_only || self.recording;
+        self.listen.armed_hear = self.monitor_only || (self.recording && !self.midi_only);
         self.listen.begin(s, &self.folder_solo, frames, (self.device_channels, main_device), self.lfe_lowpass_hz);
         // In AFL and PFL (and while what was listened fades out) the strips keep their pre-fader
         // signal lined up, so PFL, or a switch to it, finds it ready.
@@ -1533,7 +1612,7 @@ impl MixEngine {
             for (i, st) in &work {
                 if let Some(t) = s.tracks.get(*i)
                     && st.listening
-                    && !strip::listens(s, t, live_in.monitor_only || live_in.recording)
+                    && !strip::listens(s, t, live_in.armed_listens())
                 {
                     p.forget_track(t.id);
                 }
@@ -1667,6 +1746,7 @@ impl MixEngine {
             audition_lost: self.audition_lost,
             monitor_only: self.monitor_only,
             recording: self.recording,
+            midi_only: self.midi_only,
             armed_input,
             bus_pos,
         }
@@ -1685,7 +1765,7 @@ impl MixEngine {
                     if let Some(i) = &mut st.instrument {
                         i.plugin.all_notes_off();
                     }
-                    st.held.fill(0);
+                    st.held.clear();
                     st.chase = true;
                     st.live.clear();
                     st.forget_faders();
@@ -1782,6 +1862,17 @@ impl MixEngine {
         true
     }
 
+    fn track_pdc_latency(&self, pdc: bool, work: &[(usize, Strip)]) -> usize {
+        if !pdc {
+            return 0;
+        }
+        let latency = work.iter().map(|(_, st)| st.latency.max(st.held_latency)).max().unwrap_or(0);
+        // Even when an insert uses up all the parallel wait, Commit's primary
+        // output still waits for the signal through its slower return.
+        let waited = if self.least.commit_wait == 0 { latency } else { latency.saturating_add(self.least.commit_wait).min(strip::MAX_LATENCY) };
+        waited.max(self.least.tracks)
+    }
+
     /// Delay compensation for the independent strips (`work`), then route them back into the engine.
     fn compensate_delay(&mut self, s: &Session, work: &mut Vec<(usize, Strip)>, blk: Block, prepared: Option<&[send_automation::TrackValidity]>) {
         let frames = blk.frames;
@@ -1798,7 +1889,7 @@ impl MixEngine {
                 }
             }
         }
-        let lmax_t = if pdc { work.iter().map(|(_, st)| st.latency.max(st.held_latency)).max().unwrap_or(0).max(self.least.tracks) } else { 0 };
+        let lmax_t = self.track_pdc_latency(pdc, work);
         // An inactive return isn't rendered: its strip keeps the latency it had last, which nothing waits for.
         let returns = self.strips.iter().filter(|(id, _)| s.track(**id).is_some_and(|t| is_live(t) && self.plays_bus(s, t)));
         let lmax_a = if pdc { returns.map(|(_, st)| st.latency.max(st.held_latency)).max().unwrap_or(0).max(self.least.auxes) } else { 0 };
@@ -1983,6 +2074,9 @@ impl MixEngine {
                 }
                 strip.readings = meter::InsertReadings::default();
                 for (i, ins) in t.mixer.inserts.iter().enumerate() {
+                    if let Some(at) = strip.insert_ages.get_mut(i) {
+                        *at = age;
+                    }
                     if let (Some(ins), Some(Some(slot))) = (ins, strip.plugins.get_mut(i)) {
                         if !slot.plays(ins) {
                             if strip::is_watched(strip.watched, i) && slot.is_bypassed(ins) {
@@ -2002,7 +2096,7 @@ impl MixEngine {
                                 *levels = InsertLevels { before, after: meter::insert_peaks(&strip.buf, frames) };
                             }
                             age = age.delayed(ran.latency);
-                            strip.readings.note_reduction(i, ran.gain_reduction_db);
+                            strip.readings.note_reduction(i, ran.gain_reduction_db, ran.least_reduction_db);
                         }
                     }
                 }
@@ -2014,7 +2108,7 @@ impl MixEngine {
                 let m = self.meters.entry(t.id).or_default();
                 m.measure(&self.main, frames, &strip.readings);
                 m.plugin_failures = strip.failures;
-                m.late = Late { fader: clock.late(), ..Late::default() };
+                m.late = Late { fader: clock.late(), inserts: strip.insert_ages.map(|age| blk.clock(age).late()), ..Late::default() };
             }
         }
     }
@@ -2259,7 +2353,8 @@ impl MixEngine {
     /// aux, the earliest of those. Each aux on the way adds the aux's alignment with the other
     /// auxes for what it plays after its fader (its output and post-fader sends), but only its own
     /// latency for a pre-fader send, which is tapped before the alignment. A way through an aux
-    /// returns a different (wet) signal later, so it never moves the dry copy. Passes until
+    /// returns a different (wet) signal later, so it never moves the dry copy. A track that can't
+    /// hear its input has no time: nothing asks for it, and only auxes are on the way. Passes until
     /// nothing changes, at most one per track; no allocation.
     fn find_on_main(&mut self, s: &Session) {
         let mut at = std::mem::take(&mut self.on_main);
@@ -2300,15 +2395,15 @@ impl MixEngine {
         let silenced = |i: usize, t: &Track| {
             heed_silence && (t.mixer.mute || self.solo_muted.get(i).copied().unwrap_or(false) || active_vca(s, t).is_some_and(|vca| vca.mixer.mute))
         };
+        let counts = |t: &Track| is_live(t) && (is_aux(t) || strip::may_hear_input(s, t));
         for (i, (at, t)) in at.iter_mut().zip(&s.tracks).enumerate() {
-            *at =
-                if is_live(t) { audible_routes(s, t, silenced(i, t)).filter(|(r, _)| main_like(r)).map(|(_, pre)| own(t, pre)).min() } else { None };
+            *at = if counts(t) { audible_routes(s, t, silenced(i, t)).filter(|(r, _)| main_like(r)).map(|(_, pre)| own(t, pre)).min() } else { None };
         }
         for _ in 0..s.tracks.len() {
             let mut changed = false;
             for i in 0..at.len().min(s.tracks.len()) {
                 // A track that plays on the main mix directly keeps its own time.
-                let Some(t) = s.tracks.get(i).filter(|t| is_live(t) && !audible_routes(s, t, silenced(i, t)).any(|(r, _)| main_like(r))) else {
+                let Some(t) = s.tracks.get(i).filter(|t| counts(t) && !audible_routes(s, t, silenced(i, t)).any(|(r, _)| main_like(r))) else {
                     continue;
                 };
                 let via = audible_routes(s, t, silenced(i, t))
@@ -2515,6 +2610,7 @@ impl MixEngine {
             fader: strip.clock.late(),
             pre_fader_sends: blk.clock(strip.send_pre_age).late(),
             post_fader_sends: blk.clock(strip.send_post_age).late(),
+            inserts: strip.insert_ages.map(|age| blk.clock(age).late()),
         };
         let src_fmt = strip_format(t, strip.buf.len());
         let law = self.pan_law;
@@ -2801,16 +2897,21 @@ impl MixEngine {
                     send_automation::apply_mono_stereo(src, span, &mut *dst, gain, law, clock, pan, mute);
                     continue;
                 }
+                // Keep gated and potentially filtered sends on the general path.
+                if mute.is_none()
+                    && (lfe_hz <= 0.0 || (snd.surround.is_none() && !snd.follow_main_pan))
+                    && add_matching_send(src, src_fmt, dst, dst_fmt, span.clone(), gain)
+                {
+                    continue;
+                }
                 // Mono sends use the send's own pan; stereo sends go straight to L/R.
                 let stereo = if src.len() == 1 { [snd.pan, 0.0] } else { [-1.0, 1.0] };
                 let surround = snd.surround.as_ref().or(if snd.follow_main_pan { t.mixer.surround.as_ref() } else { None });
                 let spec = PanSpec { stereo, surround };
                 // With the session's LFE low-pass on, the panner's LFE send goes through it apart.
                 let lfe_send = (lfe_hz > 0.0).then(|| lfe::split(src_fmt, src.len(), dst_fmt, dst.len(), &spec, law)).flatten();
-                let m = match &lfe_send {
-                    Some(split) => split.rest,
-                    None => build_matrix(src_fmt, src.len(), dst_fmt, dst.len(), &spec, law),
-                };
+                let whole = || build_matrix(src_fmt, src.len(), dst_fmt, dst.len(), &spec, law);
+                let m = lfe_send.as_ref().map_or_else(whole, |split| split.rest);
                 let filtered = match (&lfe_send, strip.lfe.sends.get_mut(i)) {
                     (Some(split), Some(feed)) => {
                         feed.aim(route_number(&snd.target));
@@ -2897,6 +2998,30 @@ pub(crate) fn has_strip(t: &Track) -> bool {
 /// basic folder pass no audio at all.
 pub fn has_pan_and_sends(kind: TrackKind) -> bool {
     !matches!(kind, TrackKind::Master | TrackKind::Vca | TrackKind::BasicFolder)
+}
+
+/// Stereo sends are hard left/right and wider equal layouts map channel for
+/// channel. Return false when the send still needs a conversion matrix.
+fn add_matching_send(
+    src: &[Vec<f32>],
+    src_fmt: ChannelFormat,
+    dst: &mut [Vec<f32>],
+    dst_fmt: ChannelFormat,
+    span: std::ops::Range<usize>,
+    gain: f32,
+) -> bool {
+    if src.len() != dst.len() || src_fmt != dst_fmt || !(src.len() > 2 || (src.len() == 2 && src_fmt == ChannelFormat::Stereo)) {
+        return false;
+    }
+    for (input, output) in src.iter().zip(dst.iter_mut()).take(MAX_CHANNELS) {
+        if let (Some(input), Some(output)) = (input.get(span.clone()), output.get_mut(span.clone())) {
+            for (x, y) in input.iter().zip(output) {
+                // Match the matrix accumulator, including signed zero.
+                *y += 0.0 + *x * gain;
+            }
+        }
+    }
+    true
 }
 
 /// Whether a send waits as a track output to the main mix or an output path does.
