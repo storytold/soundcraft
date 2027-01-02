@@ -332,7 +332,7 @@ pub(crate) fn open(e: &mut Engine, left: &Leftover) -> Result<Value> {
     // A scoped save can leave the document clean with only its autosave
     // confirmed. Switching to another recovery does not confirm that save.
     let keep_current = e.needs_recovery_copy();
-    let (missing, kept) = claim.recover(e)?;
+    let (missing, kept) = claim.recover(e)?.with_status();
     e.recovery.recovered = keep_current;
     keep_changes(e);
     e.recovery.recovered = e.recovery.keeper == Keeper::Commands;
@@ -354,6 +354,7 @@ pub fn opened(e: &Engine, left: &Leftover, missing: &[String], kept: Option<Plan
         PlanKept::NotListed => "a take is in a folder that isn't one of the Media Folders: add it, then recover this again",
         PlanKept::CatalogOff => "a take is in a Media Folder and the Media Catalog is off: turn it on, then recover this again",
         PlanKept::SessionAway => "a take in the session's folder couldn't be read: connect the drive it is on, then recover this again",
+        PlanKept::MidiUnread => "recorded MIDI couldn't be read: it stays on disk for a later recovery",
         PlanKept::Unreadable => "the note about a take that was being recorded can't be read: its audio stays where it was recorded",
     });
     json!({"name": e.session().name, "path": e.path, "tracks": e.session().tracks.len(), "missing": missing,

@@ -2,7 +2,10 @@
 //! record pass into MIDI clips.
 
 use super::{Range, Samples, SoundApp, json};
-use soundcraft_engine::io::{MidiPass, MidiRecordInput, MidiTakeBuilder, MidiTakeData, MidiTakeEvent, MidiTakePart};
+use soundcraft_engine::io::{
+    DroppedMidi, MidiPass, MidiRecording, MidiTakeBuilder, MidiTakeData, MidiTakeEvent, MidiTakePlace, MidiTakePoint, MidiTakeSpan, MidiTakeTracks,
+    PASS_START, pass_with_known_stop,
+};
 use soundcraft_midi::Note;
 use soundcraft_model::TrackId;
 use soundcraft_playback::midi::{MidiFeed, MidiInputs, RecordedMidi, RetroMidi};
@@ -404,6 +407,10 @@ impl SoundApp {
         self.midi_take.clear();
         self.midi_take_lost = 0;
         self.midi_take_inputs.clear();
+        // Nor does a recovery bring it back.
+        if let Some(w) = self.autosaver.as_ref().filter(|_| std::mem::take(&mut self.midi_playhead.kept)) {
+            w.midi_placed();
+        }
     }
 
     /// During a record pass, follow the MIDI and instrument tracks put in or taken out of record,
@@ -480,27 +487,22 @@ impl SoundApp {
         self.midi_take_inputs.retain(|input| {
             let on = goes_on(input.track(), input.route(), &mut changes.input_ended);
             if !on {
-                ended_from_start.push(MidiTakeSpan {
-                    track: input.track(),
-                    input: input.clone(),
-                    from: None,
-                    to: Some(now),
-                    sounding: PASS_START,
-                    heard: Vec::new(),
-                });
+                ended_from_start.push(MidiTakeSpan { input: input.clone(), from: None, to: Some(now), sounding: PASS_START, heard: Vec::new() });
             }
             on
         });
+        let mut changed = !ended_from_start.is_empty();
         for span in changes.spans.iter_mut().filter(|s| s.to.is_none()) {
-            if !goes_on(span.track, span.input.route(), &mut changes.input_ended) {
+            if !goes_on(span.input.track(), span.input.route(), &mut changes.input_ended) {
                 span.to = Some(now);
+                changed = true;
             }
         }
         changes.spans.extend(ended_from_start);
         for input in live {
             let track = input.track();
             let recording =
-                self.midi_take_inputs.iter().any(|i| i.track() == track) || changes.spans.iter().any(|s| s.track == track && s.to.is_none());
+                self.midi_take_inputs.iter().any(|i| i.track() == track) || changes.spans.iter().any(|s| s.input.track() == track && s.to.is_none());
             if !recording && !changes.input_ended.contains(&track) {
                 if owed {
                     // Taken up once the engine has answered: say so, once.
@@ -513,8 +515,12 @@ impl SoundApp {
                     continue;
                 }
                 let (sounding, heard) = changes.sounding.iter().find(|s| s.track == track).map_or((now, Vec::new()), |s| (s.since, s.inputs.clone()));
-                changes.spans.push(MidiTakeSpan { track, input, from: Some(now), to: None, sounding, heard });
+                changes.spans.push(MidiTakeSpan { input, from: Some(now), to: None, sounding, heard });
+                changed = true;
             }
+        }
+        if changed {
+            self.autosave_midi_changes();
         }
         // On a short post-roll the player must stay open until the last
         // punched MIDI has been heard, even if it was armed during the pass.
@@ -555,20 +561,22 @@ impl SoundApp {
     /// clip over the loop). These are the tracks the end of the pass waited for
     /// ([`Self::end_midi_pass`]). The pass is one undo step. `with_audio`: audio takes of this
     /// pass already made its undo step. `confirmed`: the audio engine said it had written down everything
-    /// played up to the stop ([`Self::await_midi_capture`]). `pass`: whether it was a loop pass,
+    /// played up to the stop ([`Self::await_midi_capture`]). `place`: its range, with the lead-in of a pass punched in before a
+    /// loop that was playing, and its pass: whether it was a loop pass,
     /// and where that stopped inside the loop; keys still down end there. `limit`: the punch-out,
     /// past which a pass in a line keeps nothing ([`span_keeping_captured`]). Returns how many
     /// clips, and what to tell the user when the take is not complete.
     pub(crate) fn finish_midi_take(
         &mut self,
-        range: Range,
         limit: Option<Samples>,
         with_audio: bool,
         confirmed: bool,
-        pass: MidiPass,
+        place: MidiTakePlace,
     ) -> (usize, Option<String>) {
+        let MidiTakePlace { lead_in, range, pass } = place;
         let Some(m) = &self.midi_inputs else { return (0, None) };
         let feed = m.feed();
+        let (known, known_sysex) = (self.midi_take.len(), self.midi_take_sysex.messages.len());
         feed.take_recorded_sysex(&mut self.midi_take, &mut self.midi_take_sysex);
         // Events the audio thread could not hand over (this thread fell behind).
         let uncollected = self.midi_take_lost.saturating_add(u64::from(feed.take_recorded_lost()));
@@ -589,92 +597,30 @@ impl SoundApp {
         let range = span_keeping_captured(range, pass, limit, &events);
         let inputs = std::mem::take(&mut self.midi_take_inputs);
         let sysex = std::mem::take(&mut self.midi_take_sysex);
-        let data = MidiTakeData { events: &events, sysex: &sysex.messages };
-        let take = soundcraft_engine::io::add_midi_take(&mut self.engine, range, pass, data, &devices, &inputs, with_audio);
-        let (mut clips, mut gaps) = (take.clips.len(), take.gaps);
-        // The inputs dropped in what each part of the take keeps: a mark no part keeps names
-        // nothing.
-        let mut dropped = Dropped::default();
-        if !inputs.is_empty() {
-            dropped.merge(dropped_inputs(&events, range, &devices), take.gaps);
-        }
-        let mut made = take.clips;
-        let mut spans = std::mem::take(&mut self.midi_take_changes).spans;
+        let mut tracks = MidiTakeTracks::new(inputs, std::mem::take(&mut self.midi_take_changes).spans);
         // All is written down now: where each change lies among the entries.
-        for span in &mut spans {
-            span.place(&events, &arrived);
-        }
-        match pass {
-            // A pass in a line: each span over its own stretch of the timeline, a clip of its own.
-            MidiPass::Linear => {
-                for span in spans {
-                    let from = span.from.map_or(range.start, |p| p.at.max(range.start).min(range.end));
-                    let part = Range::new(from, span.to.map_or(range.end, |p| p.at.max(from).min(range.end)));
-                    let same_pass = with_audio || clips > 0;
-                    // What arrived after it ended is not its own, wherever that was placed.
-                    let to = span.to.map_or(events.len(), |p| p.entry);
-                    // A span that started during the pass: a key held into it is recorded from
-                    // its start only when the track was sounding it then. What arrived after it
-                    // started was played while it recorded, but the audio engine stamps it with
-                    // the position it rendered up to less its age and the latency, which can be
-                    // before the span's start (at most one callback): it is taken as played at the
-                    // start, so a short note or a controller there is not left out as "before".
-                    // That is the span's own start, not the start of its part: a take that began in
-                    // the pre-roll of a punch pass keeps its entries before the punch range, where
-                    // the take builder treats them as pre-roll.
-                    let held;
-                    let events = match span.from {
-                        Some(start) => {
-                            let own = events.get(start.entry..to).unwrap_or_default().iter().map(|e| MidiTakeEvent { at: e.at.max(start.at), ..*e });
-                            held = [heard_before(&events, &span, &devices), own.collect()].concat();
-                            &held[..]
-                        }
-                        None => events.get(..to).unwrap_or_default(),
-                    };
-                    let input = [span.input];
-                    let data = MidiTakeData { events, sysex: &sysex.messages };
-                    let take = soundcraft_engine::io::add_midi_take(&mut self.engine, part, pass, data, &devices, &input, same_pass);
-                    dropped.merge(dropped_inputs(events, part, &devices), take.gaps);
-                    clips += take.clips.len();
-                    made.extend(take.clips);
-                    gaps = gaps.max(take.gaps);
-                }
-            }
-            // A loop pass goes round the same stretch: a span keeps the entries that arrived while
-            // it was recording, and the marks of the rounds up to its end. A span that ended during
-            // the pass ends the keys still down there, in the round it ended in. The spans of one
-            // track are one clip over the loop.
-            MidiPass::Loop { marked, .. } => {
-                let kept: Vec<Vec<MidiTakeEvent>> = spans.iter().map(|span| loop_span_events(&events, span, &devices)).collect();
-                let parts: Vec<MidiTakePart<'_>> = spans
-                    .iter()
-                    .zip(&kept)
-                    .map(|(span, events)| MidiTakePart {
-                        input: span.input.clone(),
-                        pass: match span.to {
-                            Some(end) => pass_with_known_stop(MidiPass::Loop { stopped: Some(end.at), marked }, uncollected),
-                            None => pass,
-                        },
-                        take: MidiTakeData { events, sysex: &sysex.messages },
-                    })
-                    .collect();
-                let same_pass = with_audio || clips > 0;
-                let take = soundcraft_engine::io::add_midi_recording_parts(&mut self.engine, range, &parts, &devices, same_pass);
-                let mut spans_dropped = Dropped::default();
-                for events in &kept {
-                    spans_dropped.merge(dropped_inputs(events, range, &devices), 0);
-                }
-                dropped.merge(spans_dropped, take.gaps);
-                clips += take.clips.len();
-                gaps = gaps.max(take.gaps);
-                made.extend(take.clips);
-            }
-        }
+        tracks.settle(&events, &arrived, uncollected > 0);
+        let data = MidiTakeData { events: &events, sysex: &sysex.messages };
+        let place = MidiTakePlace { lead_in, range, pass };
+        let take = soundcraft_engine::io::add_midi_pass(&mut self.engine, place, data, &devices, &tracks, with_audio);
+        let (made, gaps, dropped) = (take.clips, take.gaps, take.dropped);
         // Punched out while playing: the next Retrospective Record does not replace the take.
         if self.retro.pass.is_some() {
             self.retro.made.extend_from_slice(&made);
         }
-        (clips, midi_take_problem(gaps, &dropped, uncollected, confirmed, sysex_dropped))
+        if let Some(w) = self.autosaver.as_ref().filter(|_| std::mem::take(&mut self.midi_playhead.kept)) {
+            // What was played since the last frame, too: until the clips are autosaved its file is all there is.
+            let stopped = match pass {
+                // Not known where: the keys still down were held to the end of the loop.
+                MidiPass::Loop { stopped, .. } => stopped.unwrap_or(range.end),
+                MidiPass::Linear => range.end,
+            };
+            w.midi_state(uncollected, matches!(pass, MidiPass::Loop { .. }).then_some(range));
+            w.midi_sysex(sysex.messages.get(known_sysex..).unwrap_or_default().to_vec());
+            w.midi_played(events.get(known..).unwrap_or_default().to_vec(), arrived.get(known..).unwrap_or_default().to_vec(), stopped);
+            w.midi_placed();
+        }
+        (made.len(), midi_take_problem(gaps, &dropped, uncollected, confirmed, sysex_dropped))
     }
 
     /// Work out what the record pass under way has recorded so far on each track that records
@@ -777,6 +723,53 @@ impl SoundApp {
         self.record_start.saturating_sub(self.record_heard_lag).max(0)
     }
 
+    /// Keep what is played in the pass that just started beside the autosave, where a recovery
+    /// finds it after a crash: until Stop it is in no clip.
+    pub(crate) fn autosave_midi_take(&mut self, pass: Option<Samples>) {
+        let looped = loop_of_pass(pass, self.punch, self.record_start, self.play_loop);
+        self.midi_playhead = PassPlayhead { looped, loop_recording: pass.is_some(), told: (0, looped), ..PassPlayhead::default() };
+        if !self.midi_take_inputs.is_empty() {
+            self.begin_midi_autosave();
+        }
+    }
+
+    /// The pass records MIDI: from here on its file beside the autosave gets what is played, and what was before.
+    fn begin_midi_autosave(&mut self) {
+        let (Some(w), Some(m)) = (&self.autosaver, &self.midi_inputs) else { return };
+        if self.autosave_dir.is_none() {
+            return;
+        }
+        let looped = self.midi_playhead.looped;
+        w.begin_midi(MidiRecording {
+            start: self.midi_record_start(),
+            punch: self.punch,
+            looped,
+            devices: device_names(m),
+            inputs: self.midi_take_inputs.clone(),
+        });
+        if self.midi_take_lost > 0 {
+            w.midi_state(self.midi_take_lost, looped);
+        }
+        if !self.midi_take.is_empty() {
+            let events = take_events(&self.midi_take, &feed_devices(m.feed()));
+            w.midi_sysex(self.midi_take_sysex.messages.clone());
+            w.midi_played(events, self.midi_take.iter().map(|e| e.arrived).collect(), self.midi_playhead.last.unwrap_or(self.record_start));
+        }
+        self.midi_playhead.told = (self.midi_take_lost, looped);
+        self.midi_playhead.kept = true;
+    }
+
+    /// Tracks went in or out of record: a recovery goes by the same as Stop. A pass that recorded no MIDI
+    /// before has no file yet.
+    fn autosave_midi_changes(&mut self) {
+        if !self.midi_playhead.kept {
+            self.begin_midi_autosave();
+        }
+        if let Some(w) = self.autosaver.as_ref().filter(|_| self.midi_playhead.kept) {
+            w.midi_tracks(MidiTakeTracks::new(self.midi_take_inputs.clone(), self.midi_take_changes.spans.clone()));
+        }
+    }
+
     /// Open the MIDI inputs once, hand them to the audio engine, and keep following devices that
     /// are plugged in or removed (the status line says when one in use goes away or comes back).
     /// Collects what is played while recording.
@@ -819,10 +812,29 @@ impl SoundApp {
     }
 
     /// Collect into the take what the audio engine wrote down of the current pass so far.
-    fn collect_midi_take(&mut self) {
+    pub(super) fn collect_midi_take(&mut self) {
         let Some(m) = &self.midi_inputs else { return };
-        m.feed().take_recorded_sysex(&mut self.midi_take, &mut self.midi_take_sysex);
+        let (known, known_sysex) = (self.midi_take.len(), self.midi_take_sysex.messages.len());
+        self.midi_playhead.goes_round(self.play_loop);
+        let playhead = self.midi_playhead.collect(
+            &mut self.midi_take,
+            |take| m.feed().take_recorded_sysex(take, &mut self.midi_take_sysex),
+            || self.player.as_ref().map_or(self.engine.transport.position, soundcraft_playback::Player::position),
+        );
         self.midi_take_lost = self.midi_take_lost.saturating_add(u64::from(m.feed().take_recorded_lost()));
+        if let Some(w) = self.autosaver.as_ref().filter(|_| self.midi_playhead.kept) {
+            let state = (self.midi_take_lost, self.midi_playhead.looped);
+            if std::mem::replace(&mut self.midi_playhead.told, state) != state {
+                w.midi_state(state.0, state.1);
+            }
+            let sysex = self.midi_take_sysex.messages.get(known_sysex..).unwrap_or_default();
+            if !sysex.is_empty() {
+                w.midi_sysex(sysex.to_vec());
+            }
+            let new = self.midi_take.get(known..).unwrap_or_default();
+            let events = if new.is_empty() { Vec::new() } else { take_events(new, &feed_devices(m.feed())) };
+            w.midi_played(events, new.iter().map(|e| e.arrived).collect(), playhead);
+        }
         // A take longer than the engine keeps: say so instead of growing without end.
         let most = soundcraft_engine::io::MAX_MIDI_TAKE_EVENTS;
         if self.midi_take.len() > most {
@@ -1098,6 +1110,56 @@ impl SoundApp {
     }
 }
 
+/// Where the playhead of a record pass is, said in the same round of its loop as the newest entry of
+/// the take: a recovery ends the keys still down there.
+#[derive(Default)]
+pub(crate) struct PassPlayhead {
+    /// The loop the pass goes round.
+    looped: Option<Range>,
+    /// That is the one of loop recording: a new start of playback doesn't change it.
+    loop_recording: bool,
+    /// What is played in the pass is kept beside the autosave.
+    kept: bool,
+    /// The events lost and the loop, as the autosave was last told.
+    told: (u64, Option<Range>),
+    last: Option<Samples>,
+    /// The playhead went round and the take has no mark of it yet: that comes with the next entry.
+    ahead: bool,
+}
+
+impl PassPlayhead {
+    /// Playback goes round `playing` now: a pass that isn't loop recording goes with it, as at Stop ([`loop_of_pass`]).
+    fn goes_round(&mut self, playing: Option<Range>) {
+        if !self.loop_recording {
+            self.looped = playing;
+        }
+    }
+
+    /// Take what the audio engine wrote down (`drain`), then read where the playhead is (`position`).
+    /// The engine puts the mark of a new round in the take after the playhead went round, so a position
+    /// read before the entries could be one of the round before. One in a round the take has no mark of
+    /// says nothing about the newest entry's round, except that this was played to its end.
+    fn collect(&mut self, take: &mut Vec<RecordedMidi>, drain: impl FnOnce(&mut Vec<RecordedMidi>), position: impl FnOnce() -> Samples) -> Samples {
+        let known = take.len();
+        drain(take);
+        let now = position();
+        if take.iter().skip(known).any(RecordedMidi::is_wrap) {
+            self.ahead = false;
+        } else if self.last.is_some_and(|last| now < last) {
+            self.ahead = true;
+        }
+        self.last = Some(now);
+        self.looped.filter(|_| self.ahead).map_or(now, |l| l.end)
+    }
+
+    /// The playhead was moved: where it goes on, even further back, is no new round, and the engine puts
+    /// no mark in the take any more for one it went round before.
+    pub(crate) fn located(&mut self) {
+        self.last = None;
+        self.ahead = false;
+    }
+}
+
 /// The recorded entries as the take builder reads them. `devices` names the ports
 /// ([`feed_devices`]). The MIDI Keyboard window's port loses its input when the user closes the
 /// window (`MidiFeed::set_keyboard_open`), which the feed records as such
@@ -1105,26 +1167,7 @@ impl SoundApp {
 /// take is complete ([`MidiTakeEvent::CLOSED`]). Any other loss, on a device port or on the
 /// window's (its queue was full), makes the take incomplete.
 fn take_events(recorded: &[RecordedMidi], devices: &[String]) -> Vec<MidiTakeEvent> {
-    let window = |port: u8| devices.get(usize::from(port)).is_some_and(|n| n == crate::panels::windows::KEYBOARD_PORT);
-    recorded
-        .iter()
-        .map(|e| MidiTakeEvent {
-            at: e.at,
-            device: e.port,
-            status: if e.is_lost() && window(e.port) && e.data1 == RecordedMidi::WINDOW_CLOSED {
-                MidiTakeEvent::CLOSED
-            } else if e.is_lost() {
-                MidiTakeEvent::LOST
-            } else if e.is_wrap() {
-                MidiTakeEvent::WRAP
-            } else {
-                e.status
-            },
-            data1: e.data1,
-            data2: e.data2,
-            echo: e.echo,
-        })
-        .collect()
+    recorded.iter().map(|e| take_event(e, devices)).collect()
 }
 
 /// The names of the devices the entries of a take come from, by [`MidiTakeEvent::device`].
@@ -1226,72 +1269,6 @@ struct Sounding {
     inputs: Vec<(MidiTakePoint, soundcraft_model::Route)>,
 }
 
-/// A MIDI take of one track over part of a record pass, from its input.
-struct MidiTakeSpan {
-    track: TrackId,
-    /// What it records from, with the Input Filter and Input Quantize as they were when it started.
-    input: MidiRecordInput,
-    /// Where it started; `None`: with the pass.
-    from: Option<MidiTakePoint>,
-    /// Where it ended; `None`: with the pass.
-    to: Option<MidiTakePoint>,
-    /// For a span that started during the pass: the moment since which the track played its
-    /// input without a break up to `from`. A key pressed from there and still down at `from`
-    /// sounds there and is recorded from it; one pressed before does not.
-    sounding: MidiTakePoint,
-    /// The inputs the track played through from `sounding` up to `from`, each from the moment it
-    /// did: a key one of them did not take did not sound, or stopped sounding.
-    heard: Vec<(MidiTakePoint, soundcraft_model::Route)>,
-}
-
-impl MidiTakeSpan {
-    /// Once the pass is over and `events` holds the whole take: set the `entry` of each moment of
-    /// this span to the entries that came before it ([`entries_before`]).
-    fn place(&mut self, events: &[MidiTakeEvent], arrived: &[i64]) {
-        let points = self.from.iter_mut().chain(&mut self.to).chain([&mut self.sounding]).chain(self.heard.iter_mut().map(|(point, _)| point));
-        for point in points {
-            point.entry = entries_before(events, arrived, *point);
-        }
-    }
-}
-
-/// A moment of a record pass: where the player heard the playhead, when it was on the MIDI
-/// feed's clock, and how often a loop pass had gone round.
-#[derive(Clone, Copy)]
-struct MidiTakePoint {
-    at: Samples,
-    time: i64,
-    /// How many entries the take held then; once the pass is over, how many came before this
-    /// moment ([`MidiTakeSpan::place`]).
-    entry: usize,
-    wraps: u32,
-}
-
-/// The start of a record pass: before all its entries.
-const PASS_START: MidiTakePoint = MidiTakePoint { at: 0, time: i64::MIN, entry: 0, wraps: 0 };
-
-/// How many entries of the whole take came before the moment `point`: those the take held then,
-/// those up to the last message that had arrived by then though the audio engine wrote it down
-/// later (`arrived`: when each entry arrived), and the marks right after them that were due by
-/// then: of the loop going round, as often as it had, and of input lost by then.
-fn entries_before(events: &[MidiTakeEvent], arrived: &[i64], point: MidiTakePoint) -> usize {
-    let by_then = |i: usize| arrived.get(i).is_some_and(|a| *a <= point.time);
-    let mark = |e: &MidiTakeEvent| matches!(e.status, MidiTakeEvent::WRAP | MidiTakeEvent::LOST);
-    let last = events.iter().enumerate().rposition(|(i, e)| !mark(e) && by_then(i));
-    let mut end = last.map_or(0, |i| i + 1).max(point.entry.min(events.len()));
-    let wraps = usize::try_from(point.wraps).unwrap_or(usize::MAX);
-    let mut marked = events.iter().take(end).filter(|e| e.status == MidiTakeEvent::WRAP).count();
-    while let Some(e) = events.get(end) {
-        match e.status {
-            MidiTakeEvent::WRAP if marked < wraps => marked += 1,
-            MidiTakeEvent::LOST if by_then(end) => {}
-            _ => break,
-        }
-        end += 1;
-    }
-    end
-}
-
 /// Where the player hears the playhead at `pos` with `lag` of output latency, as the entries of
 /// a take are placed, and how often it heard the loop go round, when the playhead went round it
 /// `rounds` times since the pass started or the transport was last moved (`floor`, until the
@@ -1333,105 +1310,6 @@ fn track_sounding(sounding: &mut Vec<Sounding>, session: &soundcraft_model::Sess
     }
 }
 
-/// The entries of the take from where `span`'s track went on sounding its input
-/// ([`MidiTakeSpan::sounding`]) up to the start of `span`, without the keys pressed there that an
-/// input the track played through from then on did not take, as the mixer goes by them: such a
-/// key did not sound through the track, or stopped sounding when the input changed. Nor those
-/// that All Sound Off or All Notes Off on their device and channel ended there. `devices` names
-/// the devices of the entries.
-fn heard_before(events: &[MidiTakeEvent], span: &MidiTakeSpan, devices: &[String]) -> Vec<MidiTakeEvent> {
-    let end = span.from.map_or(0, |p| p.entry).min(events.len());
-    let begin = span.sounding.entry.min(end);
-    // Where each device and channel was last told to end its notes (the two channel mode
-    // messages the mixer acts on).
-    let silenced: std::collections::HashMap<(u8, u8), usize> = events[begin..end]
-        .iter()
-        .enumerate()
-        .filter(|(_, e)| e.status & 0xF0 == 0xB0 && matches!(e.data1 & 0x7F, 120 | 123))
-        .map(|(i, e)| ((e.device, e.status & 0x0F), i))
-        .collect();
-    events[begin..end]
-        .iter()
-        .enumerate()
-        .filter(|(i, e)| {
-            if e.status & 0xF0 != 0x90 || e.data2 & 0x7F == 0 || matches!(e.status, MidiTakeEvent::WRAP | MidiTakeEvent::LOST) {
-                return true;
-            }
-            if silenced.get(&(e.device, e.status & 0x0F)).is_some_and(|off| off > i) {
-                return false;
-            }
-            let at = begin + i;
-            let device = devices.get(usize::from(e.device)).map(String::as_str);
-            // Each input up to the next change; those that ended before the key was pressed do not count.
-            span.heard
-                .iter()
-                .enumerate()
-                .filter(|(k, _)| span.heard.get(k + 1).is_none_or(|(next, _)| next.entry > at))
-                .all(|(_, (_, input))| soundcraft_model::MidiInput::of(input).accepts(device, e.status & 0x0F))
-        })
-        .map(|(_, e)| *e)
-        .collect()
-}
-
-/// The entries of a loop pass that belong to `span`: those that arrived while it recorded, and the
-/// marks of lost input and of the rounds before its end. A key the track was sounding when the
-/// span started and still down then is pressed again there, in the round it started in. When
-/// the loop went round before the span ended and the take has no mark for it yet (it marks a
-/// round with the next entry), the marks it lacks are added, so the keys still down end in the
-/// round the span ended in.
-fn loop_span_events(events: &[MidiTakeEvent], span: &MidiTakeSpan, devices: &[String]) -> Vec<MidiTakeEvent> {
-    let wrap = |at| MidiTakeEvent { at, device: u8::MAX, status: MidiTakeEvent::WRAP, data1: 0, data2: 0, echo: false };
-    let (from, to) = (span.from.map_or(0, |p| p.entry), span.to.map_or(usize::MAX, |p| p.entry));
-    let marker = |e: &MidiTakeEvent| matches!(e.status, MidiTakeEvent::WRAP | MidiTakeEvent::LOST);
-    let mut kept: Vec<MidiTakeEvent> =
-        events.iter().enumerate().filter(|(i, e)| (from..to).contains(i) || (*i < to && marker(e))).map(|(_, e)| *e).collect();
-    if let Some(start) = span.from {
-        let before = events.get(..start.entry).unwrap_or(events);
-        let held = keys_down(&heard_before(events, span, devices));
-        if !held.is_empty() {
-            // After the marks of the rounds up to the start: those the take had then, and those
-            // it wrote after it, or added here when it wrote none.
-            let mut at = before.iter().filter(|e| marker(e)).count();
-            let marked = before.iter().filter(|e| e.status == MidiTakeEvent::WRAP).count();
-            let mut owed = usize::try_from(start.wraps).unwrap_or(usize::MAX).saturating_sub(marked);
-            while owed > 0 && at < kept.len() {
-                owed -= usize::from(kept[at].status == MidiTakeEvent::WRAP);
-                at += 1;
-            }
-            if owed > 0 {
-                kept.extend(std::iter::repeat_n(wrap(start.at), owed));
-                at = kept.len();
-            }
-            kept.splice(at..at, held.into_iter().map(|e| MidiTakeEvent { at: start.at, ..e }));
-        }
-    }
-    if let Some(end) = span.to {
-        let marked = kept.iter().filter(|e| e.status == MidiTakeEvent::WRAP).count();
-        let missing = usize::try_from(end.wraps).unwrap_or(usize::MAX).saturating_sub(marked);
-        kept.extend(std::iter::repeat_n(wrap(end.at), missing));
-    }
-    kept
-}
-
-/// The keys still down after `events`, as the entries that pressed them. Lost input ends the
-/// keys of its device.
-fn keys_down(events: &[MidiTakeEvent]) -> Vec<MidiTakeEvent> {
-    let key = |e: &MidiTakeEvent| (e.device, e.status & 0x0F, e.data1 & 0x7F);
-    let mut down: Vec<MidiTakeEvent> = Vec::new();
-    for e in events {
-        // A loss ends the keys its input held, and so does the MIDI Keyboard window closing.
-        if matches!(e.status, MidiTakeEvent::LOST | MidiTakeEvent::CLOSED) {
-            down.retain(|d| e.device != u8::MAX && e.device != d.device);
-        } else if matches!(e.status & 0xF0, 0x80 | 0x90) {
-            down.retain(|d| key(d) != key(e));
-            if e.status & 0xF0 == 0x90 && e.data2 & 0x7F > 0 {
-                down.push(*e);
-            }
-        }
-    }
-    down
-}
-
 /// Whether the end of a record pass waits for the audio engine's answer: there is an engine
 /// (without one nothing takes MIDI in), and `tracks` MIDI or instrument tracks recorded during
 /// the pass, from its start or from when they were put in record. How many devices are connected at Stop does not count.
@@ -1439,15 +1317,35 @@ fn midi_pass_waits(engine: bool, tracks: usize) -> bool {
     engine && tracks > 0
 }
 
-/// `pass` without the stop position of a loop pass when `uncollected` recorded entries never
-/// reached the take. One of them may be the mark of the loop going round: the stop position
-/// would then be read in the wrong round, and a key held to the stop would end early. Without
-/// it the keys still down are held to the end of the loop.
-fn pass_with_known_stop(pass: MidiPass, uncollected: u64) -> MidiPass {
-    match pass {
-        MidiPass::Loop { marked, .. } if uncollected > 0 => MidiPass::Loop { stopped: None, marked },
-        pass => pass,
-    }
+/// What the audio engine wrote down, as the engine crate takes it (see [`take_events`]).
+fn take_event(e: &RecordedMidi, devices: &[String]) -> MidiTakeEvent {
+    let window = || devices.get(usize::from(e.port)).is_some_and(|n| n == crate::panels::windows::KEYBOARD_PORT);
+    let status = if e.is_lost() && window() && e.data1 == RecordedMidi::WINDOW_CLOSED {
+        MidiTakeEvent::CLOSED
+    } else if e.is_lost() {
+        MidiTakeEvent::LOST
+    } else if e.is_wrap() {
+        MidiTakeEvent::WRAP
+    } else {
+        e.status
+    };
+    MidiTakeEvent { at: e.at, device: e.port, status, data1: e.data1, data2: e.data2, echo: e.echo }
+}
+
+/// The names of the MIDI devices by port.
+fn device_names(m: &MidiInputs) -> Vec<String> {
+    feed_devices(m.feed())
+}
+
+/// The loop a record pass goes round: with loop recording it is `pass` samples long and starts at the
+/// punch-in, after the pre-roll, or without one where the pass `started`. A pass punched in while a
+/// loop was playing goes on round that one (`playing`).
+pub(crate) fn loop_of_pass(pass: Option<Samples>, punch: Option<Range>, started: Samples, playing: Option<Range>) -> Option<Range> {
+    let looped = pass.map(|len| {
+        let start = punch.map_or(started, |range| range.start);
+        Range::new(start, start.saturating_add(len))
+    });
+    looped.or(playing)
 }
 
 /// The loop a loop record pass goes round. With pre-roll the pass starts before it, and the loop is
@@ -1527,59 +1425,12 @@ pub(crate) fn pass_stop(engine: Option<Samples>, ui: Samples) -> Samples {
     engine.map_or(ui, |at| at.max(ui))
 }
 
-/// The inputs whose events were dropped within `range` ([`MidiTakeEvent::LOST`] marks among the
-/// events the take keeps), by their names in `devices`, in the order of their first mark.
-#[derive(Debug, Default, PartialEq, Eq)]
-struct Dropped {
-    /// The inputs named by their marks.
-    names: Vec<String>,
-    /// How many of the marks those are.
-    named: usize,
-    /// A mark for every input (the record queue was full): what every input held ends there.
-    every: bool,
-    /// A part of the take counted more gaps than marks named here.
-    unnamed: bool,
-}
-
-impl Dropped {
-    /// Add what one part of the take kept (`other`), for which the take counted `gaps` gaps.
-    fn merge(&mut self, other: Dropped, gaps: usize) {
-        self.unnamed |= other.unnamed || gaps > other.named;
-        self.named += other.named;
-        self.every |= other.every;
-        for name in other.names {
-            if !self.names.contains(&name) {
-                self.names.push(name);
-            }
-        }
-    }
-}
-
-/// The [`Dropped`] inputs of a take. A mark of an input without a name, or of no single input,
-/// names nothing; one for every input sets `every`. Only the events the take keeps count, as for
-/// its gaps.
-fn dropped_inputs(events: &[MidiTakeEvent], range: Range, devices: &[String]) -> Dropped {
-    let mut out = Dropped::default();
-    let kept = events.iter().take(soundcraft_engine::io::MAX_MIDI_TAKE_EVENTS);
-    for e in kept.filter(|e| e.status == MidiTakeEvent::LOST && e.at >= range.start && e.at < range.end) {
-        if e.device == u8::MAX {
-            out.every = true;
-        } else if let Some(name) = devices.get(usize::from(e.device)).filter(|n| !n.is_empty()) {
-            out.named += 1;
-            if !out.names.contains(name) {
-                out.names.push(name.clone());
-            }
-        }
-    }
-    out
-}
-
 /// What to tell the user about a MIDI take that is not complete: input was dropped at `gaps`
 /// places, some of them on the `dropped` inputs (the notes held on such an input end there; those
 /// on the others do not, unless a mark was for every input), `uncollected` recorded events never
 /// reached this thread, `sysex_dropped` SysEx messages did not make it, or the audio engine did not
 /// confirm the end of the pass (`confirmed` false). `None` for a complete take.
-fn midi_take_problem(gaps: usize, dropped: &Dropped, uncollected: u64, confirmed: bool, sysex_dropped: u32) -> Option<String> {
+pub(super) fn midi_take_problem(gaps: usize, dropped: &DroppedMidi, uncollected: u64, confirmed: bool, sysex_dropped: u32) -> Option<String> {
     let mut problems = Vec::new();
     if gaps > 0 || uncollected > 0 {
         log::warn!(
@@ -1625,11 +1476,12 @@ fn midi_take_problem(gaps: usize, dropped: &Dropped, uncollected: u64, confirmed
 #[cfg(test)]
 mod tests {
     use super::{
-        Dropped, MidiInputs, MidiPass, MidiTakeEvent, PassStop, Range, RecordedMidi, Samples, SoundApp, dropped_inputs, heard_at, midi_pass_waits,
+        MidiInputs, MidiPass, MidiTakeEvent, PassPlayhead, PassStop, Range, RecordedMidi, Samples, SoundApp, heard_at, midi_pass_waits,
         midi_take_problem, midi_take_span, pass_stop, pass_with_known_stop, span_keeping_captured,
     };
     use crate::TransportRequest;
     use serde_json::json;
+    use soundcraft_engine::io::{DroppedMidi, dropped_midi};
     use soundcraft_midi::Sequence;
     use soundcraft_model::{ClipContent, TrackId};
 
@@ -2098,6 +1950,38 @@ mod tests {
         // Also when Stop alone said it.
         app.audio_problem = None;
         assert_eq!(scan(&mut app, &["Keys"]), line);
+    }
+
+    /// The loop goes round while the take is collected, or with a key held and nothing played: the
+    /// playhead noted with the take is never one of another round than its newest entry.
+    #[test]
+    fn the_playhead_noted_with_a_loop_take_is_of_the_round_of_its_newest_entry() {
+        let on_loop = Range { start: 48_000, end: 96_000 };
+        let entry = |at, status| RecordedMidi { at, port: 0, status, data1: 60, data2: 100, arrived: 0, echo: false };
+        let playhead = std::cell::Cell::new(95_000);
+        let mut noted = PassPlayhead { looped: Some(on_loop), ..PassPlayhead::default() };
+        let mut take = Vec::new();
+        assert_eq!(noted.collect(&mut take, |t| t.push(entry(90_000, 0x90)), || playhead.get()), 95_000);
+        // Round it goes, and a key is pressed there, just as the entries are read.
+        let round = |t: &mut Vec<RecordedMidi>| {
+            playhead.set(50_000);
+            t.extend([entry(on_loop.end, RecordedMidi::WRAP), entry(49_000, 0x90)]);
+        };
+        assert_eq!(noted.collect(&mut take, round, || playhead.get()), 50_000);
+        // Round again with the key held and nothing new, for as long as that lasts.
+        for at in [48_500, 70_000] {
+            assert_eq!(noted.collect(&mut take, |_| (), || at), on_loop.end, "the round of that key was played to its end");
+        }
+        let release = |t: &mut Vec<RecordedMidi>| t.extend([entry(on_loop.end, RecordedMidi::WRAP), entry(71_000, 0x80)]);
+        assert_eq!(noted.collect(&mut take, release, || 72_000), 72_000);
+        // The user goes back inside the loop, and once more just after it went round.
+        for back in [55_000, 60_000] {
+            noted.located();
+            for at in [back, back + 1_000] {
+                assert_eq!(noted.collect(&mut take, |_| (), || at), at, "a jump is no round");
+            }
+            assert_eq!(noted.collect(&mut take, |_| (), || 48_500), on_loop.end);
+        }
     }
 
     mod retrospective_record {
@@ -2929,7 +2813,6 @@ mod tests {
             assert_eq!(r["recorded"], 1);
         }
     }
-
     #[test]
     fn the_stop_of_a_loop_pass_is_not_used_when_entries_of_the_take_went_missing() {
         let pass = MidiPass::Loop { stopped: Some(24_000), marked: true };
@@ -3211,7 +3094,8 @@ mod tests {
                 // The window's queue overflowed while its key was down, before the close.
                 Lost::WindowQueue => app.midi_take.insert(1, entry(12_000, window, RecordedMidi::LOST, 0, 0)),
             }
-            let (clips, problem) = app.finish_midi_take(Range::new(0, 96_000), None, false, true, MidiPass::Linear);
+            let (clips, problem) =
+                app.finish_midi_take(None, false, true, super::MidiTakePlace { lead_in: None, range: Range::new(0, 96_000), pass: MidiPass::Linear });
             let clip = app.engine.session().track(keys).unwrap().clips().first().expect("the take made a clip").clone();
             let soundcraft_model::ClipContent::Midi { sequence } = clip.content else { panic!("not a MIDI clip") };
             let notes: Vec<(u8, i64, i64)> = sequence.notes.iter().map(|n| (n.pitch, n.start, n.length)).collect();
@@ -3231,7 +3115,7 @@ mod tests {
 
     #[test]
     fn a_take_whose_end_was_not_confirmed_is_reported_as_incomplete() {
-        let none = Dropped::default();
+        let none = DroppedMidi::default();
         assert_eq!(midi_take_problem(0, &none, 0, true, 0), None, "a complete take has nothing to report");
         // The audio engine never answered: no loss was counted, but the last notes may be missing.
         let unconfirmed = midi_take_problem(0, &none, 0, false, 0).unwrap();
@@ -3245,8 +3129,8 @@ mod tests {
         assert!(sysex.contains("SysEx") && !sysex.contains("notes held"), "{sysex}");
     }
 
-    fn named(names: &[&str], named: usize, every: bool) -> Dropped {
-        Dropped { names: names.iter().map(|n| n.to_string()).collect(), named, every, unnamed: false }
+    fn named(names: &[&str], named: usize, every: bool) -> DroppedMidi {
+        DroppedMidi { names: names.iter().map(|n| n.to_string()).collect(), named, every, unnamed: false }
     }
 
     #[test]
@@ -3280,8 +3164,8 @@ mod tests {
             ev(600, 1, MidiTakeEvent::LOST),
         ];
         // SYN's mark and the every-input one are after the range; device 2 has no name.
-        assert_eq!(dropped_inputs(&events, Range::new(0, 100), &devices), named(&["KB"], 2, false));
-        assert_eq!(dropped_inputs(&events, Range::new(0, 1000), &devices), named(&["KB", "SYN"], 3, true));
+        assert_eq!(dropped_midi(&events, Range::new(0, 100), &devices), named(&["KB"], 2, false));
+        assert_eq!(dropped_midi(&events, Range::new(0, 1000), &devices), named(&["KB", "SYN"], 3, true));
     }
 
     #[test]
@@ -3289,7 +3173,7 @@ mod tests {
         let most = soundcraft_engine::io::MAX_MIDI_TAKE_EVENTS;
         let mut events = vec![MidiTakeEvent { at: 10, device: 0, status: 0x90, data1: 60, data2: 100, echo: false }; most];
         events.push(MidiTakeEvent { at: 20, device: 0, status: MidiTakeEvent::LOST, data1: 0, data2: 0, echo: false });
-        assert_eq!(dropped_inputs(&events, Range::new(0, 100), &["KB".to_string()]), Dropped::default(), "as the take's gaps count them");
+        assert_eq!(dropped_midi(&events, Range::new(0, 100), &["KB".to_string()]), DroppedMidi::default(), "as the take's gaps count them");
     }
 
     /// An app with instrument tracks named `names` on one MIDI device, recording from 0.
@@ -3400,16 +3284,6 @@ mod tests {
         play_to(&mut app, 120_000);
         stop_pass(&mut app);
         assert!(!app.ui.status.contains("was dropped") && !app.ui.status.contains("was lost"), "{}", app.ui.status);
-    }
-
-    /// A key held when the MIDI Keyboard window closes is not down for a span that starts after:
-    /// the close ends it, as a loss would.
-    #[test]
-    fn a_key_released_by_the_keyboard_window_closing_is_not_down_after_it() {
-        let ev = |at, status, data1, data2| MidiTakeEvent { at, device: 0, status, data1, data2, echo: false };
-        let events = [ev(10, 0x90, 60, 100), ev(20, MidiTakeEvent::CLOSED, 0, 0)];
-        assert!(super::keys_down(&events).is_empty());
-        assert_eq!(super::keys_down(&events[..1]).len(), 1);
     }
 
     /// Changing a recording MIDI track's input during a pass ends its take there: what was played
@@ -3587,6 +3461,195 @@ mod tests {
         app.run("edit.select", serde_json::json!({"start": 0, "end": 96_000})).unwrap();
         app.run("transport.record", serde_json::json!({})).unwrap();
         app.handle_transport(0.0);
+    }
+
+    /// Tracks go in and out of record during a pass, or change their input: Recover after a crash makes what Stop
+    /// makes of it, down to what it leaves of the clips that were there.
+    #[test]
+    fn a_recovery_goes_by_the_tracks_put_in_or_out_of_record_as_stop_does() {
+        use soundcraft_model::{Clip, ClipContent};
+        use soundcraft_playback::midi::RecordedMidi;
+        #[derive(Debug)]
+        enum Step {
+            Arm(usize, bool),
+            Safe(usize, bool),
+            Input(usize, &'static str),
+            Key(i64, u8, u8),
+            /// A SysEx message with this byte in it.
+            Sysex(i64, u8),
+            Play(i64),
+            NextRound(i64),
+        }
+        use Step::{Arm, Input, Key, NextRound, Play, Safe, Sysex};
+        let short = |at| [Key(at, 0x90, 60), Key(at + 2_400, 0x80, 60)];
+        // One note before the change and one after it.
+        let around = |change: Vec<Step>| -> Vec<Step> {
+            let before = short(12_000).into_iter().chain([Play(48_000)]);
+            before.chain(change).chain(short(60_000)).chain([Play(80_000)]).collect()
+        };
+        // (loop recording, the tracks in record at the start, what happens, how many clips hold what was played)
+        let mut cases = Vec::new();
+        for looped in [false, true] {
+            cases.push((looped, vec![0], around(vec![Arm(1, true)]), 2));
+            cases.push((looped, vec![0], around(vec![Arm(0, false)]), 1));
+            cases.push((looped, vec![0], around(vec![Arm(1, true), Arm(0, false)]), 2));
+            cases.push((looped, vec![], around(vec![Arm(1, true)]), 1));
+            // SysEx, also from before a track was in record.
+            cases.push((looped, vec![], around(vec![Sysex(47_000, 1), Arm(1, true), Sysex(50_000, 2)]), 1));
+            cases.push((looped, vec![0], around(vec![Input(0, "MIDI:2:Keys")]), 1));
+            // Record Safe takes it out of record, but its take goes on.
+            cases.push((looped, vec![0], around(vec![Safe(0, true)]), 1));
+            let again = vec![Arm(0, false), Key(50_000, 0x90, 64), Key(51_000, 0x80, 64), Play(54_000), Arm(0, true)];
+            cases.push((looped, vec![0], around(again), if looped { 1 } else { 2 }));
+            // A key held as one track goes in and the other out, and one held at the crash. (Without an audio engine Stop
+            // isn't told where in a loop it was, and holds that one to the loop's end.)
+            let held = [Arm(1, true), Play(50_000), Arm(0, false), Play(54_000), Key(56_000, 0x80, 67)];
+            let last = (!looped).then_some(Key(70_000, 0x90, 69));
+            cases.push((looped, vec![0], [Key(20_000, 0x90, 67)].into_iter().chain(around(held.into())).chain(last).collect(), 2));
+        }
+        // The change comes a round later, and the crash another one.
+        let wrap = || Key(96_000, RecordedMidi::WRAP, 0);
+        let rounds = [NextRound(24_000), wrap(), Arm(1, true), Arm(0, false), Key(30_000, 0x90, 62), NextRound(12_000), wrap(), Key(6_000, 0x80, 62)];
+        cases.push((true, vec![0], [Key(60_000, 0x90, 60)].into_iter().chain(rounds).collect(), 2));
+
+        for (looped, armed, steps, recorded) in cases {
+            let case = format!("looped: {looped}, in record: {armed:?}, {steps:?}");
+            let dir = tempfile::tempdir().unwrap();
+            let mut app = recording(&["A", "B"]);
+            app.autosave_dir = Some(dir.path().to_owned());
+            for t in 0..2 {
+                let s = app.engine.session_mut();
+                let (id, track) = (s.new_clip_id(), s.tracks[t].id);
+                let old = soundcraft_midi::Sequence {
+                    notes: vec![soundcraft_midi::Note { start: 3_600, length: 120, pitch: 40, velocity: 100, release_velocity: 64, channel: 0 }],
+                    ..Default::default()
+                };
+                soundcraft_engine::edit::place_clip(s, track, Clip::midi(id, "Old", 0, 120_000, old));
+            }
+            armed.iter().for_each(|t| arm(&mut app, *t, true));
+            app.run("options.loop_record", serde_json::json!({"value": looped})).unwrap();
+            app.run("edit.select", serde_json::json!({"start": 0, "end": if looped { 96_000 } else { 0 }})).unwrap();
+            if armed.is_empty() {
+                // As a pass that records audio alone starts.
+                app.begin_midi_take(Some(0));
+                app.begin_recording(Vec::new(), None);
+            } else {
+                app.run("transport.record", serde_json::json!({})).unwrap();
+            }
+            app.handle_transport(0.0);
+            assert!(app.engine.transport.recording, "{case}: {}", app.ui.status);
+            for step in steps {
+                match step {
+                    Arm(track, on) => arm(&mut app, track, on),
+                    Safe(track, on) => {
+                        let id = app.engine.session().tracks[track].id.0;
+                        app.run("mix.record_safe", serde_json::json!({"tracks": [id], "value": on})).unwrap();
+                    }
+                    Input(track, input) => {
+                        let id = app.engine.session().tracks[track].id.0;
+                        app.run("track.input", serde_json::json!({"tracks": [id], "input": input})).unwrap();
+                    }
+                    Key(..) | Sysex(..) => {
+                        let sysex = app.midi_take_sysex.messages.len();
+                        match step {
+                            Sysex(at, byte) => {
+                                app.midi_take_sysex.messages.push(vec![0xF0, 0x7D, byte, 0xF7]);
+                                entry(&mut app, at, RecordedMidi::SYSEX, u8::try_from(sysex).unwrap());
+                            }
+                            Key(at, status, data1) => entry(&mut app, at, status, data1),
+                            _ => {}
+                        }
+                        // As a frame hands over what it collected.
+                        if let Some(w) = app.autosaver.as_ref().filter(|_| app.midi_playhead.kept) {
+                            let e = *app.midi_take.last().unwrap();
+                            w.midi_sysex(app.midi_take_sysex.messages[sysex..].to_vec());
+                            w.midi_played(super::take_events(&[e], &["Keys".into()]), vec![e.arrived], app.engine.transport.position);
+                        }
+                    }
+                    Play(to) => play_to(&mut app, to),
+                    NextRound(to) => play_round_to(&mut app, to),
+                }
+                app.handle_transport(0.0);
+            }
+            app.autosave_changes();
+            // (where the playhead is gets written down now and then, by the clock of the thread that writes)
+            app.autosaver.as_ref().unwrap().flush().unwrap();
+            std::thread::sleep(std::time::Duration::from_millis(120));
+            app.handle_transport(0.0);
+            app.autosaver.as_ref().unwrap().flush().unwrap();
+            let folder = std::fs::read_dir(dir.path()).unwrap().flatten().map(|d| d.path()).find(|d| d.is_dir()).unwrap();
+            let (_copy, left) = crate::app::playback::tests::left_by_a_crash_now(&folder);
+            let mut next = soundcraft_engine::Engine::default();
+            soundcraft_engine::autosave::recover(&mut next, &left).unwrap();
+            stop_pass(&mut app);
+
+            let clips = |e: &soundcraft_engine::Engine| {
+                let clips = |t: &soundcraft_model::Track| t.clips().iter().map(|c| (c.name.clone(), c.range(), c.content.clone())).collect();
+                e.session().tracks.iter().map(clips).collect::<Vec<Vec<_>>>()
+            };
+            let stopped = clips(&app.engine);
+            let new = |c: &&(String, _, ClipContent)| !c.0.starts_with("Old");
+            assert_eq!(stopped.iter().flatten().filter(new).count(), recorded, "{case}: {stopped:?}");
+            assert_eq!(clips(&next), stopped, "{case}");
+        }
+    }
+
+    /// Record pressed in the pre-roll of Loop Playback: what was played up to the loop is a clip in front of the
+    /// loop's, also when the pass stops before it gets there. Recover after a crash makes the same.
+    #[test]
+    fn a_pass_punched_in_before_a_playing_loop_keeps_what_was_played_up_to_it() {
+        // (the keys: where each is pressed and let go; where the pass stops; the clips it leaves, with their notes)
+        let held = [(57_600, 60_000), (90_000, 100_800), (105_600, 108_000)];
+        let in_loop = (96_000, 192_000, vec![(96_000, 100_800), (105_600, 108_000)]);
+        for ((keys, stop, leaves), wait_for_note) in [
+            (&held[..], 120_000, vec![vec![(57_600, 60_000), (90_000, 96_000)], in_loop.2.clone()]),
+            (&held[..1], 72_000, vec![vec![(57_600, 60_000)]]),
+            (&held[2..], 120_000, vec![vec![(105_600, 108_000)]]),
+        ]
+        .into_iter()
+        .flat_map(|case| [(case.clone(), false), (case, true)])
+        {
+            let dir = tempfile::tempdir().unwrap();
+            let mut app = recording(&["A"]);
+            app.autosave_dir = Some(dir.path().to_owned());
+            arm(&mut app, 0, true);
+            app.run("options.loop_playback", serde_json::json!({"value": true})).unwrap();
+            // (Wait for Note is for a Record from stop: one pressed while playing records as without it)
+            app.run("options.wait_for_note", serde_json::json!({"value": wait_for_note})).unwrap();
+            app.run("edit.select", serde_json::json!({"start": 96_000, "end": 192_000})).unwrap();
+            let edit = &mut app.engine.session_mut().edit;
+            (edit.pre_post_roll, edit.pre_roll) = (true, 48_000);
+            app.run("transport.play", serde_json::json!({})).unwrap();
+            app.handle_transport(0.0);
+            play_to(&mut app, 52_800);
+            app.run("transport.record", serde_json::json!({})).unwrap();
+            app.handle_transport(0.0);
+            assert!(app.engine.transport.recording && app.play_loop == Some(soundcraft_time::Range::new(96_000, 192_000)), "{}", app.ui.status);
+            for (at, status) in keys.iter().flat_map(|(on, off)| [(*on, 0x90), (*off, 0x80)]) {
+                play_to(&mut app, at);
+                entry(&mut app, at, status, 60);
+                let e = *app.midi_take.last().unwrap();
+                let w = app.autosaver.as_ref().unwrap();
+                w.midi_played(super::take_events(&[e], &["Keys".into()]), vec![e.arrived], app.engine.transport.position);
+            }
+            play_to(&mut app, stop);
+            app.autosave_changes();
+            app.autosaver.as_ref().unwrap().flush().unwrap();
+            let folder = std::fs::read_dir(dir.path()).unwrap().flatten().map(|d| d.path()).find(|d| d.is_dir()).unwrap();
+            let (_copy, left) = crate::app::playback::tests::left_by_a_crash_now(&folder);
+            let mut next = soundcraft_engine::Engine::default();
+            soundcraft_engine::autosave::recover(&mut next, &left).unwrap();
+            stop_pass(&mut app);
+
+            assert_eq!(note_spans(&app, 0), leaves, "stopped at {stop}");
+            let clips = clips(&app, 0);
+            assert!(clips.iter().all(|c| c.1 <= 96_000 || (c.0, c.1) == (in_loop.0, in_loop.1)), "{clips:?}");
+            let content =
+                |e: &soundcraft_engine::Engine| e.session().tracks[0].clips().iter().map(|c| (c.start, c.content.clone())).collect::<Vec<_>>();
+            assert_eq!(content(&next), content(&app.engine), "Recover, stopped at {stop}");
+            app.run("edit.undo", serde_json::json!({})).unwrap();
+            assert!(app.engine.session().tracks[0].clips().is_empty(), "one step");
+        }
     }
 
     /// A key still down when its track is taken out of record during a loop pass ends there, in

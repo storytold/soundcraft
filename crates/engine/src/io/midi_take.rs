@@ -1,5 +1,6 @@
 //! MIDI played during a record pass, turned into MIDI clips.
 
+use super::midi_spans::{MidiTakePlace, MidiTakeTracks, add_midi_pass};
 use super::{Clip, ClipContent, Engine, Range, Samples, Session, TrackId, TrackKind};
 use crate::edit::{TimeCtx, add_midi_part};
 use soundcraft_midi::ops::QuantizeOptions;
@@ -90,6 +91,8 @@ pub struct MidiTake {
     /// Places within the pass where input was dropped ([`MidiTakeEvent::LOST`]): the take is
     /// incomplete when this is not zero.
     pub gaps: usize,
+    /// Which inputs those were, for a take placed by [`super::add_midi_tracks`].
+    pub dropped: super::DroppedMidi,
 }
 
 /// Whether a record pass would record MIDI: a record-enabled MIDI or instrument track exists.
@@ -494,7 +497,7 @@ pub fn add_midi_recording(e: &mut Engine, range: Range, events: &[MidiTakeEvent]
 }
 
 /// MIDI input, output, message kinds and Input Quantize captured at the start of a MIDI record pass.
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct MidiRecordInput {
     track: TrackId,
     route: Route,
@@ -748,6 +751,58 @@ pub fn add_midi_recording_parts(e: &mut Engine, range: Range, parts: &[MidiTakeP
     out
 }
 
+/// Where a MIDI record pass goes, settled when it starts: what a recovery needs to turn the events
+/// played before a crash into the clips Stop would have made.
+#[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
+pub struct MidiRecording {
+    pub start: Samples,
+    pub punch: Option<Range>,
+    /// The loop the pass goes round.
+    pub looped: Option<Range>,
+    /// The device names, by [`MidiTakeEvent::device`].
+    pub devices: Vec<String>,
+    /// The tracks in record when it starts.
+    pub inputs: Vec<MidiRecordInput>,
+}
+
+/// Make the clips of a pass that a crash cut off when the playhead was at `playhead`; keys still
+/// down end there. `lost`: some of what was played is in `take` neither itself nor as a mark, so that may be
+/// the mark of the loop going round, and keys still down in a loop are held to its end, as Stop does.
+/// `tracks` are those that recorded it, settled with the same `lost`. `same_pass` as in [`add_midi_recording`].
+pub fn place_midi_recording(
+    e: &mut Engine,
+    plan: &MidiRecording,
+    tracks: &MidiTakeTracks,
+    take: MidiTakeData<'_>,
+    playhead: Samples,
+    lost: bool,
+    same_pass: bool,
+) -> MidiTake {
+    let events = take.events;
+    // The playhead is noted now and then, so the last events can be past it; the range takes them in.
+    // The mark of a round is no event: after a loop that was left, it says nothing of where the pass got to.
+    let played = events.iter().filter(|ev| ev.status != MidiTakeEvent::WRAP);
+    let seen = played.map(|ev| ev.at.saturating_add(1)).fold(playhead, Samples::max);
+    let (range, pass) = match (plan.looped, plan.punch) {
+        (Some(l), _) => {
+            // The playhead goes round before what is heard does: one behind the newest event is in the
+            // next round, and the keys still down were held to the end of this one.
+            let round = events.rsplit(|ev| ev.status == MidiTakeEvent::WRAP).next().unwrap_or_default();
+            let stopped = (!lost && round.last().is_none_or(|ev| ev.at <= playhead)).then_some(playhead);
+            // In front of a loop that was playing it had not gone round yet: it got as far as the last of the two.
+            let before_loop = !lost && plan.punch.is_none() && plan.start < l.start && round.len() == events.len() && seen < l.start;
+            let stopped = if before_loop { Some(seen) } else { stopped };
+            (l, MidiPass::Loop { stopped, marked: true })
+        }
+        // A crash in the pre-roll leaves nothing, as a Stop there does.
+        (None, Some(p)) => (Range { start: p.start, end: p.end.min(seen).max(p.start) }, MidiPass::Linear),
+        (None, None) => (Range { start: plan.start, end: seen }, MidiPass::Linear),
+    };
+    // The loop of loop recording has its pre-roll in front, which records nothing, and is the punch range too.
+    let lead_in = plan.punch.is_none().then_some(plan.start);
+    add_midi_pass(e, MidiTakePlace { lead_in, range, pass }, take, &plan.devices, tracks, same_pass)
+}
+
 /// The largest retrospective take: what Event › Retrospective Record turns into clips at once.
 pub const MAX_RETRO_EVENTS: usize = 16_384;
 
@@ -868,7 +923,6 @@ fn release_keys_still_down(events: &mut Vec<MidiTakeEvent>) {
         events.insert(i + 1, MidiTakeEvent { status: 0x80 | (on.status & 0x0F), data2: 0, ..on });
     }
 }
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -2345,6 +2399,45 @@ mod tests {
         let take = add_midi_recording(&mut e, range, &events, &[], false);
         assert_eq!((take.clips.len(), take.gaps), (1, 1), "the cut is reported");
         assert_eq!(notes_of(&sequence(&e, t, range)).iter().map(|n| n.1).collect::<Vec<_>>(), [60]);
+    }
+
+    /// After a jump back inside the loop, a note from further on doesn't make a key held at the crash any longer.
+    #[test]
+    fn a_jump_back_in_a_loop_pass_leaves_a_key_held_at_a_crash_as_long_as_it_was() {
+        let mut e = Engine::default();
+        let keys = armed(&mut e, "Keys", "none");
+        let on = Range { start: 48_000, end: 96_000 };
+        let plan = MidiRecording { start: on.start, punch: Some(on), looped: Some(on), devices: vec!["Keys".into()], inputs: midi_record_inputs(&e) };
+        // A note late in the loop, a jump back, then a key that is still down at the crash.
+        let events = [ev(90_000, 0, 0x90, 60, 100), ev(92_000, 0, 0x80, 60, 0), ev(72_000, 0, 0x90, 64, 100)];
+        place_midi_recording(
+            &mut e,
+            &plan,
+            &MidiTakeTracks::new(plan.inputs.clone(), Vec::new()),
+            MidiTakeData { events: &events, sysex: &[] },
+            84_000,
+            false,
+            false,
+        );
+        let held: Vec<_> = sequence(&e, keys, on).notes.iter().filter(|n| n.pitch == 64).map(|n| (n.start, n.length)).collect();
+        assert_eq!(held, [(960, 480)]);
+    }
+
+    /// A key is held as its track goes out of record in the pre-roll of a punch, and the crash comes before the
+    /// punch-in: nothing was recorded, as after a Stop there.
+    #[test]
+    fn a_crash_in_the_pre_roll_leaves_nothing_of_a_track_taken_out_of_record_there() {
+        use crate::io::{MidiTakePoint, MidiTakeSpan, PASS_START};
+        let mut e = Engine::default();
+        armed(&mut e, "Keys", "none");
+        let punch = Some(Range { start: 96_000, end: 192_000 });
+        let plan = MidiRecording { start: 48_000, punch, looped: None, devices: vec!["Keys".into()], inputs: midi_record_inputs(&e) };
+        let out = MidiTakePoint { at: 70_000, time: 0, entry: 1, wraps: 0 };
+        let span = MidiTakeSpan { input: plan.inputs[0].clone(), from: None, to: Some(out), sounding: PASS_START, heard: Vec::new() };
+        let tracks = MidiTakeTracks::new(Vec::new(), vec![span]);
+        let made =
+            place_midi_recording(&mut e, &plan, &tracks, MidiTakeData { events: &[ev(60_000, 0, 0x90, 60, 100)], sysex: &[] }, 80_000, false, false);
+        assert!(made.clips.is_empty());
     }
 
     #[test]

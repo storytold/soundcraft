@@ -1148,6 +1148,8 @@ pub struct SoundApp {
     midi_take_sysex: soundcraft_playback::midi::RecordedSysex,
     /// Recorded MIDI events of the current pass that were dropped before they got here.
     midi_take_lost: u64,
+    /// Where the playhead of the current pass is, as noted beside the autosave.
+    midi_playhead: app::PassPlayhead,
     /// What the current pass has recorded so far, as the Edit window draws it.
     midi_preview: app::MidiPreview,
     /// Per-track routes, MIDI outputs and the recording filter captured when this pass started.

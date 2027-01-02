@@ -26,8 +26,7 @@ pub(crate) use audio::InputDriver;
 pub(crate) use audio::{InputWidth, LowLatency, PendingReopen, SignalWatch, Stall, save_left_audio_out};
 pub(crate) use commands::shown_section_text;
 pub(crate) use input::{HeldPress, mix_raw_input};
-pub(crate) use midi::MidiPreview;
-pub(crate) use midi::MidiTakeChanges;
+pub(crate) use midi::{MidiPreview, MidiTakeChanges, PassPlayhead};
 pub(crate) use midi_learn::context_menu;
 pub(crate) use param_touch::ParamTouches;
 pub(crate) use playback::PASS;
@@ -127,6 +126,7 @@ impl SoundApp {
             midi_take: Vec::new(),
             midi_take_sysex: Default::default(),
             midi_take_lost: 0,
+            midi_playhead: PassPlayhead::default(),
             midi_preview: Default::default(),
             retro: RetroBuffer::default(),
             midi_take_inputs: Vec::new(),
