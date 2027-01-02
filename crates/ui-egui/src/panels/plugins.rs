@@ -95,6 +95,7 @@ fn pin(ui: &mut Ui, kept: &mut bool) -> egui::Response {
 /// the reusable or a kept window (#2242), and switches that.
 pub(super) fn plugin_windows(app: &mut SoundApp, ctx: &egui::Context) {
     use crate::plugin_windows::{Role, window_id};
+    super::plugin_native::begin(app, ctx);
     if app.ui.plugin_windows.is_empty() {
         return;
     }
@@ -102,7 +103,7 @@ pub(super) fn plugin_windows(app: &mut SoundApp, ctx: &egui::Context) {
     let mut gone = Vec::new();
     let mut closed = Vec::new();
     // Each window's open menu: its popup layer, which isn't the window's.
-    let mut popups: Vec<(egui::LayerId, (soundcraft_model::TrackId, usize))> = Vec::new();
+    let mut popups = Popups::new();
     // By index: a window's controls may open another window, which joins the end of the list.
     let mut i = 0;
     while let Some(&at) = app.ui.plugin_windows.get(i) {
@@ -146,6 +147,13 @@ pub(super) fn plugin_windows(app: &mut SoundApp, ctx: &egui::Context) {
             None => 540.0,
         } + beside;
         let size = drawn.map_or(egui::vec2(width, 300.0), |(whole, _)| whole + egui::vec2(beside, 0.0));
+        let look = drawn.map_or(crate::skin::Look::Stock, |_| app.ui.plugin_skins.of(&ins.plugin));
+        let view = Contents { at, ins: &ins, info, role, focus_into, drawn, look, listed };
+        if super::plugin_native::on(app, ctx) {
+            let size = if drawn.is_some() { size } else { egui::vec2(width + 60.0, native_height(info, &ins, instrument)) };
+            closed.extend((!super::plugin_native::show(app, ctx, &view, &title, size, &mut popups)).then_some(at));
+            continue;
+        }
         let first = egui::Rect::from_min_size(egui::pos2(ctx.content_rect().width() - 380.0, 120.0), size);
         let mut window = egui::Window::new(title)
             .id(window_id(at))
@@ -205,38 +213,13 @@ pub(super) fn plugin_windows(app: &mut SoundApp, ctx: &egui::Context) {
         if focus_into {
             ctx.move_to_top(egui::LayerId::new(egui::Order::Middle, window_id(at)));
         }
-        let look = drawn.map_or(crate::skin::Look::Stock, |_| app.ui.plugin_skins.of(&ins.plugin));
         // The rows on top reach the window's edges; what is under them has a margin of its own.
         let mut frame = egui::Frame::window(&ctx.global_style()).inner_margin(0.0);
-        if let Some(paint) = crate::skin::backdrop(look).filter(|_| drawn.is_some()) {
+        if let Some(paint) = view.backdrop() {
             frame = frame.fill(paint);
         }
         let mut close = false;
-        let shown = window.frame(frame).show(ctx, |ui| {
-            ui.spacing_mut().item_spacing.y = 0.0;
-            let head = plugin_header::Header { at, info, ins: &ins, skins: drawn.is_some() };
-            close = plugin_header::title_row(app, ui, &head, &mut popups, |app, ui| {
-                keep_toggle(app, ui, at, focus_into);
-            });
-            if !instrument {
-                plugin_header::tool_row(app, ui, &head, &mut popups);
-            }
-            // The rows move the window. A drag on the plugin that misses a control doesn't.
-            let mut under = ui.available_rect_before_wrap();
-            ui.interact(under, ui.scope_id().with("under the header"), egui::Sense::DRAG);
-            if listed {
-                let (list, rest) = under.split_left_right_at_x(under.left() + plugin_header::LIST);
-                plugin_header::preset_list(app, ui, &head, list);
-                under = rest;
-            }
-            let margin = ctx.global_style().spacing.window_margin;
-            let mut body = ui.new_child(egui::UiBuilder::new().id_salt("plugin").max_rect(under - margin));
-            body.set_clip_rect(ui.clip_rect().intersect(under));
-            body.spacing_mut().item_spacing = ctx.global_style().spacing.item_spacing;
-            plugin_body(app, &mut body, &Body { at, info, ins: &ins, drawn, look }, &mut popups);
-            let used = body.min_rect() + margin;
-            ui.allocate_rect(used.union(under.with_max_y(under.top())), egui::Sense::empty());
-        });
+        let shown = window.frame(frame).show(ctx, |ui| close = contents(app, ui, &view, &mut popups));
         super::escape::window(ctx, &shown, &mut open);
         // Focus moved only if the window's body was drawn; otherwise the next frame tries again.
         let body_drawn = shown.as_ref().is_some_and(|w| w.inner.is_some());
@@ -273,7 +256,77 @@ pub(super) fn plugin_windows(app: &mut SoundApp, ctx: &egui::Context) {
         let in_popup = popups.iter().find(|(p, _)| *p == l).map(|(_, at)| *at);
         in_popup.or_else(|| app.ui.plugin_windows.iter().copied().find(|at| window_id(*at) == l.id))
     });
+    let holder = app.native_plugins.focused().or(holder);
     app.ui.plugin_window_focus.holder = holder.filter(|at| app.ui.plugin_windows.contains(at));
+}
+
+/// The height a native window opens with for a plugin without a drawing of its own, rows and margins included. CleanQ's
+/// editor and a list of many parameters are taller than a window inside the main one opens.
+fn native_height(info: &soundcraft_dsp::PluginInfo, ins: &soundcraft_model::Insert, instrument: bool) -> f32 {
+    let list = info.params.len() as f32 * 26.0;
+    let body = match info.view() {
+        Some(soundcraft_dsp::PluginView::CleanQ) => return super::cleanq_editor::SIZE.y + super::cleanq_editor::WINDOW_CHROME.y,
+        Some(_) => 500.0,
+        // The buttons and the picture of the response above the parameters, with a folder chosen.
+        None if !instrument && ins.plugin == super::impulse_window::REVERB => list + 190.0,
+        // With a row of buttons above the parameters, which some plugins have.
+        None => (list + 60.0).clamp(120.0, 480.0),
+    };
+    body + 2.0 * plugin_header::ROW + 24.0
+}
+
+/// What a plugin window shows, in the main window or in one of its own.
+pub(super) struct Contents<'a> {
+    pub at: crate::plugin_windows::Slot,
+    pub ins: &'a soundcraft_model::Insert,
+    pub info: &'static soundcraft_dsp::PluginInfo,
+    pub role: crate::plugin_windows::Role,
+    /// Focus moves into the window in this pass.
+    pub focus_into: bool,
+    drawn: Option<(egui::Vec2, crate::skin::Window)>,
+    look: crate::skin::Look,
+    /// The list of presets stands beside the plugin.
+    listed: bool,
+}
+
+impl Contents<'_> {
+    /// What the plugin's look paints the window with, if not the theme's colour.
+    pub fn backdrop(&self) -> Option<egui::Color32> {
+        crate::skin::backdrop(self.look).filter(|_| self.drawn.is_some())
+    }
+}
+
+/// The plugin windows' open menus: their popup layers, which aren't the windows'.
+pub(super) type Popups = Vec<(egui::LayerId, crate::plugin_windows::Slot)>;
+
+/// Draws the window's inside, to its edges: the rows on top, then the plugin's controls. Whether it was closed.
+pub(super) fn contents(app: &mut SoundApp, ui: &mut Ui, view: &Contents<'_>, popups: &mut Popups) -> bool {
+    let &Contents { at, ins, info, focus_into, drawn, look, listed, .. } = view;
+    let style = ui.ctx().global_style();
+    ui.spacing_mut().item_spacing.y = 0.0;
+    let head = plugin_header::Header { at, info, ins, skins: drawn.is_some() };
+    let close = plugin_header::title_row(app, ui, &head, popups, |app, ui| {
+        keep_toggle(app, ui, at, focus_into);
+    });
+    if at.1 != soundcraft_mix::INSTRUMENT_SLOT {
+        plugin_header::tool_row(app, ui, &head, popups);
+    }
+    // The rows move the window. A drag on the plugin that misses a control doesn't.
+    let mut under = ui.available_rect_before_wrap();
+    ui.interact(under, ui.scope_id().with("under the header"), egui::Sense::DRAG);
+    if listed {
+        let (list, rest) = under.split_left_right_at_x(under.left() + plugin_header::LIST);
+        plugin_header::preset_list(app, ui, &head, list);
+        under = rest;
+    }
+    let margin = style.spacing.window_margin;
+    let mut body = ui.new_child(egui::UiBuilder::new().id_salt("plugin").max_rect(under - margin));
+    body.set_clip_rect(ui.clip_rect().intersect(under));
+    body.spacing_mut().item_spacing = style.spacing.item_spacing;
+    plugin_body(app, &mut body, &Body { at, info, ins, drawn, look }, popups);
+    let used = body.min_rect() + margin;
+    ui.allocate_rect(used.union(under.with_max_y(under.top())), egui::Sense::empty());
+    close
 }
 
 /// The control in a plugin window's title row that says whether it is the reusable or a kept window, and switches that.
@@ -324,7 +377,7 @@ struct Body<'a> {
 }
 
 /// The plugin's own controls, in its look.
-fn plugin_body(app: &mut SoundApp, ui: &mut Ui, body: &Body<'_>, popups: &mut Vec<(egui::LayerId, (TrackId, usize))>) {
+fn plugin_body(app: &mut SoundApp, ui: &mut Ui, body: &Body<'_>, popups: &mut Popups) {
     use crate::plugin_windows::slot_value;
     let Body { at, info, ins, drawn, look } = *body;
     let (tid, slot) = at;
@@ -420,7 +473,7 @@ fn plugin_body(app: &mut SoundApp, ui: &mut Ui, body: &Body<'_>, popups: &mut Ve
         // that was in the slot before, is dropped.
         let at_param = ParamAt { tid, slot, instrument, plugin: &ins.plugin, also: &[] };
         let refusal_id = at_param.refusal_id();
-        let pass = ui.ctx().cumulative_pass_nr();
+        let pass = refusal_pass(ui.ctx());
         let refusal = ui.data_mut(|d| match d.get_temp::<Refusal>(refusal_id) {
             Some((seen, plugin, said)) if seen + 1 >= pass && plugin == ins.plugin => {
                 d.insert_temp(refusal_id, (pass, plugin, said.clone()));
@@ -550,6 +603,9 @@ pub(crate) fn plugin_window_has_keyboard(app: &SoundApp, ctx: &egui::Context) ->
     let Some(layer) = ctx.memory(|m| m.focused()).and_then(|id| ctx.read_response(id)).map(|r| r.layer_id) else {
         return false;
     };
+    if app.native_plugins.has(ctx.viewport_id()) {
+        return true;
+    }
     app.ui.plugin_windows.iter().any(|&at| layer.id == crate::plugin_windows::window_id(at))
 }
 
@@ -584,7 +640,7 @@ pub(super) fn edit_param(
 ) -> f32 {
     let ParamAt { tid, slot, instrument, plugin, also } = *at;
     let refusal_id = at.refusal_id();
-    let pass = ui.ctx().cumulative_pass_nr();
+    let pass = refusal_pass(ui.ctx());
     // A typed value is an undo step of its own, apart from a drag before or after it;
     // a drag stays one step, as its frames merge.
     let mut fence = false;
@@ -838,6 +894,12 @@ fn value_field(ui: &mut Ui, name: &str, p: &soundcraft_dsp::ParamInfo, x: f32, r
     (if entered { Entry::Value(v) } else { Entry::Scrubbed(v) }, edges)
 }
 
+/// The pass a refusal is stamped with, on the main window's clock: a native plugin window's own begins again when it
+/// opens again.
+fn refusal_pass(ctx: &egui::Context) -> u64 {
+    ctx.cumulative_pass_nr_for(egui::ViewportId::ROOT)
+}
+
 /// Says that the entry in `name`'s field was refused, through the live region.
 fn refused(ui: &Ui, name: &str) -> Entry {
     let said = format!("{name}: {}", crate::localization::text("Not a value for this parameter"));
@@ -1018,17 +1080,21 @@ fn copy_to_new(
     std::fs::remove_file(from).inspect_err(|_| undo())
 }
 
-/// Loads a preset file of a VST3 or Audio Unit plugin (`.vstpreset`, `.aupreset`), or the Captured Amp's amp (`.nam`). Whether it was pressed.
-pub(super) fn preset_file_button(app: &mut SoundApp, ui: &mut Ui, tid: soundcraft_model::TrackId, slot: usize, plugin: &str) -> bool {
-    let extension = if plugin.starts_with(soundcraft_vst3_host::ID_PREFIX) {
-        "vstpreset"
+/// The extension of the preset files `plugin` loads, if it loads any.
+fn preset_extension(plugin: &str) -> Option<&'static str> {
+    if plugin.starts_with(soundcraft_vst3_host::ID_PREFIX) {
+        Some("vstpreset")
     } else if plugin.starts_with(soundcraft_au_host::ID_PREFIX) {
-        "aupreset"
-    } else if soundcraft_dsp::keeps_file(plugin) {
-        "nam"
+        Some("aupreset")
     } else {
-        return false;
-    };
+        soundcraft_dsp::keeps_file(plugin).then_some("nam")
+    }
+}
+
+/// The button that loads a preset file of a VST3 or Audio Unit plugin (`.vstpreset`, `.aupreset`), or the Captured Amp's
+/// amp (`.nam`), with [`load_preset_file`]. Whether it was pressed.
+pub(super) fn preset_file_button(app: &SoundApp, ui: &mut Ui, plugin: &str) -> bool {
+    let Some(extension) = preset_extension(plugin) else { return false };
     let name = if extension == "nam" { "Load Amp File…" } else { "Load Preset File…" };
     let can_pick = app.services.pick_open.is_some();
     let load = ui.add_enabled(can_pick, egui::Button::new(crate::localization::text(name)));
@@ -1037,8 +1103,16 @@ pub(super) fn preset_file_button(app: &mut SoundApp, ui: &mut Ui, tid: soundcraf
     } else {
         load.on_disabled_hover_text(crate::localization::text("No file chooser here: load a preset with the mix.load_plugin_preset command"))
     };
-    if !load.clicked() {
-        return false;
+    load.clicked()
+}
+
+/// Opens the file chooser of [`preset_file_button`] after its click, and loads what was chosen. Called in every pass the
+/// window draws, not from the menu the button is in: that is closed by the time the chooser opens over native windows.
+pub(super) fn load_preset_file(app: &mut SoundApp, ctx: &egui::Context, tid: TrackId, slot: usize, plugin: &str, clicked: bool) {
+    let Some(extension) = preset_extension(plugin) else { return };
+    let key = egui::Id::unique(("mix.load_plugin_preset", tid.0, slot, plugin));
+    if !super::plugin_native::file_dialog_due(app, ctx, key, clicked) {
+        return;
     }
     if let Some(pick) = &app.services.pick_open
         && let Some(path) = pick("mix.load_plugin_preset", &[extension])
@@ -1057,13 +1131,13 @@ pub(super) fn preset_file_button(app: &mut SoundApp, ui: &mut Ui, tid: soundcraf
         }
         app.ui.announce_status();
     }
-    true
 }
 
 /// Which amp file the Captured Amp in `slot` plays, and the button that loads one.
 fn amp_file_row(app: &mut SoundApp, ui: &mut Ui, tid: soundcraft_model::TrackId, slot: usize, plugin: &str) {
     ui.horizontal_wrapped(|ui| {
-        preset_file_button(app, ui, tid, slot, plugin);
+        let load = preset_file_button(app, ui, plugin);
+        load_preset_file(app, ui.ctx(), tid, slot, plugin, load);
         let insert = app.engine.session().track(tid).and_then(|t| t.mixer.inserts.get(slot)?.as_ref());
         let line = match insert.filter(|i| i.state.is_some()) {
             Some(insert) => insert.preset.clone(),

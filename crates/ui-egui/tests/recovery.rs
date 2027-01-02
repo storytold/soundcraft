@@ -1622,7 +1622,7 @@ fn a_recording_note_that_can_not_be_read_is_kept_and_reported() {
         first.run("track.new", json!({"name": "Vocal", "format": "mono"})).unwrap();
         let path = root.join("Untitled").join("Audio Files").join("Vocal_01.wav");
         std::fs::create_dir_all(path.parent().unwrap()).unwrap();
-        let take = io::Take { track: first.engine.session().tracks[0].id, path: path.clone(), channels: 1, bus: false };
+        let take = io::Take { track: first.engine.session().tracks[0].id, path: path.clone(), channels: 1, bus: false, input_offset: 0 };
         std::fs::write(&path, [io::take_header(&path, 48_000, 1, 480).unwrap(), vec![0; 1_920]].concat()).unwrap();
         let plan = io::Recording {
             start: 1_000,
@@ -1748,7 +1748,7 @@ fn recovering_with_an_offline_media_folder_keeps_the_take_across_save_as() {
         placement_offset: 0,
         record_offset: 0,
         rate: 48_000,
-        takes: vec![Take { track, path: take, channels: 1, bus: false }],
+        takes: vec![Take { track, path: take, channels: 1, bus: false, input_offset: 0 }],
         new_playlists: false,
         placed: Vec::new(),
     };
@@ -1861,7 +1861,7 @@ fn a_recovered_take_held_over_an_edit_locked_clip_is_asked_about() {
     };
     let clip = io::add_recording(&mut e, 0, vec![(track, wav("Base_01.wav", 9_600))], None)[0];
     e.execute("clip.edit_lock", &json!({"clips": [clip.0]})).unwrap();
-    let take = io::Take { track, path: wav("Vocal_01.wav", 2_400), channels: 1, bus: false };
+    let take = io::Take { track, path: wav("Vocal_01.wav", 2_400), channels: 1, bus: false, input_offset: 0 };
     let plan = io::Recording {
         start: 2_400,
         pass: None,

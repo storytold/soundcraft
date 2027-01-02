@@ -35,6 +35,7 @@ pub mod framework;
 mod freeze;
 pub mod icons;
 pub mod import;
+pub mod input_offsets;
 pub mod input_quantize;
 pub mod keymap;
 mod knob;
@@ -278,12 +279,17 @@ pub struct UiState {
     /// is placed, for a driver whose reported latency is off. Positive places takes later.
     /// Within ±[`RECORD_OFFSET_LIMIT`].
     pub record_offset: i64,
+    /// Offsets for ranges of hardware inputs (Setup › I/O), added to where a take recorded from
+    /// one of them is placed: for inputs whose delay differs from the one the driver reports.
+    pub input_offsets: Vec<input_offsets::InputOffset>,
     /// Last explicitly saved measurement, in ui.json on this machine only.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub loopback_profile: Option<soundcraft_playback::loopback::Profile>,
     /// The Mix window lives in its own native window (Window › Mix in Separate Window); the main
     /// window then always shows Edit.
     pub mix_separate: bool,
+    /// Plugin windows are native windows of their own (Window › Plugins in Separate Windows).
+    pub plugins_separate: bool,
     pub show_io_setup: bool,
     /// The AFL or PFL level window a Command-click on a Solo button opens.
     pub show_listen_level: bool,
@@ -460,8 +466,10 @@ impl Default for UiState {
             audio: soundcraft_playback::AudioConfig::default(),
             midi_sync: Default::default(),
             record_offset: 0,
+            input_offsets: Vec::new(),
             loopback_profile: None,
             mix_separate: false,
+            plugins_separate: false,
             show_io_setup: false,
             show_listen_level: false,
             show_shortcuts: false,
@@ -1086,6 +1094,9 @@ pub struct SoundApp {
     /// Where the takes being recorded go, autosaved with the session so a crash can't lose them.
     /// After Stop, the plan of the takes in a Media Folder it couldn't read, for recovery to place.
     take_plan: Option<soundcraft_engine::io::Recording>,
+    /// The hardware inputs of each audio take armed for this pass, in `take_plan`'s order: the plan
+    /// follows the input offsets of these while the pass records, as it follows the record offset.
+    take_inputs: Vec<Vec<usize>>,
     /// The take on the pass in `take_plan` is placed by the ASIO output's callback clock the input shares, once measured.
     record_alignment_pending: bool,
     /// When a punch aligned by it stops waiting for the rest of its capture after playback ended.
@@ -1240,11 +1251,15 @@ pub struct SoundApp {
     pub preferences: preferences::PreferencesState,
     /// The window to bring to the front next, while Mix has a window of its own.
     pub(crate) forward: Option<mix_window::Forward>,
+    /// An Escape pressed in a native plugin window that the main window's dialog is to take: the next input of the
+    /// main window gets it, as that window sees only its own keys.
+    pub(crate) escape_for_main: bool,
     /// Whether a text field had the keyboard in the separate Mix window when it last drew. egui
     /// keeps keyboard focus per window, so the main window's `text_edit_focused` can't see it,
     /// and the macOS menu bar needs to. Counts only while Mix is in its own window.
     pub text_focused_in_other_window: bool,
     pub(crate) video_window: video_window::SeparateState,
+    pub(crate) native_plugins: panels::plugin_native::NativeWindows,
     /// The first PRE value per changed send, to speak only its final state on the next focused draw.
     pending_send_pre_fader: HashMap<(TrackId, usize), bool>,
     /// The document a Move Song Start that lost changes left behind: its changes-lost warning on the status line tells

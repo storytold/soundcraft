@@ -133,6 +133,7 @@ mod plugin_fine_sliders;
 mod plugin_gate_view;
 mod plugin_header;
 mod plugin_manager;
+mod plugin_native;
 mod plugin_never_answers;
 mod plugin_preset_file;
 mod plugin_reverb_view;

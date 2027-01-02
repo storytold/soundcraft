@@ -3473,7 +3473,7 @@ fn a_file_drop_never_covers_a_take_that_is_still_being_finished() {
         placement_offset: 0,
         record_offset: 0,
         rate: 48_000,
-        takes: vec![Take { track: audio, path: take, channels: 2, bus: false }],
+        takes: vec![Take { track: audio, path: take, channels: 2, bus: false, input_offset: 0 }],
         new_playlists: false,
         placed: Vec::new(),
     });

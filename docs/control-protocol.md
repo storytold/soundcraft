@@ -307,6 +307,10 @@ window they change what it shows. `window.toggle_mix_edit` answers which one it 
 or `{"window": "Mix"}`. The answer doesn't say that the window has come forward: the system may leave it
 where it is, as Wayland does.
 
+Plugin windows as native windows: `window.plugins_separate {"value"?: bool}` turns it on or off, off to begin
+with. While it is on, each plugin window is a native window, which can stand on another monitor; the commands
+below work the same. It is refused where only one native window is possible, as in the web build.
+
 Plugin windows (#2242): `window.plugin {"track":"Vox","slot":"a"}` does what a click on a used
 insert does. It shows the plugin in the one reusable window, replacing the plugin it showed (the
 reply's `replaced`), and opens that window if none is open. With `"keep": true` (Shift-click) it

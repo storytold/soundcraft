@@ -2674,7 +2674,7 @@ mod tests {
             let plan = io::plan_takes(&e, &dir, inputs).unwrap();
             let takes = plan
                 .iter()
-                .map(|(track, from, path)| io::Take { track: *track, path: path.clone(), channels: from.channels(), bus: false })
+                .map(|(track, from, path)| io::Take { track: *track, path: path.clone(), channels: from.channels(), bus: false, input_offset: 0 })
                 .collect();
             let files = TakeFiles { samples: u64::MAX, create_parent: true, part: io::take_part, header: io::take_header };
             let plan = plan.into_iter().map(|(track, from, path)| {

@@ -974,8 +974,10 @@ pub fn recall_configuration(app: &mut SoundApp, saved: &Value) -> Result<(), Str
     // The MIDI output ports' bindings and delay compensation belong to this machine, not to a
     // window layout.
     st.midi_sync = app.ui.midi_sync.clone();
-    // The record offset calibrates this machine's interface, not a window layout.
+    // The record offset and the input offsets calibrate this machine's interface, not a window
+    // layout.
     st.record_offset = app.ui.record_offset;
+    st.input_offsets = app.ui.input_offsets.clone();
     st.sends_default = app.ui.sends_default;
     st.link_record_play_faders = app.ui.link_record_play_faders;
     st.src_quality = app.ui.src_quality.clone();
@@ -1603,7 +1605,9 @@ pub fn audio_load_command(app: &mut SoundApp, p: &serde_json::Value) -> Result<s
 /// asked to list them);
 /// `{system?, output?, input?, sample_rate?, buffer_size?}` (a `null` value means "default") sets
 /// the choice and reopens the devices; `record_offset?` (whole samples within ±96000) sets the
-/// record offset without reopening them. `extra_outputs: [{device, first, channels}]` chooses
+/// record offset and `input_offsets?` (`[{first, last?, samples}]`, see
+/// [`crate::input_offsets::parse`]) replaces the input offsets, without reopening them.
+/// `extra_outputs: [{device, first, channels}]` chooses
 /// further output devices (WASAPI): each plays `channels` hardware outputs from `first` (from 0) on;
 /// the open device's `extra_outputs` says how each is doing, and its `outputs` counts all hardware
 /// outputs (`channels`: its own). Always returns the choice, the open device (with its `id`, the
@@ -1615,8 +1619,8 @@ pub fn audio_load_command(app: &mut SoundApp, p: &serde_json::Value) -> Result<s
 /// `buffer_note` when the device does not run at the chosen buffer size
 /// (`input_buffer_note` for the open input), the `latency` the backend reports for the output
 /// and input (`{samples, ms}` each, the typical full-period report of the last half to one second;
-/// null when nothing was reported, the report was zero, or the stream was lost) and the
-/// `record_offset`.
+/// null when nothing was reported, the report was zero, or the stream was lost), the
+/// `record_offset` and the `input_offsets`.
 pub fn audio_device_command(app: &mut SoundApp, p: &serde_json::Value) -> Result<serde_json::Value, String> {
     use serde_json::Value;
     if let Some(request) = p.get("loopback") {
@@ -1633,6 +1637,7 @@ pub fn audio_device_command(app: &mut SoundApp, p: &serde_json::Value) -> Result
                 .ok_or_else(|| format!("`record_offset` must be a whole number of samples within ±{RECORD_OFFSET_LIMIT}"))?,
         ),
     };
+    let input_offsets = p.get("input_offsets").map(crate::input_offsets::parse).transpose()?;
     let mut changed = false;
     let mut cfg = app.ui.audio.clone();
     for (key, slot) in [("system", &mut cfg.system), ("output", &mut cfg.output), ("input", &mut cfg.input)] {
@@ -1673,6 +1678,9 @@ pub fn audio_device_command(app: &mut SoundApp, p: &serde_json::Value) -> Result
     if let Some(offset) = record_offset {
         app.ui.record_offset = offset;
     }
+    if let Some(offsets) = input_offsets {
+        app.ui.input_offsets = offsets;
+    }
     let input = app.recorder.as_ref().map(|r| json!({"name": r.device_name, "id": r.device_id}));
     let mut out = json!({
         "config": app.ui.audio,
@@ -1683,6 +1691,7 @@ pub fn audio_device_command(app: &mut SoundApp, p: &serde_json::Value) -> Result
         "input_buffer_note": input_buffer_note(app).map(|n| n.english()),
         "latency": latency_json(app),
         "record_offset": app.ui.record_offset,
+        "input_offsets": app.ui.input_offsets,
     });
     if p.get("list").and_then(Value::as_bool).unwrap_or(false) {
         // Not while the output device has not answered: the audio system may be stuck, and
@@ -1818,14 +1827,15 @@ fn buffer_note_text(note: soundcraft_playback::devices::BufferNote) -> String {
 
 /// Programmatic `setup.playback_engine` / `setup.hardware`. `device` is the output name,
 /// `buffer_size` is any integer 16..=8192 or null (not rounded to the window's power-of-two list)
-/// and `record_offset` is whole samples within ±96000 (no reopen); all go through
+/// and `record_offset` is whole samples within ±96000 and `input_offsets` replaces the input
+/// offsets (no reopen); all go through
 /// [`audio_device_command`]. Delay compensation still goes through the engine command, and only
 /// after the device change has been accepted. The result is the open device: its name, the buffer
 /// actually in use (`buffer_size`: the size it was opened with, or on the device default the size
 /// the open stream runs at, null when it reports none), `buffer_default` (true when the output is
 /// open in Device default mode, with no fixed size chosen), a `buffer_note` when that is not the
 /// chosen size (`input_buffer_note` for the open input), its sample rate, the reported output and
-/// input `latency`, the `record_offset`, and delay compensation. `applied` is true only when an
+/// input `latency`, the `record_offset`, the `input_offsets`, and delay compensation. `applied` is true only when an
 /// audio device is open and not lost; `lost` is true once it cannot play until it is reopened.
 /// `pending` is true while the output device has not answered yet (as in `ui.audio_device`):
 /// `applied: false` then is not final, the device is taken up when it answers.
@@ -1841,8 +1851,10 @@ pub fn setup_audio_command(app: &mut SoundApp, id: &str, p: &serde_json::Value) 
     if let Some(buffer) = p.get("buffer_size") {
         audio.insert("buffer_size".to_string(), buffer.clone());
     }
-    if let Some(offset) = p.get("record_offset") {
-        audio.insert("record_offset".to_string(), offset.clone());
+    for key in ["record_offset", "input_offsets"] {
+        if let Some(value) = p.get(key) {
+            audio.insert(key.to_string(), value.clone());
+        }
     }
     if !audio.is_empty() {
         audio_device_command(app, &Value::Object(audio))?;
@@ -1878,6 +1890,7 @@ pub fn setup_audio_command(app: &mut SoundApp, id: &str, p: &serde_json::Value) 
         "bit_depth": app.engine.session().bit_depth,
         "latency": latency_json(app),
         "record_offset": app.ui.record_offset,
+        "input_offsets": app.ui.input_offsets,
         "delay_compensation": app.engine.session().edit.delay_compensation,
     }))
 }
@@ -1927,6 +1940,8 @@ fn io_setup_body(app: &mut SoundApp, ui: &mut egui::Ui) {
     let channels = app.player.as_ref().map_or(0, |player| usize::from(player.device_channels));
     output_paths(app, ui, channels);
     super::io_listen_paths::afl_pfl_path_row(app, ui, channels);
+    ui.separator();
+    input_offsets(app, ui);
 }
 
 fn bus_rows(app: &mut SoundApp, ui: &mut egui::Ui) {
@@ -2133,6 +2148,64 @@ pub(super) fn io_run(app: &mut SoundApp, ctx: &egui::Context, id: &str, args: Va
 /// `error` without the "bad parameters for `command`: " that names the command.
 fn plain_error(error: &str) -> &str {
     error.strip_prefix("bad parameters for `").and_then(|rest| rest.split_once("`: ")).map_or(error, |(_, why)| why)
+}
+
+/// I/O Setup's input offsets: ranges of hardware inputs whose takes are placed later (earlier when
+/// negative) by a number of samples, kept with this machine's preferences. An edit that would make
+/// two ranges overlap is refused by the command and the status line says why.
+fn input_offsets(app: &mut SoundApp, ui: &mut egui::Ui) {
+    use crate::input_offsets::{InputOffset, MAX_INPUT, MAX_RANGES, next_free_input};
+    ui.label(egui::RichText::new(crate::localization::text("Input offsets")).strong());
+    ui.label(
+        egui::RichText::new(crate::localization::text(
+            "Moves takes recorded from these inputs by this many samples, on top of the record offset: positive places them later. For inputs whose delay differs from the one the driver reports, such as digital inputs. A track whose inputs fall in two ranges follows the range of its first input.",
+        ))
+        .small(),
+    );
+    let mut rows = app.ui.input_offsets.clone();
+    let mut remove = None;
+    let mut add = false;
+    // Up to 64 ranges: the list scrolls rather than pushing Add past the window's edge.
+    egui::ScrollArea::vertical().id_salt("input_offsets_scroll").max_height(240.0).show(ui, |ui| {
+        egui::Grid::new("input_offsets").num_columns(4).show(ui, |ui| {
+            for (i, row) in rows.iter_mut().enumerate() {
+                let first = ui.add(egui::DragValue::new(&mut row.first).range(1..=MAX_INPUT).prefix(crate::localization::text("In ")));
+                first.accessible_name(crate::localized_format!("Input offset {}: first input", i + 1));
+                let last = ui.add(egui::DragValue::new(&mut row.last).range(row.first..=MAX_INPUT).prefix(crate::localization::text("to In ")));
+                last.accessible_name(crate::localized_format!("Input offset {}: last input", i + 1));
+                ui.horizontal(|ui| {
+                    let samples = ui.add(egui::DragValue::new(&mut row.samples).range(-RECORD_OFFSET_LIMIT..=RECORD_OFFSET_LIMIT));
+                    samples.accessible_name(crate::localized_format!("Input offset {}: samples", i + 1));
+                    ui.label(crate::localization::text("samples"));
+                });
+                let button =
+                    ui.small_button(crate::localization::text("Remove")).accessible_name(crate::localized_format!("Remove input offset {}", i + 1));
+                if button.clicked() {
+                    remove = Some(i);
+                }
+                ui.end_row();
+            }
+        });
+        if rows.len() < MAX_RANGES && next_free_input(&rows).is_some() {
+            add = ui.button(crate::localization::text("Add Input Offset")).clicked();
+        }
+    });
+    if let Some(i) = remove {
+        rows.remove(i);
+    }
+    if let Some(next) = next_free_input(&rows).filter(|_| add && rows.len() < MAX_RANGES) {
+        rows.push(InputOffset { first: next, last: next, samples: 0 });
+    }
+    for row in &mut rows {
+        row.last = row.last.max(row.first);
+    }
+    // Through the command, as `ui.audio_device` and `setup.playback_engine` set them: an edit it
+    // refuses (two ranges overlapping) is said on the status line and the rows snap back.
+    if rows != app.ui.input_offsets
+        && let Err(e) = app.run("ui.audio_device", json!({"input_offsets": rows}))
+    {
+        app.ui.status = e;
+    }
 }
 
 /// A low-pass corner as the list names it: whole corners without decimals, and one a command
