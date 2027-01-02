@@ -925,6 +925,10 @@ fn import_session_data(e: &mut Engine, p: &Value) -> Result<Value> {
             // An input from an instrument's output follows that instrument, or goes when it stayed behind.
             if let Route::Instrument { track, bus } = tr.mixer.input {
                 tr.mixer.input = here.get(&track.0).map_or(Route::None, |&track| Route::Instrument { track, bus });
+                if tr.mixer.input == Route::None {
+                    let from = other.track(track).map_or("?", |t| t.name.as_str());
+                    missing.push(format!("{}: its input, an output of the instrument on `{from}`, did not come along", tr.name));
+                }
             }
         }
     }

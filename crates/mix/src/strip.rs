@@ -382,6 +382,7 @@ impl Strip {
         self.align_pre.clear();
         self.out_extra.clear();
         self.send_extra.iter_mut().for_each(DelayLine::clear);
+        self.tapped.iter_mut().for_each(|tap| tap.align.clear());
     }
 
     /// Every buffer a block of `mb` frames in `ch` channels needs, also those a pre-fader send or delay compensation

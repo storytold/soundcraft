@@ -216,6 +216,7 @@ fn used_by_others(s: &soundcraft_model::Session, id: TrackId, input: bool) -> (H
             Route::Main if !input => paths.extend(["main".to_string()]),
             Route::Hardware(h) if s.outputs.first().is_some_and(|o| o.name.eq_ignore_ascii_case(h)) => paths.extend(["main".to_string()]),
             Route::Hardware(h) => paths.extend(s.outputs.iter().find(|o| o.name.eq_ignore_ascii_case(h)).map(|o| o.name.clone())),
+            Route::Instrument { track, bus } if input => paths.extend([format!("inst:{}:{bus}", track.0)]),
             Route::Main | Route::Instrument { .. } | Route::None => {}
         }
     }
@@ -288,6 +289,8 @@ fn route_menu(app: &mut SoundApp, ui: &mut Ui, id: TrackId, input: bool, channel
             .as_ref()
             .map_or_else(Vec::new, |p| p.instrument_outs())
             .iter()
+            // One with a single output has nothing to send elsewhere.
+            .filter(|(_, outs)| outs.len() > 1)
             .flat_map(|(t, outs)| {
                 let name = app.engine.session().track(*t).map_or_else(|| "?".to_string(), |tr| tr.name.clone());
                 outs.iter().enumerate().map(|(i, o)| (format!("{name} — {}", o.name), format!("inst:{}:{i}", t.0))).collect::<Vec<_>>()
@@ -302,7 +305,7 @@ fn route_menu(app: &mut SoundApp, ui: &mut Ui, id: TrackId, input: bool, channel
         let fixed = fixed.iter().map(|(label, value)| (label, value, path_used(value)));
         let visible: Vec<(&String, &String, bool)> = fixed
             .chain(busses.iter().map(|b| (b, b, used_busses.contains(b))))
-            .chain(inst_rows.iter().map(|(l, v)| (l, v, false)))
+            .chain(inst_rows.iter().map(|(l, v)| (l, v, path_used(v))))
             .filter(|(l, ..)| search.matches(l))
             .collect();
         // The tracks the output can go into through a bus, found by name like the rest.
@@ -355,7 +358,7 @@ fn route_menu(app: &mut SoundApp, ui: &mut Ui, id: TrackId, input: bool, channel
                 ui.strong(crate::localization::text("Instruments"));
             }
             for (label, value) in &inst_rows {
-                if row(ui, false, label, false) {
+                if row(ui, false, label, path_used(value)) {
                     picked = Some(value);
                     instrument_picked = true;
                 }

@@ -159,6 +159,20 @@ fn an_extra_output_goes_silent_with_its_instrument() {
     assert_eq!(first_heard(&play(&mut eng, &s, 1536, 1)), None, "inactive");
 }
 
+/// What waited in the delay line of an extra output when its instrument went inactive is not played later.
+#[test]
+fn an_instrument_that_is_active_again_plays_nothing_old() {
+    let (mut eng, mut s, inst, _) = kit_into(TrackKind::Aux, 0);
+    let (late, latency) = late_insert();
+    let other = s.add_track(TrackKind::Audio, ChannelFormat::Mono, None);
+    s.track_mut(other).unwrap().mixer.inserts[0] = Some(late);
+    play(&mut eng, &s, 0, 2);
+    s.track_mut(inst).unwrap().inactive = true;
+    play(&mut eng, &s, 1024, 2);
+    s.track_mut(inst).unwrap().inactive = false;
+    assert_eq!(first_heard(&play(&mut eng, &s, 2048, 2)), Some(latency));
+}
+
 #[test]
 fn soloing_an_instrument_or_the_track_of_its_extra_output_plays_that_output() {
     let (mut eng, mut s, inst, aux) = kit_into(TrackKind::Aux, 0);
@@ -169,6 +183,23 @@ fn soloing_an_instrument_or_the_track_of_its_extra_output_plays_that_output() {
         }
         eng.reset();
         assert_eq!(first_heard(&play(&mut eng, &s, 0, 2)[512..]).is_some(), heard, "{soloed:?} soloed");
+    }
+}
+
+/// A new aux is Solo Safe, for the effects of the track that is soloed. That doesn't keep an instrument's output on when
+/// the solo mutes the instrument.
+#[test]
+fn a_solo_safe_return_of_an_extra_output_is_heard_with_its_instrument_only() {
+    let (mut eng, mut s, inst, aux) = kit_into(TrackKind::Aux, 0);
+    let other = s.add_track(TrackKind::Audio, ChannelFormat::Mono, None);
+    s.track_mut(aux).unwrap().mixer.solo_safe = true;
+    for (soloed, safe, heard) in [(other, false, false), (other, true, true), (inst, false, true), (aux, false, true)] {
+        for t in [inst, aux, other] {
+            s.track_mut(t).unwrap().mixer.solo = t == soloed;
+        }
+        s.track_mut(inst).unwrap().mixer.solo_safe = safe;
+        eng.reset();
+        assert_eq!(first_heard(&play(&mut eng, &s, 0, 2)[512..]).is_some(), heard, "{soloed:?} soloed, instrument safe: {safe}");
     }
 }
 

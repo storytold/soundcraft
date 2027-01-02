@@ -61,6 +61,8 @@ pub struct Vst3Plugin {
     calls: u64,
     inputs: BusBuffers,
     outputs: BusBuffers,
+    /// `outputs` holds what the last `process` played. Not after a block the plugin missed.
+    played: bool,
     /// Every output bus the plugin reports, for multi-out routing (`[0]` is the main out).
     out_buses: Vec<OutputBus>,
     has_input: bool,
@@ -113,6 +115,7 @@ impl Vst3Plugin {
             calls: 0,
             inputs: BusBuffers::new(&[], 0),
             outputs: BusBuffers::new(&[], 0),
+            played: false,
             out_buses: Vec::new(),
             has_input: false,
             has_output: false,
@@ -381,6 +384,7 @@ impl Plugin for Vst3Plugin {
         let mb = max_block.clamp(1, MAX_BLOCK);
         self.channels = channels.clamp(1, MAX_CHANNELS);
         self.max_block = 0;
+        self.played = false;
         match self.inst.configure(sr, mb, self.channels == 1) {
             Ok(layout) => {
                 self.inputs = BusBuffers::new(&layout.inputs, mb);
@@ -424,7 +428,7 @@ impl Plugin for Vst3Plugin {
         let oc = self.outputs.channels(bus);
         for (c, d) in dst.iter_mut().enumerate() {
             let Some(d) = d.get_mut(..frames) else { continue };
-            match self.outputs.channel(bus, c.min(oc.saturating_sub(1))).and_then(|s| s.get(..frames)) {
+            match self.outputs.channel(bus, c.min(oc.saturating_sub(1))).and_then(|s| s.get(..frames)).filter(|_| self.played) {
                 Some(src) => d.copy_from_slice(src),
                 None => d.fill(0.0),
             }
@@ -504,6 +508,7 @@ impl Plugin for Vst3Plugin {
     }
 
     fn process(&mut self, io: &mut [Vec<f32>], frames: usize) {
+        self.played = false;
         if !self.inst.is_active() || self.max_block == 0 {
             return;
         }
@@ -549,6 +554,7 @@ impl Plugin for Vst3Plugin {
             self.pending.clear();
             self.notes.drain(..k);
             self.position = self.position.saturating_add(i64::try_from(n).unwrap_or(0));
+            self.played = r.is_ok();
             match r {
                 Ok(()) if self.has_output => {
                     read_output(&self.outputs, 0, io, ch, (start, n));

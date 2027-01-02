@@ -278,6 +278,11 @@ fn an_instruments_second_output_plays_without_switching_it_on() {
     let mut second = vec![vec![0.0f32; 64]; 2];
     p.tap_output(1, &mut second, 64);
     assert!(second.iter().flatten().all(|x| x.abs() > 0.1), "the second output is silent");
+
+    // A block the plugin refused leaves nothing of the one before it in the output.
+    p.process(&mut io, 61);
+    p.tap_output(1, &mut second, 61);
+    assert!(second.iter().all(|c| c[..61].iter().all(|x| *x == 0.0)), "the last block sounded again");
 }
 
 #[test]

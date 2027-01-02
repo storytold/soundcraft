@@ -268,11 +268,21 @@ pub(crate) fn any_solo(s: &Session) -> bool {
     s.tracks.iter().any(|t| solo_source(s, t))
 }
 
+/// Solo Safe keeps a return on for what still plays into it. An instrument plays into the returns of its extra outputs
+/// whatever is soloed, so one of those is only as safe as the instrument itself.
+fn solo_safe(s: &Session, t: &Track) -> bool {
+    t.mixer.solo_safe
+        && match &t.mixer.input {
+            Route::Instrument { track, .. } if reads_bus(t) => s.track(*track).is_some_and(|i| i.mixer.solo_safe),
+            _ => true,
+        }
+}
+
 /// The solo is on, and `t` is neither soloed, Solo Safe nor fed by a soloed track. A VCA passes no audio, so
 /// the solo never mutes it: its fader still drives the members that sound. A folder may still be heard for
 /// what is in it ([`solo_muted_tracks`]).
 fn muted_by_itself(s: &Session, t: &Track, any_solo: bool) -> bool {
-    any_solo && t.kind != TrackKind::Vca && !t.mixer.solo_safe && !soloed(s, t) && !receives_solo(s, t)
+    any_solo && t.kind != TrackKind::Vca && !solo_safe(s, t) && !soloed(s, t) && !receives_solo(s, t)
 }
 
 /// Whether the solo mutes each track, in session order, into `muted`. A folder is heard when anything that

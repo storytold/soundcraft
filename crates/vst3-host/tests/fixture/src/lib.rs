@@ -842,6 +842,10 @@ impl IAudioProcessorTrait for Synth {
         if d.numOutputs != 2 {
             return kResultOk;
         }
+        // A block it refuses, and leaves the outputs as they are.
+        if d.numSamples == 61 {
+            return kResultFalse;
+        }
         let frames = d.numSamples.max(0) as usize;
         let mut events = Vec::new();
         if let Some(list) = unsafe { ComRef::from_raw(d.inputEvents) } {

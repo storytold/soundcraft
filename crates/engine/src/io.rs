@@ -1749,6 +1749,10 @@ pub fn bounce_stems_with(e: &Engine, dir: &str, r: Range, opts: &EncodeOptions, 
             t.mixer.solo = t.id == id;
             // Solo Safe keeps a return in the stem of what feeds it. Another track that is Solo Safe has a stem of its own.
             t.mixer.solo_safe &= matches!(t.kind, TrackKind::Aux | TrackKind::Folder);
+            // A track that monitors an instrument's output has it in its own stem, so not in the instrument's as well.
+            if t.id != id && t.kind == TrackKind::Audio && matches!(t.mixer.input, soundcraft_model::Route::Instrument { .. }) {
+                t.mixer.input = soundcraft_model::Route::None;
+            }
         }
         // A pre-fader send keeps sending when its track is soloed out, so another track's
         // send would put its signal into this stem through a shared return. Clearing the

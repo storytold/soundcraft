@@ -558,3 +558,39 @@ fn a_mono_in_clap_plugin_makes_a_mono_aux_stereo_and_hears_both_sides() {
     assert!(e.undo());
     assert_eq!(e.session().track(aux).unwrap().format, ChannelFormat::Mono);
 }
+
+/// An instrument's extra outputs are in its own stem, and that of a track that monitors one in the stem of that track:
+/// not in those of other tracks, and not twice (#1549).
+#[test]
+fn an_instruments_outputs_are_each_in_one_stem() {
+    install_fixture();
+    let mut e = Engine::default();
+    let mut add =
+        |name: &str, kind: &str| e.execute("track.new", &json!({"name": name, "kind": kind, "format": "stereo"})).unwrap()["tracks"][0].clone();
+    let (kit, kick, snare, _) = (add("Kit", "instrument"), add("Kick", "aux"), add("Snare", "audio"), add("Vox", "audio"));
+    // It has 16 outputs. The command wouldn't take it, as it says it is an effect.
+    e.session_mut().tracks[0].instrument = Some(soundcraft_model::Insert::new("clap:org.soundcraft.test.wide16"));
+    e.execute("mix.mute", &json!({"tracks": [kit], "value": true})).unwrap();
+    for (track, output) in [(&kick, 1), (&snare, 2)] {
+        e.execute("track.input", &json!({"tracks": [track], "input": format!("inst:Kit:{output}")})).unwrap();
+    }
+    e.execute("mix.solo_safe", &json!({"tracks": [kick], "value": true})).unwrap();
+    e.execute("mix.input_monitor", &json!({"tracks": [snare], "value": true})).unwrap();
+    // Muting the instrument leaves its extra outputs on: the mix is the two of them. It needs a stem, so not here.
+    let mix = soundcraft_mix::render_range(e.session(), Range::new(0, 4800), 512)[0][2000];
+    e.execute("mix.mute", &json!({"tracks": [kit], "value": false})).unwrap();
+    let main = soundcraft_mix::render_range(e.session(), Range::new(0, 4800), 512)[0][2000] - mix;
+
+    let dir = Path::new(env!("CARGO_TARGET_TMPDIR")).join(format!("instrument-output-stems-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    e.execute("file.bounce_stems", &json!({"dir": dir.to_string_lossy(), "bit_depth": "32f", "start": 0, "end": 4800})).unwrap();
+    let stem = |name: &str| {
+        let file = std::fs::read_dir(&dir).unwrap().map(|f| f.unwrap().path()).find(|p| p.to_string_lossy().contains(name)).unwrap();
+        craft_audio::decode(&std::fs::read(file).unwrap(), None).unwrap().1.channels[0][2000]
+    };
+    let (kit, snare, vox) = (stem("Kit"), stem("Snare"), stem("Vox"));
+    assert!(mix > 0.0 && main > 0.0 && snare > 0.0);
+    assert!(vox.abs() < 1e-6, "the instrument is in the stem of Vox: {vox}");
+    assert!((kit + snare - mix - main).abs() < 1e-4, "stems {kit} + {snare}, mix {}", mix + main);
+    let _ = std::fs::remove_dir_all(&dir);
+}
