@@ -141,7 +141,7 @@ pub(super) fn brighten_active_slot(faces: [Color32; 2], ink: Color32, brightness
     }
     let faces = faces.map(|fill| crate::look::shade_surface(fill, brightness));
     let background = faces[0].lerp_to_gamma(faces[1], 0.5);
-    let ink = crate::waveform_appearance::ensure_contrast(ink, background);
+    let ink = crate::look::tcp_control_ink(ink, background);
     (faces, ink)
 }
 
@@ -184,16 +184,16 @@ fn draw_mark(p: &egui::Painter, r: Rect, mark: Mark, color: Color32) {
     }
 }
 
-pub(crate) fn empty_slot_fill(base: Color32, brightness: i8) -> Color32 {
-    crate::look::shade_surface(base, brightness)
-}
-
 /// Marks a Ui whose slots sit on the Edit window's track columns, which have a ground of their own.
 const EDIT_COLUMN: &str = "soundcraft_edit_column";
 
 /// The stack info of an Edit window track column; see [`empty_slot`].
-pub(crate) fn edit_column_info() -> egui::UiStackInfo {
-    egui::UiStackInfo::default().with_tag(EDIT_COLUMN)
+pub(crate) fn edit_column_info(tint: Option<(Color32, f32)>) -> egui::UiStackInfo {
+    egui::UiStackInfo::default().with_tag_value(EDIT_COLUMN, tint)
+}
+
+pub(super) fn edit_slot_tint(ui: &Ui) -> Option<(Color32, f32)> {
+    ui.stack().iter().find_map(|s| s.info.tags.get_downcast::<Option<(Color32, f32)>>(EDIT_COLUMN)).and_then(|tint| *tint)
 }
 
 /// Whether `ui` is in an Edit window track column.
@@ -208,10 +208,11 @@ pub(super) fn empty_slot(ui: &Ui, r: Rect, hovered: bool, mark: Mark, brightness
     } else {
         (t.slot_empty, t.slot_mark, t.slot_mark.lerp_to_gamma(t.text, 0.55))
     };
-    let fill = empty_slot_fill(fill, brightness);
+    let tint = edit_slot_tint(ui);
+    let fill = crate::theme::surface_color(fill, tint, 0, brightness);
     let fill = if hovered { shade(fill, 0.06) } else { fill };
     let ink = if matches!(mark, Mark::Send { letter: Some(_), .. }) { letter } else { plain };
-    let ink = if brightness != 0 { crate::waveform_appearance::ensure_contrast(ink, fill) } else { ink };
+    let ink = if brightness != 0 || tint.is_some() { crate::look::tcp_control_ink(ink, fill) } else { ink };
     ui.painter().rect_filled(r, 2.0, fill);
     draw_mark(ui.painter(), r, mark, ink);
 }
@@ -283,7 +284,9 @@ pub(crate) fn insert_slot(app: &mut SoundApp, ui: &mut Ui, track: &Track, slot: 
     match &ins {
         None => empty_slot(ui, r, enabled && resp.hovered(), Mark::Dot, app.surface_brightness().empty_slots),
         Some(i) => {
-            let faces = if i.bypass || held.is_some() { t.slot_bypassed } else { t.slot_face }.map(|f| dimmed(f, t.slot_empty, enabled));
+            let tint = edit_slot_tint(ui);
+            let faces = if i.bypass || held.is_some() { t.slot_bypassed } else { t.slot_face }
+                .map(|f| dimmed(crate::theme::surface_color(f, tint, 0, 0), t.slot_empty, enabled));
             let color = if enabled { t.text } else { t.text_dim };
             let (faces, color) = if enabled && i.active && !i.bypass && held.is_none() {
                 brighten_active_slot(faces, color, app.surface_brightness().active_slots)

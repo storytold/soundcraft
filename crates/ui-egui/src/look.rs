@@ -63,6 +63,12 @@ pub(crate) fn shade_surface(base: Color32, brightness: i8) -> Color32 {
     crate::theme::surface_color(base, None, 0, brightness)
 }
 
+pub(crate) fn tcp_control_ink(ink: Color32, fill: Color32) -> Color32 {
+    let t = crate::theme::Tokens::current();
+    let ink = if crate::theme::is_light() && ink == t.text { t.text_on(fill) } else { ink };
+    crate::waveform_appearance::ensure_contrast(ink, fill)
+}
+
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 #[serde(default)]
 pub(crate) struct DisplayPalette {
@@ -192,10 +198,11 @@ impl SoundApp {
         if self.ui.theme_adjustments.apply_active_brightness_to_tcp { self.surface_brightness().active_slots } else { 0 }
     }
 
-    pub(crate) fn insert_send_background(&self, base: Color32, tint: Color32) -> Color32 {
-        let tint_strength = self.ui.theme_adjustments.insert_tint;
-        let mix = f32::from(tint_strength.min(100)) / 100.0;
-        crate::theme::surface_color(base, Some((tint, mix)), 0, self.surface_brightness().inserts)
+    pub(crate) fn insert_send_tint(&self, color: [u8; 3]) -> Option<(Color32, f32)> {
+        let track = self.ui.track_tint.clamp(0.0, 1.0) * 0.55;
+        let insert = f32::from(self.ui.theme_adjustments.insert_tint.min(100)) / 100.0;
+        let mix = track + (1.0 - track) * insert;
+        (mix > 0.0).then(|| (crate::theme::rgb(color), mix))
     }
 }
 

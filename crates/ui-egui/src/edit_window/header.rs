@@ -943,13 +943,19 @@ fn header_selector_frame(ui: &Ui, r: Rect, id: egui::Id, text: &str, menu: bool,
 
 fn tcp_face(ui: &Ui, r: Rect, faces: [Color32; 2], hovered: bool, brightness: i8) -> Color32 {
     let faces = faces.map(|fill| crate::look::shade_surface(fill, brightness));
-    raised_key(ui.painter(), r, faces, hovered);
     let fill = faces[0].lerp_to_gamma(faces[1], 0.5);
-    if hovered { shade(fill, 0.06) } else { fill }
+    let fill = if hovered { shade(fill, 0.06) } else { fill };
+    let mut rim = shade(Tokens::current().slot_well, -0.3);
+    if crate::theme::is_light() {
+        let weight = (f32::from(brightness).min(0.0) / -45.0).min(1.0);
+        rim = rim.lerp_to_gamma(shade(fill, -0.18), weight);
+    }
+    crate::widgets::raised_key_with_rim(ui.painter(), r, faces, hovered, rim);
+    fill
 }
 
 fn tcp_ink(ink: Color32, fill: Color32, brightness: i8) -> Color32 {
-    if brightness == 0 { ink } else { crate::waveform_appearance::ensure_contrast(ink, fill) }
+    if brightness == 0 { ink } else { crate::look::tcp_control_ink(ink, fill) }
 }
 
 #[derive(Clone, Copy, PartialEq)]
@@ -1066,8 +1072,8 @@ fn header_meter(ui: &Ui, r: Rect, md: &crate::MeterDisplay, channels: usize) {
 }
 
 /// A header column's own Ui, so its slots' ids can't collide with the track header's.
-fn column_ui(ui: &mut Ui, col: &str, r: Rect) -> Ui {
-    ui.new_child(egui::UiBuilder::new().id_salt(("edit_column", col)).max_rect(r).ui_stack_info(crate::mix_window::edit_column_info()))
+fn column_ui(ui: &mut Ui, col: &str, r: Rect, tint: Option<(Color32, f32)>) -> Ui {
+    ui.new_child(egui::UiBuilder::new().id_salt(("edit_column", col)).max_rect(r).ui_stack_info(crate::mix_window::edit_column_info(tint)))
 }
 
 /// One optional Edit-window column for a track (I/O, inserts, sends, comments).
@@ -1134,7 +1140,7 @@ fn io_column(app: &mut SoundApp, ui: &mut Ui, track: &Track, r: Rect) {
     let id = track.id;
     let fill = crate::look::shade_surface(t.column_bg, app.surface_brightness().tcp);
     ui.painter().rect_filled(r, 0.0, fill);
-    let ui = column_ui(ui, "io", r);
+    let ui = column_ui(ui, "io", r, None);
     let brightness = app.tcp_control_brightness();
     // Screen coordinates can measure slightly short during fractional scrolling.
     let height = super::layout::track_height(&app.engine, track);
@@ -1663,8 +1669,8 @@ fn slot_rows(height: f32) -> usize {
 /// squares, again no more than the columns need.
 pub(super) fn insert_list_columns(app: &mut SoundApp, ui: &mut Ui, track: &Track, cols: usize, r: Rect) {
     let t = Tokens::current();
-    let tint = crate::theme::rgb(track.color);
-    let fill = app.insert_send_background(t.column_bg, tint);
+    let tint = app.insert_send_tint(track.color);
+    let fill = crate::theme::surface_color(t.column_bg, tint, 0, app.surface_brightness().inserts);
     let background = (fill != t.column_bg).then_some(fill);
     ui.painter().rect_filled(r, 0.0, fill);
     // What the height allows decides between cells and squares; the cap on the rows comes after.
@@ -1685,24 +1691,24 @@ pub(super) fn insert_list_columns(app: &mut SoundApp, ui: &mut Ui, track: &Track
     let area = r.with_max_y((r.min.y + rows as f32 * 18.0).min(r.max.y));
     let bar = Rect::from_min_max(pos2(r.max.x - 2.5, area.min.y), pos2(r.max.x - 0.5, area.max.y));
     let place = ListPlace { area, cols, per: if short { rows * 5 } else { rows }, cell: if short { &squares } else { &cells }, bar, background };
-    insert_list(app, &mut column_ui(ui, "insert_list", r), track, &place);
+    insert_list(app, &mut column_ui(ui, "insert_list", r, tint), track, &place);
 }
 
 /// Inserts, sends or the instrument, laid out as Pro Tools does: 15-point cells every 18 points
 /// on a neutral well, or on tracks too short for three of them, a row of squares.
 fn plugin_column(app: &mut SoundApp, ui: &mut Ui, track: &Track, col: &str, r: Rect) {
     let t = Tokens::current();
-    let fill = if col == "instruments" {
-        crate::look::shade_surface(t.column_bg, app.surface_brightness().tcp)
+    let (tint, brightness) = if col == "instruments" {
+        (None, app.surface_brightness().tcp)
     } else {
-        let tint = crate::theme::rgb(track.color);
-        app.insert_send_background(t.column_bg, tint)
+        (app.insert_send_tint(track.color), app.surface_brightness().inserts)
     };
+    let fill = crate::theme::surface_color(t.column_bg, tint, 0, brightness);
     ui.painter().rect_filled(r, 0.0, fill);
     let rows = slot_rows(r.height());
     let cell = |row: usize| Rect::from_min_size(pos2(r.min.x + 4.0, r.min.y + 1.0 + row as f32 * 18.0), vec2(r.width() - 8.0, 15.0));
     let square = |i: usize, row: usize| Rect::from_min_size(cell(row).min + vec2(i as f32 * 14.0, 0.0), vec2(10.0, 15.0));
-    let mut ui = column_ui(ui, col, r);
+    let mut ui = column_ui(ui, col, r, tint);
     if col == "instruments" {
         if rows > 0 {
             crate::mix_window::instrument_row(app, &mut ui, track, cell(0));
@@ -1751,7 +1757,7 @@ fn plugin_column(app: &mut SoundApp, ui: &mut Ui, track: &Track, col: &str, r: R
     }
     if rows == 2 {
         for i in 0..5 {
-            ui.painter().rect_filled(square(i, 1), 1.5, crate::mix_window::empty_slot_fill(t.column_slot, app.surface_brightness().empty_slots));
+            ui.painter().rect_filled(square(i, 1), 1.5, crate::theme::surface_color(t.column_slot, tint, 0, app.surface_brightness().empty_slots));
         }
     }
 }

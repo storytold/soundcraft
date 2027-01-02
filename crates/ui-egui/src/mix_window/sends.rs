@@ -99,7 +99,8 @@ pub(crate) fn send_slot(app: &mut SoundApp, ui: &mut Ui, track: &Track, slot: us
             let shown_db = displayed_send_db(app, track, slot, s.level_db);
             let level = soundcraft_model::fader_db_to_pos(shown_db);
             // A send that cannot be used keeps its mute colour, dimmed.
-            let faces = t.slot_face.map(|f| dimmed(f, t.slot_empty, enabled));
+            let tint = super::slots::edit_slot_tint(ui);
+            let faces = t.slot_face.map(|f| dimmed(crate::theme::surface_color(f, tint, 0, 0), t.slot_empty, enabled));
             let color = dimmed(if muted { t.muted_send } else { t.text }, t.text_dim, enabled);
             // Mute has its own mark and ink. Keep them while letting the common slot face follow brightness.
             let (faces, color) = if enabled { brighten_active_slot(faces, color, app.surface_brightness().active_slots) } else { (faces, color) };
