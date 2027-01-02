@@ -19,7 +19,7 @@ The demo session's audio (drums, bass, pad) and its MIDI parts are synthesised i
 `crates/engine/src/demo.rs` by the SoundCraft contributors (MIT OR Apache-2.0). No sample files
 are bundled.
 
-The linked AIFF tests in `crates/engine/tests/aaf_import.rs` generate AAF documents
+The linked AIFF tests in `crates/engine/tests/it/aaf_import.rs` generate AAF documents
 and PCM files with silence, channel markers and a 1 kHz test tone. The replacement tests in
 `crates/engine/src/io/managed.rs` encode silence as WAV and AIFF-C. The SoundCraft
 contributors generate these files in temporary directories with `craft-aaf` and
