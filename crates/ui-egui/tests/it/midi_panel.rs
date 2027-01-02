@@ -24,6 +24,11 @@ fn panel(ctx: &egui::Context) -> Rect {
     ctx.data(|data| data.get_temp::<Rect>(Id::unique("soundcraft-midi-body"))).unwrap()
 }
 
+/// The last laid-out piano roll, below any wrapped toolbar rows.
+fn roll(ctx: &egui::Context) -> Rect {
+    ctx.data(|d| d.get_temp::<Rect>(Id::unique("soundcraft-midi-roll"))).unwrap()
+}
+
 fn button(pos: Pos2, pressed: bool) -> Event {
     Event::PointerButton { pos, button: PointerButton::Primary, pressed, modifiers: Default::default() }
 }
@@ -140,6 +145,11 @@ fn midi_harness(mut app: SoundApp) -> (Harness<'static, SoundApp>, ClipId) {
     for (pitch, start) in [(58, 0), (62, 300), (66, 500)] {
         app.run("midi.note_add", json!({"clip":clip, "pitch":pitch, "start_ticks":start, "length_ticks":140})).unwrap();
     }
+    (harness(app), ClipId(clip))
+}
+
+/// A 1600×1000 harness running `app`, after six frames.
+fn harness(app: SoundApp) -> Harness<'static, SoundApp> {
     let mut h = Harness::builder()
         .with_context_setup(|ctx| {
             ctx.set_os(OperatingSystem::Windows);
@@ -154,7 +164,7 @@ fn midi_harness(mut app: SoundApp) -> (Harness<'static, SoundApp>, ClipId) {
             app,
         );
     h.run_steps(6);
-    (h, ClipId(clip))
+    h
 }
 
 /// The roll starts under the toolbar, whose lowest controls leave 4 points below them.
@@ -320,7 +330,7 @@ fn fractional_clip_ends_keep_the_trim_grips_at_the_edges_of_the_roll() {
     app.run("edit.select", json!({"clips":[clip]})).unwrap();
     app.run("event.tempo", json!({"at":49050, "bpm":60.0})).unwrap();
     h.run_steps(4);
-    let roll = h.ctx.data(|d| d.get_temp::<Rect>(Id::unique("soundcraft-midi-roll"))).unwrap();
+    let roll = roll(&h.ctx);
     let start = h.get_by_label("Clip Start").rect().left();
     let end = h.get_by_label("Clip End").rect().right();
     assert!((start - roll.left()).abs() < 0.5 && (end - roll.right()).abs() < 0.5, "grips {start}..{end} in {roll:?}");
@@ -1008,7 +1018,7 @@ fn the_selection_follows_notes_changed_through_the_control_channel() {
 #[test]
 fn a_box_drawn_with_a_finger_selects_the_notes_in_it() {
     let (mut h, clip) = midi_history_harness();
-    let rect = panel(&h.ctx);
+    let rect = roll(&h.ctx);
     let of = |h: &Harness<'_, SoundApp>, pitch: u8, start: f32| {
         let x = rect.left() + 48.0 + start / 1920.0 * (rect.width() - BESIDE_ROLL);
         pos2(x, roll_top(h) + f32::from(127 - pitch) * 9.0 - h.state().midi.view.scroll)

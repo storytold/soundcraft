@@ -162,6 +162,11 @@ impl Biquad {
         }
     }
 
+    /// Whether the filter hands every sample on as it is, with nothing left in it.
+    pub(crate) fn is_through(&self) -> bool {
+        self.z1 == 0.0 && self.z2 == 0.0 && self.coeffs == Coeffs::IDENTITY
+    }
+
     /// Whether the filter has rung out, to 400 dB below full scale. Not a test for zero: rounding keeps a
     /// narrow filter going around 1e-24 for good.
     pub(crate) fn at_rest(&self) -> bool {
