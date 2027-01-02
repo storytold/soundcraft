@@ -544,6 +544,7 @@ impl SoundApp {
             } else if instrument && !before_opening {
                 // The state has what was turned in the window and the session doesn't hold beside it.
                 self.unheld_instrument_edits.retain(|e| e.track != t);
+                self.turned_from.retain(|from| from.0 != t);
             }
         }
         failed
@@ -636,6 +637,34 @@ impl SoundApp {
         keep_newest(if held { &mut self.editor_instrument_params } else { &mut self.unheld_instrument_edits }, entry);
     }
 
+    /// Remembers what a parameter of `track`'s instrument was before it was turned in its window, when the session holds
+    /// no value for it. The first one counts, until the edit is stored or found in the instrument's state.
+    pub(crate) fn note_turned_from(&mut self, track: TrackId, param: &str, before: f32) {
+        let generation = self.engine.state_generation(track, soundcraft_mix::INSTRUMENT_SLOT);
+        self.turned_from.retain(|from| from.0 != track || from.1 == generation);
+        if self.session_instrument_param(track, param).is_none() && !self.turned_from.iter().any(|from| from.0 == track && from.2 == param) {
+            self.turned_from.push((track, generation, param.to_owned(), before));
+        }
+    }
+
+    /// Tells the playing instrument what the values in `edits` were before they were turned, as they are stored now: it
+    /// has the new ones from its window already, and Undo is to give the old ones back.
+    fn tell_turned_from(&mut self, track: TrackId, edits: &[QueuedInstrumentParam]) {
+        let (told, rest): (Vec<_>, _) =
+            std::mem::take(&mut self.turned_from).into_iter().partition(|from| from.0 == track && edits.iter().any(|e| e.param == from.2));
+        self.turned_from = rest;
+        let slot = soundcraft_mix::INSTRUMENT_SLOT;
+        for (_, generation, param, before) in told {
+            let unheld = edits.iter().any(|e| e.param == param && e.generation == generation && e.session_at_queue.is_none());
+            let Some(id) = self.param_id((track, slot), &param).filter(|_| unheld) else { continue };
+            #[cfg(test)]
+            self.told_own.push((track, slot, id, before));
+            if let Some(p) = &self.player {
+                p.own_param_was(track, slot, id, before);
+            }
+        }
+    }
+
     /// Whether this slot's live instance keeps no state, as far as anyone asked it.
     fn keeps_no_state(&self, track: TrackId, slot: usize) -> bool {
         self.player.as_ref().is_some_and(|p| p.keeps_no_state(track, slot))
@@ -679,6 +708,7 @@ impl SoundApp {
             if self.untouched(t, soundcraft_mix::INSTRUMENT_SLOT) {
                 self.engine.keep_freeze_of(t, soundcraft_mix::INSTRUMENT_SLOT);
             }
+            self.tell_turned_from(t, &edited);
             if !self.store_instrument_turn("mix.insert_params", &params, t, &param) {
                 self.requeue_held_instrument_params(edited);
             }
@@ -1234,6 +1264,7 @@ impl SoundApp {
             self.editor_states.clear();
             self.unstored_plugins.clear();
             self.unheld_instrument_edits.clear();
+            self.turned_from.clear();
             self.panel_corrections.clear();
             self.note_editor_gestures(Vec::new());
             return;
@@ -2383,11 +2414,14 @@ mod tests {
         turned: std::sync::Arc<std::sync::atomic::AtomicBool>,
         edit: (&'static str, f32),
         report: Vec<(String, f32)>,
+        /// What the knob was before, when the plugin says so.
+        before: Option<f32>,
+        gestures: Vec<soundcraft_dsp::ParamGesture>,
     }
 
     impl SlowWindow {
         fn new(turned: &std::sync::Arc<std::sync::atomic::AtomicBool>, edit: (&'static str, f32)) -> Box<Self> {
-            Box::new(Self { turned: turned.clone(), edit, report: Vec::new() })
+            Box::new(Self { turned: turned.clone(), edit, report: Vec::new(), before: None, gestures: Vec::new() })
         }
     }
 
@@ -2403,10 +2437,15 @@ mod tests {
             std::thread::sleep(std::time::Duration::from_millis(20));
             if self.turned.swap(false, std::sync::atomic::Ordering::Relaxed) {
                 self.report.push((self.edit.0.into(), self.edit.1));
+                let (id, value) = (self.edit.0.to_string(), self.edit.1);
+                self.gestures.extend(self.before.map(|before| soundcraft_dsp::ParamGesture { id, value, before: Some(before), held: false }));
             }
         }
         fn idle(&mut self) -> Vec<(String, f32)> {
             std::mem::take(&mut self.report)
+        }
+        fn gestures(&mut self) -> Vec<soundcraft_dsp::ParamGesture> {
+            std::mem::take(&mut self.gestures)
         }
     }
 
@@ -2508,14 +2547,15 @@ mod tests {
         }
     }
 
-    /// An app, its track, a knob, and what turns the knob to its maximum in the plugin's window.
+    /// An app, its track, a knob, and what turns the knob to its maximum in the plugin's window. (Boxed: a test has several
+    /// at once, which is too much for its stack on Windows.)
     type AppWithAWindow =
-        (crate::SoundApp, soundcraft_model::TrackId, &'static soundcraft_dsp::ParamInfo, std::sync::Arc<std::sync::atomic::AtomicBool>);
+        (Box<crate::SoundApp>, soundcraft_model::TrackId, &'static soundcraft_dsp::ParamInfo, std::sync::Arc<std::sync::atomic::AtomicBool>);
 
     /// An app with one plugin window open, on an effect (slot 0) or an instrument. The session has the knob's minimum
     /// when `held`, else no value. Call [`windows_settle`] before the knob is turned.
     fn app_with_a_window(slot: usize, held: bool, state: Option<Vec<u8>>) -> AppWithAWindow {
-        let mut app = crate::SoundApp::new(soundcraft_engine::Engine::default(), None, crate::Services::default());
+        let mut app = Box::new(crate::SoundApp::new(soundcraft_engine::Engine::default(), None, crate::Services::default()));
         let t = app.run("track.new", json!({"name": "Keys", "kind": "instrument"})).unwrap()["tracks"][0].as_u64().unwrap();
         let track = soundcraft_model::TrackId(t);
         app.run("mix.insert", json!({"track": t, "slot": 0, "plugin": "compressor"})).unwrap();
@@ -2636,6 +2676,33 @@ mod tests {
         let fresh = knob_of(&app.engine, track, slot, knob.id);
         save(&mut app, "replaced.scraft");
         assert_eq!(knob_of(&app.engine, track, slot, knob.id), fresh);
+    }
+
+    /// Undo is to give the instrument the value from before the turn, and it has the new one from its window already: it
+    /// is told what that was as the edit is stored. One that the session held before, or a state has, needs none of it.
+    #[test]
+    fn an_instrument_without_a_state_is_told_what_a_knob_was() {
+        let slot = soundcraft_mix::INSTRUMENT_SLOT;
+        let cases = [(false, None), (true, None), (false, Some(vec![7]))];
+        let apps: Vec<_> = cases.iter().map(|(held, state)| app_with_a_window(slot, *held, state.clone())).collect();
+        for (app, track, knob, turned) in &apps {
+            let mut window = SlowWindow::new(turned, (knob.id, knob.max));
+            window.before = Some(knob.default);
+            app.player.as_ref().unwrap().set_editor(*track, slot, window);
+        }
+        windows_settle(&apps);
+        for ((held, state), (mut app, track, knob, turned)) in cases.into_iter().zip(apps) {
+            turned.store(true, std::sync::atomic::Ordering::Relaxed);
+            app.apply_last_editor_edits();
+            app.capture_plugin_states();
+            let told = if held || state.is_some() { vec![] } else { vec![(track, slot, knob.id, knob.default)] };
+            assert_eq!(app.told_own, told, "held {held}, state {state:?}");
+            assert!(app.turned_from.is_empty());
+            if !told.is_empty() {
+                app.run("edit.undo", json!({})).unwrap();
+                assert_eq!(app.given_own, [(track, slot, knob.id)]);
+            }
+        }
     }
 
     /// An instrument's state has what was turned in its window: the session holds no value beside it, which would go

@@ -2496,6 +2496,14 @@ fn give_back(slot: &mut PluginSlot, param: usize) -> bool {
     true
 }
 
+/// Takes `value` for the plugin's own value of `id`, unless the host has written that parameter already.
+pub(crate) fn own_was(slot: &mut PluginSlot, id: &str, value: f32) {
+    let Some(param) = plugin_param_index(slot, id) else { return };
+    if let Some(state) = slot.params.get_mut(param).filter(|s| matches!(s.own, Own::Untouched) && value.is_finite()) {
+        state.own = Own::Value(value);
+    }
+}
+
 /// Sends the plugin its own value of `id` again, unless a lane drives it: something other than the
 /// audio thread may have changed it (see [`crate::MixEngine::give_own`]). A value the plugin did not
 /// report is not made up.

@@ -391,6 +391,8 @@ enum Cmd {
     ResetLoudness,
     /// The session no longer stores this parameter: its plugin gets its own value again.
     GiveOwn(TrackId, usize, &'static str),
+    /// What the plugin's own value of this parameter was, before the next session stores one.
+    OwnWas(TrackId, usize, &'static str, f32),
     /// A plugin may have left the session's value of this parameter: it gets that value again.
     ResendParam(TrackId, usize, &'static str),
 }
@@ -1801,6 +1803,14 @@ impl Player {
         }
         side.seal_publication();
         let _ = self.tx.send(Cmd::GiveOwn(track, slot, id));
+    }
+
+    /// Says what the plugin's own value of a parameter was before it was turned in its window. Call before the session
+    /// that stores the new value is published, when the window passed that value on already ([`Player::editor_pass_on`]):
+    /// Undo gives this one back.
+    pub fn own_param_was(&self, track: TrackId, slot: usize, id: &'static str, value: f32) {
+        self.side().seal_publication();
+        let _ = self.tx.send(Cmd::OwnWas(track, slot, id, value));
     }
 
     /// As [`Player::editor_set_param`], for a value Undo or Redo brought back: other values the plugin

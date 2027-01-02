@@ -833,6 +833,11 @@ impl AudioState {
                     self.finish_publication_sync();
                     self.mix.give_own(track, slot, id);
                 }
+                Cmd::OwnWas(track, slot, id, value) => {
+                    // (as above)
+                    self.finish_publication_sync();
+                    self.mix.own_was(track, slot, id, value);
+                }
                 Cmd::ResendParam(track, slot, id) => self.mix.resend_param(&self.session, track, slot, id),
                 Cmd::Publish(slot) => self.pending_publication = Some(slot),
                 #[cfg(test)]

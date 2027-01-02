@@ -60,6 +60,9 @@ impl SoundApp {
             if !g.value.is_finite() || live.is_some_and(|l| l != self.engine.state_generation(t, slot)) {
                 continue;
             }
+            if let Some(before) = g.before.filter(|_| slot == soundcraft_mix::INSTRUMENT_SLOT) {
+                self.note_turned_from(t, &g.id, before);
+            }
             let Some(lane) = lane_of(slot, &g.id) else { continue };
             let key = (t, automation_id(&lane));
             // A group member's plugin may answer a linked value with a whole gesture of its own.

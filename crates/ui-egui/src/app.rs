@@ -328,10 +328,13 @@ impl SoundApp {
             opened_player_session: None,
             editor_instrument_params: Vec::new(),
             unheld_instrument_edits: Vec::new(),
+            turned_from: Vec::new(),
             #[cfg(test)]
             editor_corrections: None,
             #[cfg(test)]
             given_own: Vec::new(),
+            #[cfg(test)]
+            told_own: Vec::new(),
             frame_ms: 0.0,
             last_frame: None,
             menu_scans: Default::default(),
