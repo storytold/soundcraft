@@ -1,6 +1,6 @@
 # 0001. Decision records
 
-- **Status:** Proposed
+- **Status:** Accepted
 - **Date:** 2026-12-14 (revised after review on 2026-12-15, twice, on 2026-12-16, on 2026-12-22 and on 2026-12-30)
 - **Sponsor:** s0lidr0ck, SoundCraft maintainer (see decision 13)
 - **Scope:** storytold/soundcraft only

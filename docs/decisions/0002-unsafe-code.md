@@ -1,6 +1,6 @@
 # 0002. Unsafe code
 
-- **Status:** Proposed
+- **Status:** Accepted
 - **Date:** 2026-12-14 (revised after review on 2026-12-15, twice, on 2026-12-16 and twice on 2026-12-17; facts and compliance brought up to date on 2026-12-22; `soundcraft-winmm-midi` added on 2026-12-30)
 - **Cites:** [0001](0001-decision-records.md)
 

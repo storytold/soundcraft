@@ -6,15 +6,14 @@ rejected and how we will know it holds. Records are reviewed and accepted as des
 [0001](0001-decision-records.md).
 
 These records cover SoundCraft only. Adopting the process in other Craft repositories would
-be a separate craft-contrib RFC. 0001 is itself still Proposed: until a maintainer who did not
-write it accepts it, no record here is binding.
+be a separate craft-contrib RFC.
 
 ## Index
 
 | Record | Title | Status | Scope | Link |
 |---|---|---|---|---|
-| 0001 | Decision records | Proposed | How records are proposed, reviewed, accepted and tracked | [0001-decision-records.md](0001-decision-records.md) |
-| 0002 | Unsafe code | Proposed | Where `unsafe` may appear and what each exception documents | [0002-unsafe-code.md](0002-unsafe-code.md) |
+| 0001 | Decision records | Accepted | How records are proposed, reviewed, accepted and tracked | [0001-decision-records.md](0001-decision-records.md) |
+| 0002 | Unsafe code | Accepted | Where `unsafe` may appear and what each exception documents | [0002-unsafe-code.md](0002-unsafe-code.md) |
 
 Adding, accepting, amending or superseding a record updates this index in the same PR. It does
 not ordinarily change `AGENTS.md`, which only points agents here.
