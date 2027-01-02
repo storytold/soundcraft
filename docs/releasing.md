@@ -135,12 +135,19 @@ nor the portable zip needs the Visual C++ redistributable.
   (Win+R `soundcraft`). The MSI version is the numeric `X.Y.Z`; same-version upgrades let release
   candidates replace each other. The upgrade code `EE53D3E5-D0AE-40F9-808D-9417FDEBF61A` is fixed
   forever.
-- **Signing:** `packaging/windows/sign.ps1` signs both `.exe` files and then the `.msi` with
+- **Signing:** the shared craft-common-actions script (`actions/setup-windows-signing/sign.ps1`) signs both `.exe` files and then the `.msi` with
   `signtool` (SHA-256, RFC 3161 timestamp), using a `.pfx` (`WINDOWS_CERTIFICATE*`) if present,
   otherwise Azure Trusted Signing (all six `AZURE_*`), otherwise nothing (a warning).
 
 Locally on Windows: `dotnet tool install -g wix --version 5.0.2`, then
 `pwsh packaging/windows/package.ps1 -Arch x64`.
+
+
+For local Windows signing, set `CRAFT_SIGN_SCRIPT` to `actions/setup-windows-signing/sign.ps1`
+in a trusted craft-common-actions checkout, `CRAFT_SIGN_PRODUCT` to `SoundCraft`, and
+`CRAFT_SIGN_URL` to `https://github.com/storytold/soundcraft` before running the packaging command.
+A build with no signing credentials may remain unsigned; credentials without the shared script
+are refused before building.
 
 ### Linux
 
