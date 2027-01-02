@@ -309,7 +309,6 @@ impl SoundApp {
             write_pass: crate::WritePass::default(),
             editor_states: Vec::new(),
             unstored_plugins: Vec::new(),
-            unheld_turns: Vec::new(),
             replaced_states: Default::default(),
             linked_echoes: LinkEchoes::default(),
             history_moves: Vec::new(),
@@ -328,6 +327,7 @@ impl SoundApp {
             #[cfg(test)]
             opened_player_session: None,
             editor_instrument_params: Vec::new(),
+            unheld_instrument_edits: Vec::new(),
             #[cfg(test)]
             editor_corrections: None,
             #[cfg(test)]

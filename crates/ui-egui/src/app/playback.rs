@@ -3811,6 +3811,7 @@ impl SoundApp {
                     self.touched_sends.clear();
                     self.touched_params.clear();
                     self.editor_instrument_params.clear();
+                    self.unheld_instrument_edits.clear();
                     self.export_edits.clear();
                     self.write_pass = crate::WritePass::default();
                     self.last_write_at = i64::MIN;
