@@ -541,8 +541,8 @@ pub use render::{
     render_clip_gain, render_limit, sanitize_name, sounding_end,
 };
 pub(crate) use render::{
-    RENDER_BLOCK, Render, RenderOut, RenderedFiles, add_rendered, add_whole, begin_rendered, copy_blocks, end_rendered, go_on, last_ring_tick,
-    missing_audio, note_failed_plugins, note_missing_plugins, refuse_missing_clip, render_audio, render_clips_to, render_clips_whole,
+    RENDER_BLOCK, Render, RenderOut, RenderedFiles, add_rendered, add_warning, add_whole, begin_rendered, copy_blocks, end_rendered, go_on,
+    last_ring_tick, missing_audio, note_failed_plugins, note_missing_plugins, refuse_missing_clip, render_audio, render_clips_to, render_clips_whole,
     render_track_checked, report_failed_plugins, report_missing_audio, report_missing_plugins, take_rendered, with_ending,
 };
 #[cfg(test)]
@@ -2699,6 +2699,12 @@ fn may_send_while_muted(s: &Session, t: &soundcraft_model::Track, start: Samples
     })
 }
 
+/// Whether an aux or folder plays an extra output of the instrument on `t`. Muting `t` leaves that on.
+fn output_has_return(s: &Session, t: &soundcraft_model::Track) -> bool {
+    let plays = |o: &soundcraft_model::Track| matches!(o.mixer.input, soundcraft_model::Route::Instrument { track, .. } if track == t.id);
+    s.tracks.iter().any(|o| !o.inactive && soundcraft_mix::reads_bus(o) && plays(o))
+}
+
 /// Whether the main mix of `s`, in time with `alignment`, plays anything at all over `r`. Renders it up to the first
 /// sound. A part that can't be read plays as silence, so silence with a failed read is an error, which names `stem`.
 /// Silence for want of a missing file or of a plugin that could not be loaded or dropped out is noted in `out`, as there is no stem to name
@@ -2756,7 +2762,9 @@ fn stem_session(s: &Session, id: TrackId, r: Range) -> Session {
         // A solo reaches only the first aux behind a track. The ones after it belong to the stem, too.
         t.mixer.solo_safe = behind.contains(&t.id) || t.mixer.solo_safe && matches!(t.kind, TrackKind::Aux | TrackKind::Folder);
         // Keep monitored returns, but do not let an unused bus route pass clips through the solo.
-        if matches!(t.kind, TrackKind::Audio | TrackKind::Instrument | TrackKind::Midi) && !soundcraft_mix::plays_its_bus(t) {
+        // A track that monitors an instrument's output has it in its own stem, so not in the instrument's as well.
+        let has_own = t.id != id && t.kind == TrackKind::Audio && matches!(t.mixer.input, soundcraft_model::Route::Instrument { .. });
+        if has_own || matches!(t.kind, TrackKind::Audio | TrackKind::Instrument | TrackKind::Midi) && !soundcraft_mix::plays_its_bus(t) {
             t.mixer.input = soundcraft_model::Route::None;
         }
     }
@@ -2767,6 +2775,11 @@ fn stem_session(s: &Session, id: TrackId, r: Range) -> Session {
     // stem's own effects chain and keeps its sends; one the solo mutes is cleared too,
     // as it can make sound of its own.
     let muted: Vec<bool> = solo.tracks.iter().map(|t| soundcraft_mix::solo_mutes(&solo, t)).collect();
+    // The instruments with an extra output that a track left sounding plays.
+    let tapped: std::collections::HashSet<TrackId> = (solo.tracks.iter().zip(&muted))
+        .filter(|(t, muted)| !**muted && !t.inactive && soundcraft_mix::plays_its_bus(t))
+        .filter_map(|(t, _)| if let soundcraft_model::Route::Instrument { track, .. } = t.mixer.input { Some(track) } else { None })
+        .collect();
     for (t, muted) in solo.tracks.iter_mut().zip(muted).filter(|(t, _)| t.id != id) {
         let plays = matches!(t.kind, TrackKind::Audio | TrackKind::Instrument | TrackKind::Midi);
         let returns = matches!(t.kind, TrackKind::Aux | TrackKind::Folder);
@@ -2777,7 +2790,9 @@ fn stem_session(s: &Session, id: TrackId, r: Range) -> Session {
         // for every stem, a big session made hundreds of copies. The track stays, as what it plays onto still waits for
         // it. Without delay compensation it is as late as its plugins make it, so there it keeps them.
         if (plays || returns) && muted && s.edit.delay_compensation {
-            t.instrument = None;
+            if !tapped.contains(&t.id) {
+                t.instrument = None;
+            }
             t.mixer.inserts.iter_mut().for_each(|slot| *slot = None);
         }
     }
@@ -2785,8 +2800,8 @@ fn stem_session(s: &Session, id: TrackId, r: Range) -> Session {
 }
 
 /// Bounce one file per audio/instrument track (each soloed, so its sends and auxes are included)
-/// into `dir`. A muted track gets one only when the mix still plays its pre-fader sends, holding
-/// just those. Returns the written paths.
+/// into `dir`. A muted track gets one only when the mix still plays its pre-fader sends or extra
+/// outputs of its instrument, holding just those. Returns the written paths.
 pub fn bounce_stems(e: &Engine, dir: &str, r: Range, opts: &EncodeOptions) -> Result<Vec<String>> {
     bounce_stems_with(e, dir, r, opts, false).map(|stems| stems.files)
 }
@@ -2861,7 +2876,7 @@ pub struct StemBounce {
 
 impl StemBounce {
     /// One stem per audio, instrument and MIDI track that isn't inactive, into `dir`. A muted one gets a stem only when
-    /// the mix still plays its pre-fader sends.
+    /// the mix still plays its pre-fader sends or extra outputs of its instrument.
     pub fn new(e: &Engine, dir: &str, r: Range, opts: &EncodeOptions, fold_stereo: bool) -> Result<Self> {
         check_bounce_window(BOUNCE_STEMS_ID, r)?;
         let s = e.session();
@@ -2873,7 +2888,7 @@ impl StemBounce {
             .tracks
             .iter()
             .filter(|t| matches!(t.kind, TrackKind::Audio | TrackKind::Instrument | TrackKind::Midi) && !t.inactive)
-            .filter(|t| !t.mixer.mute || may_send_while_muted(s, t, r.start))
+            .filter(|t| !t.mixer.mute || may_send_while_muted(s, t, r.start) || output_has_return(s, t))
             .map(|t| (t.id, t.name.clone(), t.mixer.mute))
             .collect();
         Ok(Self {
@@ -6095,10 +6110,10 @@ fn input_start(t: &soundcraft_model::Track) -> usize {
 
 /// The first record-enabled audio track whose input channels do not all exist on a device with
 /// `input_channels` ([`plan_takes`] refuses such a track), with its name and the number
-/// of input channels it needs ("In 3" on a mono track needs 3). A bus or no input needs none.
+/// of input channels it needs ("In 3" on a mono track needs 3). A bus, an instrument's output or no input needs none.
 pub fn track_beyond_input(e: &Engine, input_channels: usize) -> Option<(String, usize)> {
     record::audio_takes(e.session())
-        .filter(|t| !matches!(t.mixer.input, soundcraft_model::Route::None | soundcraft_model::Route::Bus(_)))
+        .filter(|t| !(t.mixer.input == soundcraft_model::Route::None || soundcraft_mix::has_mix_input(t)))
         .map(|t| (t.name.clone(), input_start(t).saturating_add(t.channels())))
         .find(|(_, needed)| *needed > input_channels)
 }

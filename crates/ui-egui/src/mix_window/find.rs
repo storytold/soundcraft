@@ -162,6 +162,11 @@ fn sources(s: &Session, into: &Track) -> std::collections::HashSet<TrackId> {
         };
         found.extend(s.tracks.iter().filter(feeds).map(|t| t.id));
     }
+    if soundcraft_mix::reads_bus(into)
+        && let Route::Instrument { track, .. } = into.mixer.input
+    {
+        found.insert(track);
+    }
     found
 }
 

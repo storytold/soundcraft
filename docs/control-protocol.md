@@ -212,11 +212,13 @@ picker exposes: the `none` and `main` aliases, an existing bus, a numbered input
 range (`In 1`, `In 9`, `In 1-12`, … — the picker lists the first eight, but any channel the open
 device provides can be named), an output path configured in I/O Setup, or a MIDI input in the
 `MIDI:<channel 1-16 or *>:<device or *>` form. The MIDI device part is not connection-checked, so a
-session can keep a device that is temporarily unplugged. Unless bus creation is explicitly
+session can keep a device that is temporarily unplugged. `inst:<track>:<output>` is an output of
+an instrument with several (a drum sampler's snare, say): `<track>` is the instrument's track by id or
+name, and output 0 is its main one, which its own track plays. Aux, folder and audio tracks take it. Unless bus creation is explicitly
 requested, an unknown or malformed name is an error and leaves the track unchanged. With
 `"hardware": true` the name is taken as an input even when a bus has it; it must still be a
-numbered input or MIDI selector, and it never becomes a bus. A name that reads as a hardware input
-or MIDI selector (`in 9x`, `MIDI:99:*`) never becomes a bus either, even with `create_bus`.
+numbered input or MIDI selector, and it never becomes a bus. A name that reads as a hardware input,
+an instrument's output or a MIDI selector (`in 9x`, `inst:Kit:one`, `MIDI:99:*`) never becomes a bus either, even with `create_bus`.
 
 Automation compatibility: before the #1859 fix, an unknown name silently created a bus because
 `create_bus` defaulted to true. That made a typo take a track off the main mix without an error,
