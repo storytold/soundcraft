@@ -81,7 +81,7 @@ pub(crate) fn plugin_slots_taken(e: &Engine, id: &str, p: &Value) -> Vec<(TrackI
     mix::plugin_slots_taken(e, id, p)
 }
 
-pub use mix::{send_level_target, send_slot_target};
+pub use mix::{current_value, send_level_target, send_slot_target, trimmable, trimmed_automation};
 
 #[cfg(test)]
 mod panic_probe {
@@ -114,6 +114,7 @@ pub use event::humanize_preview;
 pub use event::{notes_past_end, notes_past_end_in};
 pub use event_more::{BEAT_ANALYSIS_MAX_MINUTES, MIDI_OFFSET_SECONDS, identify_start_tick, note_value_name, note_value_ticks, select_split_preview};
 pub use file::{bounce_job, stems_job};
+pub use impulse::impulse_files;
 pub(crate) use impulse_library::Run as ImpulseRun;
 pub use insert_sections::{INSERT_SECTIONS, InsertSection, SECTION_SLOTS};
 pub use key_names::midi_key_names;
@@ -135,7 +136,7 @@ pub use query::name_holds;
 pub(crate) use edit::remember_selection;
 pub(crate) use edit::set_locator_values;
 pub use edit::{locator_values, locators};
-pub(crate) use mix::{LinkedMoves, current_value, linked_inserts};
+pub(crate) use mix::{LinkedMoves, linked_inserts};
 pub use mix::{output_routes_to_track, route_to_track_destinations, route_to_track_refusal};
 pub(crate) use plugin_state::insert_mut;
 pub use strip_silence::strip_silence_scan;
@@ -307,6 +308,7 @@ const STARTS_TRANSPORT: &[&str] = &[
     "transport.record_ready",
     "transport.half_speed",
     "transport.play_selection",
+    "transport.audition",
     "edit.play_timeline",
 ];
 

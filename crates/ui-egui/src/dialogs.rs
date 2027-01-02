@@ -55,6 +55,14 @@ pub enum Dialog {
         error: String,
     },
     NewTracks(new_tracks::NewTracks),
+    DuplicateTracks {
+        tracks: Vec<TrackId>,
+        playlists: bool,
+        automation: bool,
+        inserts: bool,
+        sends: bool,
+        groups: bool,
+    },
     // A send's "new track...": the track the send will feed.
     SendToNewTrack(send_new_track::SendToNewTrack),
     // `template`: the path of a saved template to start from; empty for a blank (or demo) session.
@@ -435,6 +443,7 @@ impl Dialogs {
         self.open.as_ref().map(|d| match d {
             Dialog::RelinkAudio { .. } => "relink_audio",
             Dialog::NewTracks(_) => "new_tracks",
+            Dialog::DuplicateTracks { .. } => "duplicate_tracks",
             Dialog::SendToNewTrack(_) => "send_new_track",
             Dialog::NewSession { .. } => "new_session",
             Dialog::TrackBounce(_) => "track_bounce",
@@ -518,6 +527,7 @@ impl Dialogs {
             Some(
                 Dialog::RelinkAudio { .. }
                     | Dialog::ClipGain { .. }
+                    | Dialog::DuplicateTracks { .. }
                     | Dialog::RenameTrack { .. }
                     | Dialog::BatchRenameTracks(_)
                     | Dialog::RenameClip { .. }
@@ -559,6 +569,15 @@ impl Dialogs {
 
     pub fn open_rename_track(&mut self, id: TrackId, name: &str) {
         self.set(Dialog::RenameTrack { id, name: name.to_string() });
+    }
+
+    /// Snapshot the targets so a selection change while the dialog is open cannot redirect it.
+    pub(crate) fn open_duplicate_tracks(&mut self, e: &Engine, tracks: Vec<TrackId>) -> bool {
+        if tracks.is_empty() || tracks.iter().any(|id| e.session().track(*id).is_none()) {
+            return false;
+        }
+        self.set(Dialog::DuplicateTracks { tracks, playlists: true, automation: true, inserts: true, sends: true, groups: false });
+        true
     }
 
     pub fn open_rename_clip(&mut self, id: ClipId, name: &str) {
@@ -690,6 +709,7 @@ impl Dialogs {
             Some(
                 Dialog::RelinkAudio { .. }
                     | Dialog::DeleteTracks { .. }
+                    | Dialog::DuplicateTracks { .. }
                     | Dialog::CommitWithout { .. }
                     | Dialog::ClearClips { .. }
                     | Dialog::DeletePlaylists { .. }
@@ -866,6 +886,7 @@ impl Dialogs {
                 return self.open_clear(e, ed.selected_clips.clone(), ed.selected_sources.clone());
             }
             "clip.unloop" => Dialog::Unloop { clips: unloop_clips },
+            "track.duplicate" => return self.open_duplicate_tracks(e, e.target_tracks()),
             "file.export_aaf" => Dialog::AafExport(aaf_export::AafExport::new(e, &home)),
             "track.delete" => return self.open_delete_tracks(e, e.target_tracks()),
             "track.commit" => return self.open_commit(e, id, e.target_tracks()),
@@ -1166,6 +1187,32 @@ pub fn bounce_path(path: &str, format: EncodeFormat) -> std::path::PathBuf {
     let p = std::path::Path::new(path);
     let named = p.extension().and_then(std::ffi::OsStr::to_str).and_then(craft_audio::encode_format_for);
     if named == Some(format) { p.to_path_buf() } else { p.with_extension(format.extension()) }
+}
+
+/// What Duplicate Tracks copies along: playlists, automation, inserts, sends and group membership, in this order.
+fn duplicate_options(ui: &mut egui::Ui, options: [&mut bool; 5]) {
+    let labels = [
+        crate::localization::text("Playlists"),
+        crate::localization::text("Automation"),
+        crate::localization::text("Inserts"),
+        crate::localization::text("Sends"),
+        crate::localization::text("Group Membership"),
+    ];
+    for (value, label) in options.into_iter().zip(labels) {
+        crate::widgets::checkbox(ui, value, label);
+    }
+}
+
+/// The Duplicate Tracks form: the options, then the command to run when it is confirmed.
+fn duplicate_tracks_form(ui: &mut egui::Ui, enter: bool, tracks: &[TrackId], options: [&mut bool; 5]) -> Option<(String, Value)> {
+    let [playlists, automation, inserts, sends, groups] = options;
+    duplicate_options(ui, [&mut *playlists, &mut *automation, &mut *inserts, &mut *sends, &mut *groups]);
+    buttons(ui, "Duplicate", enter).then(|| {
+        (
+            "track.duplicate".into(),
+            json!({"tracks": tracks, "playlists": playlists, "automation": automation, "inserts": inserts, "sends": sends, "groups": groups}),
+        )
+    })
 }
 
 /// The Bounce form's file row: a path field and a Browse button that also picks the format.
@@ -1588,6 +1635,7 @@ fn filter_floating_dialog_keys(app: &SoundApp, ctx: &egui::Context, floating: bo
 fn dialog_title(d: &Dialog) -> &str {
     match d {
         Dialog::NewTracks(_) => "New Tracks",
+        Dialog::DuplicateTracks { .. } => "Duplicate Tracks",
         Dialog::SendToNewTrack(_) => "New Track",
         Dialog::NewSession { .. } => "New Session",
         Dialog::TrackBounce(_) => "Bounce Tracks to Audio",
@@ -1794,6 +1842,9 @@ pub fn show(app: &mut SoundApp, ui: &mut egui::Ui) {
             form @ Dialog::RelinkAudio { .. } => action = relink_form(form, ui, &app.services, enter),
             Dialog::NewTracks(tracks) => action = new_tracks_form(app, ui, tracks, enter),
             Dialog::SendToNewTrack(d) => action = d.show(ui, enter).map(|params| ("mix.send_new_track".into(), params)),
+            Dialog::DuplicateTracks { tracks, playlists, automation, inserts, sends, groups } => {
+                action = duplicate_tracks_form(ui, enter, tracks, [playlists, automation, inserts, sends, groups]);
+            }
             Dialog::TrackBounce(request) => {
                 action = request.form(ui, &mut app.engine, enter, first_frame).map(|params| ("track.bounce".into(), params));
             }

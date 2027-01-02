@@ -4025,7 +4025,8 @@ pub fn replaces(e: &Engine, command: &str, file: &Path) -> bool {
         | "file.print_score"
         | "file.export_clip_groups"
         | "file.export_aaf"
-        | "track.save_preset" => file.is_file(),
+        | "track.save_preset"
+        | "ui.shortcut_set" => file.is_file(),
         _ => false,
     }
 }
