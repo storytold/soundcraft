@@ -402,7 +402,14 @@ impl WaveformAppearance {
                 appearance.reset_rendering();
             }
             if ui.button(text("Copy Values")).clicked() {
-                ui.ctx().copy_text(appearance.values.export(appearance.original, appearance.appearance().is_some(), preset_grid, mode, grid_color));
+                ui.ctx().copy_text(appearance.values.export(
+                    appearance.original,
+                    appearance.appearance().is_some(),
+                    preset_grid,
+                    mode,
+                    grid_color,
+                    &appearance.zoom,
+                ));
             }
         });
     }
@@ -532,7 +539,16 @@ impl Values {
         self.folder_timeline_tint
     }
 
-    fn export(&self, original: bool, custom_appearance: bool, preset_grid: bool, mode: craft_theme::Mode, grid_color: Color32) -> String {
+    fn export(
+        &self,
+        original: bool,
+        custom_appearance: bool,
+        preset_grid: bool,
+        mode: craft_theme::Mode,
+        grid_color: Color32,
+        zoom: &zoom_granularity::ZoomGranularity,
+    ) -> String {
+        let (zoom, scroll) = zoom.mode_ids();
         serde_json::json!({
             "selected_clips": self.selected.export(),
             "unselected_clips": self.unselected.export(),
@@ -553,6 +569,8 @@ impl Values {
             "original": original,
             "custom_appearance": custom_appearance,
             "gpu_coverage": self.gpu_coverage,
+            "zoom_granularity": zoom,
+            "scroll_granularity": scroll,
         })
         .to_string()
     }

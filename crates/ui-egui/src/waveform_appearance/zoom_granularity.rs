@@ -12,6 +12,13 @@ enum Mode {
 }
 
 impl Mode {
+    fn id(self) -> &'static str {
+        match self {
+            Self::Original => "smooth",
+            Self::Coarse => "stepped",
+        }
+    }
+
     fn magnification(self) -> Option<f64> {
         match self {
             Self::Original => None,
@@ -39,6 +46,10 @@ impl ZoomGranularity {
         self.scroll_mode.unwrap_or(self.mode)
     }
 
+    pub(super) fn mode_ids(&self) -> (&'static str, &'static str) {
+        (self.mode.id(), self.scroll_mode().id())
+    }
+
     pub(super) fn adjust(&mut self, setting: &str, value: Option<&Value>) -> Result<Value, String> {
         let zoom = setting == "zoom_granularity";
         let current = if zoom { self.mode } else { self.scroll_mode() };
@@ -60,8 +71,7 @@ impl ZoomGranularity {
             }
             self.clear_motion();
         }
-        let value = if next == Mode::Original { "smooth" } else { "stepped" };
-        Ok(json!({"value": value, "custom": next != Mode::Original}))
+        Ok(json!({"value": next.id(), "custom": next != Mode::Original}))
     }
 
     pub(super) fn show(app: &mut SoundApp, ui: &mut Ui) {
@@ -81,8 +91,7 @@ impl ZoomGranularity {
                 }
             });
             if mode != previous {
-                let id = if mode == Mode::Original { "smooth" } else { "stepped" };
-                let _ = app.run("ui.theme.adjust", json!({"setting": setting, "value": id}));
+                let _ = app.run("ui.theme.adjust", json!({"setting": setting, "value": mode.id()}));
             }
         }
     }
