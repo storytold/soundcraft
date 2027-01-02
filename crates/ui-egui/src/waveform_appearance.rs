@@ -33,7 +33,6 @@ pub(crate) struct Values {
     timeline_mix: u8,
     #[serde(default)]
     timeline_tint: Option<f32>,
-    timeline_hue: i16,
     folder_timeline_tint: bool,
     timeline_base: Option<[u8; 3]>,
     timeline_hex: String,
@@ -113,7 +112,6 @@ impl Default for Values {
             },
             timeline_mix: 50,
             timeline_tint: Some(0.0),
-            timeline_hue: 0,
             folder_timeline_tint: false,
             timeline_base: None,
             timeline_hex: String::new(),
@@ -326,7 +324,6 @@ impl WaveformAppearance {
                 }
                 Ok(serde_json::json!({"value": v.folder_timeline_tint, "custom": v.folder_timeline_tint != defaults.folder_timeline_tint}))
             }
-            "timeline_hue" => adjust_percent(&mut v.timeline_hue, defaults.timeline_hue, -180..=180, value),
             "timeline_saturation" => adjust_percent(&mut v.timeline_saturation, defaults.timeline_saturation, -100..=100, value),
             "timeline_brightness" => adjust_percent(&mut v.timeline_brightness, defaults.timeline_brightness, -100..=100, value),
             "clip_tint" => adjust_percent(&mut v.unselected.background_tint, defaults.unselected.background_tint, 0..=100, value),
@@ -524,25 +521,15 @@ impl Values {
 
     pub(crate) fn track_timeline_background(&self, original: Color32, folder_color: Option<[u8; 3]>, mode: craft_theme::Mode) -> Color32 {
         let tint = if self.folder_timeline_tint {
-            folder_color.map(|color| (self.rotate_timeline_hue(rgb(color)), self.timeline_tint.unwrap_or_default()))
+            folder_color.map(|color| (rgb(color), self.timeline_tint.unwrap_or_default()))
         } else {
             let color = self.timeline_base.unwrap_or_else(|| timeline_default(mode));
-            Some((self.rotate_timeline_hue(rgb(color)), f32::from(self.timeline_mix.min(100)) / 100.0))
+            Some((rgb(color), f32::from(self.timeline_mix.min(100)) / 100.0))
         };
         crate::theme::surface_color(original, tint, self.timeline_saturation, self.timeline_brightness)
     }
 
-    fn rotate_timeline_hue(&self, color: Color32) -> Color32 {
-        if self.timeline_hue == 0 {
-            return color;
-        }
-        let mut hsv = egui::ecolor::Hsva::from(color);
-        hsv.h = (hsv.h + f32::from(self.timeline_hue) / 360.0).rem_euclid(1.0);
-        Color32::from(hsv)
-    }
-
     pub(crate) fn timeline_track_color(&self, color: Color32) -> Color32 {
-        let color = self.rotate_timeline_hue(color);
         crate::theme::surface_color(color, Some((color, 1.0)), self.timeline_saturation, 0)
     }
 
@@ -553,7 +540,6 @@ impl Values {
             "timeline_background_color": hex(self.timeline_base.unwrap_or_else(|| timeline_default(mode))),
             "timeline_background_mix_percent": self.timeline_mix,
             "timeline_tint_percent": self.timeline_tint.unwrap_or_default() * 100.0,
-            "timeline_hue_degrees": self.timeline_hue,
             "folder_timeline_tint": self.folder_timeline_tint,
             "timeline_background_brightness_percent": self.timeline_brightness,
             "timeline_saturation_percent": self.timeline_saturation,

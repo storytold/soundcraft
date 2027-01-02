@@ -193,7 +193,6 @@ fn basic_settings(app: &mut SoundApp, ui: &mut egui::Ui) {
                 adjustment_row(app, ui, "timeline_color", "Timeline tint color");
                 adjustment_row(app, ui, "timeline_mix", "Timeline overlay strength");
             }
-            adjustment_row(app, ui, "timeline_hue", "Timeline hue");
             adjustment_row(app, ui, "timeline_saturation", "Timeline saturation");
             adjustment_row(app, ui, "folder_timeline_tint", "Use folder colors only");
             adjustment_row(app, ui, "timeline_brightness", "Timeline background brightness");
