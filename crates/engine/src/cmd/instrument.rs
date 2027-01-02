@@ -8,6 +8,7 @@ use super::{CommandSpec, bad, has_selection, param_id, str_param, track_param, t
 
 use crate::{Engine, Result, cmd};
 use serde_json::{Value, json};
+use soundcraft_dsp::PluginInfo;
 use soundcraft_model::{AutoParam, INSTRUMENT_AUTO_SLOT, Insert, Track, TrackId, TrackKind, parse_auto_param};
 
 pub fn specs() -> Vec<CommandSpec> {
@@ -80,15 +81,10 @@ fn set_instrument(e: &mut Engine, p: &Value) -> Result<Value> {
     if !has_instrument_slot(e, t) {
         return Err(bad("mix.instrument", "only instrument and MIDI tracks have an instrument"));
     }
-    let mut ins = Insert::new(info.id);
     // A hosted instrument starts from its own state, as on a track made with one: the defaults it
     // reports need not be what it loads with (a plugin that reports 0 for every parameter would
     // be silenced), so only the values given are stored (#2681).
-    if !soundcraft_mix::is_third_party(info.id) {
-        for pi in info.params {
-            ins.params.insert(pi.id.to_string(), pi.default);
-        }
-    }
+    let mut ins = new_instrument(info, Vec::new());
     // Validate and parse the parameters before touching the session. The resolver borrows the
     // live plugins, so it ends before the session is mutated.
     let bound = match p.get("params") {
@@ -161,6 +157,22 @@ fn transfer(e: &mut Engine, p: &Value) -> Result<Value> {
     Ok(json!({"track": to}))
 }
 
+/// The instrument `mix.instrument` stores: a built-in one with every parameter at its default or
+/// the given value, a hosted one with the given values only. A hosted plugin starts from its own
+/// defaults, and stored ones would be sent at its first block, over what its editor set before.
+fn new_instrument(info: &PluginInfo, values: Vec<(String, f32)>) -> Insert {
+    let mut ins = Insert::new(info.id);
+    if !soundcraft_mix::is_third_party(info.id) {
+        for pi in info.params {
+            ins.params.insert(pi.id.to_string(), pi.default);
+        }
+    }
+    for (k, v) in values {
+        ins.params.insert(k, v);
+    }
+    ins
+}
+
 fn set_instrument_param(e: &mut Engine, p: &Value) -> Result<Value> {
     let id = "mix.instrument_param";
     let param = param_id(id, p, "param")?;
@@ -218,6 +230,16 @@ mod tests {
         assert_eq!(params, soundcraft_dsp::plugin_info("drum_synth").map(|p| p.params.len()), "every parameter at its default");
         e.execute("edit.undo", &json!({})).unwrap();
         assert_eq!(instrument_of(&e, t).as_deref(), Some("subtractive_synth"));
+    }
+
+    /// Stored defaults would replace what the plugin's editor set before its first block.
+    #[test]
+    fn a_hosted_instrument_stores_only_the_values_given() {
+        let built_in = soundcraft_dsp::plugin_info("subtractive_synth").unwrap();
+        let hosted = soundcraft_dsp::PluginInfo { id: "clap:test.synth", ..*built_in };
+        assert!(super::new_instrument(&hosted, Vec::new()).params.is_empty());
+        let given = super::new_instrument(&hosted, vec![("cutoff".into(), 200.0)]);
+        assert_eq!(given.params.keys().collect::<Vec<_>>(), ["cutoff"]);
     }
 
     #[test]

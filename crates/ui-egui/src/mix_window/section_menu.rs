@@ -5,7 +5,7 @@ use crate::SoundApp;
 use crate::controls::EditorUi as _;
 use crate::menus::{mix_section_id, mix_view_labels};
 use crate::theme::Tokens;
-use crate::widgets::{button_menu, checkbox, expose_menu_button, key, key_fill};
+use crate::widgets::{button_menu, expose_menu_button, key, key_fill};
 use egui::{Rect, Sense, Ui, pos2, vec2};
 use serde_json::json;
 
@@ -47,7 +47,8 @@ pub(super) fn show(app: &mut SoundApp, ui: &mut Ui, row: Rect) -> Rect {
         let sections = mix_view_labels().map(|label| (label, mix_section_id(label))).filter(|(_, id)| !matches!(*id, "all" | "minimal" | "meters"));
         for (label, id) in sections {
             let mut on = app.ui.mix_views.iter().any(|v| v == id);
-            if checkbox(ui, &mut on, crate::localization::text(label)).changed() {
+            // egui's own box, as in the Edit window's lists: in an egui menu, Tab and the arrow keys don't leave a shared one.
+            if ui.checkbox(&mut on, crate::localization::text(label)).changed() {
                 picked = Some(id);
             }
         }
@@ -61,5 +62,7 @@ pub(super) fn show(app: &mut SoundApp, ui: &mut Ui, row: Rect) -> Rect {
             let _ = app.run("view.mix_section", json!({ "section": section }));
         }
     });
+    let open = egui::Popup::is_id_open(&resp.ctx, egui::Popup::default_response_id(&resp));
+    resp.ctx.accesskit_node_builder(resp.id, |node| node.set_expanded(open));
     r
 }

@@ -364,7 +364,7 @@ fn grid_ticks(s: &Session, at: i64) -> i64 {
 pub(crate) fn plays_on(e: &Engine) -> bool {
     use crate::TransportRequest as R;
     e.transport_requests.iter().fold(e.transport.playing, |playing, r| match r {
-        R::Play | R::PlayFrom(_) | R::PlaySelection | R::PlayRange(_) | R::HalfSpeed => true,
+        R::Play | R::PlayFrom(_) | R::PlaySelection | R::PlayRange(_) | R::AuditionRange(_) | R::HalfSpeed => true,
         R::Stop | R::CancelTake | R::Pause | R::ResetSession => false,
         R::TogglePlay => !playing,
         _ => playing,

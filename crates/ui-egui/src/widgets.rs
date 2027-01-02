@@ -604,7 +604,8 @@ pub fn meter(ui: &Ui, r: Rect, level: f32, hold: f32, clip: bool) {
     let (light_h, gap) = clip_light_h(r);
     let light = Rect::from_min_max(r.min, pos2(r.max.x, r.min.y + light_h));
     let lit_light = if clip { t.meter_red } else { t.meter_clip_off };
-    if light_h > 4.0 {
+    // A case would leave no room for the light on the thin bars of a many-channel meter.
+    if light_h > 4.0 && light.width() > 3.0 {
         p.rect_filled(light, 1.0, t.meter_bg);
         p.rect_filled(light.shrink(1.0), 0.0, lit_light);
     } else {
@@ -742,8 +743,9 @@ pub fn fader_slot(r: Rect) -> Rect {
 }
 
 /// A fader's cap: a dished metal block with a lip at each end, its upper face in shade and its lower one lit, and a
-/// notch from either side at the middle, which marks the level.
-fn fader_cap(p: &Painter, cap: Rect) {
+/// notch from either side at the middle, which marks the level. `record` makes its faces red and puts an "R" on it, so
+/// the mode shows without the colour.
+fn fader_cap(p: &Painter, cap: Rect, record: bool) {
     const LIP: f32 = 5.0;
     let g = Color32::from_gray;
     let y = cap.center().y;
@@ -752,8 +754,16 @@ fn fader_cap(p: &Painter, cap: Rect) {
     let face = cap.shrink(1.0);
     let (upper, lower) = (face.min.y + LIP, face.max.y - LIP);
     rounded_vgradient(p, face, 2.0, g(226), g(104));
-    vgradient(p, Rect::from_x_y_ranges(face.x_range(), upper..=y), g(92), g(158));
-    vgradient(p, Rect::from_x_y_ranges(face.x_range(), y..=lower), g(236), g(198));
+    let (shade, light) = (Rect::from_x_y_ranges(face.x_range(), upper..=y), Rect::from_x_y_ranges(face.x_range(), y..=lower));
+    if record {
+        let rec = Tokens::current().rec;
+        vgradient(p, shade, rec.lerp_to_gamma(Color32::WHITE, 0.25), rec.lerp_to_gamma(Color32::WHITE, 0.35));
+        p.rect_filled(light, 0.0, rec);
+        p.text(shade.center(), Align2::CENTER_CENTER, "R", bold(10.0), Color32::BLACK);
+    } else {
+        vgradient(p, shade, g(92), g(158));
+        vgradient(p, light, g(236), g(198));
+    }
     vgradient(p, Rect::from_x_y_ranges(face.x_range().shrink(1.0), lower..=face.max.y - 1.0), g(138), g(112));
     p.hline(face.x_range(), lower, Stroke::new(1.0, g(250)));
     for x in [cap.min.x..=cap.min.x + 5.0, cap.max.x - 5.0..=cap.max.x] {
@@ -764,13 +774,34 @@ fn fader_cap(p: &Painter, cap: Rect) {
 /// A fader: returns the new dB value when dragged. `db` in -144..12. `name` is its accessible
 /// name; it must be unique enough that a label query picks one strip's control.
 pub fn fader(ui: &mut Ui, r: Rect, db: f32, id: egui::Id, name: &str) -> Option<f32> {
-    fader_in(ui, r, db, id, name, Tokens::current().fader_colours())
+    track_fader(ui, r, db, id, name, false)
 }
 
-/// [`fader`] in the colours of what it stands on.
-pub(crate) fn fader_in(ui: &mut Ui, r: Rect, db: f32, id: egui::Id, name: &str, colours: FaderColours) -> Option<f32> {
+/// A track's volume [`fader`]; `record` draws its cap red, as a record-enabled audio track's
+/// fader is while it shows and sets the record level, marks it with an
+/// "R", and gives it the accessible description "Record level". A press holds to the level it
+/// began on: while `record` differs from what it was then, the drag or click returns nothing.
+pub fn track_fader(ui: &mut Ui, r: Rect, db: f32, id: egui::Id, name: &str, record: bool) -> Option<f32> {
+    fader_in(ui, r, db, id, name, Tokens::current().fader_colours(), record)
+}
+
+/// [`track_fader`] in the colours of what it stands on.
+pub(crate) fn fader_in(ui: &mut Ui, r: Rect, db: f32, id: egui::Id, name: &str, colours: FaderColours, record: bool) -> Option<f32> {
     let resp = ui.interact(r, id, Sense::click_and_drag());
+    // Read before it is forgotten: a click is reported on the pass the button is already up.
+    let press_key = id.with("pressed_level");
+    let pressed_on = ui.data(|d| d.get_temp::<bool>(press_key));
+    if !resp.is_pointer_button_down_on() {
+        ui.data_mut(|d| d.remove::<bool>(press_key));
+    } else if pressed_on.is_none() {
+        ui.data_mut(|d| d.insert_temp(press_key, record));
+    }
     resp.widget_info(|| egui::WidgetInfo::slider(ui.is_enabled(), f64::from(db), name));
+    if record {
+        // The red cap is not the only sign: assistive technology reads which level the fader sets,
+        // also when the record and play levels are equal.
+        let _ = ui.ctx().accesskit_node_builder(id, |node| node.set_description(crate::localization::text("Record level")));
+    }
     let p = ui.painter();
     let slot = fader_slot(r);
     let cap_w = (r.width() * 0.4).clamp(16.0, 18.0);
@@ -800,9 +831,13 @@ pub(crate) fn fader_in(ui: &mut Ui, r: Rect, db: f32, id: egui::Id, name: &str, 
     let pos = soundcraft_model::fader_db_to_pos(db);
     let y = slot.max.y - slot.height() * pos;
     let cap = Rect::from_center_size(pos2(slot.center().x, y), vec2(cap_w, FADER_CAP_H));
-    fader_cap(p, cap);
+    fader_cap(p, cap, record);
     if resp.has_focus() {
         focus_ring(p, cap);
+    }
+    // Arming, disarming or Link changed the level under a held button: it moves neither.
+    if pressed_on.is_some_and(|level| level != record) {
+        return None;
     }
     if resp.double_clicked() || (resp.clicked() && ui.input(|i| i.modifiers.alt)) {
         return Some(0.0);
@@ -1247,7 +1282,7 @@ pub fn surround_panner(
             focus_ring(ui.painter(), sr.shrink2(vec2(2.0, 2.0)));
         }
         let track = Rect::from_min_max(pos2(sr.min.x + 16.0, sr.center().y - 2.0), pos2(sr.max.x - 2.0, sr.center().y + 2.0));
-        ui.painter().text(pos2(sr.min.x + 1.0, sr.center().y), Align2::LEFT_CENTER, label, regular(8.0), t.text_dim);
+        ui.painter().text(pos2(sr.min.x + 1.0, sr.center().y), Align2::LEFT_CENTER, label, regular(8.0), t.rack().fader.text);
         ui.painter().rect_filled(track, 1.0, colours.rail);
         ui.painter().rect_filled(
             Rect::from_min_max(track.min, pos2(track.min.x + track.width() * v.clamp(0.0, 1.0), track.max.y)),

@@ -78,7 +78,7 @@ pub(crate) fn run_plugin(
         }
     }
     let (Some(steps), true) = (steps.get_mut(..buf.len()), stepped) else {
-        slot.plugin.process(buf, frames);
+        slot.process(buf, frames);
         return Ran {
             latency: slot.plugin.latency(),
             gain_reduction_db: slot.plugin.gain_reduction_db(),
@@ -101,7 +101,7 @@ pub(crate) fn run_plugin(
                 d.copy_from_slice(s);
             }
         }
-        slot.plugin.process(steps, n);
+        slot.process(steps, n);
         gain_reduction_db = gain_reduction_db.max(slot.plugin.gain_reduction_db());
         least = least.min(slot.plugin.least_gain_reduction_db());
         for (step, c) in steps.iter().zip(buf.iter_mut()) {

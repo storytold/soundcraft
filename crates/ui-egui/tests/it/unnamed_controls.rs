@@ -74,19 +74,22 @@ fn a_pan_is_typed_in_the_mix_window_without_the_mouse() {
     assert!(pan(&h) < before && (pan(&h) + 0.2).abs() < 0.01, "{}", pan(&h));
 }
 
-/// The volume under a Mix fader is only shown: it says whose it is and its value, and a click on it opens no field.
+/// The volume under a Mix fader is typed from the keyboard alone, and its button says the current value.
 #[test]
-fn the_volume_under_a_mix_fader_is_not_a_field() {
+fn a_volume_is_typed_in_the_mix_window_without_the_mouse() {
     let mut h = harness();
     h.state_mut().run("window.mix", json!({"value": true})).unwrap();
     h.run_steps(4);
-    let at = h.get_by_label_contains("Snare volume -4.0").rect().center();
-    h.hover_at(at);
-    h.drag_at(at);
-    h.drop_at(at);
+    let volume = |h: &Harness<'_, SoundApp>| h.state().engine.session().tracks.iter().find(|t| t.name == "Snare").unwrap().mixer.volume_db;
+    let said = h.get_by_role_and_label(Role::Button, "Type Snare volume").accesskit_node().value();
+    assert_eq!(said.as_deref(), Some("-4.0"));
+    press(&mut h, Role::Button, "Type Snare volume");
+    h.key_press_modifiers(egui::Modifiers::COMMAND, Key::A);
+    h.event(egui::Event::Text("-20".into()));
+    h.run_steps(2);
+    h.key_press(Key::Enter);
     h.run_steps(3);
-    assert!(!h.ctx.text_edit_focused(), "a click opened a field");
-    assert!(h.query_by_label_contains("Snare volume -4.0").is_some(), "the value is still shown");
+    assert!((volume(&h) + 20.0).abs() < 0.01, "{}", volume(&h));
 }
 
 /// Typed in without the mouse, the button has the focus again, and one long press of Enter counts once. After a click
@@ -271,7 +274,7 @@ fn a_clip_effect_says_its_value_with_its_unit() {
     h.state_mut().run("edit.select", json!({"clips": [clip.0]})).unwrap();
     h.state_mut().run("window.clip_effects", json!({"value": true})).unwrap();
     h.run_steps(4);
-    let threshold = soundcraft_dsp::plugin_info("compressor").unwrap().params.iter().find(|p| p.unit == soundcraft_dsp::Unit::Db).unwrap();
+    let threshold = soundcraft_dsp::CLIP_COMP_INFO.params.iter().find(|p| p.unit == soundcraft_dsp::Unit::Db).unwrap();
     assert_eq!(value(&h, Role::Slider, threshold.name), threshold.format(threshold.default));
     // The gain below them says its decibels the way the compressor's decibel values do.
     assert_eq!(value(&h, Role::Slider, "Clip effects gain (dB)"), "0.0 dB");

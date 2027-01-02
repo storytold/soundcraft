@@ -664,7 +664,10 @@ pub(crate) fn editable_readout(ui: &mut Ui, r: Rect, id: egui::Id, readout: Read
             });
         } else {
             let painted = if centred_pan { crate::widgets::centred_pan_text(display) } else { display };
-            crate::widgets::paint_pan_text(&ui.painter().with_clip_rect(r), r.center(), Align2::CENTER_CENTER, painted, regular(9.0), t.counter_text);
+            // Smaller where it would be cut.
+            let wide = ui.painter().layout_no_wrap(painted.to_owned(), regular(9.0), t.counter_text).size().x > r.width();
+            let font = regular(if wide { 7.5 } else { 9.0 });
+            crate::widgets::paint_pan_text(&ui.painter().with_clip_rect(r), r.center(), Align2::CENTER_CENTER, painted, font, t.counter_text);
         }
         response = Some(resp);
     }

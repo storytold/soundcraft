@@ -167,3 +167,82 @@ fn every_kind_of_strip_has_its_controls_level() {
         }
     }
 }
+
+/// An inactive track's name is dimmed, but still reads, also on the white plate of a selected track.
+#[test]
+fn an_inactive_tracks_name_reads_selected_or_not() {
+    let _palette = PALETTE.lock().unwrap_or_else(|e| e.into_inner());
+    for (mode, palette) in [(ThemeMode::Dark, Tokens::DARK), (ThemeMode::Light, Tokens::LIGHT)] {
+        let mut harness = mix(mode);
+        let kick = harness.state().engine.session().track_by_name("Kick").unwrap().id;
+        harness.state_mut().run("track.make_inactive", json!({"tracks": ["Kick"], "inactive": true})).unwrap();
+        for (selected, plate) in [(vec![], palette.rack().ground), (vec![kick], palette.name_field_sel)] {
+            harness.state_mut().engine.session_mut().edit.selected_tracks = selected;
+            harness.run_steps(3);
+            let name = texts(harness.output(), |t| t.galley.job.text == "Kick" && t.galley.job.sections[0].format.italics).last().expect("the name");
+            let ratio = contrast(name.galley.job.sections[0].format.color, plate);
+            assert!(ratio >= 4.5, "{mode:?}, on {plate:?}: {ratio:.2}:1");
+        }
+    }
+}
+
+/// A slim meter's clip light is cleared by a click beside it too.
+#[test]
+fn a_mono_strips_clip_light_is_cleared_from_beside_its_slim_meter() {
+    use egui_kittest::kittest::Queryable;
+    let _palette = PALETTE.lock().unwrap_or_else(|e| e.into_inner());
+    for narrow in [false, true] {
+        let mut harness = mix(ThemeMode::Dark);
+        harness.state_mut().ui.narrow_mix = narrow;
+        let kick = harness.state().engine.session().track_by_name("Kick").unwrap().id;
+        harness.state_mut().meters.entry(kick).or_default().clip = true;
+        harness.run_steps(3);
+        let light = harness.get_by_label("Kick clip light").rect();
+        let at = egui::pos2(light.max.x - 18.0, light.center().y);
+        for pressed in [true, false] {
+            harness.event(egui::Event::PointerMoved(at));
+            harness.event(egui::Event::PointerButton { pos: at, button: egui::PointerButton::Primary, pressed, modifiers: egui::Modifiers::NONE });
+            harness.run_steps(2);
+        }
+        assert!(!harness.state().meters[&kick].clip, "narrow {narrow}: {light:?}");
+        assert!(light.min.x >= harness.get_by_label("Kick level").rect().max.x, "narrow {narrow}: over the fader");
+    }
+}
+
+/// The labels under the surround panner read on the strip they stand on.
+#[test]
+fn a_surround_panners_labels_read_on_the_strip() {
+    let _palette = PALETTE.lock().unwrap_or_else(|e| e.into_inner());
+    for (mode, palette) in [(ThemeMode::Dark, Tokens::DARK), (ThemeMode::Light, Tokens::LIGHT)] {
+        let mut harness = mix(mode);
+        harness.state_mut().run("setup.main_format", json!({"format": "7.1.4"})).unwrap();
+        harness.run_steps(4);
+        for label in ["div", "z"] {
+            let text = texts(harness.output(), |t| t.galley.job.text == label).next().unwrap_or_else(|| panic!("no {label}"));
+            let ratio = contrast(text.override_text_color.unwrap_or(text.galley.job.sections[0].format.color), palette.rack().body);
+            assert!(ratio >= 4.5, "{mode:?}, {label}: {ratio:.2}:1");
+        }
+    }
+}
+
+/// A lit clip light shows its red on the thin bars of a many-channel meter too.
+#[test]
+fn a_many_channel_strips_clip_light_shows_when_lit() {
+    let _palette = PALETTE.lock().unwrap_or_else(|e| e.into_inner());
+    for narrow in [false, true] {
+        let mut harness = mix(ThemeMode::Dark);
+        harness.state_mut().ui.narrow_mix = narrow;
+        harness.state_mut().run("track.new", json!({"name": "Dome", "format": "7.1.4"})).unwrap();
+        let dome = harness.state().engine.session().track_by_name("Dome").unwrap().id;
+        let red = |h: &Harness<'_, SoundApp>| {
+            let lit =
+                |s: &&egui::epaint::ClippedShape| matches!(&s.shape, Shape::Rect(r) if r.fill == Tokens::DARK.meter_red && r.rect.width() > 0.5);
+            h.output().shapes.iter().filter(lit).count()
+        };
+        harness.run_steps(3);
+        let before = red(&harness);
+        harness.state_mut().meters.entry(dome).or_default().clip = true;
+        harness.run_steps(3);
+        assert!(red(&harness) > before, "narrow {narrow}: no red light");
+    }
+}

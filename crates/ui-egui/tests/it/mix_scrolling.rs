@@ -176,10 +176,13 @@ fn the_colour_at_a_strips_top_stays_as_the_mix_scrolls_down() {
 fn the_sections_button_hides_and_shows_a_section_by_keyboard() {
     let mut h = mix(vec2(1000.0, 1400.0), 1);
     let (button, output) = ("Show or hide strip sections", "Output for Channel 1");
+    let open = |h: &Harness<'_, SoundApp>| h.get_by_label(button).accesskit_node().data().is_expanded();
+    assert_eq!(open(&h), Some(false));
     h.get_by_label(button).focus();
     h.run_steps(2);
     h.key_press(Key::Enter);
     h.run_steps(4);
+    assert_eq!(open(&h), Some(true), "the button says that its list is open");
     for shown in [false, true] {
         h.get_by_role_and_label(Role::CheckBox, "I/O").focus();
         h.run_steps(2);
@@ -191,6 +194,28 @@ fn the_sections_button_hides_and_shows_a_section_by_keyboard() {
     h.run_steps(4);
     assert!(h.query_by_role_and_label(Role::CheckBox, "I/O").is_none(), "Escape closes the list");
     assert!(h.get_by_label(button).accesskit_node().is_focused());
+}
+
+/// Tab and the arrow keys go from row to row in the sections button's list, and Space switches the row they reached.
+#[test]
+fn the_sections_buttons_rows_are_reached_with_tab_and_the_arrow_keys() {
+    for key in [Key::Tab, Key::ArrowDown] {
+        let mut h = mix(vec2(1000.0, 1400.0), 1);
+        h.get_by_label("Show or hide strip sections").focus();
+        h.run_steps(2);
+        h.key_press(Key::Enter);
+        h.run_steps(4);
+        for row in ["Inserts A-E", "Inserts F-J", "Sends A-E", "Sends F-J"] {
+            assert!(h.get_by_role_and_label(Role::CheckBox, row).accesskit_node().is_focused(), "{key:?} does not reach {row}");
+            h.key_press(key);
+            h.run_steps(4);
+        }
+        let output = "Output for Channel 1";
+        assert!(h.query_by_label(output).is_some());
+        h.key_press(Key::Space);
+        h.run_steps(4);
+        assert!(h.query_by_label(output).is_none(), "Space hides the I/O section");
+    }
 }
 
 /// A trackpad swipe past the Mix's edge stops there instead of pulling the strips away from it.

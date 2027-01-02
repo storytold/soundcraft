@@ -260,6 +260,9 @@ pub struct UiState {
     pub undo_levels: usize,
     /// The level a send made in the Mix window starts at (Preferences › Mixing).
     pub sends_default: preferences::SendsDefault,
+    /// Preferences › Operation › Link Record and Play Faders: one fader level for recording and
+    /// playback. Off by default: an armed audio track has its own record level.
+    pub link_record_play_faders: bool,
     /// Loop Record also copies each take but the last to a new playlist (Preferences › Operation › Create New
     /// Playlists when Loop Recording). Off by default: the takes stay in the Clip List, with only
     /// the last on the track.
@@ -450,6 +453,7 @@ impl Default for UiState {
             insert_slots: mix_window::InsertLayout::default(),
             undo_levels: 64,
             sends_default: preferences::SendsDefault::default(),
+            link_record_play_faders: false,
             loop_record_new_playlists: false,
             #[cfg(any(unix, windows))]
             media_catalog: Default::default(),
@@ -662,6 +666,17 @@ pub enum Gesture {
         fade_in: bool,
         to: Samples,
     },
+    /// The Smart Tool moving a lane's automation up or down, all of it or what is selected.
+    TrimAutomation {
+        track: TrackId,
+        param: soundcraft_model::AutoParam,
+        range: Option<soundcraft_time::Range>,
+        /// What was pressed: the drag ends when something else is in its place.
+        was: Option<edit_window::TrimSource>,
+        /// Where the press was, down the window.
+        from: f32,
+        delta: f32,
+    },
     /// A crossfade pulled out from the boundary between two clips that touch.
     Crossfade {
         track: TrackId,
@@ -682,6 +697,8 @@ pub enum Gesture {
     Fader {
         track: TrackId,
         start_db: f32,
+        /// Pressed on the record level of a record-enabled audio track: the drag sets that level, not the play level.
+        record: bool,
     },
     SendFader {
         track: TrackId,
@@ -1045,6 +1062,8 @@ pub struct SoundApp {
     pub(crate) retro: app::RetroBuffer,
     /// The loop the transport is playing round, when it was started with one.
     play_loop: Option<Range>,
+    /// This pass must leave the edit selection alone when it stops.
+    auditioning: bool,
     /// Input this take lost to a slow disk, as last reported (ms).
     lost_shown: u64,
     /// Where the takes being recorded go, autosaved with the session so a crash can't lose them.
@@ -1445,6 +1464,9 @@ pub struct SoundApp {
     /// Tests stand in for the player's live instances: the state generation they were made for.
     #[cfg(test)]
     live_generation_fixture: Option<u64>,
+    /// Tests read the session a player opened on a device (Apply, Reconnect) started with.
+    #[cfg(test)]
+    opened_player_session: Option<std::sync::Arc<soundcraft_model::Session>>,
     /// Instrument parameters changed in their editors that the session also holds (set by
     /// command): stored with the instrument's state (see `store_plugin_states`), or by
     /// `mix.insert_params` when a due capture returns no state. Each entry remembers the

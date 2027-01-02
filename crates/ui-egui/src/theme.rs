@@ -1710,7 +1710,7 @@ fn resolve_palette(theme: &ThemeDef, mode: Mode) -> (Tokens, Vec<craft_theme::Co
     if [t.panel_bg, t.panel_bg2] != [table.panel_bg, table.panel_bg2] {
         t.header_text = caption(t.header_text, t.text, &[t.panel_bg2]);
         // On a mid-tone panel the strips move away from the dim text, so that one can read where normal text doesn't.
-        let strip = [t.strip_section];
+        let strip = [t.strip_section, t.strip_bg, crate::widgets::shade(t.strip_bg, crate::mix_window::BODY_SHADE)];
         t.section_label = caption(caption(t.section_label, t.text, &strip), t.text_dim, &strip);
     }
     let failing = crate::look::failing_pairs(&resolved);
@@ -2479,6 +2479,20 @@ mod tests {
                 for (what, ink, on) in pairs {
                     let ratio = contrast_ratio(ink, on);
                     assert!(ratio >= 4.5, "{mode:?}, {what}: {ink:?} on {on:?} is {ratio:.2}");
+                }
+            }
+        }
+    }
+
+    /// The captions of the inserts and the sends stand on the strip itself.
+    #[test]
+    fn strip_captions_read_on_the_strip_in_every_ready_made_look() {
+        for mode in [Mode::Dark, Mode::Light] {
+            for look in crate::look::PRESETS.iter() {
+                let rack = resolve_palette(&theme_in_force(&look.look), mode).0.rack();
+                for on in [rack.ground, rack.panel] {
+                    let ratio = contrast_ratio(rack.caption, on);
+                    assert!(ratio >= 4.5, "{}, {mode:?}: {:?} on {on:?} is {ratio:.2}", look.id, rack.caption);
                 }
             }
         }

@@ -3,7 +3,10 @@
 //! (<https://www.soundonsound.com/techniques/pro-tools-metering-options>): the peak stays until it is clicked, and an
 //! Alt-click clears every track's.
 
-use super::{Align2, Rect, Sense, SoundApp, Stroke, Tokens, Track, Ui, db_text, inset, json, mixer_display_volume_db, regular};
+use super::{
+    Align2, Readout, Rect, Sense, SoundApp, Stroke, Tokens, Track, Ui, commit_volume, db_text, editable_readout, inset, json,
+    mixer_display_volume_db, parse_db, regular,
+};
 use crate::widgets::show_focus;
 use serde_json::Value;
 
@@ -28,13 +31,28 @@ pub(super) fn level_readouts(app: &mut SoundApp, ui: &mut Ui, track: &Track, r: 
     let (left, right) = r.split_left_right_at_x(r.center().x);
     let id = track.id;
 
-    let volume = db_text(mixer_display_volume_db(app, track, id));
-    let shown = ui.interact(left, ui.scope_id().with(("volume-value", id.0)), Sense::hover());
-    // Plain text has no value apart from its name.
-    let name = crate::localized_format!("{} volume", track.name);
-    shown.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Label, ui.is_enabled(), format!("{name} {volume}")));
-    shown.on_hover_text(crate::localization::text("Volume"));
-    level(ui, left, &volume);
+    let volume = mixer_display_volume_db(app, track, id);
+    let (shown, entered) = editable_readout(
+        ui,
+        left,
+        // The level is part of the id: arming or disarming the track while a value is typed ends
+        // the draft, so it never lands on a level it was not typed against.
+        ui.scope_id().with(("volume-value", id.0, app.engine.on_record_level(track))),
+        Readout {
+            name: &crate::localized_format!("{} volume", track.name),
+            display: &db_text(volume),
+            edit_initial: &format!("{volume:.1}"),
+            parse: parse_db,
+            reset: 0.0,
+            centred_pan: false,
+        },
+    );
+    if let Some(shown) = shown {
+        shown.on_hover_text(crate::localization::text("Volume"));
+    }
+    if let Some(db) = entered {
+        commit_volume(app, id, db);
+    }
 
     let peak = peak_text(app.meters.get(&id).map_or(0.0, |m| m.peak));
     let resp = ui.interact(right, ui.scope_id().with(("peak-value", id.0)), Sense::click());
