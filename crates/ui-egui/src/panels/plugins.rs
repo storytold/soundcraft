@@ -727,6 +727,11 @@ pub(super) fn edit_param(
     let curve = matches!(p.taper, soundcraft_dsp::Taper::Curve(_));
     let moved = fence || (x - v).abs() > f32::EPSILON || (curve && x != v);
     if moved {
+        // A whole-number slider also rounds a value a command left between two.
+        let whole = instrument && crate::sampler_window::whole_number(plugin, p.id);
+        if !whole || x != v.round() {
+            app.touch_panel_param(tid, slot, p.id, x);
+        }
         let applied = if instrument {
             let done = app
                 .engine

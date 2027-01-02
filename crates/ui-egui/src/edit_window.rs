@@ -31,8 +31,9 @@ mod track_markers;
 mod tracks;
 mod universe;
 
+pub(crate) use automation::automation_id;
 #[cfg(test)]
-use automation::{automation_id, draw_automation};
+use automation::draw_automation;
 pub use clips::strip_silence_stroke;
 #[cfg(test)]
 use clips::{

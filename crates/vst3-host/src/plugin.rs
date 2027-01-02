@@ -6,7 +6,7 @@ use crate::ffi::{
     PITCH_BEND, ProcessInput, ProgramParams,
 };
 use soundcraft_dsp::plugin_activity::{Action, note};
-use soundcraft_dsp::{MidiMoved, ParamAdmission, Plugin, PluginEditor, PluginInfo, SysExQueue, Transport, Unit};
+use soundcraft_dsp::{MidiMoved, ParamAdmission, ParamGesture, Plugin, PluginEditor, PluginInfo, RawGesture, SysExQueue, Transport, Unit};
 use std::collections::HashMap;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
@@ -1319,6 +1319,15 @@ impl Vst3Editor {
         v.is_finite().then(|| pi.clamp(v as f32))
     }
 
+    /// Notes the controller's values, so a gesture can tell what a parameter was before it.
+    fn know_values(&self) {
+        for &id in &self.ids {
+            if let Some(n) = self.link.normalized_value(id) {
+                self.host.gestures().know(id, n);
+            }
+        }
+    }
+
     fn normalized(&self, i: usize, v: f32) -> Option<f64> {
         let pi = self.info.params.get(i)?;
         let id = *self.ids.get(i)?;
@@ -1339,12 +1348,19 @@ impl PluginEditor for Vst3Editor {
         if !self.window {
             return Err("this plugin has no editor".into());
         }
-        // Edits reported before the editor opened (e.g. during setup) are stale. One that is only raised can have new ones.
-        if !self.is_open() {
-            let _ = self.host.take_edits();
-        }
         let _activity = note(crate::FORMAT, self.info.name, Action::OpenWindow);
-        self.link.open(self.info.name, &soundcraft_dsp::editor_title(self.info.name, self.track.as_deref()))
+        let title = soundcraft_dsp::editor_title(self.info.name, self.track.as_deref());
+        // Just brought to the front: a control in it may be grabbed at once.
+        if self.is_open() {
+            return self.link.open(self.info.name, &title);
+        }
+        // Edits reported before the editor opened (e.g. during setup) are stale.
+        let _ = self.host.take_edits();
+        self.host.gestures().clear();
+        let opened = self.link.open(self.info.name, &title);
+        self.host.gestures().opened();
+        self.know_values();
+        opened
     }
 
     fn set_track_name(&mut self, name: &str) {
@@ -1408,6 +1424,23 @@ impl PluginEditor for Vst3Editor {
         out
     }
 
+    fn gestures(&mut self) -> Vec<ParamGesture> {
+        // Taken first: the plugin, called below, may report an edit, which takes the same lock.
+        let (stale, taken) = {
+            let mut g = self.host.gestures();
+            (g.is_stale(), g.take(|_| 1.0))
+        };
+        if stale {
+            self.know_values();
+        }
+        let gesture = |g: RawGesture| {
+            let i = self.ids.iter().position(|&x| x == g.id)?;
+            let before = g.before.and_then(|n| self.plain(i, n));
+            Some(ParamGesture { id: self.info.params.get(i)?.id.to_string(), value: self.plain(i, g.value)?, before, held: g.held })
+        };
+        taken.into_iter().filter_map(gesture).collect()
+    }
+
     fn shows_host_values(&self) -> bool {
         true
     }
@@ -1416,6 +1449,7 @@ impl PluginEditor for Vst3Editor {
         let Some(i) = self.info.params.iter().position(|p| p.id == id) else { return };
         if let (Some(&vid), Some(n)) = (self.ids.get(i), self.normalized(i, value)) {
             self.link.set_normalized(vid, n);
+            self.host.gestures().know(vid, n);
         }
     }
 

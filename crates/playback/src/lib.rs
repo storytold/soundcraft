@@ -1599,6 +1599,20 @@ impl Player {
         self.side().capture_states_of_checked(slots)
     }
 
+    /// The parameters someone is moving in an open plugin editor, or let go of since the last call
+    /// (see `PluginEditor::gestures`). Call after [`Player::idle`]. Nobody can hold a control of a
+    /// closed editor, so whatever its plugin says about one is dropped.
+    pub fn gestures(&self) -> Vec<(TrackId, usize, soundcraft_dsp::ParamGesture)> {
+        let mut out = Vec::new();
+        for (&(t, slot), e) in self.side().editors.iter_mut() {
+            let gestures = e.gestures();
+            if e.is_open() {
+                out.extend(gestures.into_iter().map(|g| (t, slot, g)));
+            }
+        }
+        out
+    }
+
     /// Whether someone may have changed what this slot's instance holds, in its editor or from a
     /// MIDI input. A state it gives otherwise is the one it loaded, maybe written differently.
     pub fn touched(&self, track: TrackId, slot: usize) -> bool {
@@ -1805,6 +1819,12 @@ impl Player {
     /// (see `PluginEditor::value_text`). Main thread only.
     pub fn editor_value_text(&self, track: TrackId, slot: usize, id: &str, value: f32) -> Option<String> {
         self.side().editors.get_mut(&(track, slot))?.value_text(id, value)
+    }
+
+    /// A parameter's value in the live plugin, as its editor handle reads it (`None` for a built-in
+    /// plugin, which has none). Main thread only.
+    pub fn editor_param(&self, track: TrackId, slot: usize, id: &str) -> Option<f32> {
+        self.side().editors.get(&(track, slot))?.param(id)
     }
 
     pub fn restore_sync_output_ids(&self, ids: &BTreeMap<String, String>) {
