@@ -35,6 +35,9 @@ impl SoundApp {
         // Note indices and gestures belong to the old session's clips (#443); every document
         // replacement (run, Recover, a session the browser read) goes through here.
         self.midi = midi_editor::MidiEditorState::default();
+        self.midi_moves.clear();
+        self.touched_pans.clear();
+        self.reset_midi_learn();
         self.ops.identify_meter_sel = None;
         self.edit_layout.forget_presses();
         self.stopped_volume_overrides.clear();

@@ -37,10 +37,11 @@ fn param(h: &Harness<'_, SoundApp>, track: TrackId, id: &str) -> f32 {
 }
 
 /// The knobs in the window, by name, with the parameter each one sets.
-const KNOBS: [(&str, &str); 9] = [
+const KNOBS: [(&str, &str); 10] = [
     ("Lookahead", "lookahead"),
     ("Mix", "mix"),
-    ("Low cut", "sc_hpf_freq"),
+    ("Side-chain HF, Freq", "sc_hf_freq"),
+    ("Side-chain LF, Freq", "sc_hpf_freq"),
     ("Knee", "knee"),
     ("Attack", "attack"),
     ("Makeup", "makeup"),
@@ -49,7 +50,14 @@ const KNOBS: [(&str, &str); 9] = [
     ("Threshold", "threshold"),
 ];
 /// Its switches, each named as it is pressed to change.
-const SWITCHES: [(&str, &str); 2] = [("On, Limit", "limiter"), ("Side-chain low cut", "sc_hpf_on")];
+const SWITCHES: [(&str, &str); 6] = [
+    ("On, Limit", "limiter"),
+    ("Listen to the side-chain", "sc_listen"),
+    ("Side-chain HF", "sc_hf_on"),
+    ("Band, Side-chain HF", "sc_hf_type"),
+    ("Side-chain LF", "sc_hpf_on"),
+    ("Band, Side-chain LF", "sc_lf_type"),
+];
 
 #[test]
 fn every_parameter_turns_by_keyboard_as_an_undo_step() {

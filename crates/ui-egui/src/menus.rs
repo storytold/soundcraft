@@ -27,6 +27,7 @@ pub const WINDOW_TOGGLES: &[(&str, &str)] = &[("window.mix_separate", "Mix in Se
 pub const UI_COMMANDS: &[(&str, &str, &str, Option<&str>)] = &[
     ("app.checkForUpdates", "Check for Updates…", "", None),
     ("ui.dock", "Arrange Panel", "", None),
+    ("ui.midi_learn", "MIDI Learn", "", None),
     ("ui.dock.reset", "Reset Panel Layout", "Window > Reset Panel Layout", None),
     ("window.mix", "Mix", "Window > Mix", Some("Cmd+=")),
     ("window.edit", "Edit", "Window > Edit", Some("Cmd+=")),
@@ -154,6 +155,7 @@ pub const UI_COMMANDS: &[(&str, &str, &str, Option<&str>)] = &[
     ("ui.insert_slots", "Insert Slots Layout", "", None),
     ("ui.undo_levels", "Levels of Undo", "", None),
     ("ui.sends_default", "Sends Default to", "", None),
+    ("ui.f11_wait_for_note", "Use F11 for Wait for Note", "", None),
     ("ui.link_record_play_faders", "Link Record and Play Faders", "", None),
     ("ui.src_quality", "Sample Rate Conversion Quality", "", None),
     ("ui.loop_record_new_playlists", "Create New Playlists when Loop Recording", "", None),
@@ -928,6 +930,13 @@ pub fn invoke_menu(app: &mut SoundApp, id: &str, path: &str) {
         let _ = app.run("setup.preferences", json!({"value": true}));
         return;
     }
+    // Learning needs a target: the menu and palette have none, so say where to start it.
+    if id == "ui.midi_learn" {
+        app.ui.status =
+            crate::localization::text("MIDI Learn: right-click a Volume, Pan, Mute, Solo or send control in Mix (Shift+F10 on the focused control).")
+                .to_owned();
+        return;
+    }
     // A caller with no menu path (Search, for the UI rows) opens a window by its own id, and an open one stays open. A
     // real menu item keeps its own behaviour: Window › UI Customization, a path of no `MENU_WINDOWS` entry, toggles.
     if let Some((_, w)) =
@@ -955,6 +964,9 @@ pub fn invoke_menu(app: &mut SoundApp, id: &str, path: &str) {
     if id == "audiosuite.process" {
         let p = params_for(path, id);
         app.ui.audiosuite = p.get("process").and_then(Value::as_str).map(str::to_string);
+        return;
+    }
+    if track_preset_dialog(app, id) {
         return;
     }
     if id == "event.meter" {
@@ -1111,7 +1123,27 @@ pub fn invoke_shortcut_dialog(app: &mut SoundApp, id: &str) -> bool {
         }
         return true;
     }
-    (wants_dialog(id) && app.dialogs.open_for_command(&app.engine, id)) || menu_only(app, id) || crate::dialogs::ask_to_save(app, id, &json!({}))
+    track_preset_dialog(app, id)
+        || (wants_dialog(id) && app.dialogs.open_for_command(&app.engine, id))
+        || menu_only(app, id)
+        || crate::dialogs::ask_to_save(app, id, &json!({}))
+}
+
+/// Save Track Preset... and Recall Track Preset from File... open their own dialogs, from the menu and
+/// from a key given to the command alike, rather than the plain path prompt that a command taking a
+/// path opens. True when a dialog opened; Save without a Track Presets folder (the web build) is not one.
+fn track_preset_dialog(app: &mut SoundApp, id: &str) -> bool {
+    match id {
+        "track.save_preset" => {
+            let track = app.engine.target_tracks().first().copied();
+            track.is_some_and(|track| crate::track_presets::open_save(app, track))
+        }
+        "track.load_preset" => {
+            crate::track_presets::open_recall(app);
+            true
+        }
+        _ => false,
+    }
 }
 
 /// Commands that open a dialog first: the listed ones, Score Setup, and anything that needs a path.
@@ -1304,6 +1336,7 @@ pub fn run_ui_command(app: &mut SoundApp, id: &str, p: &Value) -> Option<Result<
         json!({"value": *v})
     };
     let r = match id {
+        "ui.midi_learn" => return Some(app.midi_learn_command(p)),
         "ui.language" => {
             let Some(tag) = p.get("language").and_then(Value::as_str) else {
                 return Some(Ok(json!({"language": app.ui.language.id()})));
@@ -1630,6 +1663,15 @@ pub fn run_ui_command(app: &mut SoundApp, id: &str, p: &Value) -> Option<Result<
             };
             app.ui.sends_default = level;
             json!({"level": level.id()})
+        }
+        "ui.f11_wait_for_note" => {
+            // No `value` reads the setting back.
+            match p.get("value") {
+                None => {}
+                Some(Value::Bool(on)) => app.ui.f11_wait_for_note = *on,
+                Some(other) => return Some(Err(format!("value must be true or false, not {other}"))),
+            }
+            json!({"value": app.ui.f11_wait_for_note})
         }
         "ui.link_record_play_faders" => return Some(link_record_play_faders(app, p)),
         "ui.loop_record_new_playlists" => {

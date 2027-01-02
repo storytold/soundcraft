@@ -196,7 +196,7 @@ pub(super) fn trim_source(app: &SoundApp, track: TrackId, param: &AutoParam) -> 
 
 /// Runs before anything is painted, against the last frame's layout.
 pub(super) fn drive_drag(app: &mut SoundApp, ctx: &egui::Context) {
-    if app.gesture.is_none() || matches!(app.gesture, Some(Gesture::Fader { .. } | Gesture::SendFader { .. })) {
+    if app.gesture.is_none() || matches!(app.gesture, Some(Gesture::Fader { .. } | Gesture::SendFader { .. } | Gesture::Pan { .. })) {
         return;
     }
     // Escape reaches a Zoom drag as an egui key or, with a framework control focused, as the window's cancel.
