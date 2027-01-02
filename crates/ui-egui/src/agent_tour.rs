@@ -22,8 +22,9 @@ use web_time::Instant;
 const SETTLE: u32 = 4;
 /// How long a request waits for the window to be drawn.
 const DRAW_TIMEOUT: Duration = Duration::from_secs(8);
-/// The longest `ui.tour.state` waits for the person.
-const MAX_WAIT: f64 = 60.0;
+/// The longest `ui.tour.state` waits for the person: the agents channel gives up on a request after 60 seconds, which began
+/// before the app got it.
+const MAX_WAIT: f64 = 50.0;
 /// How long the frame around a new element moves.
 const PULSE: f64 = 4.0;
 const STOPPED: &str = "the person stopped the tour";
@@ -266,7 +267,7 @@ pub(crate) fn handle(app: &mut SoundApp, ctx: &egui::Context, method: &str, p: &
             action: field(p, "action"),
             number: number("step").zip(number("steps")),
             found: None,
-            window: app.ui.window,
+            window: window(app),
             layers: Vec::new(),
             since: 0.0,
         }))
@@ -361,7 +362,7 @@ pub(crate) fn show(app: &mut SoundApp, ctx: &egui::Context) {
             Ask::Show(mut step) => match find(&seen, &step) {
                 Ok(e) => {
                     step.found = Some((*e).clone());
-                    (step.window, step.since) = (app.ui.window, ctx.input(|i| i.time));
+                    (step.window, step.since) = (window(app), ctx.input(|i| i.time));
                     step.layers = layers(ctx);
                     let step_layers = step.layers.clone();
                     let tour = &mut app.tour;
@@ -385,7 +386,7 @@ pub(crate) fn show(app: &mut SoundApp, ctx: &egui::Context) {
     step.layers.retain(|layer| up.contains(layer));
     let step = step.clone();
     // Nothing is pointed at while its element is out of sight: in the other window, scrolled away or closed.
-    let here = (app.ui.window == step.window).then(|| follow(&seen, &step)).flatten();
+    let here = (window(app) == step.window).then(|| follow(&seen, &step)).flatten();
     let hole = here.map(|e| e.rect.expand(5.0).intersect(screen));
     // A menu or a dialog the person opened is there to be read.
     let opened = crate::framework::any_popup_open(ctx) || up.iter().any(|layer| !step.layers.contains(layer));
@@ -399,6 +400,11 @@ pub(crate) fn show(app: &mut SoundApp, ctx: &egui::Context) {
         app.tour.tried = true;
     }
     card(app, ctx, screen, hole, &step);
+}
+
+/// What the main window draws: always Edit while the Mix has a window of its own.
+fn window(app: &SoundApp) -> MainWindow {
+    if app.ui.mix_separate { MainWindow::Edit } else { app.ui.window }
 }
 
 /// Dims the window but for the element, which looks and works as always.
@@ -553,7 +559,7 @@ fn card(app: &mut SoundApp, ctx: &egui::Context, screen: Rect, hole: Option<Rect
                 r
             };
             let button = |ui: &mut egui::Ui, on: bool, button: egui::Button<'_>| add(ui, on, button).clicked();
-            if app.ui.window != step.window {
+            if window(app) != step.window {
                 let name = match step.window {
                     MainWindow::Edit => tr("Back to the Edit window"),
                     MainWindow::Mix => tr("Back to the Mix window"),
@@ -618,6 +624,9 @@ fn card(app: &mut SoundApp, ctx: &egui::Context, screen: Rect, hole: Option<Rect
             });
         });
     });
+    // A group with a name, so that someone who can't see it knows where they are, and can go there.
+    shown.response.widget_info(|| egui::WidgetInfo::labeled(Role::Group, true, tr("Tour")));
+    own.borrow_mut().push(shown.response.id.accesskit_id());
     app.tour.size = shown.response.rect.size();
     app.tour.own = own.into_inner();
     if shown.response.dragged() {

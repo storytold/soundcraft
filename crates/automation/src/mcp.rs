@@ -205,7 +205,7 @@ pub fn tool_definitions() -> Vec<Value> {
         tool(
             "tour_show",
             "Show a Tour Step",
-            "APP_ONLY. Show the person around: dims the window but for one element and explains it on a card beside it, with Next, Previous, Stop and a field for a question. The window stays usable: they can click anything and the step stays. If they haven't said how they work, ask in your conversation first, and show only what matters to them, in 5 to 8 steps, in their language. Look up what you tell them (list_commands, tour_targets), and say so when something they need isn't there. `target` is a name from tour_targets, or a part of one; `near` the same for something close by when several fit. `action` is something to try. It returns at once; then call tour_state with `wait`. To answer a question, show the step again with the answer as `text`. clear: true ends the tour.",
+            "APP_ONLY. Show the person around: dims the window but for one element and explains it on a card beside it, with Next, Previous (from the second of numbered steps on), Stop and a field for a question. The window stays usable: they can click anything and the step stays. If they haven't said how they work, ask in your conversation first, and show only what matters to them, in 5 to 8 steps, in their language. Look up what you tell them (list_commands, tour_targets), and say so when something they need isn't there. `target` is a name from tour_targets, or a part of one; `near` the same for something close by when several fit. `action` is something to try. It returns at once; then call tour_state with `wait`. To answer a question, show the step again with the answer as `text`. clear: true ends the tour.",
             json!({
                 "target": {"type": "string"},
                 "role": {"type": "string", "description": "Only an element with this role, as tour_targets gives it."},
@@ -223,7 +223,7 @@ pub fn tool_definitions() -> Vec<Value> {
         tool(
             "tour_state",
             "Read a Tour Answer",
-            "APP_ONLY. What the person did on the tour's card: `answer` is next, previous, done (Next on the last step), stop or question (with the `question`), or null; it stays until the next tour_show. `tried` says they clicked the element. With `wait` (seconds, at most 60) it returns as soon as they answer.",
+            "APP_ONLY. What the person did on the tour's card: `answer` is next, previous, done (Next on the last step), stop or question (with the `question`), or null; it stays until the next tour_show. `tried` says they clicked the element. With `wait` (seconds, at most 50) it returns as soon as they answer.",
             json!({"wait": {"type": "number"}}),
             &[],
             Effect::ReadOnly,

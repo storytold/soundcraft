@@ -575,3 +575,50 @@ fn a_click_in_a_dialog_over_the_element_is_no_try() {
     assert!(h.state().dialogs.open.is_some(), "the click was in the dialog");
     assert_eq!(state(&mut h, &tx)["tried"], false);
 }
+
+/// With a track above it deleted, a row of the Tracks list is still the row of its track.
+#[test]
+fn a_step_stays_with_its_row_of_the_tracks_list() {
+    let (mut h, tx) = window();
+    let snare = |h: &Harness<'_, SoundApp>| {
+        let rows = h.query_all_by_role_and_label(Role::Button, "Snare").map(|n| n.rect());
+        rows.min_by(|a, b| a.min.x.total_cmp(&b.min.x)).unwrap()
+    };
+    let shown =
+        agent_sends(&mut h, &tx, "ui.tour.show", json!({"target": "Snare", "role": "Button", "near": "Show Snare", "text": "What it is for"}));
+    assert_eq!(shown["ok"], true, "{shown}");
+    let was = snare(&h);
+    h.state_mut().run("track.delete", json!({"tracks": ["Kick"]})).unwrap();
+    h.run_steps(6);
+    let now = snare(&h);
+    assert!(now.min.y < was.min.y, "{was:?} {now:?}");
+    // (the frame around the element: the same place the dimmed parts leave open)
+    let frame = now.expand(5.0);
+    let framed = |r: &egui::epaint::RectShape| r.stroke.width == 2.5 && (r.rect.center().y - frame.center().y).abs() < 1.0;
+    assert!(h.output().shapes.iter().any(|s| matches!(&s.shape, egui::Shape::Rect(r) if framed(r))));
+}
+
+/// With the Mix in a window of its own, the main window goes on showing Edit, whichever of the two was chosen last.
+#[test]
+fn a_step_stays_while_the_mix_opens_in_its_own_window() {
+    let (mut h, tx) = window();
+    h.state_mut().ui.mix_separate = true;
+    h.run_steps(4);
+    shows(&mut h, &tx, "Count Off", 1);
+    for id in ["window.mix", "window.edit"] {
+        h.state_mut().run(id, json!({})).unwrap();
+        h.run_steps(4);
+        assert!(h.query_by_label("Back to the Edit window").is_none() && h.query_by_label("Back to the Mix window").is_none(), "{id}");
+        assert!(h.query_by_label("It isn't on screen right now.").is_none(), "{id}");
+    }
+}
+
+/// The card has a name of its own in the accessibility tree, and is no part of what can be pointed at.
+#[test]
+fn the_card_is_a_group_named_tour() {
+    let (mut h, tx) = window();
+    shows(&mut h, &tx, "Count Off", 1);
+    assert!(h.query_by_role_and_label(Role::Group, "Tour").is_some());
+    let listed = agent_sends(&mut h, &tx, "ui.tour.targets", json!({"filter": "tour"}));
+    assert_eq!(listed["result"], json!([]));
+}

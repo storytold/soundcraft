@@ -117,7 +117,9 @@ pub fn tracks_and_groups(app: &mut SoundApp, ui: &mut Ui, window: crate::MainWin
         search.report(ui, tracks.len());
         let mut first = true;
         for (id, name, shown, color, sel, depth, folder, reference) in tracks {
-            let (r, resp) = ui.allocate_exact_size(vec2(ui.available_width(), 17.0), Sense::click_and_drag());
+            // (by the track's id, not by its place: the keyboard and a tour stay with the track when rows above it go)
+            let (_, r) = ui.allocate_space(vec2(ui.available_width(), 17.0));
+            let resp = ui.interact(r, ui.scope_id().with(("row", id)), Sense::click_and_drag());
             rows.push((TrackId(id), r.min.y, r.max.y));
             if std::mem::take(&mut first) {
                 if search.enter {
