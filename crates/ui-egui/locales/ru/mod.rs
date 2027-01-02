@@ -2154,7 +2154,6 @@ error_templates! {
     "`{k}` must be a number" => "`{k}` должен быть числом",
     "`{k}` must be a whole number from 0 to {max}" => "`{k}` должен быть целым числом от 0 до {max}",
     "`{k}` must be text" => "`{k}` должен быть текстом",
-    "`{name}` is a hosted plugin; AudioSuite runs built-in plugins only (engine.plugins)" => "`{name}` — внешний плагин; AudioSuite запускает только встроенные плагины (engine.plugins)",
     "`{path}` has no track named `{n}`" => "в `{path}` нет дорожки с именем `{n}`",
     "`{plugin}` has no parameter `{k}`" => "у `{plugin}` нет параметра `{k}`",
     "`{plugin}` is not an instrument" => "`{plugin}` не является инструментом",

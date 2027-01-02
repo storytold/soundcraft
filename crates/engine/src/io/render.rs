@@ -113,6 +113,16 @@ fn checked_blocks(s: &Session, track: TrackId, range: Range, label: &str, render
     Ok(())
 }
 
+/// Hands `track` over `range`, through its inserts and without the tail behind it, to `out`.
+pub(crate) fn render_track_through(s: &Session, track: TrackId, range: Range, label: &str, out: &mut RenderOut) -> Result<crate::hosted::Played> {
+    let mut played = crate::hosted::Played::default();
+    checked_blocks(s, track, range, label, || {
+        played = crate::hosted::render_pre_fader(s, track, range, range.len(), out)?;
+        Ok(())
+    })?;
+    Ok(played)
+}
+
 /// A plugin that put out NaN or infinity while it was rendered: the mixer silences that block and
 /// leaves the plugin out of the rest.
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]

@@ -1118,3 +1118,125 @@ fn a_commit_stops_when_its_hosted_plugins_are_dropped() {
         assert!(worker.join().unwrap().is_err_and(|e| e.to_string().contains("cancelled")), "after {slices} slices");
     }
 }
+
+const GAIN: &str = "clap:org.soundcraft.test.gain";
+
+/// A mono track with a tone of `len` samples at 1,000 and another clip right behind it. The first is selected.
+fn a_clip_for_audiosuite(len: usize) -> (Engine, soundcraft_model::TrackId, soundcraft_model::ClipId) {
+    let mut e = Engine::default();
+    let s = e.session_mut();
+    let tone = (0..len).map(|i| (i as f32 * 0.03).sin() * 0.25).collect();
+    s.pool.insert(SourceId(77), Arc::new(SourceAudio::new(AudioBuffer { sample_rate: 48_000, channels: vec![tone] })));
+    let t = s.add_track(TrackKind::Audio, ChannelFormat::Mono, None);
+    let ids = [s.new_clip_id(), s.new_clip_id()];
+    for (id, at) in ids.into_iter().zip([1_000, 1_000 + len as i64]) {
+        s.track_mut(t).unwrap().playlist_mut().unwrap().clips.push(Clip::audio(id, "tone", SourceId(77), 0, at, len as i64));
+    }
+    s.edit.selected_clips = vec![ids[0]];
+    (e, t, ids[0])
+}
+
+/// The audio of the file that clip `id` plays.
+fn clip_audio(e: &Engine, id: soundcraft_model::ClipId) -> Vec<f32> {
+    let (_, clip) = e.session().find_clip(id).unwrap();
+    let soundcraft_model::ClipContent::Audio { source, .. } = clip.content else { panic!("no audio") };
+    e.session().pool.get(source).unwrap().buffer.channels[0].clone()
+}
+
+/// `audio` is the tone of [`a_clip_for_audiosuite`] times `gain`, `early` samples ahead. The fixture says that it delays
+/// its sound and doesn't, so taking out the delay it reports moves the sound ahead by exactly that much.
+fn assert_tone(audio: &[f32], gain: f32, early: usize, len: usize, what: &str) {
+    assert_eq!(audio.len(), len, "{what}");
+    let tone = |i: usize| if i < len { (i as f32 * 0.03).sin() * 0.25 * gain } else { 0.0 };
+    let off = audio.iter().enumerate().map(|(i, x)| (x - tone(i + early)).abs()).fold(0.0, f32::max);
+    assert!(off < 1e-4, "{what}: off by {off}");
+}
+
+#[test]
+fn audiosuite_runs_a_clip_through_an_installed_plugin_alone() {
+    install_fixture();
+    let (mut e, t, id) = a_clip_for_audiosuite(20_000);
+    // What the track does to its sound stays on the track.
+    e.execute("mix.insert", &json!({"track": t.0, "plugin": GAIN, "params": {"7": 0.25}})).unwrap();
+    let mixer = &mut e.session_mut().track_mut(t).unwrap().mixer;
+    (mixer.trim_db, mixer.phase_invert, mixer.mute, mixer.volume_db) = (-6.0, true, true, -20.0);
+    let before = e.session().tracks.clone();
+    let done = e.execute("audiosuite.process", &json!({"process": GAIN, "params": {"Gain": 2.0}})).unwrap();
+    assert_eq!(done["processed"], 1);
+    assert_tone(&clip_audio(&e, id), 2.0, 3, 20_000, "through the gain");
+    let after = e.session().track(t).unwrap();
+    assert_eq!((&after.mixer, after.clips()[0].start, after.clips()[0].length), (&before[0].mixer, 1_000, 20_000));
+    assert_eq!(after.clips()[1], before[0].clips()[1], "the clip behind it stays as it was");
+    e.execute("edit.undo", &json!({})).unwrap();
+    assert!(e.session().tracks == before);
+}
+
+/// The delay it reports comes out, also one it only finds while it runs (Mode C), and with the session's own compensation off.
+#[test]
+fn audiosuite_takes_out_the_delay_of_an_installed_plugin() {
+    install_fixture();
+    for (mode, delay) in [(0.0, 3), (2.0, 16)] {
+        for compensation in [true, false] {
+            let (mut e, _, id) = a_clip_for_audiosuite(20_000);
+            e.session_mut().edit.delay_compensation = compensation;
+            e.execute("audiosuite.process", &json!({"process": GAIN, "params": {"7": 1.0, "3": mode}})).unwrap();
+            assert_tone(&clip_audio(&e, id), 1.0, delay, 20_000, &format!("mode {mode}, compensation {compensation}"));
+        }
+    }
+}
+
+#[test]
+fn audiosuite_gives_an_installed_plugin_its_state_and_the_params_on_top() {
+    install_fixture();
+    let mut plugin = soundcraft_clap_host::create(GAIN).unwrap();
+    plugin.prepare(48_000.0, 512, 1);
+    plugin.set_param("7", 0.5);
+    plugin.process(&mut [vec![0.0; 512]], 512);
+    let state = soundcraft_model::b64::encode(&plugin.save_state().unwrap());
+    drop(plugin);
+    for (params, gain) in [(json!({}), 0.5), (json!({"7": 1.5}), 1.5)] {
+        let (mut e, _, id) = a_clip_for_audiosuite(5_000);
+        e.execute("audiosuite.process", &json!({"process": GAIN, "state": state, "params": params})).unwrap();
+        assert_tone(&clip_audio(&e, id), gain, 3, 5_000, &format!("{params}"));
+    }
+}
+
+#[test]
+fn audiosuite_refuses_what_an_installed_plugin_cannot_do_and_leaves_the_clip() {
+    install_fixture();
+    let (mut e, _, _) = a_clip_for_audiosuite(1_000);
+    let before = e.session_arc();
+    for (params, why) in [
+        (json!({"process": "clap:org.soundcraft.test.synth"}), "instrument"),
+        (json!({"process": "clap:org.soundcraft.test.nothing"}), "org.soundcraft.test.nothing"),
+        (json!({"process": GAIN, "params": {"Gain": "loud"}}), "number"),
+        (json!({"process": GAIN, "params": {"Nope": 1.0}}), "Nope"),
+        (json!({"process": GAIN, "state": "***"}), "base64"),
+    ] {
+        let error = e.execute("audiosuite.process", &params).unwrap_err().to_string();
+        assert!(error.contains(why), "{params}: {error}");
+        assert!(Arc::ptr_eq(&before, &e.session_arc()), "{params} changed the session");
+    }
+}
+
+/// On a worker thread, with the plugin here, it makes the same audio as at once.
+#[test]
+fn audiosuite_through_an_installed_plugin_runs_apart_with_the_plugin_here() {
+    install_fixture();
+    let (mut at_once, _, id) = a_clip_for_audiosuite(200_000);
+    let mut e = Engine::new(at_once.session().clone());
+    let params = json!({"process": GAIN, "params": {"7": 1.5}});
+    let answer = at_once.execute("audiosuite.process", &params).unwrap();
+    assert!(e.work("audiosuite.process", &json!({"process": "reverse"})).unwrap().hosted().is_none());
+    let mut work = e.work("audiosuite.process", &params).unwrap();
+    let mut hosted = work.hosted().unwrap();
+    let worker = std::thread::spawn(move || work.run());
+    while !worker.is_finished() {
+        hosted.step(|| false);
+        std::thread::yield_now();
+    }
+    assert!(e.offer_work(worker.join().unwrap().unwrap()));
+    assert_eq!(e.execute("audiosuite.process", &params).unwrap(), answer);
+    assert!(clip_audio(&e, id) == clip_audio(&at_once, id), "it sounds different");
+    assert_tone(&clip_audio(&e, id), 1.5, 3, 200_000, "apart");
+}

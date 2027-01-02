@@ -3,7 +3,7 @@ use super::{CommandSpec, bad, clip_ids_param, has_selection, range_param, str_pa
 use soundcraft_time::{Range, Samples};
 
 use crate::io::{RENDER_BLOCK, Render, RenderOut};
-use crate::{Engine, Result, cmd};
+use crate::{Engine, EngineError, Result, cmd};
 use craft_audio::AudioBuffer;
 use serde_json::{Value, json};
 use soundcraft_dsp::Transport;
@@ -11,7 +11,7 @@ use soundcraft_dsp::follow::part;
 use soundcraft_dsp::offline::{SpeedRampChange, SpeedRampMap, SpeedRampSelection};
 #[cfg(test)]
 use soundcraft_model::FileFormat;
-use soundcraft_model::{Clip, ClipContent, ClipId, Session, TrackKind};
+use soundcraft_model::{Clip, ClipContent, ClipId, Insert, Mixer, Session, TrackId, TrackKind};
 
 pub fn specs() -> Vec<CommandSpec> {
     vec![cmd!(
@@ -19,7 +19,7 @@ pub fn specs() -> Vec<CommandSpec> {
         "AudioSuite Process",
         [],
         None,
-        "{process: <built-in plugin id (engine.plugins)> | normalize | reverse | invert | gain | duplicate | time_stretch | pitch_shift | varispeed | speed_ramp | signal_generator, params?: {..}, clips?, tracks?, start?, end?} — signal_generator fills start..end (default: the selection) with a new clip on each audio track in `tracks` (default: the selected tracks); speed_ramp takes change (0 slow down, 1 speed up), selection (0 fit to, 1 extend) and fades (1 on, 0 off)",
+        "{process: <plugin id: built-in (engine.plugins), or an installed `clap:`, `vst3:` or `au:` effect> | normalize | reverse | invert | gain | duplicate | time_stretch | pitch_shift | varispeed | speed_ramp | signal_generator, params?: {..}, state?: base64 (an installed plugin's settings, as mix.insert_state takes them; `params` go on top), clips?, tracks?, start?, end?} — an installed plugin takes params by id or name, as numbers, and runs alone, without the track's own inserts; signal_generator fills start..end (default: the selection) with a new clip on each audio track in `tracks` (default: the selected tracks); speed_ramp takes change (0 slow down, 1 speed up), selection (0 fit to, 1 extend) and fades (1 on, 0 off)",
         has_selection,
         process
     )]
@@ -70,10 +70,8 @@ fn process(e: &mut Engine, p: &Value) -> Result<Value> {
                 | "speed_ramp"
                 | "dc_offset_removal"
         );
-    if !known && soundcraft_mix::is_third_party(&name) {
-        return Err(bad("audiosuite.process", format!("`{name}` is a hosted plugin; AudioSuite runs built-in plugins only (engine.plugins)")));
-    }
-    if !known {
+    let hosted = if known { None } else { hosted_effect(&name, p)? };
+    if !known && hosted.is_none() {
         return Err(bad("audiosuite.process", format!("unknown process `{name}`")));
     }
     if soundcraft_dsp::keeps_file(&name) {
@@ -154,7 +152,8 @@ fn process(e: &mut Engine, p: &Value) -> Result<Value> {
             e.session()
         };
         let srf = sr.as_f64() as f32;
-        let new_name = format!("{}-{}", clip.name, short(&name));
+        let called = hosted.as_ref().map(|i| crate::cmd::hosted_plugin_name(&i.plugin));
+        let new_name = format!("{}-{}", clip.name, short(called.as_deref().unwrap_or(&name)));
         let folder = crate::io::RenderFolder::for_session(e);
         // These need the whole clip before they can give its first sample.
         let whole = matches!(name.as_str(), "normalize" | "reverse" | "time_stretch" | "pitch_shift" | "varispeed" | "speed_ramp");
@@ -191,6 +190,9 @@ fn process(e: &mut Engine, p: &Value) -> Result<Value> {
             }
             let channels = render_session.track(track).map_or(1, |t| t.channels().max(1));
             let run = |out: &mut RenderOut| {
+                if let Some(insert) = &hosted {
+                    return through_hosted(render_session, track, &clip, insert, out);
+                }
                 let each = |f: &mut RenderOut| crate::io::render_clips_to(render_session, track, clip.range(), &clip.name, f);
                 let change: &dyn Fn(&mut [Vec<f32>]) = match name.as_str() {
                     "duplicate" => return each(out),
@@ -257,6 +259,65 @@ fn process(e: &mut Engine, p: &Value) -> Result<Value> {
         before = after;
     }
     Ok(json!({"processed": done, "process": name}))
+}
+
+/// Whether `p` asks for an installed plugin, which only the thread with its windows may run.
+pub(crate) fn runs_hosted_plugin(p: &Value) -> bool {
+    str_param(p, "process").or_else(|| str_param(p, "plugin")).is_some_and(soundcraft_mix::is_third_party)
+}
+
+/// The installed effect `id` with the settings `p` gives it, or `None` when `id` isn't an installed plugin's.
+fn hosted_effect(id: &str, p: &Value) -> Result<Option<Insert>> {
+    const CMD: &str = "audiosuite.process";
+    if !soundcraft_mix::is_third_party(id) {
+        return Ok(None);
+    }
+    let info = super::clap::plugin_info(id).ok_or_else(|| super::clap::unknown_plugin(CMD, id))?;
+    if info.is_instrument {
+        return Err(bad(CMD, format!("`{}` is an instrument: AudioSuite runs effects", info.name)));
+    }
+    let mut insert = Insert::new(info.id);
+    if let Some(state) = p.get("state").filter(|v| !v.is_null()) {
+        insert.state = Some(state.as_str().ok_or_else(|| bad(CMD, "`state` must be base64 text"))?.to_owned());
+        if insert.state_bytes().is_none_or(|b| b.is_empty()) {
+            return Err(bad(CMD, "`state` is not base64"));
+        }
+    }
+    if let Some(params) = p.get("params").filter(|v| !v.is_null()) {
+        let params = params.as_object().ok_or_else(|| bad(CMD, "`params` must be an object"))?;
+        for (param, value) in super::mix::bind_param_values(CMD, info, params)? {
+            // (a text only the plugin itself can read)
+            let value = value.as_f64().filter(|v| v.is_finite()).ok_or_else(|| bad(CMD, format!("`{}` must be a number", param.name)))?;
+            insert.params.insert(param.id.to_string(), value as f32);
+        }
+    }
+    Ok(Some(insert))
+}
+
+/// Hands `clip`, the only one on `track` in `s`, to `out` as it sounds through `insert` alone: as long as it is
+/// and in time with it.
+fn through_hosted(s: &Session, track: TrackId, clip: &Clip, insert: &Insert, out: &mut RenderOut) -> Result<()> {
+    let mut s = s.clone();
+    // The plugin's delay comes out whatever the session does about delay.
+    s.edit.delay_compensation = true;
+    if let Some(t) = s.track_mut(track) {
+        t.inactive = false;
+        t.instrument = None;
+        t.automation.clear();
+        t.mixer = Mixer::new(t.format);
+        if let Some(slot) = t.mixer.inserts.first_mut() {
+            *slot = Some(insert.clone());
+        }
+    }
+    let played = crate::io::render_track_through(&s, track, clip.range(), &clip.name, out)?;
+    if !played.missing.is_empty() {
+        return Err(super::clap::unknown_plugin("audiosuite.process", &insert.plugin));
+    }
+    if !played.failed.is_empty() {
+        let name = crate::cmd::hosted_plugin_name(&insert.plugin);
+        return Err(EngineError::Io(format!("{name} put out invalid sound, so `{}` was left as it was", clip.name)));
+    }
+    Ok(())
 }
 
 /// Stretch the gain line `c` has from `old` to the length of `c`, turned around with `reverse`.
@@ -492,15 +553,17 @@ mod tests {
     }
 
     #[test]
-    fn hosted_plugin_ids_are_refused_with_the_reason() {
+    fn a_plugin_that_is_not_installed_is_named_and_leaves_the_clip() {
         crate::cmd::clap::leave_out_system_plugin_folders();
         let (mut e, id) = gained_clip();
-        for plugin in ["clap:com.example.reverb", "vst3:00112233445566778899AABBCCDDEEFF", "au:aufx:dely:appl"] {
+        let before = e.session_arc();
+        for plugin in ["clap:com.example.reverb", "vst3:00112233445566778899AABBCCDDEEFF", "au:aufx:zzzz:zzzz"] {
             let err = e.execute("audiosuite.process", &json!({"process": plugin, "clips": [id.0]})).unwrap_err().to_string();
-            assert!(err.contains("built-in"), "{plugin}: {err}");
+            assert!(err.contains(plugin), "{plugin}: {err}");
+            assert!(std::sync::Arc::ptr_eq(&before, &e.session_arc()), "{plugin} changed the session");
         }
         let spec = specs().into_iter().find(|s| s.id == "audiosuite.process").unwrap();
-        assert!(spec.params.contains("<built-in plugin id"), "the help says which ids it takes: {}", spec.params);
+        assert!(spec.params.contains("<plugin id: built-in (engine.plugins), or an installed"), "the help says which ids it takes: {}", spec.params);
     }
 
     #[test]

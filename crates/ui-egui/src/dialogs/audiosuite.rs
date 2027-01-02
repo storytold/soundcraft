@@ -10,7 +10,11 @@ pub(super) const SPEED_RAMP_CHOICES: [(&str, &str, f32, &[(f32, &str)]); 3] = [
 
 /// The title of the window for `process`.
 pub(crate) fn title(process: &str) -> String {
-    let name = soundcraft_dsp::plugin_info(process).map_or_else(|| process.replace('_', " "), |p| p.name.to_string());
+    let name = if soundcraft_mix::is_third_party(process) {
+        soundcraft_engine::cmd::hosted_plugin_name(process)
+    } else {
+        soundcraft_dsp::plugin_info(process).map_or_else(|| process.replace('_', " "), |p| p.name.to_string())
+    };
     format!("AudioSuite · {name}")
 }
 
