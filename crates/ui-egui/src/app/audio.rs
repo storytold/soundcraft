@@ -266,7 +266,7 @@ impl SoundApp {
         self.settle_take_tail();
         // What an earlier Apply chose whose output has not answered yet is still to be kept too.
         let before = match self.unsettled_choice.take() {
-            Some((earlier, applied)) if applied == self.ui.audio => earlier,
+            Some((earlier, applied)) if applied == self.ui.audio => replaced_by_both(earlier, &applied, before),
             _ => before.clone(),
         };
         self.unsettled_choice = Some((before, cfg.clone()));
@@ -1935,6 +1935,24 @@ pub(super) fn age_meters(snap: &mut soundcraft_playback::MeterSnapshot, fresh: b
     }
 }
 
+/// What two Applies in a row replace, when the output has not answered the first one (which made
+/// `applied` of `earlier`) and the second was edited from `before`: what the first one chose
+/// replaces `earlier`'s, which is still to be kept. The rest is as in `before`, where a device
+/// saved by name has its id: that is no choice of a device.
+fn replaced_by_both(
+    earlier: soundcraft_playback::AudioConfig,
+    applied: &soundcraft_playback::AudioConfig,
+    before: &soundcraft_playback::AudioConfig,
+) -> soundcraft_playback::AudioConfig {
+    let was = |earlier: Option<String>, applied: &Option<String>, before: &Option<String>| if earlier == *applied { before.clone() } else { earlier };
+    soundcraft_playback::AudioConfig {
+        system: was(earlier.system, &applied.system, &before.system),
+        output: was(earlier.output, &applied.output, &before.output),
+        input: was(earlier.input, &applied.input, &before.input),
+        ..before.clone()
+    }
+}
+
 /// Whether an audio input that went away is closed without a word: it writes no take (`taking`)
 /// and finishes none (`tail`), no track needs it (`wanted`), and the input the configuration
 /// chooses is still `listed` (asked last: it lists the devices).
@@ -3300,6 +3318,22 @@ mod audio_input_tests {
         (app.ui.audio, app.unsettled_choice) = (output("Babyface"), applied());
         app.keep_choice("JACK", wired);
         assert_eq!(app.ui.audio, output("Babyface"));
+    }
+
+    /// With an output saved by name, a second Apply that changed only the buffer, made in the window
+    /// before the output had answered the first, counted as the choice of a device: under
+    /// `--audio-host` that saves the audio system along with it, which nobody chose.
+    #[test]
+    fn a_second_apply_before_the_output_answers_chooses_only_what_was_changed() {
+        use soundcraft_playback::AudioConfig;
+        let config = |output: &str, buffer| AudioConfig { output: Some(output.into()), buffer_size: Some(buffer), ..AudioConfig::default() };
+        // The window reads the name as the id of the device.
+        let (by_id, edited) = (config("jack-ports:Scarlett", 256), config("jack-ports:Scarlett", 512));
+        let replaced = super::replaced_by_both(config("Scarlett", 128), &config("Scarlett", 256), &by_id);
+        assert_eq!(replaced.output, edited.output, "only buffers were changed");
+        // A device the first Apply chose is still to be kept.
+        let replaced = super::replaced_by_both(config("Babyface", 128), &config("Scarlett", 256), &by_id);
+        assert_eq!(replaced.output.as_deref(), Some("Babyface"));
     }
 
     /// The output a failed shared ASIO capture took down can take longer than the time limit to

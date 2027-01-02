@@ -947,9 +947,15 @@ pub(crate) fn chosen_device(host: &cpal::Host, want: Option<&str>, output: bool)
     let fits = |d: &cpal::Device| if output { d.supports_output() } else { d.supports_input() };
     // As it is listed first: cpal does not know ALSA's `sysdefault:CARD=USB` by its own id, nor
     // a card's `hw` by the id of the card.
-    let listed = || host.devices().ok()?.find(|d| device_id(d).as_deref() == Some(want) && fits(d));
-    let by_id = id.as_ref().and_then(|id| listed().or_else(|| host.device_by_id(id).filter(fits)));
+    let listed = |id: &str| host.devices().ok()?.find(|d| device_id(d).as_deref() == Some(id) && fits(d));
+    let by_id = id.as_ref().and_then(|id| listed(want).or_else(|| host.device_by_id(id).filter(fits)));
     by_id.or_else(|| {
+        // The list has names of its own there: an output that is recorded is the "Monitor of" it.
+        if host.id().name() == "PipeWire" {
+            let list: Vec<DeviceInfo> =
+                crate::host::listed(host, crate::host::Direction::of(output)).into_iter().map(|entry| describe(entry, None)).collect();
+            return listed(&listed_as(&list, want)?.id);
+        }
         let devices = if output { host.output_devices().ok() } else { host.input_devices().ok() };
         devices.and_then(|list| find_saved(want, list, ident))
     })
@@ -2565,6 +2571,21 @@ mod tests {
                 let list: Vec<DeviceInfo> = crate::host::listed(&host, direction).into_iter().map(|entry| describe(entry, None)).collect();
                 let meant = listed_as(&list, &ident(&own).unwrap().name).map(|d| d.id.clone());
                 assert_eq!(meant, device_id(&own), "output: {output}");
+            }
+        }
+    }
+
+    /// On PipeWire an output can be recorded, and is listed as the monitor of it, a name cpal does
+    /// not know: given to `ui.audio_device`, it opened the default microphone.
+    #[test]
+    fn a_name_from_the_pipewire_list_opens_the_listed_device() {
+        for host in crate::host::host_ids().into_iter().filter(|id| id.name() == "PipeWire").filter_map(|id| cpal::host_from_id(id).ok()) {
+            for (output, direction) in [(true, crate::host::Direction::Output), (false, crate::host::Direction::Input)] {
+                let list: Vec<DeviceInfo> = crate::host::listed(&host, direction).into_iter().map(|entry| describe(entry, None)).collect();
+                for device in &list {
+                    let opens = chosen_device(&host, Some(&device.name), output).as_ref().and_then(device_id);
+                    assert_eq!(opens, listed_as(&list, &device.name).map(|d| d.id.clone()), "{}", device.name);
+                }
             }
         }
     }
