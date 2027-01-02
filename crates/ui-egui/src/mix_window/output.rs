@@ -4,7 +4,8 @@
 use super::routing::output_name;
 use super::sends::{Readout, editable_readout, parse_db, parse_pan};
 use super::{
-    SoundApp, Tokens, TrackId, TrackKind, db_text, fader, json, mixer_display_volume_db, pan_knob, pan_text, pos2, surround_panned, text_toggle, vec2,
+    SoundApp, Tokens, TrackId, TrackKind, db_text, json, mixer_display_volume_db, pan_knob, pan_text, pos2, surround_panned, text_toggle,
+    track_fader, vec2,
 };
 use crate::controls::EditorUi as _;
 
@@ -103,9 +104,10 @@ fn output_window_contents(app: &mut SoundApp, ctx: &egui::Context) {
                 }
                 let (fr, _) = ui.allocate_exact_size(vec2(56.0, 220.0), egui::Sense::hover());
                 let display_db = mixer_display_volume_db(app, &track, id);
+                let record = app.engine.on_record_level(&track);
                 // Distinct from the strip's "<track> level", so a label query while the Mix window
                 // is open still picks one node.
-                if let Some(db) = fader(ui, fr, display_db, ui.scope_id().with("output_fader"), &format!("{name} output level")) {
+                if let Some(db) = track_fader(ui, fr, display_db, ui.scope_id().with("output_fader"), &format!("{name} output level"), record) {
                     super::move_track_fader(app, id, display_db, db);
                 }
                 let (rr, _) = ui.allocate_exact_size(vec2(64.0, 15.0), egui::Sense::hover());
@@ -113,7 +115,9 @@ fn output_window_contents(app: &mut SoundApp, ctx: &egui::Context) {
                 let (_, typed) = editable_readout(
                     ui,
                     rr,
-                    ui.scope_id().with(("output_volume_value", doc, id.0)),
+                    // The level is part of the id: arming or disarming the track while a value is
+                    // typed ends the draft, so it never lands on a level it was not typed against.
+                    ui.scope_id().with(("output_volume_value", doc, id.0, record)),
                     Readout {
                         name: &crate::localized_format!("{name} output volume", name = name),
                         display: &db_text(display_db),
@@ -319,6 +323,311 @@ mod tests {
             h.run_steps(2);
             assert_eq!(h.state().ui.output_window, None, "{command} closes it");
             assert!(h.query_by_label("Kick output level").is_none(), "{command}: the window is gone");
+        }
+    }
+
+    /// Whether a record-red cap face is painted inside `rect`.
+    fn red_cap_in(h: &Harness<'_, SoundApp>, rect: egui::Rect) -> bool {
+        let rec = Tokens::current().rec;
+        h.output().shapes.iter().any(|c| matches!(&c.shape, egui::Shape::Rect(r) if r.fill == rec && rect.expand(1.0).contains_rect(r.rect)))
+    }
+
+    fn slider_db(h: &Harness<'_, SoundApp>, label: &str) -> f64 {
+        use egui_kittest::kittest::NodeT;
+        h.get_by_label(label).accesskit_node().numeric_value().unwrap()
+    }
+
+    /// A record-enabled audio track's fader shows and sets its record level
+    /// and is red, in the Mix window and in the Edit window's Output window; disarmed, it is back
+    /// on the play level. With Link Record and Play Faders on, arming changes nothing.
+    #[test]
+    fn an_armed_tracks_faders_show_the_record_level_in_red() {
+        let _palette = crate::theme::lock_test_palette();
+        let (mut h, kick) = edit_window_with_io();
+        h.state_mut().run("mix.volume", json!({"track": kick.0, "db": -6.0})).unwrap();
+        h.get_by_label("Output window for Kick").click();
+        h.run_steps(2);
+        let fader = h.get_by_label("Kick output level").rect();
+        assert!(!red_cap_in(&h, fader), "a disarmed fader is not red");
+
+        h.state_mut().run("mix.record_arm", json!({"track": kick.0, "value": true})).unwrap();
+        h.run_steps(2);
+        assert!(red_cap_in(&h, fader), "the armed fader is red");
+        drag(&mut h, fader.center(), -40.0);
+        let record = slider_db(&h, "Kick output level");
+        assert!(record > -6.0 + 0.5, "the drag raised the record level: {record}");
+        assert_eq!(kick_mixer(&h, kick).volume_db, -6.0, "the play level stayed");
+
+        h.state_mut().run("window.mix", json!({})).unwrap();
+        h.run_steps(3);
+        let strip = h.get_by_label("Kick level").rect();
+        assert!(red_cap_in(&h, strip), "the Mix window's fader is red too");
+        assert!((slider_db(&h, "Kick level") - record).abs() < 0.01, "and on the record level");
+
+        h.state_mut().run("mix.record_arm", json!({"track": kick.0, "value": false})).unwrap();
+        h.run_steps(2);
+        assert!(!red_cap_in(&h, strip), "disarmed, the fader is no longer red");
+        assert_eq!(slider_db(&h, "Kick level"), -6.0, "and is back on the play level");
+
+        h.state_mut().run("ui.link_record_play_faders", json!({"value": true})).unwrap();
+        h.state_mut().run("mix.record_arm", json!({"track": kick.0, "value": true})).unwrap();
+        h.run_steps(2);
+        assert!(!red_cap_in(&h, strip), "linked faders do not switch to a record level");
+        assert_eq!(slider_db(&h, "Kick level"), -6.0);
+    }
+
+    /// A value typed against the play level does not land on the record level: arming the track
+    /// while the volume readout is being edited ends the draft, in the Output window and in the
+    /// Mix window, and Enter then changes neither level.
+    #[test]
+    fn arming_a_track_ends_a_volume_draft_typed_against_its_play_level() {
+        let _palette = crate::theme::lock_test_palette();
+        let (mut h, kick) = edit_window_with_io();
+        h.state_mut().run("mix.volume", json!({"track": kick.0, "db": -6.0})).unwrap();
+        let record_db = |h: &Harness<'_, SoundApp>| {
+            let s = h.state().engine.session();
+            soundcraft_engine::record_level::record_volume_db(s, s.track(kick).unwrap())
+        };
+        let before = record_db(&h);
+
+        open_kick_and_type_volume(&mut h, "-20");
+        h.state_mut().run("mix.record_arm", json!({"track": kick.0, "value": true})).unwrap();
+        h.run_steps(3);
+        h.key_press(egui::Key::Enter);
+        h.run_steps(2);
+        assert_eq!(record_db(&h), before, "Output window: the record level did not take the draft");
+        assert_eq!(kick_mixer(&h, kick).volume_db, -6.0, "Output window: nor did the play level");
+
+        // The Mix window, in a fresh window set.
+        let (mut h, kick) = edit_window_with_io();
+        h.state_mut().run("mix.volume", json!({"track": kick.0, "db": -6.0})).unwrap();
+        h.state_mut().run("window.mix", json!({})).unwrap();
+        h.run_steps(3);
+        // Opened from the keyboard, as the Mix window's readout is reached without the mouse.
+        h.get_by_label("Type Kick volume").focus();
+        h.run_steps(1);
+        h.key_press(egui::Key::Enter);
+        h.run_steps(3);
+        assert!(h.query_by_label("Type Kick volume").is_none(), "the Mix window's readout is being edited");
+        h.event(egui::Event::Key { key: egui::Key::A, physical_key: None, pressed: true, repeat: false, modifiers: egui::Modifiers::COMMAND });
+        h.event(egui::Event::Text("-20".into()));
+        h.run_steps(2);
+        h.state_mut().run("mix.record_arm", json!({"track": kick.0, "value": true})).unwrap();
+        h.run_steps(3);
+        h.key_press(egui::Key::Enter);
+        h.run_steps(2);
+        assert_eq!(record_db(&h), before, "Mix window: the record level did not take the draft");
+        assert_eq!(kick_mixer(&h, kick).volume_db, -6.0, "Mix window: nor did the play level");
+    }
+
+    fn slider_description(h: &Harness<'_, SoundApp>, label: &str) -> Option<String> {
+        use egui_kittest::kittest::NodeT;
+        h.get_by_label(label).accesskit_node().description()
+    }
+
+    /// The red cap is not the only sign of the record level: while a fader is on it, its
+    /// accessible description says so, also when the record and play levels are equal.
+    #[test]
+    fn a_fader_on_the_record_level_says_so_to_assistive_technology() {
+        let _palette = crate::theme::lock_test_palette();
+        let (mut h, kick) = edit_window_with_io();
+        h.get_by_label("Output window for Kick").click();
+        h.run_steps(2);
+        assert_eq!(slider_description(&h, "Kick output level"), None, "disarmed: the play level, no description");
+        h.state_mut().run("mix.record_arm", json!({"track": kick.0, "value": true})).unwrap();
+        h.run_steps(2);
+        assert!((slider_db(&h, "Kick output level") - f64::from(kick_mixer(&h, kick).volume_db)).abs() < 0.01, "both levels are equal");
+        assert_eq!(slider_description(&h, "Kick output level").as_deref(), Some("Record level"));
+        h.state_mut().run("window.mix", json!({})).unwrap();
+        h.run_steps(3);
+        assert_eq!(slider_description(&h, "Kick level").as_deref(), Some("Record level"), "the Mix window's fader too");
+        h.state_mut().run("ui.link_record_play_faders", json!({"value": true})).unwrap();
+        h.run_steps(2);
+        assert_eq!(slider_description(&h, "Kick level"), None, "linked faders have one level");
+    }
+
+    /// Touch automation is written from the play level only: a fader on its record level sets the
+    /// monitor level, so a pass on an armed track writes no volume points.
+    #[test]
+    fn an_armed_fader_writes_no_volume_automation() {
+        let _palette = crate::theme::lock_test_palette();
+        let (mut h, kick) = edit_window_with_io();
+        h.state_mut().run("mix.automation_mode", json!({"track": kick.0, "mode": "write"})).unwrap();
+        h.state_mut().run("mix.record_arm", json!({"track": kick.0, "value": true})).unwrap();
+        h.state_mut().engine.session_mut().track_mut(kick).unwrap().automation.clear();
+        h.state_mut().engine.transport.playing = true;
+        h.run_steps(4);
+        let points = |h: &Harness<'_, SoundApp>| {
+            h.state().engine.session().track(kick).unwrap().lane(&soundcraft_model::AutoParam::Volume).map_or(0, |l| l.points.len())
+        };
+        assert_eq!(points(&h), 0, "armed: nothing written");
+        h.state_mut().run("mix.record_arm", json!({"track": kick.0, "value": false})).unwrap();
+        h.state_mut().engine.transport.position += 48_000;
+        h.run_steps(4);
+        assert!(points(&h) > 0, "disarmed, Write mode writes the play level");
+    }
+
+    /// A track back on its play level starts writing where it is: the saved volume points of the stretch
+    /// it spent on its record level, which the pass wrote nothing over, stay.
+    #[test]
+    fn disarming_during_a_write_pass_keeps_the_points_of_the_stretch_it_was_armed() {
+        let _palette = crate::theme::lock_test_palette();
+        let (mut h, kick) = edit_window_with_io();
+        h.state_mut().run("mix.automation_mode", json!({"track": kick.0, "mode": "write"})).unwrap();
+        h.state_mut().run("mix.record_arm", json!({"track": kick.0, "value": true})).unwrap();
+        h.state_mut().engine.session_mut().track_mut(kick).unwrap().automation.clear();
+        h.state_mut().engine.transport.playing = true;
+        h.run_steps(4);
+        h.state_mut().engine.transport.position += 48_000;
+        h.run_steps(4);
+        let saved = 60_000;
+        h.state_mut().engine.session_mut().track_mut(kick).unwrap().lane_mut(&soundcraft_model::AutoParam::Volume).set_point(saved, -9.0);
+        h.state_mut().run("mix.record_arm", json!({"track": kick.0, "value": false})).unwrap();
+        h.state_mut().engine.transport.position += 48_000;
+        h.run_steps(4);
+        let lane = h.state().engine.session().track(kick).unwrap().lane(&soundcraft_model::AutoParam::Volume).cloned().unwrap();
+        assert!(lane.points.iter().any(|p| p.at == saved && p.value == -9.0), "the saved point survived: {:?}", lane.points);
+        assert!(lane.points.iter().any(|p| p.at > saved), "disarmed, the pass writes the play level");
+    }
+
+    /// Armed in the middle of a pass that is writing its play level (Write, or a touched Latch), a track writes no
+    /// volume while it is on its record level, and the first point after it leaves that level clears nothing before it:
+    /// a point saved in the armed stretch stays.
+    #[test]
+    fn arming_and_disarming_during_a_write_pass_keeps_the_armed_stretch() {
+        use soundcraft_model::AutoParam;
+        let _palette = crate::theme::lock_test_palette();
+        for mode in ["write", "latch"] {
+            let (mut h, kick) = edit_window_with_io();
+            h.state_mut().run("mix.automation_mode", json!({"track": kick.0, "mode": mode})).unwrap();
+            h.state_mut().engine.session_mut().track_mut(kick).unwrap().automation.clear();
+            h.state_mut().engine.transport.playing = true;
+            if mode == "latch" {
+                h.state_mut().touched.insert(kick);
+            }
+            let lane = |h: &Harness<'_, SoundApp>| {
+                h.state()
+                    .engine
+                    .session()
+                    .track(kick)
+                    .unwrap()
+                    .lane(&AutoParam::Volume)
+                    .cloned()
+                    .unwrap_or_else(|| soundcraft_model::AutomationLane::new(AutoParam::Volume))
+            };
+            let advance = |h: &mut Harness<'_, SoundApp>| {
+                h.state_mut().engine.transport.position += 4_800;
+                h.run_steps(2);
+            };
+            for _ in 0..4 {
+                advance(&mut h);
+            }
+            assert!(!lane(&h).points.is_empty(), "{mode}: the play level is written before the arm");
+            let armed_at = h.state().engine.transport.position;
+            h.state_mut().run("mix.record_arm", json!({"track": kick.0, "value": true})).unwrap();
+            advance(&mut h);
+            let released = lane(&h).points.clone();
+            for _ in 0..10 {
+                advance(&mut h);
+            }
+            assert_eq!(lane(&h).points, released, "{mode}: nothing is written while on the record level");
+            let saved = h.state().engine.transport.position - 9_600;
+            assert!(saved > armed_at + 24_000, "{mode}: the saved point is in the armed stretch, past the glide back");
+            h.state_mut().engine.session_mut().track_mut(kick).unwrap().lane_mut(&AutoParam::Volume).set_point(saved, -9.0);
+            h.state_mut().run("mix.record_arm", json!({"track": kick.0, "value": false})).unwrap();
+            for _ in 0..4 {
+                advance(&mut h);
+            }
+            let after = lane(&h);
+            assert!(after.points.iter().any(|p| p.at == saved && p.value == -9.0), "{mode}: the saved point survived: {:?}", after.points);
+            assert!(after.points.iter().any(|p| p.at > saved), "{mode}: disarmed, the pass writes the play level again");
+        }
+    }
+
+    /// A fader drag stays with the level it began on: disarming, arming or linking the levels
+    /// before the button is released moves neither level and, during playback, is not a touch
+    /// of the play level.
+    #[test]
+    fn a_held_fader_drag_does_not_carry_over_to_the_other_level() {
+        use egui::{Event, Modifiers, PointerButton};
+        let _palette = crate::theme::lock_test_palette();
+        for (armed, command, params) in [
+            (true, "mix.record_arm", json!({"value": false})),
+            (true, "ui.link_record_play_faders", json!({"value": true})),
+            (false, "mix.record_arm", json!({"value": true})),
+        ] {
+            let (mut h, kick) = edit_window_with_io();
+            h.state_mut().run("mix.automation_mode", json!({"track": kick.0, "mode": "touch"})).unwrap();
+            h.state_mut().run("mix.volume", json!({"track": kick.0, "db": -20.0})).unwrap();
+            h.state_mut().run("mix.record_arm", json!({"track": kick.0, "value": armed})).unwrap();
+            h.state_mut().engine.session_mut().track_mut(kick).unwrap().automation.clear();
+            h.get_by_label("Output window for Kick").click();
+            h.run_steps(2);
+            let from = h.get_by_label("Kick output level").rect().center();
+            let button = |pos, pressed| Event::PointerButton { pos, button: PointerButton::Primary, pressed, modifiers: Modifiers::NONE };
+            let move_by = |h: &mut Harness<'_, SoundApp>, dy: f32| {
+                h.input_mut().events.push(Event::PointerMoved(from + egui::vec2(0.0, dy)));
+                h.state_mut().engine.transport.position += 4_800;
+                h.run_steps(2);
+            };
+            let levels = |h: &Harness<'_, SoundApp>| {
+                let s = h.state().engine.session();
+                let tr = s.track(kick).unwrap();
+                (tr.mixer.volume_db, soundcraft_engine::record_level::record_volume_db(s, tr))
+            };
+            let points = |h: &Harness<'_, SoundApp>| {
+                let tr = h.state().engine.session().track(kick).unwrap();
+                tr.lane(&soundcraft_model::AutoParam::Volume).map_or(0, |l| l.points.len())
+            };
+
+            h.input_mut().events.push(Event::PointerMoved(from));
+            h.step();
+            h.input_mut().events.push(button(from, true));
+            h.step();
+            h.state_mut().engine.transport.playing = true;
+            move_by(&mut h, -20.0);
+            move_by(&mut h, -30.0);
+            let before = levels(&h);
+            assert!(before.0 != -20.0 || before.1 != -20.0, "{command}: the drag moved a level: {before:?}");
+
+            let mut params = params;
+            if command == "mix.record_arm" {
+                params["track"] = json!(kick.0);
+            }
+            h.state_mut().run(command, params).unwrap();
+            h.state_mut().engine.transport.position += 4_800;
+            h.run_steps(2);
+            // A play-level lane armed away is let go of there, as a Touch release: it returns to its curve.
+            let written = points(&h);
+            move_by(&mut h, -50.0);
+            move_by(&mut h, -60.0);
+            assert_eq!(levels(&h), before, "{command}, armed {armed}: the held drag moved a level");
+            // A play-level drag armed away writes nothing more; a record-level one never wrote.
+            assert_eq!(points(&h), written, "{command}, armed {armed}: the held drag wrote automation");
+
+            // Let go: the next press starts on the level the fader is on now, and moves only that one.
+            h.input_mut().events.push(button(from + egui::vec2(0.0, -60.0), false));
+            h.run_steps(2);
+            let to = h.get_by_label("Kick output level").rect().center();
+            h.input_mut().events.push(Event::PointerMoved(to));
+            h.step();
+            h.input_mut().events.push(button(to, true));
+            h.step();
+            h.input_mut().events.push(Event::PointerMoved(to + egui::vec2(0.0, 30.0)));
+            h.run_steps(2);
+            h.input_mut().events.push(button(to + egui::vec2(0.0, 30.0), false));
+            h.run_steps(2);
+            let after = levels(&h);
+            let on_record = {
+                let s = h.state().engine.session();
+                h.state().engine.on_record_level(s.track(kick).unwrap())
+            };
+            if on_record {
+                assert_eq!(after.0, before.0, "{command}, armed {armed}: a new press on the record level left the play level");
+                assert!(after.1 < before.1, "{command}, armed {armed}: a new press moved the record level: {after:?}");
+            } else {
+                assert!(after.0 < before.0, "{command}, armed {armed}: a new press moved the play level: {after:?}");
+            }
         }
     }
 }

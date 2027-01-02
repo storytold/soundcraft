@@ -19,6 +19,17 @@ macro_rules! option {
     };
 }
 
+/// Options › MIDI Thru: on unless the session holds [`soundcraft_mix::NO_MIDI_THRU`], so it is
+/// on by default.
+fn midi_thru(e: &mut Engine, p: &Value) -> Result<Value> {
+    let s = e.session_mut();
+    let on = p.get("value").and_then(Value::as_bool).unwrap_or(!soundcraft_mix::midi_thru_enabled(s));
+    s.edit.set_flag(soundcraft_mix::NO_MIDI_THRU, !on);
+    // The flag this option was stored as before it did anything.
+    s.edit.set_flag("options.midi_thru", false);
+    Ok(json!({"value": on}))
+}
+
 const MIDI_FILTER_KINDS: [&str; 8] = ["notes", "pitch_bend", "mono_aftertouch", "poly_aftertouch", "program", "cc", "sysex", "realtime"];
 
 pub fn specs() -> Vec<CommandSpec> {
@@ -39,7 +50,15 @@ pub fn specs() -> Vec<CommandSpec> {
             "Marker Target Follows First Selected Track",
             "options.marker_target_follows_first_selected_track"
         ),
-        option!("options.midi_thru", "MIDI Thru", "options.midi_thru"),
+        cmd!(
+            noundo "options.midi_thru",
+            "MIDI Thru",
+            ["Options"],
+            None,
+            "{value?: bool} (toggles when omitted; on by default) — live MIDI input plays through record-enabled and input-monitored MIDI and instrument tracks: their instrument and their MIDI output. Recording does not depend on it",
+            always,
+            midi_thru
+        ),
         option!(unused "options.auto_spot_clips", "Auto-Spot Clips", "options.auto_spot_clips"),
         option!("options.keyboard_lock", "Edit/Tool Mode Keyboard Lock", "options.edit_tool_mode_keyboard_lock"),
         option!(unused "options.calibration_mode", "Calibration Mode", "options.calibration_mode"),
@@ -955,7 +974,7 @@ fn import_session_data_here(e: &mut Engine, p: &Value) -> Result<Value> {
     let links: Vec<(TrackId, Option<TrackId>, Option<u64>)> = picked.iter().map(|t| (t.id, t.folder, t.mixer.vca)).collect();
     let mut needed: Vec<SourceId> =
         picked.iter().flat_map(|t| t.playlists.iter().flat_map(|pl| pl.clips.iter().filter_map(|c| c.source()))).collect();
-    // What a plugin plays (a Sampler's sample, an IR Reverb's impulse response) is session audio too.
+    // What a plugin plays (a Sampler's sample, a Convolution Reverb's impulse response) is session audio too.
     let samples: Vec<SourceId> = picked.iter().flat_map(crate::plugin_sources).collect();
     needed.extend(samples.iter().copied());
     let sr = e.session().sample_rate.hz();
@@ -1282,10 +1301,26 @@ mod tests {
     #[test]
     fn option_flags_toggle() {
         let mut e = Engine::default();
-        assert_eq!(e.execute("options.midi_thru", &json!({})).unwrap()["value"], true);
-        assert!(e.session().edit.flag("options.midi_thru"));
+        assert!(soundcraft_mix::midi_thru_enabled(e.session()), "MIDI Thru is on by default");
+        assert_eq!(e.execute("options.midi_thru", &json!({})).unwrap()["value"], false);
+        assert!(!soundcraft_mix::midi_thru_enabled(e.session()));
+        assert_eq!(e.execute("options.midi_thru", &json!({"value": true})).unwrap()["value"], true);
+        assert!(soundcraft_mix::midi_thru_enabled(e.session()));
+        assert_eq!(e.execute("options.midi_thru", &json!({})).unwrap()["value"], false);
+        e.execute("options.calibration_mode", &json!({})).unwrap();
+        assert!(e.session().edit.flag("options.calibration_mode"));
+    }
+
+    #[test]
+    fn undo_and_redo_keep_the_midi_thru_option() {
+        let mut e = crate::demo::demo_engine();
+        e.execute("track.new", &json!({"kind": "midi"})).unwrap();
         e.execute("options.midi_thru", &json!({"value": false})).unwrap();
-        assert!(!e.session().edit.flag("options.midi_thru"));
+        assert!(e.undo());
+        assert!(!soundcraft_mix::midi_thru_enabled(e.session()), "Undo does not switch MIDI Thru back on");
+        e.execute("options.midi_thru", &json!({"value": true})).unwrap();
+        assert!(e.redo());
+        assert!(soundcraft_mix::midi_thru_enabled(e.session()), "nor Redo off");
     }
 
     /// Renaming a bus or an output to the name it already has changes nothing, so it adds no

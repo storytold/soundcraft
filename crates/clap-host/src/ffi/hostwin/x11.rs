@@ -156,6 +156,14 @@ impl HostWindow {
         self.shown.store(true, Ordering::Relaxed);
     }
 
+    /// Takes the window off screen because the plugin hid its editor: the window stays open (not
+    /// closed by the user), and `raise` shows it again.
+    pub fn hide(&self) {
+        let Some(x) = x().filter(|_| on_main_thread()) else { return };
+        let _ = x.conn.unmap_window(self.id);
+        let _ = x.conn.flush();
+    }
+
     pub fn set_title(&self, title: &str) {
         let Some(x) = x().filter(|_| on_main_thread()) else { return };
         x.set_title(self.id, title);

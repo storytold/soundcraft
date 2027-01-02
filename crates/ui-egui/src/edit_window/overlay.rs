@@ -70,6 +70,13 @@ pub(super) fn overlay(app: &mut SoundApp, ui: &mut Ui, tl: Rect, area: Rect) {
     let s = app.engine.session();
     let painter = ui.painter().with_clip_rect(area);
     marker_notches(&painter.with_clip_rect(tl), s, tl, &app.edit_layout.rows);
+    // The left and right locators run through every track (#1969).
+    let (l, r) = soundcraft_engine::cmd::locators(&s.edit);
+    for x in [x_of(s, tl, l), x_of(s, tl, r)] {
+        if x >= tl.min.x && x <= tl.max.x {
+            painter.line_segment([pos2(x, tl.min.y), pos2(x, tl.max.y)], Stroke::new(1.0, t.text));
+        }
+    }
     let sel = s.edit.selection;
     // The insertion point blinks while playing too, standing still at its place
     // while the playhead (its own colour) moves on, like the incumbent.
@@ -175,7 +182,7 @@ pub(super) fn overlay(app: &mut SoundApp, ui: &mut Ui, tl: Rect, area: Rect) {
     }
     if matches!(app.gesture, Some(Gesture::Fade { .. })) {
         ui.ctx().set_cursor_icon(egui::CursorIcon::ResizeNwSe);
-    } else if matches!(app.gesture, Some(Gesture::FadeCurve { .. })) {
+    } else if matches!(app.gesture, Some(Gesture::FadeCurve { .. } | Gesture::TrimAutomation { .. })) {
         ui.ctx().set_cursor_icon(egui::CursorIcon::ResizeVertical);
     }
 }

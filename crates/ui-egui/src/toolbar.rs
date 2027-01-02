@@ -851,6 +851,38 @@ fn menu_modifier(ui: &mut Ui, app: &mut SoundApp, cmd: &str, selected: bool, lab
     });
 }
 
+/// Whether a Record button is lit this frame: steadily while recording, and in Record Ready on
+/// and off twice a second, so a flashing Record button shows the transport is armed but not rolling.
+pub(crate) fn record_lit(app: &SoundApp, ctx: &egui::Context) -> bool {
+    if app.engine.transport.recording {
+        return true;
+    }
+    if !app.record_ready() {
+        return false;
+    }
+    let phase = ctx.input(|i| i.time) * 2.0;
+    ctx.request_repaint_after_secs(((1.0 - phase.fract()) / 2.0) as f32);
+    (phase as i64) % 2 == 0
+}
+
+/// The Record buttons' tooltip: they arm the transport; the keys that record at once, named for
+/// the OS the app runs on (asked at runtime, as the shortcuts do, so the web build in a Mac browser
+/// names Cmd+Space), or the keys `transport.record` was given instead.
+pub(crate) fn record_tip(mac: bool) -> std::borrow::Cow<'static, str> {
+    // macOS gives Cmd+Space to Spotlight unless the user frees it, so name F12 first.
+    let text = if mac { "Record Ready (record at once: F12 or Cmd+Space)" } else { "Record Ready (record at once: F12 or Ctrl+Space)" };
+    let shown = tip_with(text, "transport.record", Some("F12"), mac);
+    if shown == crate::localization::text(text) {
+        return shown;
+    }
+    let keys = crate::keymap::shown("transport.record", mac);
+    if keys.is_empty() {
+        crate::localization::text("Record Ready").into()
+    } else {
+        crate::localized_format!("Record Ready (record at once: {keys})", keys = keys).into()
+    }
+}
+
 /// Read the click's own modifiers, even if the keys are up by the end of the
 /// input pass. A keyboard or accessibility activation remains ordinary Play.
 fn play_click_modifiers(resp: &egui::Response) -> egui::Modifiers {
@@ -954,6 +986,8 @@ fn transport(app: &mut SoundApp, ui: &mut Ui) {
     let t = Tokens::current();
     let playing = app.is_playing();
     let recording = app.engine.transport.recording;
+    let record_on = recording || app.record_ready();
+    let record_lit = record_lit(app, ui.ctx());
     let mac = ui.ctx().os().is_mac();
     const KEY: egui::Vec2 = vec2(30.0, LARGE[1]);
     /// From the left edge of a key to that of the next.
@@ -974,9 +1008,10 @@ fn transport(app: &mut SoundApp, ui: &mut Ui) {
         play_button(app, &mut top, KEY, KeyFace { paint: large_face, off: |resp| off_fill(&Tokens::current(), resp.hovered()) });
         let (id, r) = top.allocate_space(KEY);
         // macOS gives Cmd+Space to Spotlight unless the user frees it, so name F12 first.
-        let name = tip_with("Record (F12 or Cmd+Space)", "transport.record", Some("F12"), mac);
-        let resp = keys::button(id, &name).selected(recording).show_at(&mut top, r).response;
-        face(ui.painter(), r, &resp, if recording { t.record_on } else { off_fill(&t, resp.hovered()) }, corners);
+        // Its state for assistive technology holds while the button flashes.
+        let name = record_tip(mac);
+        let resp = keys::button(id, &name).selected(record_on).show_at(&mut top, r).response;
+        face(ui.painter(), r, &resp, if record_lit { t.record_on } else { off_fill(&t, resp.hovered()) }, corners);
         show_focus_round(ui.painter(), r, corners, &resp);
         icons::draw(ui.painter(), r.shrink(3.0), "record", t.rec);
         if let Some(why) = app.record_hint() {
@@ -985,7 +1020,7 @@ fn transport(app: &mut SoundApp, ui: &mut Ui) {
             egui::Tooltip::always_open(ui.ctx().clone(), resp.layer_id, resp.id, below).show(|ui| ui.caption(why));
         }
         if resp.clicked() {
-            let _ = app.run("transport.record", json!({}));
+            let _ = app.run("transport.record_ready", json!({}));
         }
         let mut bottom = key_row(ui, g, SMALL);
         bottom.spacing_mut().item_spacing.x = PITCH - KEY.x;

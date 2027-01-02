@@ -1,4 +1,4 @@
-//! The IR Reverb in its plugin window: which impulse response it plays, drawn as a waveform with
+//! The Convolution Reverb in its plugin window: which impulse response it plays, drawn as a waveform with
 //! the part that Length leaves out dimmed, and the buttons that load one from an audio file and
 //! take it away. An audio file dropped on the window loads too, and Previous and Next go through a
 //! folder of responses. All of it goes through `mix.impulse_load`, `mix.impulse_step` and
@@ -11,13 +11,15 @@ use serde_json::json;
 use soundcraft_model::{Insert, TrackId};
 use std::path::Path;
 
-/// The built-in IR Reverb's plugin id.
+/// The built-in Convolution Reverb's plugin id.
 pub const REVERB: &str = "ir_reverb";
 
-/// What the window says about the response in `ins`: its name, length, width and rate, that its
-/// audio is missing, or that there is none.
-pub fn response_line(app: &SoundApp, ins: &Insert) -> String {
+/// What the window says about the response in `ins` on track `tid`: its name, length, width and
+/// rate, that its audio is missing, or that there is none.
+pub fn response_line(app: &SoundApp, tid: TrackId, ins: &Insert) -> String {
     let s = app.engine.session();
+    let main = soundcraft_mix::main_channels(s);
+    let stereo_track = s.track(tid).is_some_and(|t| soundcraft_mix::strip_processing_format(t, main).channels() == 2);
     let source = ins.sample.and_then(|id| s.source(id));
     let audio = ins.sample.and_then(|id| s.pool.get(id));
     match (source, audio) {
@@ -27,6 +29,8 @@ pub fn response_line(app: &SoundApp, ins: &Insert) -> String {
             let width = match a.buffer.num_channels() {
                 1 => "mono".to_string(),
                 2 => "stereo".to_string(),
+                4 if stereo_track => crate::localization::text("true stereo (LL, LR, RL, RR)").to_string(),
+                4 => crate::localization::text("true stereo, which only a stereo track plays in full").to_string(),
                 n => format!("{n} ch"),
             };
             format!("{} · {secs:.2} s · {width} · {:.1} kHz", src.name, f64::from(rate) / 1000.0)
@@ -66,7 +70,7 @@ pub fn impulse_strip(app: &mut SoundApp, ui: &mut Ui, tid: TrackId, slot: usize,
     // The buttons may have changed what the slot plays: from here on it is about what it plays now.
     let now = app.engine.session().track(tid).and_then(|t| t.mixer.inserts.get(slot)?.clone());
     let ins = now.as_ref().unwrap_or(ins);
-    let mut line = response_line(app, ins);
+    let mut line = response_line(app, tid, ins);
     if let Some((place, of)) = ins.sample.and_then(|id| app.engine.impulse_place(id, Path::new(&app.ui.impulse_folder))) {
         line.push_str(&crate::localized_format!(" · {place} of {of}", place = place, of = of));
     }
@@ -153,7 +157,7 @@ fn response_picture(app: &SoundApp, ui: &mut Ui, ins: &Insert) {
     }
 }
 
-/// Remembers `r` as a place where a dropped audio file becomes the response of the IR Reverb in
+/// Remembers `r` as a place where a dropped audio file becomes the response of the Convolution Reverb in
 /// `slot` of track `t`, and outlines it while files are dragged over it.
 pub fn drop_target(app: &mut SoundApp, ctx: &egui::Context, layer: egui::LayerId, r: Rect, t: TrackId, slot: usize) {
     app.impulse_drop_targets.push((r, t, slot));
@@ -170,8 +174,8 @@ pub fn drop_target(app: &mut SoundApp, ctx: &egui::Context, layer: egui::LayerId
 }
 
 impl SoundApp {
-    /// The IR Reverb a drop at `pos` loads into: the window under the pointer. Without a position
-    /// (some platforms report none during a drag), a single open IR Reverb window takes it.
+    /// The Convolution Reverb a drop at `pos` loads into: the window under the pointer. Without a position
+    /// (some platforms report none during a drag), a single open Convolution Reverb window takes it.
     /// With it, how far to the front its window is drawn (0 without a position): of windows
     /// that overlap under the pointer, the one in front is taken.
     pub(crate) fn drop_reverb_in_front(&self, pos: Option<egui::Pos2>) -> Option<(TrackId, usize, usize)> {

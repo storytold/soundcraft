@@ -8,9 +8,9 @@ use soundcraft_time::{FeetFramesValue, GridScale, GridValue, MAX_POSITION, NoteV
 /// Returns commands that control saved view, counter, Grid, and Nudge state.
 pub fn specs() -> Vec<CommandSpec> {
     vec![
-        cmd!(view "view.zoom_in", "Zoom In", [], Some("Cmd+]"), "{width_px?: timeline width; the playhead while playing, else the insertion point, goes to its middle, unless (when stopped) a selection that starts left of the view ends there}", always, |e, p| zoom(e, 0.5, None, p)),
-        cmd!(view "view.zoom_out", "Zoom Out", [], Some("Cmd+["), "{width_px?: timeline width; the playhead while playing, else the insertion point, goes to its middle, unless (when stopped) a selection that starts left of the view ends there}", always, |e, p| zoom(e, 2.0, None, p)),
-        cmd!(view "view.zoom_by", "Zoom By", [], None, "{factor: >1 zooms in, x?: px into the timeline to hold (else as view.zoom_in, with width_px?: the playhead while playing, else the insertion point, goes to the middle)}", always, |e, p| {
+        cmd!(view "view.zoom_in", "Zoom In", [], Some("Cmd+]"), "{width_px?: timeline width; the playhead while playing, else the insertion point, goes to its middle, unless (when stopped) a selection that starts left of the view ends there or locator_at is there, locator_at?: a position a locator was brought to the middle of the view, kept there while it still is}", always, |e, p| zoom(e, 0.5, None, p)),
+        cmd!(view "view.zoom_out", "Zoom Out", [], Some("Cmd+["), "{width_px?: timeline width; the playhead while playing, else the insertion point, goes to its middle, unless (when stopped) a selection that starts left of the view ends there or locator_at is there, locator_at?: a position a locator was brought to the middle of the view, kept there while it still is}", always, |e, p| zoom(e, 2.0, None, p)),
+        cmd!(view "view.zoom_by", "Zoom By", [], None, "{factor: >1 zooms in, x?: px into the timeline to hold (else as view.zoom_in, with width_px? and locator_at?: the playhead while playing, else the insertion point, goes to the middle, with the same exceptions)}", always, |e, p| {
             let f = p.get("factor").and_then(Value::as_f64).filter(|f| *f > 0.0).ok_or_else(|| bad("view.zoom_by", "factor must be a positive number"))?;
             zoom(e, 1.0 / f, p.get("x").and_then(Value::as_f64), p)
         }),
@@ -191,6 +191,7 @@ const CURSOR_PX: f64 = 500.0;
 
 fn zoom(e: &mut Engine, f: f64, x: Option<f64>, p: &Value) -> Result<Value> {
     let selection = e.session().edit.selection;
+    let locator = p.get("locator_at").and_then(Value::as_i64);
     let playing_pos = if e.transport.playing { Some(e.transport.position) } else { None };
     let middle = p.get("width_px").and_then(Value::as_f64).filter(|w| w.is_finite() && *w > 0.0).map_or(CURSOR_PX, |w| w / 2.0);
     let z = e.zoom_mut();
@@ -200,12 +201,18 @@ fn zoom(e: &mut Engine, f: f64, x: Option<f64>, p: &Value) -> Result<Value> {
         z.scroll = soundcraft_time::to_samples(scroll + x * (old - new)).clamp(0, MAX_POSITION);
     } else {
         // Without a pointer the active playhead or edit cursor is the zoom centre, on screen or off: it goes to the middle of the timeline.
-        // The end of a selection that starts left of the view stays there when Right Arrow has brought it to the
-        // middle (within a sample: scroll is in whole ones). An end left of the view's start is never "in" the view,
-        // however narrow the timeline.
-        let to_end = selection.end.saturating_sub(z.scroll);
-        let end_is_centred = selection.start < z.scroll && to_end > 0 && to_end.abs_diff(soundcraft_time::to_samples(middle * old)) <= 1;
-        let centre = playing_pos.unwrap_or(if end_is_centred { selection.end } else { selection.start });
+        // While stopped, two things already in the middle stay there (within a sample: scroll is in whole ones): the end
+        // of a selection that starts left of the view, and the position `locator_at` names, which the caller passes only
+        // while it is what Left/Right Arrow last brought to the middle and the edit selection has not changed since.
+        // A locator that is merely still there (set at the insertion point, say) does not hold, so a newly placed
+        // insertion point wins. A position left of the view's start is never "in" the view, however narrow the timeline.
+        let centred = |at: soundcraft_time::Samples| {
+            let to = at.saturating_sub(z.scroll);
+            to > 0 && to.abs_diff(soundcraft_time::to_samples(middle * old)) <= 1
+        };
+        let end_is_centred = selection.start < z.scroll && centred(selection.end);
+        let held = if end_is_centred { Some(selection.end) } else { locator.filter(|&at| centred(at)) };
+        let centre = playing_pos.unwrap_or(held.unwrap_or(selection.start));
         z.scroll = soundcraft_time::to_samples(centre as f64 - middle * new).clamp(0, MAX_POSITION);
     }
     z.samples_per_px = new;
@@ -468,6 +475,47 @@ mod tests {
                 assert!((x - width / 2.0).abs() < 1.0, "{id}, step {step}: selection end at {x}px");
             }
         }
+    }
+
+    /// A locator that is merely in the middle (set at the insertion point there) does not hold the view: only the position
+    /// the caller names as brought there does, so a newly placed insertion point goes to the middle.
+    #[test]
+    fn zoom_holds_only_the_named_locator_position_in_the_middle() {
+        let width = 1400.0;
+        for id in ["view.zoom_in", "view.zoom_out"] {
+            for named in [false, true] {
+                let mut e = Engine::default();
+                e.execute("view.zoom_set", &json!({"samples_per_px": 100.0})).unwrap();
+                e.execute("view.scroll", &json!({"to": 480_000 - 70_000})).unwrap();
+                e.execute("edit.select", &json!({"start": 480_000, "end": 480_000})).unwrap();
+                e.execute("edit.left_locator_at_playhead", &json!({})).unwrap();
+                e.execute("edit.select", &json!({"start": 540_000, "end": 540_000})).unwrap();
+                let params = if named { json!({"width_px": width, "locator_at": 480_000}) } else { json!({"width_px": width}) };
+                e.execute(id, &params).unwrap();
+                let (spp, scroll) = view(&e);
+                let at = if named { 480_000 } else { 540_000 };
+                let x = (at as f64 - scroll as f64) / spp;
+                assert!((x - width / 2.0).abs() < 1.0, "{id}, locator_at named: {named}: {at} at {x}px");
+            }
+        }
+    }
+
+    /// A named position that is not in the middle holds nothing, and neither does one while the playhead moves.
+    #[test]
+    fn zoom_ignores_a_named_locator_position_away_from_the_middle_or_while_playing() {
+        let width = 1400.0;
+        let mut e = Engine::default();
+        e.execute("view.zoom_set", &json!({"samples_per_px": 100.0})).unwrap();
+        e.execute("edit.select", &json!({"start": 540_000, "end": 540_000})).unwrap();
+        e.execute("view.zoom_in", &json!({"width_px": width, "locator_at": 480_000})).unwrap();
+        let (spp, scroll) = view(&e);
+        assert!(((540_000.0 - scroll as f64) / spp - width / 2.0).abs() < 1.0);
+        e.execute("view.scroll", &json!({"to": 480_000 - 35_000})).unwrap();
+        e.transport.playing = true;
+        e.transport.position = 960_000;
+        e.execute("view.zoom_in", &json!({"width_px": width, "locator_at": 480_000})).unwrap();
+        let (spp, scroll) = view(&e);
+        assert!(((960_000.0 - scroll as f64) / spp - width / 2.0).abs() < 1.0);
     }
 
     #[test]

@@ -148,7 +148,9 @@ pub fn specs() -> Vec<CommandSpec> {
                 let mut result = json!({"tracks": tracks, "tempo_map_changed": e.session().tempo != before});
                 if sysex_packets > 0 {
                     result["sysex_packets"] = json!(sysex_packets);
-                    result["warnings"] = json!(["SysEx packets are retained for session saves and MIDI export; SysEx playback is not supported."]);
+                    result["warnings"] = json!([
+                        "SysEx packets play through a plug-in instrument only. Built-in instruments and external MIDI outputs do not get them."
+                    ]);
                 }
                 Ok(result)
             }
@@ -546,7 +548,7 @@ fn requested_rate(p: &Value) -> Result<Option<SampleRate>> {
 
 /// What a template keeps of `s`: its tracks, routing and settings, without clips or media, or
 /// anything kept for a clip or file (MIDI performances, Auto Rename schemes, the selection of them,
-/// the sample a Sampler plays, the impulse response an IR Reverb plays).
+/// the sample a Sampler plays, the impulse response a Convolution Reverb plays).
 fn strip_to_template(s: &mut Session) {
     for t in &mut s.tracks {
         for pl in &mut t.playlists {
@@ -562,6 +564,9 @@ fn strip_to_template(s: &mut Session) {
     crate::clip_effects::clear_room_tone(s);
     s.midi_originals.clear();
     s.auto_names.clear();
+    for key in super::event::stale_scale_spans(s, None) {
+        s.edit.values.remove(&key);
+    }
     s.edit.selected_clips.clear();
     s.edit.selected_sources.clear();
 }
@@ -584,6 +589,9 @@ fn keep_used_media(s: &mut Session) {
     s.videos.retain(|v| movies.contains(&v.id));
     s.midi_originals.retain(|clip, _| clips.contains(&soundcraft_model::ClipId(*clip)));
     s.auto_names.retain(|id, _| schemes.contains(id));
+    for key in super::event::stale_scale_spans(s, None) {
+        s.edit.values.remove(&key);
+    }
     // As when a file is cleared from the Clip List: nothing is left for the room tone to play.
     if s.room_tone.is_none_or(|t| !audio.contains(&t.source)) {
         crate::clip_effects::clear_room_tone(s);

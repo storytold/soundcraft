@@ -418,9 +418,9 @@ fn volume_absolute_on_a_whole_group_keeps_offsets() {
 fn volume_held_at_the_fader_stop_is_reported() {
     let mut e = grouped_demo();
     let r = e.execute("mix.volume", &json!({"tracks": [3], "db": -6.0})).unwrap();
-    assert_eq!((r["volumes"].clone(), r["clamped"].clone()), (json!([{"track": 3, "db": -6.0}]), json!(false)));
+    assert_eq!((r["volumes"].clone(), r["clamped"].clone()), (json!([{"track": 3, "db": -6.0, "level": "play"}]), json!(false)));
     let r = e.execute("mix.volume", &json!({"tracks": [3], "db": 15.0})).unwrap();
-    assert_eq!((r["volumes"].clone(), r["clamped"].clone()), (json!([{"track": 3, "db": 12.0}]), json!(true)));
+    assert_eq!((r["volumes"].clone(), r["clamped"].clone()), (json!([{"track": 3, "db": 12.0, "level": "play"}]), json!(true)));
     assert_eq!(volumes(&e), [12.0, 12.0]);
     // A group member held at the stop counts too.
     let mut e = grouped_demo();
@@ -432,7 +432,7 @@ fn volume_held_at_the_fader_stop_is_reported() {
     let mut e = grouped_demo();
     e.session_mut().track_mut(TrackId(6)).unwrap().mixer.volume_db = -2.0;
     let r = e.execute("mix.volume", &json!({"tracks": [3, 6], "db": -10.0})).unwrap();
-    assert_eq!(r["volumes"], json!([{"track": 3, "db": -10.0}, {"track": 6, "db": -12.0}]));
+    assert_eq!(r["volumes"], json!([{"track": 3, "db": -10.0, "level": "play"}, {"track": 6, "db": -12.0, "level": "play"}]));
 }
 
 #[test]
@@ -3850,7 +3850,7 @@ fn a_mono_aux_becomes_stereo_with_a_mono_in_stereo_out_plugin() {
     assert_eq!((format(&e, other), &r["widened"]), (ChannelFormat::Stereo, &json!(true)), "one dragged onto a mono aux too");
 }
 
-/// The IR Reverb is a reverb like the others: on a mono aux a room recorded in stereo comes out in stereo.
+/// The Convolution Reverb is a reverb like the others: on a mono aux a room recorded in stereo comes out in stereo.
 #[test]
 fn a_mono_aux_becomes_stereo_with_the_ir_reverb() {
     let mut e = Engine::new(Session::default());
@@ -4459,6 +4459,92 @@ fn moving_gain_between_clips_and_volume_leaves_instruments_and_buses_at_their_le
     }
 }
 
+fn volume_curve(e: &Engine, t: TrackId) -> Vec<(i64, f32)> {
+    e.session().track(t).unwrap().lane(&AutoParam::Volume).map(|l| l.points.iter().map(|p| (p.at, p.value)).collect()).unwrap_or_default()
+}
+
+/// #1261: a trim moves the whole line, or only what lies between two places, with breakpoints at both.
+#[test]
+fn trimming_automation_moves_the_line_or_a_part_of_it() {
+    let mut e = Engine::default();
+    let t = e.session_mut().add_track(TrackKind::Audio, ChannelFormat::Mono, None);
+    let trim = |e: &mut Engine, p: Value| {
+        let mut all = json!({"track": t.0, "param": "volume"});
+        for (k, v) in p.as_object().unwrap() {
+            all[k] = v.clone();
+        }
+        e.execute("automation.trim", &all)
+    };
+    for (at, value) in [(1000, -10.0), (3000, -20.0)] {
+        e.execute("automation.set_point", &json!({"track": t.0, "param": "volume", "at": at, "value": value})).unwrap();
+    }
+    let before = e.session().clone();
+    // Whatever is selected, the whole line moves without a start and an end.
+    e.execute("edit.select", &json!({"tracks": [t.0], "start": 1500, "end": 2000})).unwrap();
+    trim(&mut e, json!({"delta": 4.0})).unwrap();
+    assert_eq!(volume_curve(&e, t), [(1000, -6.0), (3000, -16.0)]);
+    assert!(e.undo());
+    trim(&mut e, json!({"delta": -5.0, "start": 1500, "end": 2000})).unwrap();
+    let points = volume_curve(&e, t);
+    assert_eq!(points.iter().map(|p| p.0).collect::<Vec<_>>(), [1000, 1499, 1500, 2000, 2001, 3000]);
+    let old = before.track(t).unwrap().lane(&AutoParam::Volume).unwrap();
+    for at in [0, 1000, 1200, 1499, 1500, 1750, 2000, 2001, 2500, 3000, 5000] {
+        let now = e.session().track(t).unwrap().lane(&AutoParam::Volume).unwrap().value_at(at, 0.0);
+        let want = old.value_at(at, 0.0) - if (1500..=2000).contains(&at) { 5.0 } else { 0.0 };
+        assert!((now - want).abs() < 1e-3, "at {at}: {now}, not {want}");
+    }
+    assert!(e.undo());
+    // Held to the range, and back from there without a jump.
+    trim(&mut e, json!({"delta": 100.0})).unwrap();
+    assert_eq!(volume_curve(&e, t), [(1000, 12.0), (3000, 12.0)]);
+    for bad in [json!({}), json!({"delta": 1.0, "start": 5}), json!({"delta": 1.0, "start": 9, "end": 5}), json!({"delta": 1.0, "param": "mute"})] {
+        assert!(trim(&mut e, bad.clone()).is_err(), "{bad}");
+    }
+}
+
+/// A lane with no breakpoints runs at the fader: a trim starts from there.
+#[test]
+fn trimming_an_empty_lane_starts_from_the_control() {
+    let mut e = Engine::default();
+    let t = e.session_mut().add_track(TrackKind::Audio, ChannelFormat::Mono, None);
+    e.session_mut().track_mut(t).unwrap().mixer.volume_db = -8.0;
+    e.execute("automation.trim", &json!({"track": t.0, "param": "volume", "delta": 3.0})).unwrap();
+    assert_eq!(volume_curve(&e, t), [(0, -5.0)]);
+    assert!(e.undo());
+    e.execute("automation.trim", &json!({"track": t.0, "param": "volume", "delta": 3.0, "start": 0, "end": 100})).unwrap();
+    assert_eq!(volume_curve(&e, t), [(0, -5.0), (100, -5.0), (101, -8.0)]);
+    // A range from before the song's start is cut there; one that ends there has nothing to trim.
+    assert!(e.undo());
+    e.execute("automation.trim", &json!({"track": t.0, "param": "volume", "delta": 3.0, "start": -50, "end": 100})).unwrap();
+    assert_eq!(volume_curve(&e, t), [(0, -5.0), (100, -5.0), (101, -8.0)]);
+    assert!(e.undo());
+    for end in [-10, 0] {
+        assert!(e.execute("automation.trim", &json!({"track": t.0, "param": "volume", "delta": 3.0, "start": -50, "end": end})).is_err());
+    }
+    assert_eq!(volume_curve(&e, t), []);
+}
+
+/// A host shows a trim only where `automation.trim` writes the lane it names.
+#[test]
+fn only_a_lane_the_trim_writes_is_trimmable() {
+    let mut e = Engine::default();
+    let t = e.session_mut().add_track(TrackKind::Audio, ChannelFormat::Mono, None);
+    e.execute("mix.insert", &json!({"track": t.0, "slot": 0, "plugin": "gain"})).unwrap();
+    let gain = soundcraft_dsp::plugin_info("gain").unwrap().params[0].id;
+    let lanes = [
+        ("volume".to_string(), true),
+        (format!("plugin:a:{gain}"), true),
+        ("plugin:a:gone".to_string(), false),
+        ("plugin:instrument:cutoff".to_string(), false),
+        ("mute".to_string(), false),
+    ];
+    for (name, takes) in lanes {
+        let param = soundcraft_model::parse_auto_param(&name).unwrap();
+        assert_eq!(super::trimmable(&e, t, &param), takes, "{name}");
+        assert_eq!(e.execute("automation.trim", &json!({"track": t.0, "param": name, "delta": 1.0})).is_ok(), takes, "{name}");
+    }
+}
+
 /// Issue 871: a track named in the command, but outside the edit selection, lost only the points
 /// inside the selection. The one left at its end then set the level of the whole track.
 #[test]
@@ -4612,4 +4698,22 @@ fn opening_a_legacy_mod_delay_fills_in_missing_right_settings() {
     let imported = target.session().track_by_name("Delay").unwrap().id;
     check(&target, imported);
     let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// A new EQ 1-Band has the newer filters. One from a session saved before them has no `shape`, and keeps the sound it had.
+#[test]
+fn a_new_eq_1_band_has_the_analog_filters_and_an_older_sessions_keeps_its_own() {
+    let mut e = Engine::default();
+    let t = e.execute("track.new", &json!({"kind": "audio"})).unwrap()["tracks"][0].as_u64().unwrap();
+    e.execute("mix.insert", &json!({"track": t, "slot": 0, "plugin": "eq_1band", "params": {"type": "Low Pass", "freq": 12000.0}})).unwrap();
+    let shape = |e: &Engine| {
+        let ins = e.session().track(soundcraft_model::TrackId(t)).unwrap().mixer.inserts[0].clone().unwrap();
+        let curve = |params: &[(&str, f32)]| soundcraft_dsp::eq1_response(params, &[19_000.0], 48_000.0)[0];
+        curve(&ins.params.iter().map(|(k, v)| (k.as_str(), *v)).collect::<Vec<_>>())
+    };
+    let new = shape(&e);
+    let ins = e.session_mut().track_mut(soundcraft_model::TrackId(t)).unwrap().mixer.inserts[0].as_mut().unwrap();
+    ins.params.remove("shape");
+    ins.params.remove("slope");
+    assert!(shape(&e) < new - 3.0, "squeezed: {} against {new}", shape(&e));
 }

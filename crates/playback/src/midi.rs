@@ -60,11 +60,47 @@
 //! ends is dropped and counted ([`MidiFeed::take_sysex_dropped`]). Outside a pass SysEx is not
 //! kept. Each connection puts its own messages together, also two that share a port index.
 //!
+//! # MIDI Thru to external gear
+//!
+//! Once the MIDI output worker attaches ([`MidiFeed::attach_thru`]), each channel message also
+//! goes into a second queue for it, and the worker is woken: it sends the message on to the MIDI
+//! output of the tracks that play live input without waiting for an audio block
+//! (`crate::thru`).
+//!
+//! # Echoes
+//!
+//! The output worker tells the feed what it sends to each output port ([`MidiFeed::sent`]). The
+//! very same bytes arriving shortly after ([`ECHO_WINDOW_US`]) on an input that is the *same
+//! device* as that output ([`same_midi_device`]: an IAC bus, a virtual port, a device with soft
+//! thru) are its echo, once per message sent. Input from any other device is never one, however
+//! fast it repeats what was just sent: a keyboard striking one key quickly on the synth's channel
+//! plays and records every strike.
+//!
+//! - The echo of thru is dropped before it is played, sent on or recorded.
+//! - The echo of the clips is never sent on by thru, except that a release in it (Note-Off,
+//!   Note-On with velocity 0, sustain pedal up) is queued for the worker, marked, to let go of
+//!   what the same input holds through thru: it may be the player's own release, taken for the
+//!   echo of an identical one of the clips. It is never played or used to start anything. It
+//!   is marked ([`LiveMidi::echo`]): the track whose
+//!   MIDI output is that device and channel neither plays nor records it (it is its own
+//!   playback), while another track that takes that input records it as any input.
+//!
+//! The check does not depend on the audio thread's port table ([`MidiPorts`], room for
+//! [`MAX_MIDI_PORTS`] names for good, enough for any setup: a port that has one is told apart
+//! from a track's own output by it, in what the track plays and in what it records): an input
+//! that got no slot is known by its own name
+//! ([`MidiFeed::input_device`]), so its echo is told as any other's. One that has no name at all
+//! is played and recorded as before but not thru'd. Each record of a send is kept for the
+//! window, up to `SENT_KEPT` of them; past that the oldest goes and what comes back from its
+//! device within the window without a record is treated as an echo of the clips (not thru'd).
+//! A send the port refuses is taken back ([`MidiFeed::unsent`]).
+//!
 //! On other systems (FreeBSD, the web) there is no MIDI input: the port list stays empty.
 
-use soundcraft_mix::{LiveMidi, MidiPorts, midi_port_bit};
+use soundcraft_mix::{LiveMidi, MAX_MIDI_PORTS, MidiPorts, midi_port_bit};
 #[cfg(any(test, target_os = "linux", target_os = "macos", target_os = "windows"))]
 use soundcraft_model::is_control_port;
+use soundcraft_model::same_midi_device;
 use soundcraft_time::Samples;
 use std::collections::VecDeque;
 use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU16, AtomicU32, AtomicU64, AtomicUsize, Ordering};
@@ -81,6 +117,22 @@ use std::time::Instant;
 pub(crate) const INCOMING: usize = 1024;
 /// Recorded events waiting for the UI thread, which collects every frame.
 const RECORDED: usize = 16_384;
+/// Events waiting for the MIDI output worker (MIDI Thru), which is woken for each.
+const THRU: usize = 1024;
+/// How long after SoundCraft sent a message to an output the same bytes arriving on an input of
+/// that device count as its echo, in microseconds. A loop through the system (IAC) takes well
+/// under a millisecond, one through DIN and a USB interface a few.
+pub(crate) const ECHO_WINDOW_US: i64 = 20_000;
+/// Messages sent lately, kept for the echo check. Clip output can send a few hundred messages
+/// within the window (a dense passage on several channels), so there is room for several times
+/// that. Past it, the oldest record goes and its device is marked as unaccounted for
+/// ([`Sent::saturated`]): what comes back from it is not sent on.
+#[cfg_attr(target_arch = "wasm32", allow(dead_code))]
+const SENT_KEPT: usize = 4096;
+/// Most input device names kept for the echo check ([`Sent::inputs`]). An input past it has no
+/// identity there, and what it sends is not played through to external gear.
+#[cfg(any(test, target_os = "linux", target_os = "macos", target_os = "windows"))]
+const INPUT_DEVICES: usize = 256;
 /// Events played outside a record pass while the transport ran, waiting for the UI thread's
 /// retrospective buffer.
 const RETRO: usize = 4096;
@@ -169,13 +221,36 @@ impl Ring {
     }
 }
 
+/// The top bit of a channel message's first data byte carries [`LiveMidi::echo`] through the queues.
+const ECHO_BIT: u8 = 0x80;
+
 fn pack(e: &LiveMidi) -> u32 {
-    u32::from_be_bytes([e.port, e.status, e.data1, e.data2])
+    let data1 = if e.status >= 0xF0 {
+        e.data1
+    } else if e.echo {
+        e.data1 | ECHO_BIT
+    } else {
+        e.data1 & !ECHO_BIT
+    };
+    u32::from_be_bytes([e.port, e.status, data1, e.data2])
+}
+
+/// Whether a channel message ends something a key or a pedal holds: a Note-Off, a Note-On with
+/// velocity 0, or a sustain pedal up.
+fn ends_hold(status: u8, data1: u8, data2: u8) -> bool {
+    match status & 0xF0 {
+        0x80 => true,
+        0x90 => data2 == 0,
+        0xB0 => data1 == 64 && data2 < 64,
+        _ => false,
+    }
 }
 
 fn unpack(v: u32) -> LiveMidi {
     let [port, status, data1, data2] = v.to_be_bytes();
-    LiveMidi { offset: 0, port, status, data1, data2 }
+    // A SysEx placeholder stores a full 16-bit index in the data bytes.
+    let echo = status < 0xF0 && data1 & ECHO_BIT != 0;
+    LiveMidi { offset: 0, port, status, data1: if echo { data1 & !ECHO_BIT } else { data1 }, data2, echo }
 }
 
 /// A recorded MIDI message at its timeline position, or (status [`RecordedMidi::LOST`]) the point
@@ -189,6 +264,8 @@ pub struct RecordedMidi {
     pub status: u8,
     pub data1: u8,
     pub data2: u8,
+    /// An echo of SoundCraft's own clip output ([`LiveMidi::echo`]).
+    pub echo: bool,
     /// When it arrived, on the feed's clock ([`MidiFeed::clock`]): for dropped events, when they
     /// were lost; for a [`RecordedMidi::WRAP`], when the mark was written down. The audio thread
     /// writes an event down up to a callback after it arrived.
@@ -239,6 +316,8 @@ pub struct RetroMidi {
     pub status: u8,
     pub data1: u8,
     pub data2: u8,
+    /// An echo of SoundCraft's own clip output ([`LiveMidi::echo`]).
+    pub echo: bool,
 }
 
 impl RetroMidi {
@@ -281,7 +360,103 @@ const KEY_WORDS: usize = 32;
 
 /// The recorded entry for events dropped on `port`.
 fn lost_entry(port: u8) -> u32 {
-    pack(&LiveMidi { offset: 0, port, status: RecordedMidi::LOST, data1: 0, data2: 0 })
+    pack(&LiveMidi { offset: 0, port, status: RecordedMidi::LOST, data1: 0, data2: 0, echo: false })
+}
+
+/// The path of live input to the MIDI output worker, for MIDI Thru to external gear.
+struct ThruLink {
+    /// Events for the worker, written while it is attached.
+    events: Ring,
+    attached: AtomicBool,
+    /// The worker's thread, woken after each event.
+    waker: Mutex<Option<std::thread::Thread>>,
+    /// Ports ([`midi_port_bit`]) whose events did not all reach the worker, until it asks.
+    lost: AtomicU64,
+    /// When each port last lost input, on the clock of the events' stamps
+    /// ([`MidiFeed::lost_at`] keeps the same for the audio thread).
+    lost_at: Vec<AtomicI64>,
+    /// What was sent lately to outputs that are also inputs, for the echo check.
+    sent: Mutex<Sent>,
+    /// Echoes thru did not send on so far.
+    echoes: AtomicU64,
+}
+
+impl Default for ThruLink {
+    fn default() -> Self {
+        ThruLink {
+            events: Ring::new(THRU),
+            attached: AtomicBool::new(false),
+            waker: Mutex::new(None),
+            lost: AtomicU64::new(0),
+            lost_at: (0..64).map(|_| AtomicI64::new(i64::MIN)).collect(),
+            sent: Mutex::new(Sent::default()),
+            echoes: AtomicU64::new(0),
+        }
+    }
+}
+
+impl ThruLink {
+    fn wake(&self) {
+        if let Some(t) = self.waker.lock().unwrap_or_else(PoisonError::into_inner).as_ref() {
+            t.unpark();
+        }
+    }
+
+    /// The worker has to let go of what `port` holds: input lost at `now`. What the port queued
+    /// up to then is not sent on ([`MidiFeed::next_thru`]); the release does not cover it.
+    fn port_lost(&self, port: u8, now: i64) {
+        // The time first: whoever sees the port's bit also sees a time that covers this loss.
+        if let Some(at) = self.lost_at.get(lost_bit(port)) {
+            at.fetch_max(now, Ordering::AcqRel);
+        }
+        if self.attached.load(Ordering::Acquire) {
+            self.lost.fetch_or(midi_port_bit(port), Ordering::Release);
+            self.wake();
+        }
+    }
+}
+
+/// Who sent a message to an output port.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum SentBy {
+    /// MIDI Thru: its echo is dropped altogether.
+    Thru,
+    /// The clips: its echo is not thru'd and is not played or recorded on the track whose own
+    /// output it is ([`LiveMidi::echo`]).
+    Clips,
+}
+
+/// A message reserved in the echo check by [`MidiFeed::sent`]: handed back to
+/// [`MidiFeed::unsent`] when the port refused the message, so that the record of a message that
+/// never left cannot be taken for the echo of a real one.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct Reserved(u64);
+
+/// What was sent lately, for the echo check: each message with when ([`MidiFeed::now`]), its
+/// [`echo_key`], the output port (an index into `outputs`), who sent it and its [`Reserved`] number.
+#[derive(Default)]
+struct Sent {
+    recent: std::collections::VecDeque<(i64, u32, u16, SentBy, u64)>,
+    /// Output port labels seen, kept (a session routes to a few).
+    outputs: Vec<String>,
+    /// Names of the input devices opened, kept apart from the audio thread's port table
+    /// ([`MidiPorts`]), which has room for [`MAX_MIDI_PORTS`] names for good: an input that did
+    /// not get a slot is still known here by its name ([`MidiFeed::input_device`]).
+    inputs: Vec<String>,
+    /// Per output (an index into `outputs`): when a record of a message sent to it was last dropped
+    /// to make room. A message that comes back from that device within the window and matches no
+    /// record may be the echo of the one dropped, and is not sent on.
+    saturated: Vec<(u16, i64)>,
+    /// The number the next [`Reserved`] gets.
+    next: u64,
+}
+
+/// A channel message as the echo check compares it: status and the data bytes its kind has.
+fn echo_key(bytes: &[u8]) -> Option<u32> {
+    let &status = bytes.first().filter(|s| (0x80..0xF0).contains(*s))?;
+    let len = if matches!(status & 0xF0, 0xC0 | 0xD0) { 2 } else { 3 };
+    let data = |i: usize| if i < len { bytes.get(i).map_or(0, |b| b & 0x7F) } else { 0 };
+    (bytes.len() >= len).then(|| u32::from_be_bytes([0, status, data(1), data(2)]))
 }
 
 /// The SysEx messages of a record pass, collected by the UI thread
@@ -465,6 +640,8 @@ pub struct MidiFeed {
     /// The transport had not started for that pass.
     stop_unstarted: AtomicBool,
     stop_pass: AtomicU64,
+    /// The way to the MIDI output worker (MIDI Thru).
+    thru: ThruLink,
     /// SysEx placeholders the audio thread could not write down (the queue to the UI was full),
     /// until the UI asks ([`Self::take_sysex_dropped`]).
     sysex_unrecorded: AtomicU32,
@@ -520,6 +697,7 @@ impl Default for MidiFeed {
             stop_rendered: AtomicI64::new(0),
             stop_unstarted: AtomicBool::new(false),
             stop_pass: AtomicU64::new(0),
+            thru: ThruLink::default(),
             sysex_unrecorded: AtomicU32::new(0),
             sysex: Mutex::new(SysexStore::default()),
             sysex_open: AtomicU64::new(0),
@@ -601,16 +779,24 @@ impl MidiFeed {
     /// bytes are masked to 7 bits, and bytes past the message are ignored. Nothing downstream
     /// (the engine, instruments, the recorded take) sees anything else.
     pub fn receive(&self, port: u8, bytes: &[u8]) {
-        self.receive_from(None, port, bytes);
+        self.receive_from(None, port, None, bytes);
     }
 
     /// [`Self::receive`] for a connection that can be shut off: once `open` is false
     /// ([`Self::close_port`]) the message is discarded.
     pub fn receive_while_open(&self, open: &AtomicBool, port: u8, bytes: &[u8]) {
-        self.receive_from(Some(open), port, bytes);
+        self.receive_from(Some(open), port, None, bytes);
     }
 
-    fn receive_from(&self, open: Option<&AtomicBool>, port: u8, bytes: &[u8]) {
+    /// [`Self::receive_while_open`] for a device that may have no name in the port table
+    /// ([`MidiPorts::assign`] ran out of slots, `port` is `u8::MAX`): `device` is its name, which
+    /// the echo check uses in its place ([`Self::input_device`]).
+    #[cfg(any(test, target_os = "linux", target_os = "macos", target_os = "windows"))]
+    pub(crate) fn receive_while_open_as(&self, open: &AtomicBool, port: u8, device: &str, bytes: &[u8]) {
+        self.receive_from(Some(open), port, Some(device), bytes);
+    }
+
+    fn receive_from(&self, open: Option<&AtomicBool>, port: u8, device: Option<&str>, bytes: &[u8]) {
         let Some(&first) = bytes.first() else { return };
         let sysex_open = self.sysex_open.load(Ordering::Acquire) & midi_port_bit(port) != 0;
         // Outside a pass nothing is kept, but the readout still follows a message the port began.
@@ -639,10 +825,42 @@ impl MidiFeed {
             return;
         }
         let data = |i: usize| bytes.get(i).copied().unwrap_or(0) & 0x7F;
-        let e = pack(&LiveMidi { offset: 0, port, status, data1: data(1), data2: data(2) });
-        if self.enqueue(open, port, e) {
-            self.count_activity(e);
+        let (e, wake) = {
+            let mut owed = self.writers.lock().unwrap_or_else(PoisonError::into_inner);
+            // Check under the same lock as close_port, before consuming any echo.
+            if self.input_shut(open, port) {
+                return;
+            }
+            // The table's name for the port, or the connection's own when the table was full.
+            let identity = self.ports.name(port).or(device);
+            let echo = self.echo_of(identity, bytes);
+            if echo == Some(SentBy::Thru) {
+                return;
+            }
+            let clip_echo = echo == Some(SentBy::Clips);
+            let e = pack(&LiveMidi { offset: 0, port, status, data1: data(1), data2: data(2), echo: clip_echo });
+            let now = self.now();
+            self.enqueue(&mut owed, port, e, now, None);
+            // The clips' echo is never sent on by Thru, where it could loop. Only a release
+            // (Note-Off, Note-On with velocity 0, pedal up) of it is queued, marked as the clips':
+            // it may be the player's own release, taken for the echo, and the worker lets go of
+            // what that input holds with it, and never plays it. Nor does input of a port with no
+            // index and no name go through Thru: what it gets sent on could come back as itself,
+            // with nothing to tell it from a keyboard. It is still played and recorded.
+            let unidentified = identity.is_none() && port == u8::MAX;
+            let mut wake = false;
+            if (!clip_echo || ends_hold(status, data(1), data(2))) && !unidentified && self.thru.attached.load(Ordering::Acquire) {
+                wake = self.thru.events.push(now, e);
+                if !wake {
+                    self.thru.port_lost(port, now);
+                }
+            }
+            (e, wake)
+        };
+        if wake {
+            self.thru.wake();
         }
+        self.count_activity(e);
     }
 
     /// Follow what `port` holds down ([`Self::holds`]) as a message it sent went on.
@@ -725,7 +943,7 @@ impl MidiFeed {
         } else {
             self.sysex_arriving.fetch_or(bit, Ordering::Relaxed);
         }
-        self.count_activity(pack(&LiveMidi { offset: 0, port, status: RecordedMidi::SYSEX, data1: 0, data2: 0 }));
+        self.count_activity(pack(&LiveMidi { offset: 0, port, status: RecordedMidi::SYSEX, data1: 0, data2: 0, echo: false }));
     }
 
     /// Put a SysEx message, or a piece of one (`bytes`), together; a whole one is stored and its
@@ -827,8 +1045,12 @@ impl MidiFeed {
         // is part of it), so the audio thread places it there; it is written to the take and
         // never played, so its place in the queue among the channel messages does not matter.
         let at = began.max(self.record_from());
-        let placeholder = pack(&LiveMidi { offset: 0, port, status: RecordedMidi::SYSEX, data1: id1, data2: id2 });
-        if self.enqueue_at(open, port, placeholder, Some(at)) != Some(true) {
+        let placeholder = pack(&LiveMidi { offset: 0, port, status: RecordedMidi::SYSEX, data1: id1, data2: id2, echo: false });
+        let queued = {
+            let mut owed = self.writers.lock().unwrap_or_else(PoisonError::into_inner);
+            !self.input_shut(open, port) && self.enqueue(&mut owed, port, placeholder, self.now(), Some(at))
+        };
+        if !queued {
             // Not in the queue: the message is not kept, and is counted when the queue was full.
             // It was the last one stored, and the store is still held.
             if let Some((_, msg)) = st.whole.pop_back() {
@@ -842,65 +1064,53 @@ impl MidiFeed {
         }
     }
 
-    /// Put the packed event `e` of `port` into the queue to the audio thread, stamped now. False
-    /// when the connection was shut off. A full queue drops it and marks the port's loss.
-    fn enqueue(&self, open: Option<&AtomicBool>, port: u8, e: u32) -> bool {
-        self.enqueue_at(open, port, e, None).is_some()
+    /// Called with the device writers locked, so a close cannot race with insertion.
+    fn input_shut(&self, open: Option<&AtomicBool>, port: u8) -> bool {
+        self.shut.load(Ordering::Acquire) & midi_port_bit(port) != 0 || shut_off(open)
     }
 
-    /// [`Self::enqueue`], stamped `stamp` instead of now when it is given (a SysEx placeholder:
-    /// when its message began). `None` when the connection was shut off, otherwise whether it is
-    /// in the queue. A placeholder the full queue drops does not mark the port's loss: it holds
-    /// no note, and the caller drops and counts its message.
-    fn enqueue_at(&self, open: Option<&AtomicBool>, port: u8, e: u32, stamp: Option<i64>) -> Option<bool> {
-        {
-            let mut owed = self.writers.lock().unwrap_or_else(PoisonError::into_inner);
-            // Shut off under the same lock that `close_port` holds: a message is either in the
-            // queue before the port's loss is marked, or it is discarded here.
-            if self.silent(open, port) {
-                return None;
-            }
-            // A SysEx holds nothing that would need a release.
-            if stamp.is_none() {
-                self.heard.fetch_or(midi_port_bit(port), Ordering::Release);
-            }
-            let now = self.now();
-            // Losses from a full queue go into the queue first, where they happened: ahead of
-            // the first event that fits again. Each mark carries the time its port's events
-            // were dropped at (nothing of that port got into the queue since), so the audio
-            // thread can tell it from another loss of the same port, such as a later close.
-            let announce = *owed;
-            for bit in (0..64u8).filter(|b| announce & (1u64 << b) != 0) {
-                let port = if bit == 63 { u8::MAX } else { bit };
-                if !self.incoming.push(self.overflow_at(port).min(now), lost_entry(port)) {
-                    break;
-                }
-                *owed &= !(1u64 << bit);
-            }
-            if *owed != 0 || !self.incoming.push(stamp.unwrap_or(now).min(now), e) {
-                // A placeholder is counted with the SysEx of the take, not with the events whose
-                // loss released held notes.
-                if stamp.is_some() {
-                    return Some(false);
-                }
-                self.dropped.fetch_add(1, Ordering::Relaxed);
-                // The queue is full. This may be a release, so the port's notes have to go.
-                // One time for the drop and for the loss it is: the mark in the queue and the
-                // port's flag are then known to stand for the same loss.
-                if let Some(at) = self.overflow_at.get(lost_bit(port)) {
-                    at.fetch_max(now, Ordering::AcqRel);
-                }
-                self.port_lost_at(port, now);
-                *owed |= midi_port_bit(port);
-            } else if stamp.is_none() {
-                // What the port holds follows what got in, under the same lock that shutting
-                // it off takes: a close or a loss sees every key that is in the queue, and none
-                // that comes after it.
-                let m = unpack(e);
-                self.follow_held(port, m.status, m.data1, m.data2);
-            }
+    /// Put a channel message or SysEx placeholder in the audio queue with the writers locked.
+    /// A dropped placeholder does not mark the port's loss: it holds no note.
+    fn enqueue(&self, owed: &mut u64, port: u8, e: u32, now: i64, stamp: Option<i64>) -> bool {
+        // A SysEx holds nothing that would need a release.
+        if stamp.is_none() {
+            self.heard.fetch_or(midi_port_bit(port), Ordering::Release);
         }
-        Some(true)
+        // Losses from a full queue go into the queue first, where they happened: ahead of
+        // the first event that fits again. Each mark carries the time its port's events
+        // were dropped at (nothing of that port got into the queue since), so the audio
+        // thread can tell it from another loss of the same port, such as a later close.
+        let announce = *owed;
+        for bit in (0..64u8).filter(|b| announce & (1u64 << b) != 0) {
+            let port = if bit == 63 { u8::MAX } else { bit };
+            if !self.incoming.push(self.overflow_at(port).min(now), lost_entry(port)) {
+                break;
+            }
+            *owed &= !(1u64 << bit);
+        }
+        if *owed != 0 || !self.incoming.push(stamp.unwrap_or(now).min(now), e) {
+            // A placeholder is counted with the SysEx of the take, not with the events whose
+            // loss released held notes.
+            if stamp.is_some() {
+                return false;
+            }
+            self.dropped.fetch_add(1, Ordering::Relaxed);
+            // The queue is full. This may be a release, so the port's notes have to go.
+            // One time for the drop and for the loss it is: the mark in the queue and the
+            // port's flag are then known to stand for the same loss.
+            if let Some(at) = self.overflow_at.get(lost_bit(port)) {
+                at.fetch_max(now, Ordering::AcqRel);
+            }
+            self.port_lost_at(port, now);
+            *owed |= midi_port_bit(port);
+        } else if stamp.is_none() {
+            // What the port holds follows what got in, under the same lock that shutting
+            // it off takes: a close or a loss sees every key that is in the queue, and none
+            // that comes after it.
+            let m = unpack(e);
+            self.follow_held(port, m.status, m.data1, m.data2);
+        }
+        true
     }
 
     /// The connection of `port` that delivers through `open` ([`Self::receive_while_open`]) is
@@ -996,14 +1206,216 @@ impl MidiFeed {
         let new = ports & !self.shut.swap(ports, Ordering::AcqRel) & self.heard.load(Ordering::Acquire);
         let now = self.now();
         for bit in (0..64u8).filter(|b| new & (1u64 << b) != 0) {
-            self.port_lost_at(if bit == 63 { u8::MAX } else { bit }, now);
+            let port = if bit == 63 { u8::MAX } else { bit };
+            self.port_lost_at(port, now);
+            self.thru.port_lost(port, now);
         }
+    }
+
+    /// The MIDI output worker (on `worker`) takes live input from now on, for MIDI Thru
+    /// ([`Self::next_thru`]). It is woken for each event.
+    pub(crate) fn attach_thru(&self, worker: std::thread::Thread) {
+        *self.thru.waker.lock().unwrap_or_else(PoisonError::into_inner) = Some(worker);
+        self.thru.attached.store(true, Ordering::Release);
+    }
+
+    /// Whether a worker takes live input for thru.
+    #[cfg(test)]
+    pub(crate) fn thru_attached(&self) -> bool {
+        self.thru.attached.load(Ordering::Acquire)
+    }
+
+    /// The worker on `worker` stops taking live input. Nothing changes when another worker has
+    /// attached since (a new audio device brings a new worker, which may attach before the old
+    /// one has ended). Under the device threads' lock: one that saw the worker attached has
+    /// queued its message before the queue is emptied, so no Note-On whose Note-Off will not be
+    /// queued is left there for the next attach.
+    pub(crate) fn detach_thru(&self, worker: std::thread::ThreadId) {
+        let _writers = self.writers.lock().unwrap_or_else(PoisonError::into_inner);
+        let mut waker = self.thru.waker.lock().unwrap_or_else(PoisonError::into_inner);
+        if waker.as_ref().is_some_and(|t| t.id() == worker) {
+            self.thru.attached.store(false, Ordering::Release);
+            *waker = None;
+            while self.thru.events.pop().is_some() {}
+        }
+    }
+
+    /// Worker: the next live event for MIDI Thru and when it arrived ([`Self::clock`]). Only the
+    /// worker attached last takes them (the queue has one reader): an old one that has not ended
+    /// yet gets nothing. An event of a port that lost input after it was queued is skipped: the
+    /// loss releases what the port holds through thru ([`Self::take_thru_lost`]), and a Note-On
+    /// from before it would sound for good. As for the audio thread ([`Self::lost_at`]), one with
+    /// the stamp of the loss counts as before it.
+    pub(crate) fn next_thru(&self) -> Option<(i64, LiveMidi)> {
+        let me = std::thread::current().id();
+        let worker = self.thru.waker.lock().unwrap_or_else(PoisonError::into_inner);
+        if !worker.as_ref().is_some_and(|t| t.id() == me) {
+            return None;
+        }
+        while let Some((stamp, e)) = self.thru.events.pop() {
+            let e = unpack(e);
+            let lost = self.thru.lost_at.get(lost_bit(e.port)).map_or(i64::MIN, |at| at.load(Ordering::Acquire));
+            if stamp > lost {
+                return Some((stamp, e));
+            }
+        }
+        None
+    }
+
+    /// Worker: whether live events are waiting for it.
+    pub(crate) fn thru_pending(&self) -> bool {
+        let t = &self.thru;
+        t.events.write.load(Ordering::Acquire) != t.events.read.load(Ordering::Relaxed) || t.lost.load(Ordering::Acquire) != 0
+    }
+
+    /// Worker: the ports ([`midi_port_bit`]) whose input was lost or closed since it last asked:
+    /// the notes they hold through thru have to be released.
+    pub(crate) fn take_thru_lost(&self) -> u64 {
+        self.thru.lost.swap(0, Ordering::AcqRel)
+    }
+
+    /// When `port` last lost input, on the clock of the stamps [`Self::next_thru`] returns: what
+    /// the port started up to then is let go of, what it started after is not.
+    pub(crate) fn thru_lost_at(&self, port: u8) -> i64 {
+        self.thru.lost_at.get(lost_bit(port)).map_or(i64::MIN, |at| at.load(Ordering::Acquire))
+    }
+
+    /// A place in the queue for the worker: everything queued so far is before it, whatever is
+    /// queued after is not ([`Self::discard_thru_until`]).
+    pub(crate) fn thru_mark(&self) -> usize {
+        self.thru.events.write.load(Ordering::Acquire)
+    }
+
+    /// Worker: drop the events queued before `mark` ([`Self::thru_mark`]) that it has not taken
+    /// yet, as a Stop or All MIDI Notes Off that came after them lets go of what they would
+    /// start. Those queued after stay.
+    pub(crate) fn discard_thru_until(&self, mark: usize) {
+        let me = std::thread::current().id();
+        let worker = self.thru.waker.lock().unwrap_or_else(PoisonError::into_inner);
+        if !worker.as_ref().is_some_and(|t| t.id() == me) {
+            return;
+        }
+        let events = &self.thru.events;
+        // Counts wrap, so how far `read` is behind `mark` is read as a signed distance.
+        while mark.wrapping_sub(events.read.load(Ordering::Relaxed)).cast_signed() > 0 && events.pop().is_some() {}
+    }
+
+    /// Worker: `bytes` is about to go out on the output port `output`, from `sender`. The same
+    /// message arriving within [`ECHO_WINDOW_US`] on an input that is the same device
+    /// ([`same_midi_device`]) is its echo, once. An input of another device is never taken for
+    /// an echo, whatever it sends. Nothing is kept for an output that is no input's device.
+    ///
+    /// The record is made before the message leaves, as its echo may be back before the send
+    /// returns. The number it returns goes to [`Self::unsent`] when the port refuses the message.
+    /// None when nothing was kept.
+    ///
+    /// Every send within the window keeps its record, up to [`SENT_KEPT`]. Past that the oldest
+    /// goes, and its device is marked: what comes back from it within the window and matches no
+    /// record is taken for the echo of that one ([`Self::echo_of`]), so a burst bigger than the
+    /// record cannot be sent on in a loop.
+    pub(crate) fn sent(&self, output: &str, bytes: &[u8], sender: SentBy) -> Option<Reserved> {
+        let key = echo_key(bytes)?;
+        let ports = &self.ports;
+        let named = (0..MAX_MIDI_PORTS).filter_map(|i| ports.name(u8::try_from(i).ok()?)).any(|input| same_midi_device(input, output));
+        let now = self.now();
+        let mut sent = self.thru.sent.lock().unwrap_or_else(PoisonError::into_inner);
+        if !named && !sent.inputs.iter().any(|input| same_midi_device(input, output)) {
+            return None;
+        }
+        let out = match sent.outputs.iter().position(|o| o == output) {
+            Some(i) => i,
+            None => {
+                sent.outputs.push(output.to_owned());
+                sent.outputs.len() - 1
+            }
+        };
+        let out = u16::try_from(out).unwrap_or(u16::MAX);
+        while sent.recent.front().is_some_and(|&(at, ..)| now.saturating_sub(at) > ECHO_WINDOW_US) {
+            sent.recent.pop_front();
+        }
+        if sent.recent.len() >= SENT_KEPT
+            && let Some((at, _, dropped, ..)) = sent.recent.pop_front()
+        {
+            match sent.saturated.iter_mut().find(|(o, _)| *o == dropped) {
+                Some((_, last)) => *last = (*last).max(at),
+                None => sent.saturated.push((dropped, at)),
+            }
+        }
+        let number = sent.next;
+        sent.next = number.wrapping_add(1);
+        sent.recent.push_back((now, key, out, sender, number));
+        Some(Reserved(number))
+    }
+
+    /// Worker: the message reserved as `reserved` ([`Self::sent`]) did not go out. Its record is
+    /// taken back, unless an input already used it up: then it was another message's echo, and
+    /// nothing is left of it to take back. A record of another message with the same bytes stays.
+    pub(crate) fn unsent(&self, reserved: Option<Reserved>) {
+        let Some(Reserved(number)) = reserved else { return };
+        let mut sent = self.thru.sent.lock().unwrap_or_else(PoisonError::into_inner);
+        if let Some(i) = sent.recent.iter().position(|&(.., n)| n == number) {
+            sent.recent.remove(i);
+        }
+    }
+
+    /// The input device `name` is opened, whether or not the port table has a slot for it
+    /// ([`MidiPorts::assign`]): outputs of the same device are watched for its echo. False when
+    /// the room for such names is full: the device then has no identity here, and
+    /// [`Self::receive_while_open_as`] is not to name it.
+    #[cfg(any(test, target_os = "linux", target_os = "macos", target_os = "windows"))]
+    pub(crate) fn input_device(&self, name: &str) -> bool {
+        let mut sent = self.thru.sent.lock().unwrap_or_else(PoisonError::into_inner);
+        if sent.inputs.iter().any(|n| n == name) {
+            return true;
+        }
+        if sent.inputs.len() >= INPUT_DEVICES {
+            return false;
+        }
+        sent.inputs.push(name.to_owned());
+        true
+    }
+
+    /// Whether `bytes`, just arrived from the input `input` (its name), is the echo of a message
+    /// sent lately to an output of the same device, and who sent that. An echo found is used up:
+    /// a second copy is not one.
+    fn echo_of(&self, input: Option<&str>, bytes: &[u8]) -> Option<SentBy> {
+        let key = echo_key(bytes)?;
+        let input = input?;
+        let now = self.now();
+        let mut sent = self.thru.sent.lock().unwrap_or_else(PoisonError::into_inner);
+        let Sent { recent, outputs, saturated, .. } = &mut *sent;
+        let found = recent.iter().position(|&(at, k, out, ..)| {
+            k == key
+                && (0..=ECHO_WINDOW_US).contains(&now.saturating_sub(at))
+                && outputs.get(usize::from(out)).is_some_and(|o| same_midi_device(input, o))
+        });
+        let sender = match found {
+            Some(i) => recent.remove(i).map(|(.., sender, _)| sender)?,
+            // A record of this device was dropped lately: this may be what it was for. Not sent
+            // on, as that could loop; still played and recorded.
+            None if saturated.iter().any(|&(out, at)| {
+                (0..=ECHO_WINDOW_US).contains(&now.saturating_sub(at)) && outputs.get(usize::from(out)).is_some_and(|o| same_midi_device(input, o))
+            }) =>
+            {
+                SentBy::Clips
+            }
+            None => return None,
+        };
+        self.thru.echoes.fetch_add(1, Ordering::Relaxed);
+        Some(sender)
+    }
+
+    /// Echoes of SoundCraft's own output that thru did not send on so far (a MIDI loop).
+    pub fn thru_echoes(&self) -> u64 {
+        self.thru.echoes.load(Ordering::Relaxed)
     }
 
     /// Events of `port` did not (or will not) reach the audio thread: it releases what the port
     /// holds. Called when the queue is full and when a port closes.
     pub fn port_lost(&self, port: u8) {
-        self.port_lost_at(port, self.now());
+        let now = self.now();
+        self.port_lost_at(port, now);
+        self.thru.port_lost(port, now);
     }
 
     /// [`Self::port_lost`] at the time `now`.
@@ -1113,7 +1525,7 @@ impl MidiFeed {
             let closed_at = self.keyboard_closed_at.load(Ordering::Acquire);
             let closed = closed_at != i64::MIN && arrived == closed_at && u16::from(port) == self.keyboard_port.load(Ordering::Acquire);
             let entry = if closed {
-                pack(&LiveMidi { offset: 0, port, status: RecordedMidi::LOST, data1: RecordedMidi::WINDOW_CLOSED, data2: 0 })
+                pack(&LiveMidi { offset: 0, port, status: RecordedMidi::LOST, data1: RecordedMidi::WINDOW_CLOSED, data2: 0, echo: false })
             } else {
                 lost_entry(port)
             };
@@ -1123,7 +1535,7 @@ impl MidiFeed {
 
     /// Audio thread: loop recording went back to the start of the loop, which ends at `at`.
     pub(crate) fn record_wrap(&self, at: Samples) {
-        let mark = pack(&LiveMidi { offset: 0, port: u8::MAX, status: RecordedMidi::WRAP, data1: 0, data2: 0 });
+        let mark = pack(&LiveMidi { offset: 0, port: u8::MAX, status: RecordedMidi::WRAP, data1: 0, data2: 0, echo: false });
         self.record_entry(at, self.now(), mark);
     }
 
@@ -1375,7 +1787,7 @@ impl MidiFeed {
             self.retro_lost.fetch_add(1, Ordering::Relaxed);
             return false;
         }
-        let wrap = pack(&LiveMidi { offset: 0, port: 0, status: RetroMidi::WRAP, data1: 0, data2: 0 });
+        let wrap = pack(&LiveMidi { offset: 0, port: 0, status: RetroMidi::WRAP, data1: 0, data2: 0, echo: false });
         for _ in 0..wraps {
             self.retro_played.push(wrap_at, wrap);
         }
@@ -1386,7 +1798,7 @@ impl MidiFeed {
     /// [`RetroMidi::STOP`]) at `at`. It may use
     /// the room events leave free.
     pub(crate) fn retro_mark(&self, at: i64, status: u8) {
-        if !self.retro_played.push(at, pack(&LiveMidi { offset: 0, port: 0, status, data1: 0, data2: 0 })) {
+        if !self.retro_played.push(at, pack(&LiveMidi { offset: 0, port: 0, status, data1: 0, data2: 0, echo: false })) {
             self.retro_lost.fetch_add(1, Ordering::Relaxed);
         }
     }
@@ -1397,7 +1809,7 @@ impl MidiFeed {
     pub fn take_retro(&self, out: &mut Vec<RetroMidi>) -> u32 {
         while let Some((at, e)) = self.retro_played.pop() {
             let e = unpack(e);
-            out.push(RetroMidi { at, port: e.port, status: e.status, data1: e.data1, data2: e.data2 });
+            out.push(RetroMidi { at, port: e.port, status: e.status, data1: e.data1, data2: e.data2, echo: e.echo });
         }
         self.retro_lost.swap(0, Ordering::Relaxed)
     }
@@ -1443,7 +1855,7 @@ impl MidiFeed {
                     }
                 }
             }
-            out.push(RecordedMidi { at, port: e.port, status: e.status, data1: e.data1, data2: e.data2, arrived });
+            out.push(RecordedMidi { at, port: e.port, status: e.status, data1: e.data1, data2: e.data2, arrived, echo: e.echo });
         }
     }
 
@@ -2669,12 +3081,18 @@ mod backend {
         let gate: Gate = Arc::new(AtomicBool::new(false));
         let missed = Arc::new(AtomicBool::new(false));
         let (open, turned_away) = (Arc::clone(&gate), Arc::clone(&missed));
+        // A port the table has no slot for ([`MidiPorts::assign`]) still has its name for the
+        // echo check. When even that room is full it has none, and thru does not take its input.
+        let device = (index == u8::MAX && feed.input_device(name)).then(|| name.to_owned());
         let connection = sys::connect(port, move |bytes| {
             if !open.load(std::sync::atomic::Ordering::Acquire) {
                 turned_away.store(true, std::sync::atomic::Ordering::Release);
             }
             if !unheard {
-                feed.receive_while_open(&open, index, bytes);
+                match &device {
+                    Some(device) => feed.receive_while_open_as(&open, index, device, bytes),
+                    None => feed.receive_while_open(&open, index, bytes),
+                }
             }
         })?;
         Ok((gate, missed, connection))
@@ -3349,7 +3767,7 @@ mod tests {
                 e
             })
             .collect();
-        let ev = |port, status, data1, data2| LiveMidi { offset: 0, port, status, data1, data2 };
+        let ev = |port, status, data1, data2| LiveMidi { offset: 0, port, status, data1, data2, echo: false };
         assert_eq!(got, [ev(3, 0x90, 60, 100), ev(1, 0xC5, 7, 0), ev(3, 0x80, 60, 0x7F)]);
         assert_eq!(f.activity(), (3, Some(ev(3, 0x80, 60, 0x7F))));
     }
@@ -3376,7 +3794,7 @@ mod tests {
     #[test]
     fn sysex_counts_as_activity_piece_by_piece_kept_or_not() {
         let f = MidiFeed::default();
-        let sysex = LiveMidi { offset: 0, port: 2, status: RecordedMidi::SYSEX, data1: 0, data2: 0 };
+        let sysex = LiveMidi { offset: 0, port: 2, status: RecordedMidi::SYSEX, data1: 0, data2: 0, echo: false };
         // Outside a pass, a dump in pieces: each piece moves the readout.
         f.receive(2, &[0xF0, 0x41, 0x10]);
         assert_eq!(f.activity(), (1, Some(sysex)));
@@ -3444,6 +3862,24 @@ mod tests {
         assert_eq!(f.activity().0, 7);
         // The bytes left the feed with the take.
         assert!(f.sysex.lock().unwrap().whole.is_empty());
+    }
+
+    #[test]
+    fn a_sysex_placeholder_keeps_its_full_index_alongside_echo_marked_notes() {
+        let feed = MidiFeed::default();
+        let port = feed.ports().assign("DIN");
+        feed.set_clock(1);
+        feed.begin_pass();
+        for _ in 0..128 {
+            feed.receive(port, &[0xF0, 0x01, 0xF7]);
+        }
+        feed.sent("DIN", &[0x90, 60, 100], SentBy::Clips);
+        feed.receive(port, &[0x90, 60, 100]);
+        feed.receive(port, &[0xF0, 0x02, 0xF7]);
+        let (events, sysex) = record_all(&feed);
+        assert_eq!(sysex.messages.last().unwrap(), &[0xF0, 0x02, 0xF7]);
+        assert!(events[128].echo);
+        assert!(!events[129].echo);
     }
 
     #[test]
@@ -3667,7 +4103,7 @@ mod tests {
         f.begin_pass();
         f.receive(0, &[0xF0, 0x01, 0xF7]);
         let (_, placeholder) = f.next().unwrap();
-        let note = LiveMidi { offset: 0, port: 0, status: 0x90, data1: 60, data2: 100 };
+        let note = LiveMidi { offset: 0, port: 0, status: 0x90, data1: 60, data2: 100, echo: false };
         for _ in 0..RECORDED {
             f.record(0, 0, &note);
         }
@@ -3987,6 +4423,12 @@ mod tests {
         assert!(until(&mut || inputs.rescan() || found(&inputs).is_some()), "the device is listed");
         let port = found(&inputs).unwrap();
         assert!(port.enabled && port.open, "{port:?}");
+        // Other devices of the machine may be sending (a keyboard's noisy pitch wheel): only this
+        // one is heard here.
+        let others: Vec<String> = inputs.ports().iter().filter(|p| p.name != port.name).map(|p| p.name.clone()).collect();
+        for other in &others {
+            inputs.set_enabled(other, false);
+        }
         assert!(inputs.feed().connected() >= 1);
         let index = inputs.feed().ports().assign(&port.name);
         // What it sends arrives, tagged with its port; a system message does not.
@@ -4004,6 +4446,9 @@ mod tests {
             device.send(&[0x92, 62, 100]).unwrap();
             let heard = until(&mut || feed.activity().1.is_some_and(|e| (e.port, e.status, e.data1) == (index, 0x92, 62)));
             assert!(heard, "the note after it isn't heard: {:?}", feed.activity());
+        }
+        for other in &others {
+            inputs.set_enabled(other, true);
         }
         // Switched off: closed, and what it held is to be released. On again: open.
         feed.take_lost();
@@ -4757,6 +5202,276 @@ mod tests {
     }
 
     #[test]
+    fn a_detach_waits_for_a_device_thread_queueing_for_thru() {
+        let feed = Arc::new(MidiFeed::default());
+        feed.attach_thru(std::thread::current());
+        // A device thread saw thru attached and is about to queue a Note-On, under the writers lock.
+        let writers = feed.writers.lock().unwrap();
+        let (f, me) = (feed.clone(), std::thread::current().id());
+        let detach = std::thread::spawn(move || f.detach_thru(me));
+        std::thread::sleep(std::time::Duration::from_millis(50));
+        assert!(feed.thru.events.push(0, pack(&LiveMidi { offset: 0, port: 0, status: 0x90, data1: 60, data2: 100, echo: false })));
+        drop(writers);
+        detach.join().unwrap();
+        feed.attach_thru(std::thread::current());
+        assert!(feed.next_thru().is_none(), "the detach let go of it: its Note-Off will not be queued");
+    }
+
+    #[test]
+    fn only_the_attached_worker_takes_thru_events() {
+        let feed = Arc::new(MidiFeed::default());
+        let f = feed.clone();
+        let old = std::thread::spawn(move || {
+            f.attach_thru(std::thread::current());
+            std::thread::park();
+            f.next_thru()
+        });
+        while !feed.thru_attached() {
+            std::thread::yield_now();
+        }
+        // A new worker attaches while the old one has not ended yet.
+        feed.attach_thru(std::thread::current());
+        feed.receive(0, &[0x90, 60, 100]);
+        old.thread().unpark();
+        assert!(old.join().unwrap().is_none(), "the old worker gets nothing");
+        assert_eq!(feed.next_thru().map(|(_, e)| e.data1), Some(60));
+    }
+
+    #[test]
+    fn thru_events_queued_before_their_port_was_lost_are_not_sent_on() {
+        let feed = MidiFeed::default();
+        feed.attach_thru(std::thread::current());
+        feed.set_clock(10);
+        feed.receive(0, &[0x90, 60, 100]);
+        feed.receive(1, &[0x90, 61, 100]);
+        feed.set_clock(20);
+        feed.port_lost(0);
+        feed.set_clock(30);
+        feed.receive(0, &[0x90, 62, 100]);
+        // The worker releases port 0's notes, then takes what is queued: the Note-On from before
+        // the loss would sound for good, as its release will not come.
+        assert_eq!(feed.take_thru_lost(), midi_port_bit(0));
+        let got: Vec<(u8, u8)> = std::iter::from_fn(|| feed.next_thru()).map(|(_, e)| (e.port, e.data1)).collect();
+        assert_eq!(got, [(1, 61), (0, 62)], "another port's note, and what came after the loss, play");
+    }
+
+    #[test]
+    fn thru_gets_live_input_only_once_a_worker_attached_and_is_woken() {
+        let feed = MidiFeed::default();
+        feed.receive(0, &[0x90, 60, 100]);
+        assert!(feed.next_thru().is_none() && !feed.thru_pending(), "no worker: nothing is kept for one");
+        feed.attach_thru(std::thread::current());
+        feed.receive(1, &[0x91, 61, 90]);
+        assert!(feed.thru_pending());
+        // The thread was unparked: this returns at once.
+        std::thread::park_timeout(std::time::Duration::from_secs(5));
+        assert_eq!(feed.next_thru().map(|(_, e)| (e.port, e.status, e.data1, e.data2)), Some((1, 0x91, 61, 90)));
+        // The audio thread still gets both.
+        assert_eq!(std::iter::from_fn(|| feed.next()).count(), 2);
+        feed.port_lost(1);
+        assert_eq!(feed.take_thru_lost(), midi_port_bit(1));
+        // A worker that is not the one attached does not detach it.
+        let other = std::thread::spawn(|| {}).thread().id();
+        feed.detach_thru(other);
+        assert!(feed.thru_attached());
+        feed.detach_thru(std::thread::current().id());
+        feed.receive(1, &[0x91, 62, 90]);
+        assert!(feed.next_thru().is_none());
+    }
+
+    #[test]
+    fn input_the_app_feeds_in_under_a_port_name_of_its_own_thrus_with_no_device_connected() {
+        // Thru takes whatever comes in through `receive`, from a device thread or from the app
+        // itself (an on-screen keyboard), on the port it names, whether or not a device is open.
+        let feed = MidiFeed::default();
+        assert_eq!(feed.connected(), 0);
+        feed.attach_thru(std::thread::current());
+        let port = feed.ports().assign("On-screen keys");
+        feed.receive(port, &[0x90, 60, 100]);
+        feed.receive(port, &[0x80, 60, 0]);
+        let thru: Vec<(u8, u8, u8)> = std::iter::from_fn(|| feed.next_thru()).map(|(_, e)| (e.port, e.status, e.data1)).collect();
+        assert_eq!(thru, [(port, 0x90, 60), (port, 0x80, 60)]);
+        assert_eq!(std::iter::from_fn(|| feed.next()).count(), 2, "the audio thread gets them too");
+    }
+
+    #[test]
+    fn an_echo_of_what_thru_sent_is_dropped_once_and_only_while_fresh() {
+        let feed = MidiFeed::default();
+        let bus = feed.ports().assign("IAC Driver Bus 1");
+        feed.attach_thru(std::thread::current());
+        feed.set_clock(1_000_000);
+        feed.sent("IAC Driver Bus 1", &[0x92, 60, 100], SentBy::Thru);
+        feed.set_clock(1_000_500);
+        feed.receive(bus, &[0x92, 60, 100]);
+        assert_eq!(feed.thru_echoes(), 1);
+        assert!(feed.next().is_none() && feed.next_thru().is_none(), "the echo is not played, sent on or recorded");
+        // A second copy is not the echo of that one message.
+        feed.receive(bus, &[0x92, 60, 100]);
+        assert!(feed.next().is_some());
+        // Other bytes are not an echo, nor the same bytes after the window.
+        feed.sent("IAC Driver Bus 1", &[0xC2, 5], SentBy::Thru);
+        feed.receive(bus, &[0xC2, 6]);
+        feed.set_clock(1_000_500 + ECHO_WINDOW_US + 1);
+        feed.receive(bus, &[0xC2, 5]);
+        assert_eq!(feed.thru_echoes(), 1);
+        assert_eq!(std::iter::from_fn(|| feed.next()).count(), 2);
+    }
+
+    #[test]
+    fn an_alsa_port_echo_is_known_by_the_names_the_two_lists_give_it() {
+        // A Linux machine with the kernel's loopback and a USB interface: both are in the input
+        // list and the output list, under the names each list gives them, and what goes out on
+        // one comes back on the input of the same port.
+        let raw = ["Midi Through:Midi Through Port-0 14:0", "UM-ONE:UM-ONE MIDI 1 20:0"];
+        let inputs = unique_names(raw.map(String::from));
+        let outputs = port_base_names(raw);
+        assert_eq!(inputs, ["Midi Through", "UM-ONE MIDI 1"]);
+        let feed = MidiFeed::default();
+        let ports: Vec<u8> = inputs.iter().map(|name| feed.ports().assign(name)).collect();
+        feed.attach_thru(std::thread::current());
+        feed.set_clock(1_000_000);
+        for (output, &port) in outputs.iter().zip(&ports) {
+            feed.sent(output, &[0x92, 60, 100], SentBy::Thru);
+            feed.receive(port, &[0x92, 60, 100]);
+        }
+        assert_eq!(feed.thru_echoes(), 2, "{inputs:?} {outputs:?}");
+        assert!(feed.next().is_none() && feed.next_thru().is_none());
+        // What goes out on one port and comes in on the other is not an echo.
+        feed.sent(&outputs[0], &[0x92, 61, 100], SentBy::Thru);
+        feed.receive(ports[1], &[0x92, 61, 100]);
+        assert_eq!(feed.thru_echoes(), 2);
+        assert!(feed.next_thru().is_some());
+    }
+
+    #[test]
+    fn a_closed_connection_does_not_use_up_the_echo_the_new_one_brings() {
+        let feed = MidiFeed::default();
+        let bus = feed.ports().assign("IAC Driver Bus 1");
+        feed.attach_thru(std::thread::current());
+        feed.set_clock(1_000_000);
+        feed.sent("IAC Driver Bus 1", &[0x92, 60, 100], SentBy::Thru);
+        feed.set_clock(1_000_500);
+        // The old connection, shut off, still delivers the echo: it is discarded and uses nothing.
+        let (old, new) = (AtomicBool::new(true), AtomicBool::new(true));
+        feed.close_port(&old, bus);
+        feed.receive_while_open(&old, bus, &[0x92, 60, 100]);
+        assert_eq!(feed.thru_echoes(), 0);
+        // The same echo through the connection that replaced it is still known as one.
+        feed.receive_while_open(&new, bus, &[0x92, 60, 100]);
+        assert_eq!(feed.thru_echoes(), 1);
+        assert!(std::iter::from_fn(|| feed.next()).all(|(_, e)| e.status == RecordedMidi::LOST), "nothing played");
+        assert!(feed.next_thru().is_none(), "nothing sent on");
+    }
+
+    /// Plays `script` (`(ms, bytes)`) from the keyboard KB through thru to the synth SYN on the
+    /// same channel, as the worker does: each message is sent on 200 µs after it arrives. With
+    /// `echoing`, SYN sends back what it gets 300 µs later, as a soft-thru device or a loop does.
+    /// Returns what reached the audio thread (played and recorded) and what thru got, by port.
+    fn through_syn(script: &[(i64, &[u8])], echoing: bool) -> (MidiFeed, Vec<(u8, u8, u8, u8)>, Vec<(u8, u8, u8, u8)>) {
+        let feed = MidiFeed::default();
+        let (kb, syn) = (feed.ports().assign("KB"), feed.ports().assign("SYN"));
+        feed.attach_thru(std::thread::current());
+        for &(ms, bytes) in script {
+            feed.set_clock(1_000_000 + ms * 1000);
+            feed.receive(kb, bytes);
+            feed.set_clock(1_000_000 + ms * 1000 + 200);
+            feed.sent("SYN", bytes, SentBy::Thru);
+            if echoing {
+                feed.set_clock(1_000_000 + ms * 1000 + 500);
+                feed.receive(syn, bytes);
+            }
+        }
+        let played = std::iter::from_fn(|| feed.next()).map(|(_, e)| (e.port, e.status, e.data1, e.data2)).collect();
+        let thru = std::iter::from_fn(|| feed.next_thru()).map(|(_, e)| (e.port, e.status, e.data1, e.data2)).collect();
+        (feed, played, thru)
+    }
+
+    #[test]
+    fn a_keyboard_repeating_what_thru_just_sent_elsewhere_is_never_taken_for_an_echo() {
+        // The Windows repros (KB channel 1 thru'd to SYN channel 1, no loop): channel pressure
+        // 64 three times 5 ms apart, note 60 on/off/on/off 6 ms apart, mod wheel 20 twice 10 ms
+        // apart: 9 sent, 5 arrived while the guard ignored the port.
+        let script: [(i64, &[u8]); 9] = [
+            (0, &[0xD0, 0x40]),
+            (5, &[0xD0, 0x40]),
+            (10, &[0xD0, 0x40]),
+            (100, &[0x90, 60, 100]),
+            (106, &[0x80, 60, 0]),
+            (112, &[0x90, 60, 100]),
+            (118, &[0x80, 60, 0]),
+            (200, &[0xB0, 1, 20]),
+            (210, &[0xB0, 1, 20]),
+        ];
+        let (feed, played, thru) = through_syn(&script, false);
+        assert_eq!(feed.thru_echoes(), 0);
+        let kb: Vec<(u8, u8, u8, u8)> = script.iter().map(|(_, b)| (0, b[0], b[1], b.get(2).copied().unwrap_or(0))).collect();
+        assert_eq!(played, kb, "everything played is played, and recorded");
+        assert_eq!(thru, kb, "and thru'd");
+        // The same with SYN echoing what it gets: its echoes go, the keyboard's repeats stay.
+        let (feed, played, thru) = through_syn(&script, true);
+        assert_eq!(feed.thru_echoes(), 9);
+        assert_eq!((played, thru), (kb.clone(), kb));
+    }
+
+    #[test]
+    fn ten_quick_strikes_of_one_key_all_reach_the_take() {
+        // Windows: 10 strikes of C4 12 ms apart (on 6 ms, off 6 ms later) recorded a 5-note take.
+        let script: Vec<(i64, &[u8])> = (0..10).flat_map(|i| [(i * 12, &[0x90u8, 60, 100][..]), (i * 12 + 6, &[0x80u8, 60, 0][..])]).collect();
+        for echoing in [false, true] {
+            let (_, played, _) = through_syn(&script, echoing);
+            assert_eq!(played.iter().filter(|e| e.1 == 0x90).count(), 10, "echoing: {echoing}");
+            assert!(played.iter().all(|e| e.0 == 0), "only the keyboard's own");
+        }
+    }
+
+    #[test]
+    fn an_echo_of_the_clip_output_is_marked_and_not_thrud() {
+        let feed = MidiFeed::default();
+        let syn = feed.ports().assign("SYN");
+        feed.attach_thru(std::thread::current());
+        feed.set_clock(1_000_000);
+        feed.sent("SYN", &[0x92, 64, 90], SentBy::Clips);
+        // An output that is no input's device keeps nothing to check against.
+        feed.sent("Synth", &[0x92, 64, 90], SentBy::Clips);
+        assert_eq!(feed.thru.sent.lock().unwrap().recent.len(), 1);
+        feed.set_clock(1_000_400);
+        feed.receive(syn, &[0x92, 64, 90]);
+        let (_, e) = feed.next().unwrap();
+        assert!(e.echo && (e.port, e.status, e.data1, e.data2) == (syn, 0x92, 64, 90), "played, marked as the clips' echo");
+        assert!(feed.next_thru().is_none(), "never thru'd: the device already got it");
+        // The mark goes into the take with it.
+        feed.record(10, 1_000_400, &e);
+        let mut out = Vec::new();
+        feed.take_recorded(&mut out);
+        assert_eq!(out, [RecordedMidi { at: 10, port: syn, status: 0x92, data1: 64, data2: 90, arrived: 1_000_400, echo: true }]);
+        // Used up: a second copy is input.
+        feed.receive(syn, &[0x92, 64, 90]);
+        assert!(!feed.next().unwrap().1.echo && feed.next_thru().is_some());
+    }
+
+    #[test]
+    fn a_release_taken_for_the_clips_echo_still_reaches_thru_as_an_ownership_release() {
+        let feed = MidiFeed::default();
+        let syn = feed.ports().assign("SYN");
+        feed.attach_thru(std::thread::current());
+        feed.set_clock(1_000_000);
+        for msg in [[0x82u8, 64, 0], [0x92, 64, 0], [0xb2, 64, 0]] {
+            feed.sent("SYN", &msg, SentBy::Clips);
+            feed.receive(syn, &msg);
+            let (_, played) = feed.next().unwrap();
+            let (_, thru) = feed.next_thru().unwrap_or_else(|| panic!("{msg:?}: the release is queued"));
+            assert!(played.echo && thru.echo, "{msg:?}: marked as the clips'");
+            assert_eq!((thru.status, thru.data1, thru.data2), (msg[0], 64, 0));
+        }
+        // What starts or moves something is not.
+        for msg in [[0x92u8, 64, 90], [0xb2, 64, 127], [0xb2, 1, 5]] {
+            feed.sent("SYN", &msg, SentBy::Clips);
+            feed.receive(syn, &msg);
+            assert!(feed.next().unwrap().1.echo && feed.next_thru().is_none(), "{msg:?}");
+        }
+    }
+
+    #[test]
     fn a_full_ring_drops_new_events_and_recovers() {
         let r = Ring::new(4);
         assert!((0..4).all(|i| r.push(i, 1)));
@@ -4874,7 +5589,7 @@ mod tests {
     #[test]
     fn a_full_recorded_queue_is_counted_and_leaves_a_lost_entry() {
         let f = MidiFeed::default();
-        let e = LiveMidi { offset: 0, port: 1, status: 0x90, data1: 60, data2: 100 };
+        let e = LiveMidi { offset: 0, port: 1, status: 0x90, data1: 60, data2: 100, echo: false };
         let capacity = RECORDED.next_power_of_two();
         for at in 0..capacity + 3 {
             f.record(at as i64, 0, &e);
@@ -4900,10 +5615,130 @@ mod tests {
     #[test]
     fn recorded_events_come_back_with_their_position() {
         let f = MidiFeed::default();
-        f.record(48_000, 1_234, &LiveMidi { offset: 9, port: 2, status: 0x91, data1: 64, data2: 90 });
+        f.record(48_000, 1_234, &LiveMidi { offset: 9, port: 2, status: 0x91, data1: 64, data2: 90, echo: false });
         let mut out = Vec::new();
         f.take_recorded(&mut out);
         f.take_recorded(&mut out);
-        assert_eq!(out, [RecordedMidi { at: 48_000, port: 2, status: 0x91, data1: 64, data2: 90, arrived: 1_234 }]);
+        assert_eq!(out, [RecordedMidi { at: 48_000, port: 2, status: 0x91, data1: 64, data2: 90, arrived: 1_234, echo: false }]);
+    }
+
+    /// A feed whose port table is full, so that the next name gets no slot.
+    fn full_table() -> MidiFeed {
+        let feed = MidiFeed::default();
+        for n in 0..MAX_MIDI_PORTS {
+            // Devices seen once and gone: their names stay in the table.
+            feed.ports().assign(&format!("Gone {n}"));
+        }
+        feed
+    }
+
+    #[test]
+    fn an_input_the_port_table_has_no_slot_for_is_still_known_for_its_echo() {
+        let feed = full_table();
+        assert_eq!(feed.ports().assign("Loop"), u8::MAX, "the 33rd name");
+        assert!(feed.input_device("Loop"));
+        feed.attach_thru(std::thread::current());
+        feed.set_clock(1_000_000);
+        let open = AtomicBool::new(true);
+        // The output that loops back to it is watched, and what comes back is an echo.
+        assert!(feed.sent("Loop", &[0xB0, 1, 20], SentBy::Thru).is_some());
+        feed.receive_while_open_as(&open, u8::MAX, "Loop", &[0xB0, 1, 20]);
+        assert_eq!(feed.thru_echoes(), 1);
+        assert!(feed.next().is_none() && feed.next_thru().is_none(), "not played, sent on or recorded");
+        // The same input's own message is played, recorded and thru'd.
+        feed.receive_while_open_as(&open, u8::MAX, "Loop", &[0xB0, 1, 21]);
+        assert!(feed.next().is_some() && feed.next_thru().is_some());
+        // With no name at all there is no telling an echo: it plays and records, but is not sent on.
+        feed.receive_while_open(&open, u8::MAX, &[0xB0, 1, 22]);
+        assert!(feed.next().is_some());
+        assert!(feed.next_thru().is_none());
+        // And an input whose name does not fit the room for names is treated alike.
+        for n in 0..INPUT_DEVICES {
+            feed.input_device(&format!("Seen {n}"));
+        }
+        assert!(!feed.input_device("One too many"));
+        assert!(feed.input_device("Loop"), "one that is known stays known");
+    }
+
+    #[test]
+    fn what_a_burst_sends_is_accounted_for_however_late_the_loopback_delivers_it() {
+        // More messages inside the window than the old record kept (512).
+        let feed = MidiFeed::default();
+        let bus = feed.ports().assign("IAC Driver Bus 1");
+        feed.attach_thru(std::thread::current());
+        feed.set_clock(1_000_000);
+        let message = |n: usize| [0x90 | (n % 16) as u8, (n % 128) as u8, 1 + (n / 128 % 100) as u8];
+        let n = SENT_KEPT - 100;
+        assert!(n > 512);
+        for i in 0..n {
+            feed.sent("IAC Driver Bus 1", &message(i), SentBy::Thru);
+        }
+        feed.set_clock(1_015_000);
+        for i in 0..n {
+            feed.receive(bus, &message(i));
+        }
+        assert_eq!(feed.thru_echoes(), n as u64, "every one of them is an echo");
+        assert!(feed.next().is_none() && feed.next_thru().is_none());
+        // A burst bigger than the record: what it cannot account for is not sent on either.
+        feed.set_clock(2_000_000);
+        let n = SENT_KEPT + 700;
+        for i in 0..n {
+            feed.sent("IAC Driver Bus 1", &message(i), SentBy::Thru);
+        }
+        feed.set_clock(2_015_000);
+        for i in 0..n {
+            feed.receive(bus, &message(i));
+        }
+        assert!(feed.next_thru().is_none(), "no message of the burst goes round again");
+        // Once the window has passed, the device's input is its own again.
+        feed.set_clock(2_100_000);
+        feed.receive(bus, &message(1));
+        assert!(feed.next_thru().is_some());
+    }
+
+    #[test]
+    fn a_send_the_port_refused_is_taken_back_only_while_its_record_is_unused() {
+        let feed = MidiFeed::default();
+        let bus = feed.ports().assign("IAC Driver Bus 1");
+        feed.attach_thru(std::thread::current());
+        feed.set_clock(1_000_000);
+        let m = [0xB0, 1, 20];
+        let first = feed.sent("IAC Driver Bus 1", &m, SentBy::Thru);
+        let second = feed.sent("IAC Driver Bus 1", &m, SentBy::Thru);
+        // The echo of the first is back before the refusal is known, and uses its record up.
+        feed.receive(bus, &m);
+        assert_eq!(feed.thru_echoes(), 1);
+        feed.unsent(first);
+        // The second send, the same bytes, keeps its record.
+        feed.receive(bus, &m);
+        assert_eq!(feed.thru_echoes(), 2);
+        feed.unsent(second);
+        // A refused send leaves nothing for a real input of the same bytes to be taken for.
+        let third = feed.sent("IAC Driver Bus 1", &m, SentBy::Thru);
+        feed.unsent(third);
+        feed.receive(bus, &m);
+        assert_eq!(feed.thru_echoes(), 2);
+        assert!(feed.next_thru().is_some());
+    }
+
+    #[test]
+    fn two_devices_whose_names_start_with_midi_through_are_not_each_others_echo() {
+        let feed = MidiFeed::default();
+        let (keys, synth) = (feed.ports().assign("Midi Through Keys"), feed.ports().assign("Midi Through Synth"));
+        feed.attach_thru(std::thread::current());
+        feed.set_clock(1_000_000);
+        // Thru plays a note to the synth; the keyboard plays the same bytes just after.
+        assert!(feed.sent("Midi Through Synth", &[0x92, 64, 90], SentBy::Thru).is_some());
+        feed.receive(keys, &[0x92, 64, 90]);
+        assert_eq!(feed.thru_echoes(), 0);
+        let (_, played) = feed.next().expect("the keyboard's note reaches the recording");
+        assert_eq!(played.port, keys);
+        assert!(feed.next_thru().is_some(), "and is played through");
+        // What the synth itself sends back is its echo.
+        feed.receive(synth, &[0x92, 64, 90]);
+        assert_eq!(feed.thru_echoes(), 1);
+        assert!(feed.next().is_none());
+        // Nothing is kept for an output no input is the device of.
+        assert!(feed.sent("Midi Through Other", &[0x92, 64, 90], SentBy::Thru).is_none());
     }
 }

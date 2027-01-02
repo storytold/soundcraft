@@ -55,6 +55,14 @@ pub enum Dialog {
         error: String,
     },
     NewTracks(new_tracks::NewTracks),
+    DuplicateTracks {
+        tracks: Vec<TrackId>,
+        playlists: bool,
+        automation: bool,
+        inserts: bool,
+        sends: bool,
+        groups: bool,
+    },
     // A send's "new track...": the track the send will feed.
     SendToNewTrack(send_new_track::SendToNewTrack),
     // `template`: the path of a saved template to start from; empty for a blank (or demo) session.
@@ -435,6 +443,7 @@ impl Dialogs {
         self.open.as_ref().map(|d| match d {
             Dialog::RelinkAudio { .. } => "relink_audio",
             Dialog::NewTracks(_) => "new_tracks",
+            Dialog::DuplicateTracks { .. } => "duplicate_tracks",
             Dialog::SendToNewTrack(_) => "send_new_track",
             Dialog::NewSession { .. } => "new_session",
             Dialog::TrackBounce(_) => "track_bounce",
@@ -518,6 +527,7 @@ impl Dialogs {
             Some(
                 Dialog::RelinkAudio { .. }
                     | Dialog::ClipGain { .. }
+                    | Dialog::DuplicateTracks { .. }
                     | Dialog::RenameTrack { .. }
                     | Dialog::BatchRenameTracks(_)
                     | Dialog::RenameClip { .. }
@@ -559,6 +569,15 @@ impl Dialogs {
 
     pub fn open_rename_track(&mut self, id: TrackId, name: &str) {
         self.set(Dialog::RenameTrack { id, name: name.to_string() });
+    }
+
+    /// Snapshot the targets so a selection change while the dialog is open cannot redirect it.
+    pub(crate) fn open_duplicate_tracks(&mut self, e: &Engine, tracks: Vec<TrackId>) -> bool {
+        if tracks.is_empty() || tracks.iter().any(|id| e.session().track(*id).is_none()) {
+            return false;
+        }
+        self.set(Dialog::DuplicateTracks { tracks, playlists: true, automation: true, inserts: true, sends: true, groups: false });
+        true
     }
 
     pub fn open_rename_clip(&mut self, id: ClipId, name: &str) {
@@ -690,6 +709,7 @@ impl Dialogs {
             Some(
                 Dialog::RelinkAudio { .. }
                     | Dialog::DeleteTracks { .. }
+                    | Dialog::DuplicateTracks { .. }
                     | Dialog::CommitWithout { .. }
                     | Dialog::ClearClips { .. }
                     | Dialog::DeletePlaylists { .. }
@@ -866,6 +886,7 @@ impl Dialogs {
                 return self.open_clear(e, ed.selected_clips.clone(), ed.selected_sources.clone());
             }
             "clip.unloop" => Dialog::Unloop { clips: unloop_clips },
+            "track.duplicate" => return self.open_duplicate_tracks(e, e.target_tracks()),
             "file.export_aaf" => Dialog::AafExport(aaf_export::AafExport::new(e, &home)),
             "track.delete" => return self.open_delete_tracks(e, e.target_tracks()),
             "track.commit" => return self.open_commit(e, id, e.target_tracks()),
@@ -1168,6 +1189,32 @@ pub fn bounce_path(path: &str, format: EncodeFormat) -> std::path::PathBuf {
     if named == Some(format) { p.to_path_buf() } else { p.with_extension(format.extension()) }
 }
 
+/// What Duplicate Tracks copies along: playlists, automation, inserts, sends and group membership, in this order.
+fn duplicate_options(ui: &mut egui::Ui, options: [&mut bool; 5]) {
+    let labels = [
+        crate::localization::text("Playlists"),
+        crate::localization::text("Automation"),
+        crate::localization::text("Inserts"),
+        crate::localization::text("Sends"),
+        crate::localization::text("Group Membership"),
+    ];
+    for (value, label) in options.into_iter().zip(labels) {
+        crate::widgets::checkbox(ui, value, label);
+    }
+}
+
+/// The Duplicate Tracks form: the options, then the command to run when it is confirmed.
+fn duplicate_tracks_form(ui: &mut egui::Ui, enter: bool, tracks: &[TrackId], options: [&mut bool; 5]) -> Option<(String, Value)> {
+    let [playlists, automation, inserts, sends, groups] = options;
+    duplicate_options(ui, [&mut *playlists, &mut *automation, &mut *inserts, &mut *sends, &mut *groups]);
+    buttons(ui, "Duplicate", enter).then(|| {
+        (
+            "track.duplicate".into(),
+            json!({"tracks": tracks, "playlists": playlists, "automation": automation, "inserts": inserts, "sends": sends, "groups": groups}),
+        )
+    })
+}
+
 /// The Bounce form's file row: a path field and a Browse button that also picks the format.
 fn bounce_file_row(app: &mut SoundApp, ui: &mut egui::Ui, path: &mut String, format: &mut EncodeFormat) {
     ui.horizontal(|ui| {
@@ -1451,7 +1498,7 @@ fn report(app: &mut SoundApp, cmd: &str, v: &Value) {
         && let Some(warning) = v["warning"].as_str()
     {
         // A track preset saved or loaded without audio one of its plugins plays (the Sampler's
-        // sample, an IR Reverb's impulse response) says which, rather than look complete.
+        // sample, a Convolution Reverb's impulse response) says which, rather than look complete.
         app.ui.say(crate::localization::error_text(warning));
     } else if cmd == "clip.loop" {
         // Fit to Grid left some clips alone: say so, instead of showing a partial result as success.
@@ -1588,6 +1635,7 @@ fn filter_floating_dialog_keys(app: &SoundApp, ctx: &egui::Context, floating: bo
 fn dialog_title(d: &Dialog) -> &str {
     match d {
         Dialog::NewTracks(_) => "New Tracks",
+        Dialog::DuplicateTracks { .. } => "Duplicate Tracks",
         Dialog::SendToNewTrack(_) => "New Track",
         Dialog::NewSession { .. } => "New Session",
         Dialog::TrackBounce(_) => "Bounce Tracks to Audio",
@@ -1794,6 +1842,9 @@ pub fn show(app: &mut SoundApp, ui: &mut egui::Ui) {
             form @ Dialog::RelinkAudio { .. } => action = relink_form(form, ui, &app.services, enter),
             Dialog::NewTracks(tracks) => action = new_tracks_form(app, ui, tracks, enter),
             Dialog::SendToNewTrack(d) => action = d.show(ui, enter).map(|params| ("mix.send_new_track".into(), params)),
+            Dialog::DuplicateTracks { tracks, playlists, automation, inserts, sends, groups } => {
+                action = duplicate_tracks_form(ui, enter, tracks, [playlists, automation, inserts, sends, groups]);
+            }
             Dialog::TrackBounce(request) => {
                 action = request.form(ui, &mut app.engine, enter, first_frame).map(|params| ("track.bounce".into(), params));
             }
@@ -3117,6 +3168,24 @@ mod tests {
         output.textures_delta.clear();
     }
 
+    /// A session that fails to open leaves its error on the status line also when the transport
+    /// was armed for recording: the stop comes before the open, not as a request after it.
+    #[test]
+    fn a_failed_open_keeps_its_error_with_record_ready_armed() {
+        let mut app = SoundApp::new(Engine::default(), None, crate::Services::default());
+        app.run("track.new", json!({"name": "Vox", "kind": "audio", "format": "mono"})).unwrap();
+        app.run("mix.record_arm", json!({"value": true})).unwrap();
+        app.run("transport.record_ready", json!({})).unwrap();
+        app.handle_transport(1.0 / 60.0);
+        assert!(app.record_ready());
+        app.dialogs.pending_session = Some(("broken.sc".into(), b"not a session".to_vec()));
+        open_pending_session(&mut app);
+        let status = app.ui.status.clone();
+        assert!(!status.starts_with("Opened") && !status.starts_with("Record Ready"), "{status}");
+        app.handle_transport(1.0 / 60.0);
+        assert_eq!(app.ui.status, status, "nothing later replaces the result of the open");
+    }
+
     /// Constructs one non-repeating key-press event for dialog tests.
     fn key(key: egui::Key, modifiers: egui::Modifiers) -> egui::Event {
         egui::Event::Key { key, physical_key: None, pressed: true, repeat: false, modifiers }
@@ -3947,7 +4016,7 @@ mod tests {
         e.session_mut().track_mut(keys).unwrap().instrument = playing("sampler");
         assert_eq!(ask(&e), "Remove 3 clips and 1 file from the session? This plugin loses the audio it plays: Sampler on Keys.");
         e.session_mut().track_mut(verb).unwrap().mixer.inserts[4] = playing("ir_reverb");
-        assert!(ask(&e).ends_with(" These plugins lose the audio they play: Sampler on Keys, IR Reverb on Verb."), "{}", ask(&e));
+        assert!(ask(&e).ends_with(" These plugins lose the audio they play: Sampler on Keys, Convolution Reverb on Verb."), "{}", ask(&e));
     }
 
     #[test]
@@ -4543,8 +4612,8 @@ mod tests {
         app.run("transport.record", json!({})).unwrap();
         app.handle_transport(0.0);
         assert!(app.engine.transport.recording);
-        app.midi_take.push(RecordedMidi { at: 2_400, port: 0, status: 0x90, data1: 60, data2: 100, arrived: 0 });
-        app.midi_take.push(RecordedMidi { at: 4_800, port: 0, status: 0x80, data1: 60, data2: 0, arrived: 0 });
+        app.midi_take.push(RecordedMidi { at: 2_400, port: 0, status: 0x90, data1: 60, data2: 100, arrived: 0, echo: false });
+        app.midi_take.push(RecordedMidi { at: 4_800, port: 0, status: 0x80, data1: 60, data2: 0, arrived: 0, echo: false });
         app.handle_transport(0.5);
         for id in ["track.new", "track.duplicate", "track.delete"] {
             assert!(!app.dialogs.open_for_command(&app.engine, id), "{id}: no dialog");
@@ -4575,7 +4644,7 @@ mod tests {
         app.midi_inputs = Some(MidiInputs::with_port_names(Vec::new(), vec!["Keys".to_string()]));
         app.run("transport.record", json!({})).unwrap();
         app.handle_transport(0.0);
-        app.midi_take.push(RecordedMidi { at: 2_400, port: 0, status: 0x90, data1: 60, data2: 100, arrived: 0 });
+        app.midi_take.push(RecordedMidi { at: 2_400, port: 0, status: 0x90, data1: 60, data2: 100, arrived: 0, echo: false });
         app.handle_transport(0.5);
         let enabled = |app: &SoundApp, cmd: &str| crate::edit_window::track_menu_item_enabled(app, cmd, &[keys.0]);
         for cmd in ["track.delete", "track.split_into_mono", "track.move_to_new_folder"] {
@@ -4605,7 +4674,7 @@ mod tests {
         app.run("track.rename", json!({"track": keys.0, "name": "Lead"})).unwrap();
         app.run("transport.record", json!({})).unwrap();
         app.handle_transport(0.0);
-        app.midi_take.push(RecordedMidi { at: 2_400, port: 0, status: 0x90, data1: 60, data2: 100, arrived: 0 });
+        app.midi_take.push(RecordedMidi { at: 2_400, port: 0, status: 0x90, data1: 60, data2: 100, arrived: 0, echo: false });
         app.handle_transport(0.5);
         for (id, path) in [
             ("session.new", "File > New Session..."),
@@ -4668,7 +4737,7 @@ mod tests {
             }
             app.run("transport.record", json!({})).unwrap();
             app.handle_transport(0.0);
-            app.midi_take.push(RecordedMidi { at: 2_400, port: 0, status: 0x90, data1: 60, data2: 100, arrived: 0 });
+            app.midi_take.push(RecordedMidi { at: 2_400, port: 0, status: 0x90, data1: 60, data2: 100, arrived: 0, echo: false });
             app.handle_transport(0.5);
             assert_eq!(app.engine.is_dirty(), modified);
             for way in ["quit", "close", "drop", "browser"] {
@@ -4710,7 +4779,7 @@ mod tests {
         app.midi_inputs = Some(MidiInputs::with_port_names(Vec::new(), vec!["Keys".to_string()]));
         app.run("transport.record", json!({})).unwrap();
         app.handle_transport(0.0);
-        app.midi_take.push(RecordedMidi { at: 2_400, port: 0, status: 0x90, data1: 60, data2: 100, arrived: 0 });
+        app.midi_take.push(RecordedMidi { at: 2_400, port: 0, status: 0x90, data1: 60, data2: 100, arrived: 0, echo: false });
         app.handle_transport(0.5);
         let cmd = egui::Modifiers { command: true, mac_cmd: true, ..Default::default() };
         let cmd_shift = egui::Modifiers { shift: true, ..cmd };

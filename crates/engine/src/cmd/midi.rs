@@ -5,7 +5,7 @@ use super::more_util::{set_text, text};
 use crate::{Engine, Result, cmd};
 use serde_json::{Value, json};
 use soundcraft_midi::{KeyScale, Note, Scale, Sequence, parse_pitch_class, pitch_class_name};
-use soundcraft_model::{Clip, ClipContent, ClipId, EditState, Session, TrackId};
+use soundcraft_model::{ChannelFormat, Clip, ClipContent, ClipId, EditState, Insert, Route, Session, TrackId, TrackKind};
 use soundcraft_time::{Samples, TICKS_PER_QUARTER};
 use std::collections::BTreeSet;
 
@@ -115,6 +115,15 @@ pub fn specs() -> Vec<CommandSpec> {
             "{on?: bool} (toggles when omitted) — notes added with the pencil, dragged or moved with Up/Down in the MIDI Editor stay in its scale",
             always,
             set_scale_snap
+        ),
+        cmd!(
+            "midi.notes_to_new_track",
+            "Move Notes to New Track",
+            [],
+            None,
+            "{clip, indices: [n], copy?: false} — moves (or copies) the notes to a new instrument track under the clip's track",
+            always,
+            notes_to_new_track
         ),
     ]
 }
@@ -355,7 +364,7 @@ fn grid_ticks(s: &Session, at: i64) -> i64 {
 pub(crate) fn plays_on(e: &Engine) -> bool {
     use crate::TransportRequest as R;
     e.transport_requests.iter().fold(e.transport.playing, |playing, r| match r {
-        R::Play | R::PlayFrom(_) | R::PlaySelection | R::PlayRange(_) | R::HalfSpeed => true,
+        R::Play | R::PlayFrom(_) | R::PlaySelection | R::PlayRange(_) | R::AuditionRange(_) | R::HalfSpeed => true,
         R::Stop | R::CancelTake | R::Pause | R::ResetSession => false,
         R::TogglePlay => !playing,
         _ => playing,
@@ -385,10 +394,8 @@ fn fret_write(e: &mut Engine, p: &Value) -> Result<Value> {
     let len_ticks = s.tempo.samples_to_ticks(clip_end, sr) - base;
     let at_insertion = p.get("start_ticks").is_none();
     let start = if at_insertion {
-        // Also a Record still waiting in this pass: it starts the take before this write is done.
-        if e.transport.recording
-            || e.transport_requests.iter().any(|r| matches!(r, crate::TransportRequest::Record | crate::TransportRequest::RecordInto(_)))
-        {
+        // Also a Record, or a Play in Record Ready, still waiting in this pass: it starts the take before this write is done.
+        if e.transport.recording || e.records_on() {
             return Err(bad(CMD, "can't write at the insertion point while recording: stop recording first, or pass start_ticks"));
         }
         // Check the sample position first: rounding to ticks can pull a point just outside an
@@ -636,6 +643,50 @@ pub(super) fn seq_mut<'a>(e: &'a mut Engine, id: ClipId, cmd: &str) -> Result<&'
     }
 }
 
+/// A new instrument track with the default instrument, named after `source` plus `suffix` and
+/// placed right under it. It keeps the source's timebase, so notes moved there stay on the same
+/// beats when the tempo changes, its key names and colour, and its folder and output, so the notes
+/// keep playing through the mix they came from.
+pub(super) fn new_note_track(s: &mut Session, source: TrackId, suffix: &str) -> TrackId {
+    let (name, ticks, color, folder, output) = s.track(source).map_or_else(
+        || (suffix.to_string(), true, Default::default(), None, Route::Main),
+        |t| (format!("{} {suffix}", t.name), t.ticks_timebase, t.color, t.folder, t.mixer.output.clone()),
+    );
+    let nt = s.add_track(TrackKind::Instrument, ChannelFormat::Stereo, Some(&name));
+    let key_names = super::key_names::key_names_of_copy(&s.edit, source, nt);
+    s.edit.flags.extend(key_names);
+    if let (Some(i), Some(ni)) = (s.track_index(source), s.track_index(nt)) {
+        let tr = s.tracks.remove(ni);
+        s.tracks.insert((i + 1).min(s.tracks.len()), tr);
+    }
+    if let Some(t) = s.track_mut(nt) {
+        t.ticks_timebase = ticks;
+        t.color = color;
+        t.folder = folder;
+        t.mixer.output = output;
+        t.instrument = Some(Insert::new(super::track::DEFAULT_INSTRUMENT));
+    }
+    nt
+}
+
+/// Puts `notes` on `track`, which [`new_note_track`] made for this command, in a copy of clip
+/// `from`: the same place, length, swing and Clip Effects, a new id, and only these notes.
+/// Controllers and SysEx stay on `from`. (Split, trim, Merge MIDI and consolidate re-anchor packets
+/// to the new clip start.) It clears nothing: the track holds only this command's other copies, and
+/// clips that overlapped on the source keep each other there, with all their notes. Returns the new
+/// clip's id.
+pub(super) fn place_notes(s: &mut Session, track: TrackId, from: &Clip, notes: Vec<Note>) -> ClipId {
+    let mut c = from.clone();
+    c.id = crate::clip_effects::id_for_copy(s, from.id);
+    c.content = ClipContent::Midi { sequence: Sequence { notes, ctrls: Vec::new(), sysex: Vec::new() } };
+    let id = c.id;
+    if let Some(pl) = s.track_mut(track).and_then(|t| t.playlist_mut()) {
+        pl.clips.push(c);
+        pl.sort();
+    }
+    id
+}
+
 /// Runs `edit` on a copy of MIDI clip `id`'s sequence and stores the copy only if it changed, so
 /// an edit that changes nothing leaves no undo step and keeps Redo. `None` if `id` is not a MIDI clip.
 pub(super) fn edit_seq<R>(e: &mut Engine, id: ClipId, edit: impl FnOnce(&mut Sequence) -> R) -> Option<R> {
@@ -647,6 +698,25 @@ pub(super) fn edit_seq<R>(e: &mut Engine, id: ClipId, edit: impl FnOnce(&mut Seq
         *seq = next;
     }
     Some(r)
+}
+
+/// [`edit_seq`] that also sorts the copy ([`sort_tracked`]) and gives where each note went in the
+/// sort. `edit` must leave the notes and controllers in the order it found them: they are compared
+/// with the old ones, by place in the list, to keep the clip's Step Swing history
+/// ([`crate::clip_effects::follow_swing`]). `None` if `id` is not a MIDI clip.
+pub(super) fn edit_seq_sorted<R>(e: &mut Engine, id: ClipId, edit: impl FnOnce(&mut Sequence) -> R) -> Option<(R, Vec<usize>)> {
+    let (r, new_of, before, after) = edit_seq(e, id, |sequence| {
+        let before = (sequence.notes.clone(), sequence.ctrls.clone());
+        let r = edit(sequence);
+        let after = (sequence.notes.clone(), sequence.ctrls.clone());
+        let new_of = sort_tracked(sequence);
+        (r, new_of, before, after)
+    })?;
+    // The notes Step Swing moved are known by what they are now: the edit may change that too.
+    if before.0 != after.0 {
+        crate::clip_effects::follow_swing(e.session_mut(), id, (&before.0, &after.0), (&before.1, &after.1));
+    }
+    Some((r, new_of))
 }
 
 fn notes(e: &mut Engine, p: &Value) -> Result<Value> {
@@ -1592,6 +1662,36 @@ pub(super) fn sort_notes_by<K: Ord>(seq: &mut Sequence, key: impl Fn(&Note) -> K
         }
     }
     new_of
+}
+
+fn notes_to_new_track(e: &mut Engine, p: &Value) -> Result<Value> {
+    let cmd = "midi.notes_to_new_track";
+    let id = clip_id(p, cmd)?;
+    let picked: BTreeSet<usize> = indices(p, cmd)?.into_iter().collect();
+    // Read wrongly, a copy would remove the notes from the source.
+    let copy = match p.get("copy") {
+        None | Some(Value::Null) => false,
+        Some(v) => v.as_bool().ok_or_else(|| bad(cmd, "`copy` must be true or false"))?,
+    };
+    let (track, clip) = e.session().find_clip(id).map(|(t, c)| (t, c.clone())).ok_or_else(|| bad(cmd, "no such clip"))?;
+    let ClipContent::Midi { sequence } = &clip.content else { return Err(bad(cmd, "not a MIDI clip")) };
+    let (moved, kept): (Vec<(usize, &Note)>, Vec<(usize, &Note)>) = sequence.notes.iter().enumerate().partition(|(i, _)| picked.contains(i));
+    if moved.is_empty() {
+        return Err(bad(cmd, "no notes at those indices"));
+    }
+    let moved: Vec<Note> = moved.into_iter().map(|(_, n)| *n).collect();
+    let kept: Vec<Note> = kept.into_iter().map(|(_, n)| *n).collect();
+    let n = moved.len();
+    let s = e.session_mut();
+    if !copy
+        && let Some(c) = s.find_clip_mut(id)
+        && let ClipContent::Midi { sequence } = &mut c.content
+    {
+        sequence.notes = kept;
+    }
+    let nt = new_note_track(s, track, if copy { "Copy" } else { "Split" });
+    let nc = place_notes(s, nt, &clip, moved);
+    Ok(json!({"track": nt, "clip": nc, "notes": n, "copy": copy}))
 }
 
 #[cfg(test)]
@@ -2943,6 +3043,62 @@ mod tests {
         assert_eq!(e.execute("midi.notes", &json!({"clip": clip})).unwrap(), before);
         // Out-of-range indices are still ignored, as documented.
         assert!(e.execute("midi.note_delete", &json!({"clip": clip, "indices": [99]})).is_ok());
+    }
+
+    #[test]
+    fn notes_to_new_track_moves_exactly_the_given_notes() {
+        let mut e = Engine::default();
+        let t = e.session_mut().add_track(TrackKind::Instrument, ChannelFormat::Stereo, Some("Keys"));
+        let clip = e.execute("midi.new_clip", &json!({"track": t.0})).unwrap()["clip"].as_u64().unwrap();
+        for pitch in [60, 62, 64] {
+            e.execute("midi.note_add", &json!({"clip": clip, "pitch": pitch, "start_ticks": 0})).unwrap();
+        }
+        let pitches = |e: &Engine, c: u64| -> Vec<u8> {
+            match e.session().find_clip(ClipId(c)).map(|(_, x)| &x.content) {
+                Some(ClipContent::Midi { sequence }) => sequence.notes.iter().map(|n| n.pitch).collect(),
+                _ => Vec::new(),
+            }
+        };
+        let r = e.execute("midi.notes_to_new_track", &json!({"clip": clip, "indices": [0, 2]})).unwrap();
+        assert_eq!(pitches(&e, r["clip"].as_u64().unwrap()), [60, 64]);
+        assert_eq!(pitches(&e, clip), [62]);
+        let r = e.execute("midi.notes_to_new_track", &json!({"clip": clip, "indices": [0], "copy": true})).unwrap();
+        assert_eq!(pitches(&e, r["clip"].as_u64().unwrap()), [62]);
+        assert_eq!(pitches(&e, clip), [62], "a copy leaves the source as it was");
+        assert!(e.execute("midi.notes_to_new_track", &json!({"clip": clip, "indices": [5]})).is_err());
+    }
+
+    #[test]
+    fn notes_moved_from_a_track_in_a_folder_keep_its_folder_output_and_colour() {
+        let mut e = Engine::default();
+        let t = e.session_mut().add_track(TrackKind::Instrument, ChannelFormat::Stereo, Some("Violins"));
+        let folder = e.execute("track.new", &json!({"kind": "folder", "name": "Strings"})).unwrap()["tracks"][0].clone();
+        e.execute("track.move_to_folder", &json!({"tracks": [t.0], "folder": folder})).unwrap();
+        e.execute("track.color", &json!({"tracks": [t.0], "color": [1, 2, 3]})).unwrap();
+        let clip = e.execute("midi.new_clip", &json!({"track": t.0})).unwrap()["clip"].clone();
+        e.execute("midi.note_add", &json!({"clip": clip, "pitch": 60, "start_ticks": 0})).unwrap();
+        let r = e.execute("midi.notes_to_new_track", &json!({"clip": clip, "indices": [0]})).unwrap();
+        let s = e.session();
+        let (src, new) = (s.track(t).unwrap(), s.track(TrackId(r["track"].as_u64().unwrap())).unwrap());
+        assert!(src.folder.is_some());
+        assert_eq!(new.folder, src.folder);
+        assert_eq!(new.mixer.output, src.mixer.output);
+        assert!(matches!(new.mixer.output, Route::Bus(_)), "the folder's bus");
+        assert_eq!(new.color, [1, 2, 3]);
+    }
+
+    #[test]
+    fn a_copy_flag_that_is_not_a_bool_is_refused_and_moves_nothing() {
+        let mut e = Engine::default();
+        let t = e.session_mut().add_track(TrackKind::Instrument, ChannelFormat::Stereo, Some("Keys"));
+        let clip = e.execute("midi.new_clip", &json!({"track": t.0})).unwrap()["clip"].clone();
+        e.execute("midi.note_add", &json!({"clip": clip, "pitch": 60, "start_ticks": 0})).unwrap();
+        let tracks = e.session().tracks.len();
+        for copy in [json!("true"), json!(1)] {
+            assert!(e.execute("midi.notes_to_new_track", &json!({"clip": clip, "indices": [0], "copy": copy})).is_err());
+        }
+        assert_eq!(e.execute("midi.notes", &json!({"clip": clip})).unwrap()["notes"].as_array().map(Vec::len), Some(1));
+        assert_eq!(e.session().tracks.len(), tracks);
     }
 
     #[test]

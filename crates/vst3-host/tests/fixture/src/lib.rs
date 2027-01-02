@@ -245,6 +245,8 @@ fn is_message(message: *mut IMessage, id: &std::ffi::CStr) -> bool {
 }
 
 struct GainProcessor {
+    /// Reject the first block at the test rate without consuming its parameters.
+    refuse_next: AtomicBool,
     /// Normalized gain (plain = 2 × normalized).
     gain: AtomicU64,
     /// Normalized mode (C = 1.0).
@@ -414,6 +416,7 @@ impl IAudioProcessorTrait for GainProcessor {
         let s = unsafe { &*setup };
         assert_eq!(s.symbolicSampleSize, SymbolicSampleSizes_::kSample32 as i32);
         assert!(s.maxSamplesPerBlock > 0 && s.sampleRate > 0.0);
+        self.refuse_next.store(s.sampleRate == 123_456.0, Ordering::Relaxed);
         kResultOk
     }
     unsafe fn setProcessing(&self, state: TBool) -> tresult {
@@ -423,6 +426,9 @@ impl IAudioProcessorTrait for GainProcessor {
     unsafe fn process(&self, data: *mut ProcessData) -> tresult {
         let d = unsafe { &*data };
         assert!(!d.processContext.is_null());
+        if self.refuse_next.swap(false, Ordering::Relaxed) {
+            return kResultFalse;
+        }
         // The gain at the start of the block, then each of its points, in queue order.
         let mut gains = vec![(0, f64::from_bits(self.gain.load(Ordering::Relaxed)))];
         if let Some(changes) = unsafe { ComRef::from_raw(d.inputParameterChanges) } {
@@ -1075,6 +1081,16 @@ impl IAudioProcessorTrait for Synth {
                     }
                 } else if e.r#type == Event_::EventTypes_::kPolyPressureEvent as u16 {
                     level = unsafe { e.__field0.polyPressure.pressure };
+                } else if e.r#type == Event_::EventTypes_::kDataEvent as u16 {
+                    // The level that the test's own message gives.
+                    // SAFETY: `type` says that the union holds a `DataEvent`.
+                    let data = unsafe { e.__field0.data };
+                    assert_eq!(data.r#type, DataEvent_::DataTypes_::kMidiSysEx as u32);
+                    // SAFETY: the host keeps `size` bytes readable at `bytes` during `process`.
+                    let message = unsafe { std::slice::from_raw_parts(data.bytes, data.size as usize) };
+                    if let [0xF0, 0x7D, value, 0xF7] = message {
+                        level = f32::from(*value) / 127.0;
+                    }
                 }
             }
             while let Some((_, id, value)) = points.next_if(|&(at, _, _)| at == i) {
@@ -1895,6 +1911,7 @@ impl IPluginFactoryTrait for Factory {
             None
         } else if cid == GAIN_CID {
             ComWrapper::new(GainProcessor {
+                refuse_next: AtomicBool::new(false),
                 gain: AtomicU64::new(0.25f64.to_bits()),
                 mode: AtomicU64::new(0f64.to_bits()),
                 arrangement: AtomicU64::new(SpeakerArr::kStereo),

@@ -34,6 +34,7 @@ pub mod open_files;
 pub mod plugin_catalog;
 pub mod plugin_scan;
 pub mod plugin_thumbnails;
+pub mod record_level;
 pub mod record_safe;
 pub mod recovery;
 pub mod score;
@@ -71,7 +72,7 @@ pub fn plugins_playing<'a>(
         .filter(|(_, plugin)| plugin.sample.is_some_and(|f| files.contains(&f)))
 }
 
-/// Every source a track's plugins play: a Sampler's sample, an IR Reverb's impulse response. What
+/// Every source a track's plugins play: a Sampler's sample, a Convolution Reverb's impulse response. What
 /// copies, strips or reads a track's audio goes by this, so no plugin is left naming a source of
 /// another session.
 pub(crate) fn plugin_sources(t: &Track) -> impl Iterator<Item = soundcraft_model::SourceId> + '_ {
@@ -192,6 +193,11 @@ pub(crate) fn keeps_input_in_pass(track: &soundcraft_model::Track) -> bool {
     track.mixer.record_arm && track.kind.has_playlist() && !track.kind.is_midi()
 }
 
+/// Why `transport.half_speed` is refused in Record Ready: the pass would record at half speed,
+/// which is not available yet. Record Ready stays on.
+pub const HALF_SPEED_RECORD_REFUSED: &str =
+    "half-speed recording is not available yet. Record Ready stays on: press Play or Space to record at normal speed; Record again or Stop cancels.";
+
 /// Requests for the transport/audio engine, drained by the host app each frame.
 #[derive(Debug, Clone, PartialEq, serde::Serialize)]
 pub enum TransportRequest {
@@ -229,11 +235,17 @@ pub enum TransportRequest {
     /// into view.
     ReturnToZero,
     PlaySelection,
+    /// Audition captured bounds once without moving the edit selection on stop.
+    AuditionRange(soundcraft_time::Range),
     /// Play this range the way `Play` plays the selection ([`playback_range`]), also while playing: a running transport
     /// starts over with the range's end or loop.
     PlayRange(soundcraft_time::Range),
     Pause,
     HalfSpeed,
+    /// The Record button: from stop, arm the transport (Record Ready) or disarm it again; while
+    /// the transport runs, the same as [`TransportRequest::Record`]. `Record` itself records now:
+    /// from stop it starts the pass at once (F12, Cmd+Space), while playing it punches in.
+    RecordReady,
     Scrub(Samples),
     AllNotesOff,
     /// Sound (`velocity` 1..=127) or release (`velocity` 0) `note` on `track`'s instrument, whether
@@ -265,6 +277,9 @@ impl TransportRequest {
 pub struct TransportStatus {
     pub playing: bool,
     pub recording: bool,
+    /// Record Ready: Record was pressed with the transport stopped, and Play starts the pass. Only
+    /// while stopped; the host clears it when a pass or playback starts.
+    pub record_ready: bool,
     pub position: Samples,
 }
 
@@ -1044,6 +1059,8 @@ pub struct Engine {
     pub last_selection: Option<(soundcraft_time::Range, Vec<TrackId>)>,
     /// Audio decoded off the UI thread, waiting for its `file.import_audio` (see `offer_import`).
     imports: Vec<io::DecodedImport>,
+    /// Preferences › Operation › Link Record and Play Faders (see [`record_level`]).
+    link_record_play_faders: bool,
     /// The copy this engine saved last, kept only after [`Engine::keep_saved_copy`].
     saved_copy: Option<io::SavedCopy>,
     /// A session read off the UI thread, waiting for its `session.open` (see `offer_session`).
@@ -1333,6 +1350,7 @@ impl Engine {
             messages_total: 0,
             last_selection: None,
             imports: Vec::new(),
+            link_record_play_faders: false,
             saved_copy: None,
             offered_session: None,
             frozen: None,
@@ -1653,6 +1671,9 @@ impl Engine {
         open_with_armed_input_monitoring_off(&mut s);
         if s.edit.link_timeline_edit {
             s.edit.timeline_selection = s.edit.selection;
+        }
+        if self.transport.record_ready {
+            log::info!("Record Ready off (the session was replaced)");
         }
         self.transport = TransportStatus { position: playback_range(&s).start.max(0), ..TransportStatus::default() };
         self.stopped_step_revision = None;
@@ -2246,6 +2267,7 @@ impl Engine {
         let past = self.history_doc(Arc::clone(&cur));
         self.keep_recording_inputs(&cur);
         self.keep_armed_input_monitoring(&cur);
+        self.keep_locators(&cur);
         self.follow_auditions(&cur, false);
         self.retake_changed_inserts(&cur);
         self.settled = Some(Arc::clone(&self.doc));
@@ -2283,6 +2305,7 @@ impl Engine {
         let past = self.history_doc(Arc::clone(&cur));
         self.keep_recording_inputs(&cur);
         self.keep_armed_input_monitoring(&cur);
+        self.keep_locators(&cur);
         self.follow_auditions(&cur, false);
         self.retake_changed_inserts(&cur);
         self.settled = Some(Arc::clone(&self.doc));
@@ -2347,7 +2370,7 @@ impl Engine {
                 && after.edit.flags.iter().filter(|k| would_go(k)).eq(doc.edit.flags.iter().filter(|k| would_go(k)))
         };
         let untouched = |doc: &Session| {
-            // The room tone and a plugin's sample (a Sampler, an IR Reverb) play a source with no clip on it.
+            // The room tone and a plugin's sample (a Sampler, a Convolution Reverb) play a source with no clip on it.
             let played = |source: &SourceId| {
                 doc.room_tone.is_some_and(|tone| tone.source == *source) || doc.tracks.iter().any(|t| plugin_sources(t).any(|used| used == *source))
             };
@@ -2410,10 +2433,10 @@ impl Engine {
     }
 
     /// Undo and Redo never change the Edit tool, the Edit mode or its settings (Shuffle Lock above all),
-    /// nor the MIDI Editor's view, tool, scale, Snap to Scale, settings and the other tracks it shows, nor how Input Quantize is set.
+    /// nor the MIDI Editor's view, tool, scale, Snap to Scale, settings and the other tracks it shows, nor the settings of Input Quantize and Options › MIDI Thru.
     fn keep_edit_mode(&mut self, from: &Session) {
         use edit::{RELATIVE_GRID, SHUFFLE_LOCK, SNAP_TO_GRID};
-        let flags = [SNAP_TO_GRID, SHUFFLE_LOCK, RELATIVE_GRID, "midi.input_quantize", cmd::SCALE_SNAP];
+        let flags = [SNAP_TO_GRID, SHUFFLE_LOCK, RELATIVE_GRID, "midi.input_quantize", soundcraft_mix::NO_MIDI_THRU, cmd::SCALE_SNAP];
         let values = [&cmd::MIDI_EDITOR_KEPT_BY_UNDO[..], &cmd::MIDI_OPTIONS_KEPT_BY_UNDO[..]].concat();
         let scale = cmd::scale_setting(&from.edit);
         let reference = cmd::midi_reference_kept_by_undo(from, &self.doc);
@@ -2544,6 +2567,14 @@ impl Engine {
         // Copy only when some setting has to change, so shared snapshots stay shared.
         if want != *then {
             Arc::make_mut(&mut self.doc).edit = want;
+        }
+    }
+
+    /// Undo and Redo of other edits leave the left and right locators where they are: setting one is
+    /// no undo step, so a snapshot taken before it must not move it back (#1969).
+    fn keep_locators(&mut self, from: &Session) {
+        if cmd::locator_values(&self.doc.edit) != cmd::locator_values(&from.edit) {
+            cmd::set_locator_values(&mut Arc::make_mut(&mut self.doc).edit, cmd::locator_values(&from.edit));
         }
     }
 
@@ -2786,6 +2817,7 @@ impl Engine {
         clip_effects::forget_gone(&before, &mut self.doc);
         // Nor do notes it took out or changed leave a swing history for others to inherit.
         clip_effects::forget_edited_swing(&before, &mut self.doc);
+        cmd::forget_stale_scale_spans(&before, &mut self.doc);
         let (from, to) = (undo_options::Options::of(&before.edit), undo_options::Options::of(&self.doc.edit));
         let takes = Arc::clone(&self.takes);
         self.steps_made += 1;
@@ -2859,17 +2891,43 @@ impl Engine {
         }
     }
 
-    /// Whether a take runs once the requests already waiting for the host have run.
-    pub(crate) fn records_on(&self) -> bool {
+    /// Whether a take runs once the requests already waiting for the host have run. A Play or Space
+    /// in Record Ready (on now, or turned on by a Record button waiting before it) starts one.
+    pub fn records_on(&self) -> bool {
+        self.after_requests().0
+    }
+
+    /// Whether the transport is in Record Ready once the requests already waiting for the host have run.
+    pub fn record_ready_on(&self) -> bool {
+        self.after_requests().1
+    }
+
+    /// (recording, Record Ready, playing) once the requests already waiting for the host have run.
+    fn after_requests(&self) -> (bool, bool, bool) {
         use TransportRequest as R;
-        self.transport_requests.iter().fold(self.transport.recording, |recording, r| match r {
-            R::Record | R::RecordInto(_) => !recording,
-            R::Stop | R::Pause | R::TogglePlay | R::ResetSession => false,
+        let start = (self.transport.recording, self.transport.record_ready, self.transport.playing);
+        self.transport_requests.iter().fold(start, |(recording, ready, playing), r| match r {
+            R::Record | R::RecordInto(_) => (!recording, false, playing || !recording),
+            // The Record buttons from stop arm or disarm; otherwise they record as Record does.
+            R::RecordReady if !recording && !playing => (false, !ready, false),
+            R::RecordReady => (!recording, false, true),
+            R::Play | R::PlayFrom(_) if ready => (true, false, true),
+            R::Play | R::PlayFrom(_) => (recording, ready, true),
+            R::TogglePlay if !playing && ready => (true, false, true),
+            R::TogglePlay if !playing => (false, false, true),
+            R::Stop | R::Pause | R::TogglePlay | R::ResetSession => (false, false, false),
+            // Refused in Record Ready, which stays on (the host refuses one queued after a Record button).
+            R::HalfSpeed if ready && !playing => (recording, ready, playing),
+            // These play without recording: they end Record Ready.
+            R::PlaySelection | R::PlayRange(_) | R::HalfSpeed => (recording, false, true),
             // Destructive Record refuses to cancel, so that take goes on.
-            R::CancelTake => recording && self.session().edit.record_mode == "destructive",
+            R::CancelTake => {
+                let keeps = recording && self.session().edit.record_mode == "destructive";
+                (keeps, ready, keeps)
+            }
             // A jump ends the take. A cue leaves it running.
-            R::Locate(_) | R::Step(_) | R::GoToEnd(_) | R::ReturnToZero => false,
-            _ => recording,
+            R::Locate(_) | R::Step(_) | R::GoToEnd(_) | R::ReturnToZero => (false, ready, playing),
+            _ => (recording, ready, playing),
         })
     }
 
@@ -3243,7 +3301,7 @@ impl Engine {
     }
 
     /// Cancel the gesture `key`: the document goes back to how it was before the gesture, as Undo
-    /// does (the view, the Edit mode and live input states stay as they are now), and the history
+    /// does (the view, the Edit mode, the locators and live input states stay as they are now), and the history
     /// as it was, the gesture's step gone and what it displaced (the Redo list, entries past the
     /// history limit) back. False, changing nothing, when `key` is not the gesture going on, it
     /// pushed no step, or it is joined into a held step (see `hold_merge`); the caller then puts the
@@ -3265,6 +3323,7 @@ impl Engine {
         self.keep_edit_mode(&cur);
         self.keep_view(&cur);
         self.keep_runtime_track_states(&cur);
+        self.keep_locators(&cur);
         // As Undo: an insert the gesture changed is taken back.
         self.follow_auditions(&cur, false);
         self.retake_changed_inserts(&cur);
