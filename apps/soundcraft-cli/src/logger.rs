@@ -23,10 +23,20 @@ impl log::Log for StderrLogger {
     fn flush(&self) {}
 }
 
-/// One record as the CLI prints it.
-fn line(level: log::Level, message: &str) -> String {
+/// One stderr line for a log record or an engine warning, with control characters escaped.
+pub(crate) fn line(level: log::Level, message: &str) -> String {
     let label = if level == log::Level::Error { "error" } else { "warning" };
-    format!("{label}: {}\n", message.strip_suffix('\n').unwrap_or(message))
+    let message = message.strip_suffix('\n').unwrap_or(message);
+    let mut line = format!("{label}: ");
+    for c in message.chars() {
+        if c.is_control() || matches!(c, '\u{2028}' | '\u{2029}') {
+            line.extend(c.escape_default());
+        } else {
+            line.push(c);
+        }
+    }
+    line.push('\n');
+    line
 }
 
 /// Installs the logger. Once per process: `main` calls it, not `run`, which tests call many times.
@@ -45,5 +55,10 @@ mod tests {
     fn records_print_like_the_cli_errors() {
         assert_eq!(line(log::Level::Warn, "cannot load CLAP plugin x.clap: bad file\n"), "warning: cannot load CLAP plugin x.clap: bad file\n");
         assert_eq!(line(log::Level::Error, "panic: boom"), "error: panic: boom\n");
+    }
+
+    #[test]
+    fn embedded_control_characters_stay_within_one_record() {
+        assert_eq!(line(log::Level::Warn, "priseé\nsuite\r\u{1b}.flac"), "warning: priseé\\nsuite\\r\\u{1b}.flac\n");
     }
 }

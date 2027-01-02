@@ -1,4 +1,5 @@
-use super::{Engine, MeterDisplay, OutputTrouble, Player, SoundApp, Trouble};
+use super::{Engine, METER_BARS, MeterDisplay, OutputTrouble, Player, SoundApp, TrackId, Trouble};
+use soundcraft_playback::record::Recorder;
 
 /// The state each plugin slot of a session holds (`None` for a slot with none).
 type StoredStates = std::collections::BTreeMap<(soundcraft_model::TrackId, usize), Option<Vec<u8>>>;
@@ -7,28 +8,244 @@ pub(super) fn install_live_plugins(engine: &mut Engine, player: &Player) {
     engine.set_live_plugins(Some(player.live_plugins()));
 }
 
+/// What reads the audio input for [`InputWidth`]. A test stands in another.
+#[derive(Clone, Copy)]
+pub(crate) struct InputDriver {
+    /// The width of the input the recorder would open and the names of its channels. This asks
+    /// the driver, which may never answer: run it through [`InputWidth`] only.
+    pub(crate) layout: fn(&soundcraft_playback::AudioConfig) -> (usize, Vec<String>),
+    /// Whether the audio system names channels at all. No device is asked.
+    pub(crate) names_channels: fn(&soundcraft_playback::AudioConfig) -> bool,
+}
+
+impl Default for InputDriver {
+    fn default() -> Self {
+        Self { layout: soundcraft_playback::input_layout, names_channels: soundcraft_playback::names_channels }
+    }
+}
+
+/// Cached hardware input width and channel names, read off the UI thread with no recorder open:
+/// for `track.new` (and the New Tracks dialog with an audio row), the input menu, the input
+/// selectors' tooltips and `ui.audio_device`.
+#[derive(Default)]
+pub(crate) struct InputWidth {
+    generation: u64,
+    known: Option<(usize, Vec<String>)>,
+    #[cfg(not(target_arch = "wasm32"))]
+    in_flight: Option<(u64, std::sync::mpsc::Receiver<(usize, Vec<String>)>)>,
+    pub(crate) driver: InputDriver,
+}
+
+impl InputWidth {
+    /// Clears the cached answer for a new player or device; any in-flight answer from the previous
+    /// generation is discarded when it finishes.
+    pub(crate) fn reset(&mut self) {
+        self.generation = self.generation.wrapping_add(1);
+        self.known = None;
+    }
+
+    /// Collects a finished background probe, returning the cached width if known for the current
+    /// generation.
+    pub(crate) fn poll(&mut self) -> Option<usize> {
+        #[cfg(not(target_arch = "wasm32"))]
+        if let Some((probe_gen, rx)) = &self.in_flight {
+            match rx.try_recv() {
+                Ok(layout) => {
+                    let probe_gen = *probe_gen;
+                    self.in_flight = None;
+                    if probe_gen == self.generation {
+                        self.known = Some(layout);
+                    }
+                }
+                Err(std::sync::mpsc::TryRecvError::Disconnected) => {
+                    let probe_gen = *probe_gen;
+                    self.in_flight = None;
+                    if probe_gen == self.generation {
+                        // The probe thread died without answering; don't respawn in a tight loop.
+                        // An earlier answer stays.
+                        self.known.get_or_insert_default();
+                    }
+                }
+                Err(std::sync::mpsc::TryRecvError::Empty) => {}
+            }
+        }
+        self.known.as_ref().map(|(channels, _)| *channels)
+    }
+
+    /// The width and channel names last read for the current generation: 0 and none when nothing
+    /// has answered yet. Starts no probe.
+    pub(crate) fn layout(&mut self) -> (usize, Vec<String>) {
+        self.poll();
+        self.known.clone().unwrap_or_default()
+    }
+
+    /// Whether a probe has yet to answer.
+    pub(crate) fn reading(&self) -> bool {
+        #[cfg(not(target_arch = "wasm32"))]
+        return self.in_flight.is_some();
+        #[cfg(target_arch = "wasm32")]
+        false
+    }
+
+    /// Returns the cached width if ready, otherwise starts at most one background probe (so a
+    /// stalled driver cannot accumulate threads) and returns `None`.
+    pub(crate) fn get_or_probe(
+        &mut self,
+        cfg: &soundcraft_playback::AudioConfig,
+        probe: impl FnOnce(&soundcraft_playback::AudioConfig) -> (usize, Vec<String>) + Send + 'static,
+    ) -> Option<usize> {
+        if let Some(known) = self.poll() {
+            return Some(known);
+        }
+        self.start(cfg, probe);
+        // In the browser the probe has answered by now.
+        self.known.as_ref().map(|(channels, _)| *channels)
+    }
+
+    /// Reads again although an answer is cached (the system's default input may be another by
+    /// now): the cached one stays until the new one arrives. As [`Self::get_or_probe`], starts no
+    /// second probe beside one still running.
+    pub(crate) fn refresh(
+        &mut self,
+        cfg: &soundcraft_playback::AudioConfig,
+        probe: impl FnOnce(&soundcraft_playback::AudioConfig) -> (usize, Vec<String>) + Send + 'static,
+    ) {
+        self.poll();
+        self.start(cfg, probe);
+    }
+
+    fn start(
+        &mut self,
+        cfg: &soundcraft_playback::AudioConfig,
+        probe: impl FnOnce(&soundcraft_playback::AudioConfig) -> (usize, Vec<String>) + Send + 'static,
+    ) {
+        #[cfg(not(target_arch = "wasm32"))]
+        if self.in_flight.is_none() {
+            let probe_gen = self.generation;
+            let cfg = cfg.clone();
+            let (tx, rx) = std::sync::mpsc::channel();
+            match std::thread::Builder::new().name("soundcraft-input-width".into()).spawn(move || {
+                let _ = tx.send(probe(&cfg));
+            }) {
+                Ok(_) => self.in_flight = Some((probe_gen, rx)),
+                Err(_) => {
+                    self.known.get_or_insert_default();
+                }
+            }
+        }
+        #[cfg(target_arch = "wasm32")]
+        {
+            self.known = Some(probe(cfg));
+        }
+    }
+}
+
 impl SoundApp {
-    /// How many channels the audio input has, for the input menus; 0 when that isn't known.
-    pub(crate) fn available_input_channels(&self) -> usize {
+    /// Whether the audio input can be asked about now: one is open, or the output device has
+    /// answered.
+    pub(crate) fn input_answers(&self) -> bool {
+        self.recorder.is_some() || self.player.as_ref().is_some_and(|player| !player.output_pending())
+    }
+
+    /// Changes when the audio devices are replaced or lost, so that what was read of the input
+    /// before is read again.
+    pub(crate) fn input_generation(&self) -> u64 {
+        self.input_width.generation
+    }
+
+    /// Has the input read on a thread of its own, when no input is open and the output device has
+    /// answered: if nothing is known of it yet, or anew with `again`. Never waits for the driver.
+    /// Returns whether an answer is still to come.
+    pub(crate) fn read_input(&mut self, again: bool) -> bool {
+        if self.recorder.is_some() || !self.input_answers() {
+            return false;
+        }
+        let probe = self.input_width.driver.layout;
+        if again {
+            self.input_width.refresh(&self.ui.audio, probe);
+        } else {
+            self.input_width.get_or_probe(&self.ui.audio, probe);
+        }
+        self.input_width.reading()
+    }
+
+    /// [`Self::read_input`] for the channels' names alone: no device is asked where the audio
+    /// system names none.
+    pub(crate) fn read_input_names(&mut self, again: bool) -> bool {
+        (self.input_width.driver.names_channels)(&self.ui.audio) && self.read_input(again)
+    }
+
+    /// How many channels the audio input has (0 when that isn't known) and their names, for the
+    /// input menu: those of the open input, else those last read of the device it would open
+    /// ([`Self::read_input`]). Never asks the driver.
+    pub(crate) fn available_input_layout(&mut self) -> (usize, Vec<String>) {
+        if let Some(recorder) = &self.recorder {
+            return (recorder.channels, recorder.channel_names.clone());
+        }
+        // Nothing while the output device has not answered: nothing is read then (#2222).
+        if !self.input_answers() {
+            return (0, Vec::new());
+        }
+        // An input on the open ASIO device is read from that driver: listing the drivers finds none
+        // while one is loaded. That audio system names no channels.
+        if let Some(channels) = self.player.as_ref().and_then(|player| player.shared_input_channels(&self.ui.audio)) {
+            return (channels, Vec::new());
+        }
+        self.input_width.layout()
+    }
+
+    /// The names of the input's channels, as [`Self::available_input_layout`] gives them (read
+    /// only on Core Audio on macOS; empty elsewhere).
+    pub(crate) fn available_input_channel_names(&mut self) -> Vec<String> {
+        self.available_input_layout().1
+    }
+
+    /// Returns the open recorder's width or a cached width probed off the UI thread, starting one
+    /// background probe when needed so neither startup, device changes, nor edits wait on the
+    /// audio driver.
+    pub(crate) fn probe_input_width(&mut self) -> usize {
         if let Some(recorder) = &self.recorder {
             return recorder.channels;
         }
-        // Not while the output device has not answered: the audio system may be stuck, and this
-        // asks it on the UI thread (#2222).
-        self.player.as_ref().filter(|player| !player.output_pending()).map_or(0, |player| player.input_channels(&self.ui.audio))
+        // Nor while an idle ASIO recovery waits for its device: the width read then would be kept.
+        let Some(player) = self.player.as_ref().filter(|player| !player.output_pending() && !player.awaiting_asio_output()) else { return 0 };
+        // An input on the open ASIO device is read from that driver, once for this player (a new
+        // player resets the cache): a probe of its own would list the drivers, and finds none while
+        // one is loaded.
+        if let Some(known) = self.input_width.poll() {
+            return known;
+        }
+        if let Some(channels) = player.shared_input_channels(&self.ui.audio) {
+            self.input_width.known = Some((channels, Vec::new()));
+            return channels;
+        }
+        self.input_width.get_or_probe(&self.ui.audio, self.input_width.driver.layout).unwrap_or(0)
     }
 
-    /// Whether the meters are live: while playing, and while inputs are heard ([`soundcraft_mix::hears_audio_input`]).
+    /// Whether the meters are live: while playing, and while inputs are heard ([`soundcraft_mix::monitors_audio_input`]).
     pub(crate) fn meters_live(&self) -> bool {
+        let s = self.engine.session();
         self.engine.transport.playing
-            || (self.recorder.is_some() && soundcraft_mix::hears_audio_input(self.engine.session()))
-            || (self.midi_connected() && self.engine.session().tracks.iter().any(|t| t.kind.is_midi() && soundcraft_mix::midi_thru(t)))
+            || soundcraft_mix::monitors_audio_input(s, self.recorder.is_some())
+            || (self.midi_connected() && s.tracks.iter().any(|t| t.kind.is_midi() && soundcraft_mix::midi_thru(s, t)))
+    }
+
+    /// Puts on record whether audio runs through installed plugins, for the next launch in case one of them ends this
+    /// run. Called before what starts the audio reaches the player: `starting` when that is a Play.
+    pub(crate) fn note_playback(&mut self, starting: bool) {
+        let live = self.player.is_some() && (starting || self.meters_live());
+        let now = (live, self.engine.revision, soundcraft_dsp::plugin_activity::releases());
+        if std::mem::replace(&mut self.playback_noted, now) != now {
+            let through = live && self.engine.plays_installed_plugins();
+            soundcraft_dsp::plugin_activity::set_playing(through.then(|| self.engine.session().name.as_str()));
+        }
     }
 
     /// Reopens the audio devices with `cfg` (Setup › Playback Engine › Apply), keeping the
     /// transport position, and keeps it as `ui.audio`. Plugin instances and their editors are
     /// recreated with the new player. Refused while recording, which would lose the take; `ui.audio`
-    /// then stays the configuration of the open device.
+    /// then stays the configuration of the open device. Like Reconnect, a user's open ends the
+    /// guard against a device that keeps resetting (`reopen_after_reset`).
     pub fn apply_audio_config(&mut self, cfg: soundcraft_playback::AudioConfig) -> Result<(), String> {
         if self.engine.transport.recording {
             return Err(crate::localization::text("stop recording before changing the audio device").into());
@@ -36,12 +253,22 @@ impl SoundApp {
         // The take still taking in its tail needs the input it records from.
         self.settle_take_tail();
         self.ui.audio = cfg;
+        // A user's open ends the guard against a device that keeps resetting (`reopen_after_reset`).
+        self.auto_reopened = None;
         let at = self.position();
-        // The input reopens on the next record or monitor with the new choice.
+        // The new player starts stopped: so does the transport, as with Reconnect.
+        if self.is_playing() {
+            self.stop_play_unasked();
+        }
+        // The input reopens with the new choice: first, with the output, on one device where the
+        // audio system calls the callbacks in open order (see `Player::with_input`), else on the
+        // next record or monitor.
         self.recorder = None;
         self.recorder_failed = false;
+        // A loss that cancelled Record Ready was of the devices before.
+        self.record_ready_lost = None;
         self.signal_measured_anew();
-        let player = self.reopen_player();
+        let player = self.reopen_player(false);
         player.locate(at);
         self.set_player(Some(player));
         self.output_wait_said = false;
@@ -52,23 +279,218 @@ impl SoundApp {
         Ok(())
     }
 
-    /// Open the input device once (for recording and input monitoring) and feed the player.
-    pub(super) fn ensure_input(&mut self) {
+    /// Open the input device once (for recording, input monitoring and the tuner) and feed the player. When a
+    /// shared ASIO capture fails and takes the output down with it, reopen the output so playback goes on.
+    pub(crate) fn ensure_input(&mut self) {
+        // A test that stands in for the input opens no real one.
+        #[cfg(test)]
+        if self.arm_in_test.is_some() {
+            return;
+        }
+        self.recheck_default_input();
+        let wanted = wants_audio_input(self.engine.session());
+        // A track or a take doesn't inherit what only the tuner met: it tries an input that did not open again, and
+        // opens the devices anew instead of keeping a fallback microphone.
+        if wanted && std::mem::take(&mut self.tuner_only_input) {
+            self.recorder_failed = false;
+            if self.recorder.as_ref().is_some_and(|r| r.fell_back) {
+                self.recorder = None;
+            }
+        }
         if self.recorder.is_some() || self.recorder_failed || self.player.is_none() {
             return;
         }
-        match soundcraft_playback::record::Recorder::open_with(&self.ui.audio) {
+        // After an idle ASIO recovery, wait for the output to reopen before attaching the input.
+        if self.player.as_ref().is_some_and(Player::awaiting_asio_output) {
+            return;
+        }
+        // With no track or take asking, it is the tuner that does.
+        (self.tuner_opened_input, self.tuner_only_input) = (!wanted, !wanted);
+        let Some(player) = &self.player else { return };
+        match player.open_input(&self.ui.audio) {
             Ok(r) => {
-                if let Some(p) = &self.player {
-                    p.set_input(&r);
-                }
+                player.set_input(&r);
                 self.recorder = Some(r);
                 self.signal_measured_anew();
+                self.input_back();
             }
             Err(e) => {
-                self.recorder_failed = true;
-                self.say_audio_problem(crate::localized_format!("No audio input: {e}", e = e), false);
+                self.input_open_failed(&e, |app| {
+                    // An output that a reset reopened is rebuilt the same way, and without an input
+                    // opened first: the input that failed waits for Reconnect audio device.
+                    let after_reset = app.player.as_ref().is_some_and(Player::keeps_device_rate);
+                    app.reopen_output(after_reset)
+                });
+                // For want of an input: said until one opens (`input_back`).
+                self.input_problem = Some(self.ui.status.clone());
             }
+        }
+    }
+
+    /// New, Open or Close Session: the old capture ends with its document. An input opened first
+    /// with the output keeps its stream: reopened now it would open after the output and monitor a
+    /// device cycle late (see `Player::with_input`). Any other input closes, and opens on the next
+    /// record or monitor, as the system default input of that moment. The kept input is checked
+    /// against the system default input again at the next record or monitor (see
+    /// [`Self::recheck_default_input`]), as the one that opens anew would be: another microphone
+    /// may have been chosen in the system settings since it opened or was last checked.
+    pub(super) fn close_input_for_new_document(&mut self) {
+        match &mut self.recorder {
+            Some(r) if r.opened_first => {
+                r.discard_takes();
+                self.default_input_unchecked = true;
+                self.default_input_tuner_checked = false;
+            }
+            _ => {
+                self.recorder = None;
+                self.recorder_failed = false;
+            }
+        }
+    }
+
+    /// Take up the input the player opened first with the output (see `Player::with_input`).
+    pub(super) fn adopt_input(&mut self, input: Option<soundcraft_playback::record::Recorder>) {
+        self.default_input_unchecked = input.is_some();
+        self.default_input_tuner_checked = false;
+        self.recorder = input;
+        // What the tuner opened or met was the input this one replaces.
+        (self.tuner_opened_input, self.tuner_only_input) = (false, false);
+        let Some(r) = &self.recorder else { return };
+        if let Some(p) = &self.player {
+            p.set_input(r);
+        }
+        self.recorder_failed = false;
+        self.signal_measured_anew();
+        self.input_back();
+    }
+
+    /// An input opened: what the status line said for want of one ("No audio input", "Cannot
+    /// record") is no longer true. Anything shown since stays.
+    pub(super) fn input_back(&mut self) {
+        if self.input_problem.take().is_some_and(|shown| shown == self.ui.status) {
+            self.ui.status.clear();
+            self.audio_problem = None;
+        }
+    }
+
+    /// The first time the input opened first with the output is wanted by a record or monitor, with
+    /// no input chosen: when the system default input is another device now (another microphone
+    /// was chosen in the system settings since it opened), close it, so that [`Self::ensure_input`]
+    /// opens the default as it is now. An input opened by a record or monitor is the default of
+    /// that moment and is not checked again. An input writing a take stays; the check waits for the
+    /// next record or monitor.
+    ///
+    /// The tuner alone (no track or take asking) checks the input once for itself, so that it does
+    /// not listen to another device than the next record would, but that is not the record's check:
+    /// that stays pending, for the system default can change again after the tuner is closed, and
+    /// the first record or monitor would otherwise take the input as it is.
+    pub(super) fn recheck_default_input(&mut self) {
+        self.recheck_default_input_with(|r, audio| r.default_input_moved(audio));
+    }
+
+    /// [`Self::recheck_default_input`] with `moved` telling whether the system default input is
+    /// another device than the recorder's now.
+    fn recheck_default_input_with(&mut self, moved: impl FnOnce(&soundcraft_playback::record::Recorder, &soundcraft_playback::AudioConfig) -> bool) {
+        if !self.default_input_unchecked || self.recorder.as_ref().is_some_and(|r| r.holds_take()) || self.take_tail.is_some() {
+            return;
+        }
+        let asked_by_track = wants_audio_input(self.engine.session());
+        if !asked_by_track {
+            // Only the tuner asks: once while it is shown.
+            if std::mem::replace(&mut self.default_input_tuner_checked, true) {
+                return;
+            }
+        }
+        if let Some(r) = self.recorder.as_ref().filter(|r| moved(r, &self.ui.audio)) {
+            log::info!("the system default input is no longer “{}”; opening the default input now", r.device_name);
+            self.recorder = None;
+            // What opens next is the default of that moment: nothing is left to check.
+            self.default_input_unchecked = false;
+        } else if asked_by_track || self.recorder.is_none() {
+            self.default_input_unchecked = false;
+        }
+    }
+
+    /// Whether the frame opens or checks the input ([`Self::ensure_input`]): tracks ask even with an input open or
+    /// failed (one that only the tuner asked for may have to be opened anew); the tuner asks with no input open, and
+    /// once while it is shown for an input opened first with the output that is still to be checked against the
+    /// system default (see [`Self::recheck_default_input`]), so it does not listen to another device than the next
+    /// record would.
+    pub(crate) fn input_wanted_now(&self) -> bool {
+        wants_audio_input(self.engine.session())
+            || (self.ui.show_tuner && (self.recorder.is_none() || (self.default_input_unchecked && !self.default_input_tuner_checked)))
+    }
+
+    /// The input could not open: it is not tried again until Reconnect audio device. When the
+    /// failed shared ASIO capture took the output down with it (`rebuild_output`), the transport
+    /// stops and the output reopens (`reopen`: [`Self::reopen_output`], with no input opened
+    /// first, or a stand-in in a test) at the same position, with the MIDI inputs handed over.
+    fn input_open_failed(&mut self, e: &soundcraft_playback::record::InputOpenError, reopen: impl FnOnce(&mut Self) -> Player) {
+        let (recording, was_playing) = (self.engine.transport.recording, self.is_playing());
+        let mut said = input_failure_status(&e.message, e.rebuild_output, was_playing);
+        if e.rebuild_output {
+            // The failure took the device down, whoever asked: the tuner doesn't forget it on closing, nor a track on
+            // arming, or the next one would take the output down again. Only Reconnect audio device tries it again.
+            (self.tuner_opened_input, self.tuner_only_input) = (false, false);
+            let at = self.position();
+            if was_playing {
+                self.stop_play_unasked();
+            }
+            // A pass that records only MIDI can be running: its take is kept, and what Stop told about it is said.
+            // Read before the reopen, which may say something of its own.
+            let then = crate::localization::text("Use Reconnect audio device in Setup › Playback Engine.");
+            if recording && self.take_unread {
+                said = self.stopped_with_take_unread(&e.message, Some(then));
+            } else if recording {
+                said = self.with_stop_note(crate::localized_format!(
+                    "Recording stopped: {cause} The take is kept up to there. {then}",
+                    cause = e.message,
+                    then = then
+                ));
+            } else {
+                said = self.after_take_notice(said);
+            }
+            let restored = reopen(self);
+            if restored.silent && !restored.output_pending() {
+                said = format!("{said} {}", output_cannot_open());
+            }
+            restored.locate(at);
+            self.set_player(Some(restored));
+            self.output_wait_said = false;
+            self.sync_live_audio();
+            self.settle_lost_refusal();
+        }
+        self.recorder_failed = true;
+        self.say_audio_problem(said, recording && e.rebuild_output);
+    }
+
+    /// The tuner is closed: closes the input too, unless a track or a take uses it or it opened first with the
+    /// output. One opened for the tuner closes once they are done with it.
+    pub(crate) fn release_tuner_input(&mut self) {
+        // The tuner's own look at the default input ends with it; the record's check is still due
+        // ([`Self::recheck_default_input`]).
+        self.default_input_tuner_checked = false;
+        let Some(r) = &self.recorder else {
+            self.tuner_opened_input = false;
+            // A failure only the tuner met is forgotten with it.
+            if std::mem::take(&mut self.tuner_only_input) {
+                self.recorder_failed = false;
+            }
+            return;
+        };
+        // True only as it closes: an input that is open for another reason isn't the tuner's to close later.
+        let listened = r.tune(None);
+        // An input opened first with the output is not the tuner's either: it stays open as it was
+        // before the tuner listened, or it would open again after the output on the next record or
+        // monitor and monitor a device cycle late (see `Player::with_input`).
+        if (listened || self.tuner_opened_input)
+            && !r.opened_first
+            && !self.recording_audio()
+            && self.take_tail.is_none()
+            && !wants_audio_input(self.engine.session())
+        {
+            self.recorder = None;
+            (self.tuner_opened_input, self.tuner_only_input) = (false, false);
         }
     }
 
@@ -127,16 +549,113 @@ impl SoundApp {
         });
     }
 
-    /// Stop the transport, keeping a take in progress, when the audio output fails.
+    /// Stop the transport, keeping a take in progress, when the audio output fails. An output that
+    /// asked for its stream to be rebuilt is reopened on the next frame unless it asked again too
+    /// soon (`reopen_after_reset`), and an idle ASIO output whose clock ran too slow is rebuilt
+    /// (`Player::recover_idle_asio`), with the status line saying what happened.
     pub(super) fn watch_output(&mut self) {
+        // Before anything replaces the player, and also while no window draws the notice.
+        if self.output_missing() {
+            self.lost_output = true;
+        } else if self.player.as_ref().is_some_and(|p| !p.silent) {
+            self.lost_output = false;
+        }
+        if let Some(pending) = self.reopen_pending.take() {
+            self.reopen_devices(true);
+            let silent = self.player.as_ref().is_none_or(|p| p.silent);
+            let said = reset_reopen_status(&pending, self.last_take_kept, silent, self.recorder.is_some());
+            if silent {
+                // Nothing plays: it stays on the line until the user reconnects.
+                self.say_audio_problem(said, pending.recording);
+            } else {
+                self.ui.say(said);
+            }
+            return;
+        }
+        // What a clock failure, stall or lost device stopped, while the idle recovery may still
+        // answer it: its status keeps saying so instead of replacing the stop's notice (and the
+        // take kept).
+        let clock_stop = self.clock_stop.filter(|(_, _, at)| at.elapsed() < CLOCK_STOP_NOTICE).map(|(recording, playing, _)| (recording, playing));
+        let mut outcome = soundcraft_playback::IdleRecovery::None;
+        let mut status = None;
+        if let Some(p) = &mut self.player {
+            outcome = p.recover_idle_asio(
+                self.engine.transport.playing,
+                self.engine.transport.recording,
+                !self.engine.transport_requests.is_empty(),
+                || {
+                    self.recorder = None;
+                    self.recorder_failed = false;
+                },
+            );
+            // Without this the status line keeps the last advice (to reconnect by hand) after the
+            // device came back on its own, and says nothing while it is away.
+            status = idle_recovery_status(outcome, &p.device_name, clock_stop, self.last_take_kept);
+        }
+        if let Some(status) = status.filter(|status| *status != self.ui.status) {
+            // Said once, though the device being away is looked for every few seconds.
+            match outcome {
+                soundcraft_playback::IdleRecovery::Waiting | soundcraft_playback::IdleRecovery::GaveUp => {
+                    self.say_audio_problem(status, clock_stop.is_some_and(|(recording, _)| recording));
+                }
+                _ => self.ui.say(status),
+            }
+        }
+        // The stop is told until the recovery has settled (the stream is open again, or given up),
+        // the transport runs again, or the notice is too old to belong to what the recovery says.
+        let settled = matches!(
+            outcome,
+            soundcraft_playback::IdleRecovery::Reopened | soundcraft_playback::IdleRecovery::ReopenedSlow | soundcraft_playback::IdleRecovery::GaveUp
+        );
+        if settled || clock_stop.is_none() || self.engine.transport.playing || self.engine.transport.recording {
+            self.clock_stop = None;
+        }
         let Some(p) = &self.player else { return };
-        let Some(trouble) = p.trouble() else { return };
+        // While the device is away there is no output stream to run the transport: a Play (or a
+        // record) started meanwhile stops at once, and the idle recovery keeps trying.
+        let (recording, playing) = (self.engine.transport.recording, self.engine.transport.playing);
+        if p.awaiting_asio_output() && (recording || playing) {
+            let cause = format!("“{}” {}", p.device_name, crate::localization::text("is unavailable"));
+            self.stop_play_unasked();
+            self.settle_take_tail();
+            let said =
+                output_status(recording, self.last_take_kept, playing, &cause, crate::localization::text("SoundCraft reopens it when it is back."));
+            let said = self.with_shown_stop_note(said);
+            self.say_audio_problem(said, recording);
+            return;
+        }
+        let Some(trouble) = p.trouble() else {
+            // An output runs again: the line stops saying that it doesn't. What else it says, such as what became of a
+            // take, stays.
+            if !p.silent
+                && !self.output_missing()
+                && let Some(said) = self.loss_said.take()
+                && let Some((before, after)) = self.ui.status.split_once(&said)
+            {
+                self.ui.status = format!("{} {}", before.trim(), after.trim()).trim().to_owned();
+            }
+            // Once the main output is lost, that is what the status line says.
+            if p.output_works()
+                && let Some(silent) = crate::panels::more_outputs::trouble(&p.extra_trouble())
+            {
+                let said = self.after_take_notice(silent);
+                self.ui.say(said);
+            }
+            return;
+        };
         let name = p.device_name.clone();
         self.output_failed(trouble, &name);
     }
 
+    /// Whether there is no output although the player was opened on one: it was lost, or it is away while an idle ASIO
+    /// device is reopened.
+    pub(crate) fn output_missing(&self) -> bool {
+        self.player.as_ref().is_some_and(|p| p.lost() || p.awaiting_asio_output())
+    }
+
     /// What [`Self::watch_output`] does once the output, the device `name`, can't go on.
     pub(super) fn output_failed(&mut self, trouble: OutputTrouble, name: &str) {
+        let (recording, playing) = (self.engine.transport.recording, self.engine.transport.playing);
         let (cause, then) = match trouble {
             OutputTrouble::Bug => (
                 crate::localization::text("the audio engine hit an internal error (see the log)").to_string(),
@@ -151,30 +670,107 @@ impl SoundApp {
                 self.stall = Some(Stall::Reported);
                 said
             }
+            OutputTrouble::ClockTooSlow => (
+                format!("“{}” {}", name, crate::localization::text("stopped providing audio at its configured rate")),
+                crate::localization::text("Check the audio device, then use Reconnect audio device in Setup › Playback Engine."),
+            ),
+            OutputTrouble::Reset => {
+                let cause = format!("“{}” {}", name, crate::localization::text("asked to be reopened"));
+                let then = self.reopen_after_reset(&cause, ResetSide::Output, recording, playing);
+                (cause, then)
+            }
         };
-        let (recording, playing) = (self.engine.transport.recording, self.engine.transport.playing);
         if recording || playing {
             self.stop_play_unasked();
         }
+        // The callback no longer renders or publishes, so a Stop (this one, or one pressed just
+        // before the failure was seen) never comes back to the MIDI output worker as a stopped
+        // block. The worker ends held notes on its own half a second after the audio stops
+        // coming; All MIDI Notes Off goes to it directly as well, for a failure seen sooner.
+        if let Some(p) = &self.player {
+            p.midi_output_panic();
+        }
         // What is said below goes by the take as it is placed, and stays: a punch's tail ends first.
         self.settle_take_tail();
+        if matches!(trouble, OutputTrouble::ClockTooSlow | OutputTrouble::Reset) {
+            // The input shares the failed driver: it is released, and opens again once the output
+            // has been reopened (the idle recovery's, or a device reset's), or with Reconnect.
+            self.recorder = None;
+            self.recorder_failed = true;
+        }
+        let (note_recording, note_playing) = self.note_output_stop(trouble, recording, playing);
         let said = if recording && self.take_unread {
             self.stopped_with_take_unread(&cause, Some(then))
-        } else if recording {
-            let stopped = crate::localized_format!("Recording stopped: {cause} The take is kept up to there. {then}", cause = cause, then = then);
-            self.with_stop_note(stopped)
-        } else if playing {
-            self.with_shown_stop_note(crate::localized_format!("Playback stopped: {cause} {then}", cause = cause, then = then))
+        } else if note_recording {
+            self.with_stop_note(output_status(true, self.last_take_kept, note_playing, &cause, then))
         } else {
-            self.with_shown_stop_note(self.after_take_notice(crate::localized_format!("Audio output: {cause} {then}", cause = cause, then = then)))
+            let lost = output_status(false, false, note_playing, &cause, then);
+            // A slow clock stops the transport, but the output still counts as running: nothing would mark its return.
+            self.loss_said = (trouble != OutputTrouble::ClockTooSlow).then(|| lost.clone());
+            self.with_shown_stop_note(if note_playing { lost } else { self.after_take_notice(lost) })
         };
-        self.say_audio_problem(said, recording);
+        // An armed transport is told apart: Record Ready ends with it. Not for a reset or a slow
+        // clock, which SoundCraft recovers from by itself (a Play meanwhile is refused and says why).
+        let gone = matches!(trouble, OutputTrouble::Gone | OutputTrouble::Stalled | OutputTrouble::Bug);
+        let said = match gone.then(|| self.record_ready_cancelled(true, &cause, then)).flatten() {
+            // What the line says goes once the output runs again, as the loss's own line does.
+            Some(cancelled) => {
+                self.loss_said = Some(cancelled.clone());
+                cancelled
+            }
+            None => said,
+        };
+        self.say_audio_problem(said, note_recording);
+        if recording {
+            self.say_again_once_placed(&cause, Some(then));
+        }
+    }
+
+    /// Record an output fault stop for a following idle recovery, and return the `(recording,
+    /// playing)` state the status line should report. A loss or stall right after a fault stopped
+    /// a take keeps saying the take is kept until recovery settles or expires.
+    fn note_output_stop(&mut self, trouble: OutputTrouble, recording: bool, playing: bool) -> (bool, bool) {
+        if keeps_stop_for_idle_recovery(trouble, recording, playing) {
+            self.clock_stop = Some((recording, playing, std::time::Instant::now()));
+            (recording, playing)
+        } else if matches!(trouble, OutputTrouble::Gone | OutputTrouble::Stalled) {
+            self.clock_stop.map_or((recording, playing), |(r, p, _)| (r, p))
+        } else {
+            (recording, playing)
+        }
+    }
+
+    /// The device asked for its stream to be rebuilt (cpal's `StreamInvalidated` on any audio
+    /// system, for example an ASIO driver's reset request after its buffer size changed in the
+    /// driver's own settings). Reopen the device on the next frame, as Reconnect audio device
+    /// does, so that the input of the same device, reporting its reset in this frame, joins the
+    /// one reopen; `recording` and `playing` are what the reset stopped, which the status line
+    /// keeps saying. Says what happens next. A device that asks again within [`AUTO_REOPEN_GAP`]
+    /// of the last automatic reopen is left to the user, so a driver that keeps resetting cannot
+    /// keep the app reopening it. A user's open (Apply, Reconnect) ends that guard: ASIO4ALL asks
+    /// for a reset about 500 ms after an Apply, and a second Apply soon after would otherwise need
+    /// a Reconnect by hand. The caller stops the transport and lets go of the input.
+    fn reopen_after_reset(&mut self, cause: &str, side: ResetSide, recording: bool, playing: bool) -> &'static str {
+        if self.reopen_pending.is_some() {
+            return crate::localization::text("SoundCraft reopens it in a moment.");
+        }
+        let now = std::time::Instant::now();
+        if may_reopen(self.auto_reopened, now) {
+            self.auto_reopened = Some(now);
+            self.reopen_pending = Some(PendingReopen { cause: cause.to_string(), side, recording, playing });
+            crate::localization::text("SoundCraft reopens it in a moment.")
+        } else {
+            crate::localization::text("Use Reconnect audio device in Setup › Playback Engine.")
+        }
     }
 
     /// Whether the pass being recorded takes in audio. A pass that records only MIDI doesn't need
     /// the audio input, which can still be open from an earlier take or for monitoring.
     fn recording_audio(&self) -> bool {
-        self.engine.transport.recording && self.take_plan.as_ref().is_none_or(|plan| !plan.takes.is_empty())
+        // Automatic punch-out clears the transport flag while a recording
+        // can still depend on the input or writer through post-roll.
+        let pending = self.pass_ended && self.play_end.is_some() && self.take_tail.is_some();
+        (self.engine.transport.recording || pending) && self.take_plan.as_ref().is_none_or(|plan| !plan.takes.is_empty())
     }
 
     /// Stop recording, keeping the take, when the input device, the disk or the take writer fails,
@@ -191,9 +787,8 @@ impl SoundApp {
 
     fn check_input(&mut self) {
         let recording = self.recording_audio();
-        let Some(r) = &mut self.recorder else { return };
-        let Some(trouble) = r.trouble() else {
-            let lost = r.lost_ms();
+        let Some(trouble) = self.recorder.iter_mut().chain(&mut self.bus_recorders).find_map(Recorder::trouble) else {
+            let lost = self.recorder.iter().chain(&self.bus_recorders).map(Recorder::lost_ms).max().unwrap_or(0);
             if recording && lost > self.lost_shown {
                 self.lost_shown = lost;
                 self.ui.status = crate::localized_format!("The disk is too slow: this take has lost {lost} ms of input so far.", lost = lost);
@@ -207,14 +802,48 @@ impl SoundApp {
     /// writer failed, keeping it, and says why. A pass that records only MIDI goes on: it loses
     /// nothing with the input.
     pub(super) fn input_failed(&mut self, trouble: Trouble) {
-        let recording = self.recording_audio();
+        let device = matches!(trouble, Trouble::Device(_) | Trouble::Reset(_));
+        // A bus take can continue without the input device. A disk failure can still affect it.
+        let recording = self.recording_audio() && (!device || self.take_plan.as_ref().is_none_or(|p| p.takes.iter().any(|t| !t.bus)));
+        let playing = self.engine.transport.playing;
         if recording {
             self.stop_play_unasked();
             // What is said below goes by the take as it is placed, and a punch's tail would bring
             // it nothing more.
             self.end_take_tail();
         }
-        let device = matches!(trouble, Trouble::Device(_));
+        // An input nobody uses (opened first with the output, writing no take, nothing armed or
+        // monitored) that goes away, or whose device asks for it to be reopened, is closed without
+        // a word: nothing was lost, and the next record or monitor opens an input again, as when
+        // none opened with the output. Apply at another rate, another app changing the device's
+        // rate (Core Audio reports that as a reset), or a driver's reset can end it so. The devices
+        // are not reopened for it: an output that needs it asks for its own reopen. A chosen input
+        // that is no longer there is said as before: the next open would take the default in its
+        // place.
+        if matches!(trouble, Trouble::Device(_) | Trouble::Reset(_)) && !recording && self.closes_quietly() {
+            if let Some(r) = self.recorder.take() {
+                if r.broke() {
+                    log::warn!(
+                        "audio input “{}” stopped on an internal error while unused; it opens again on the next record or monitor",
+                        r.device_name
+                    );
+                } else if matches!(trouble, Trouble::Reset(_)) {
+                    log::info!("audio input “{}” asked to be reopened while unused; it opens again on the next record or monitor", r.device_name);
+                } else {
+                    log::info!("audio input “{}” went away while unused; it opens again on the next record or monitor", r.device_name);
+                }
+            }
+            self.input_width.reset();
+            self.default_input_unchecked = false;
+            return;
+        }
+        // An input opened first that only the tuner used: what it met is forgotten with the tuner,
+        // as for an input the tuner opened (see `release_tuner_input`).
+        let tuner_only = self.ui.show_tuner
+            && !recording
+            && self.take_tail.is_none()
+            && !wants_audio_input(self.engine.session())
+            && self.recorder.as_ref().is_some_and(|r| r.opened_first && !r.holds_take());
         // How to get the device back: said after what Stop told about the take when quitting and
         // opening SoundCraft again, which reopens the devices too, isn't what recovers that take.
         let mut reconnect = None;
@@ -224,8 +853,24 @@ impl SoundApp {
                 self.end_take_tail();
                 self.recorder = None;
                 self.recorder_failed = true;
+                self.tuner_only_input |= tuner_only;
+                self.input_width.reset();
                 let then = crate::localization::text("Reconnect it, then use Reconnect audio device in Setup › Playback Engine.");
                 reconnect = Some(then);
+                (what, then)
+            }
+            Trouble::Reset(what) => {
+                // The input of a resetting device is gone too, and the transport stops with it: the
+                // devices are reopened on the next frame, the input first where it is the output's
+                // own device; elsewhere it opens again with the next record or monitor.
+                if self.is_playing() || self.engine.transport.recording {
+                    self.stop_play_unasked();
+                }
+                self.end_take_tail();
+                self.recorder = None;
+                self.recorder_failed = true;
+                self.input_width.reset();
+                let then = self.reopen_after_reset(&what, ResetSide::Input, recording, playing);
                 (what, then)
             }
             Trouble::Disk(what) | Trouble::Bug(what) if !recording && self.take_unread && self.take_just_ended => {
@@ -240,17 +885,48 @@ impl SoundApp {
         let said = if recording && self.take_unread {
             self.stopped_with_take_unread(&what, reconnect)
         } else if recording {
-            let stopped = crate::localized_format!("Recording stopped: {what} The take is kept up to there. {then}", what = what, then = then);
-            self.with_stop_note(stopped)
+            self.with_stop_note(input_status(true, self.last_take_kept, &what, then))
         } else {
-            self.after_take_notice(crate::localized_format!("Audio input: {what} {then}", what = what, then = then))
+            self.after_take_notice(input_status(false, false, &what, then))
         };
         if device {
+            // As for the output: a lost input ends Record Ready for a pass that takes it in.
+            let gone = reconnect.is_some();
+            let said = gone.then(|| self.record_ready_cancelled(false, &what, then)).flatten().unwrap_or(said);
             self.say_audio_problem(said, recording);
         } else {
             // A disk or writer problem has nothing to do with the devices: it is said as any other line.
             self.ui.say(said);
         }
+        if recording {
+            self.say_again_once_placed(&what, reconnect);
+        }
+    }
+
+    /// Whether the input is one opened first with the output that nothing uses: no take is written
+    /// or finished, no track is armed or monitored, and the tuner is not shown.
+    fn input_unused(&self) -> bool {
+        let Some(r) = self.recorder.as_ref().filter(|r| r.opened_first) else { return false };
+        !self.engine.transport.recording
+            && !r.holds_take()
+            && self.take_tail.is_none()
+            && !wants_audio_input(self.engine.session())
+            && !self.ui.show_tuner
+    }
+
+    /// Whether a lost input is closed without a word (see [`Self::input_failed`]): it opened first
+    /// with the output, writes no take and finishes none, no track needs it, the tuner is not shown, and the input the
+    /// configuration chooses is still there (asked last: it lists the devices).
+    fn closes_quietly(&self) -> bool {
+        // Only the input opened first: one that a record or monitor opened was used, and one lost
+        // again after it reopened is said, so there is no reopen loop.
+        let Some(r) = self.recorder.as_ref().filter(|r| r.opened_first) else { return false };
+        let taking = r.holds_take();
+        // The tuner listening to it uses it: its loss is said as for any input in use.
+        let wanted = wants_audio_input(self.engine.session()) || self.ui.show_tuner;
+        quiet(taking, self.take_tail.is_some(), wanted, || {
+            soundcraft_playback::record::input_listed(&self.ui.audio, self.player.as_ref().is_some_and(|p| p.input_on_output_device(&self.ui.audio)))
+        })
     }
 
     /// Put on the status line that an audio device stopped, and what to do about it (`stopped_take`:
@@ -271,7 +947,7 @@ impl SoundApp {
 
     /// Whether the status still shows what Stop said about the take it couldn't read back.
     pub(super) fn take_notice_shown(&self) -> bool {
-        self.take_unread && self.ui.status.contains(super::playback::take_unread())
+        self.take_unread && [true, false].into_iter().any(|in_media| self.ui.status.contains(super::playback::take_unread(in_media)))
     }
 
     /// `said`, after that notice while it still shows. The notice is the one Stop left, not the
@@ -288,7 +964,7 @@ impl SoundApp {
     /// session has no autosave folder, or the autosave couldn't be written), quitting and opening
     /// SoundCraft again isn't the way back for the device either: `reconnect`, how to get it back,
     /// follows then.
-    fn stopped_with_take_unread(&mut self, cause: &str, reconnect: Option<&str>) -> String {
+    pub(super) fn stopped_with_take_unread(&mut self, cause: &str, reconnect: Option<&str>) -> String {
         // Some causes are whole sentences.
         let cause = cause.trim_end_matches('.');
         let notice = format!("{} {}", crate::localized_format!("Recording stopped: {cause}.", cause = cause), self.ui.status);
@@ -304,13 +980,14 @@ impl SoundApp {
     /// `stopped`, the status of a stop the app made on its own, with what that Stop found wrong with a take's files
     /// or met writing it, except what it says already. The notes stay, so a Play or Record refused right after it
     /// still names the take's file.
-    pub(super) fn with_stop_note(&self, mut stopped: String) -> String {
+    pub(super) fn with_stop_note(&mut self, mut stopped: String) -> String {
         for (shown, said) in &self.stop_note {
             // (the cause of the stop is often the failure the writer met, which Stop reports too)
             if !stopped.contains(said.as_str()) {
                 stopped = format!("{stopped} {shown}");
             }
         }
+        self.stopped_take = Some(stopped.clone());
         stopped
     }
 
@@ -325,16 +1002,33 @@ impl SoundApp {
         next
     }
 
-    /// Reopen the audio devices, keeping a take in progress.
+    /// Reopen the audio devices, keeping a take in progress (Setup › Playback Engine › Reconnect
+    /// audio device). A user's reopen ends the guard against a device that keeps resetting
+    /// (`reopen_after_reset`).
     pub fn reconnect_audio(&mut self) {
+        self.auto_reopened = None;
+        self.reopen_devices(false);
+    }
+
+    /// Reopen the audio devices, keeping a take in progress: Reconnect, and the automatic reopen
+    /// after a device reset.
+    /// `after_reset` is the automatic reopen of a device that asked for it: it asks for the rate
+    /// the device runs at now, for the output and for the input, opened first with it as at launch
+    /// or afterwards (see [`Player::reopened_after_reset`]), so that another application's rate
+    /// change is not undone.
+    fn reopen_devices(&mut self, after_reset: bool) {
+        // A reopen pending after a device reset is done now.
+        self.reopen_pending = None;
         if self.is_playing() || self.engine.transport.recording {
             self.stop_play_unasked();
         }
         self.settle_take_tail();
         self.recorder = None;
         self.recorder_failed = false;
+        // A loss that cancelled Record Ready was of the devices before.
+        self.record_ready_lost = None;
         self.signal_measured_anew();
-        let player = self.reopen_player();
+        let player = self.reopen_player(after_reset);
         self.set_player(Some(player));
         self.output_wait_said = false;
         self.sync_live_audio();
@@ -346,8 +1040,20 @@ impl SoundApp {
 
     /// A player on the device of `ui.audio`, for [`Self::set_player`]. The old one is retired first:
     /// [`reopen`] may drop it before the new device opens (ASIO), and `set_player` then has no old
-    /// player left to close the editors of.
-    fn reopen_player(&mut self) -> Player {
+    /// player left to close the editors of. `after_reset`: see `reopen_devices`. The input opens
+    /// first where it is the output's own device (see `Player::with_input`), also on the automatic
+    /// reopen after a reset, so every reopen keeps the order of launch.
+    fn reopen_player(&mut self, after_reset: bool) -> Player {
+        self.reopen_player_with(reopening(after_reset))
+    }
+
+    /// [`Self::reopen_player`] with no input opened first: the output rebuilt after an input that
+    /// failed to open took it down (see [`Self::input_open_failed`]).
+    fn reopen_output(&mut self, after_reset: bool) -> Player {
+        self.reopen_player_with(opening(after_reset, false))
+    }
+
+    fn reopen_player_with(&mut self, how: Opening) -> Player {
         // A plugin can give a state that a new instance of it refuses: note what the session holds
         // before anything is read, the editors included.
         let before = self.stored_plugin_states();
@@ -356,9 +1062,26 @@ impl SoundApp {
         let polled = self.stored_plugin_states();
         self.capture_plugin_states();
         let captured = self.stored_plugin_states();
+        let own = self.player.as_ref().map(Player::own_values).unwrap_or_default();
         self.retire_player();
+        // The device opened here replaces one a device reset would have reopened, and answers the
+        // stop a clock failure noted.
+        self.reopen_pending = None;
+        self.clock_stop = None;
+        // A player that holds an ASIO driver closes before the new one opens, whatever the new
+        // system is: the driver is loaded once per process (`reopen` does the same when the new
+        // system is ASIO).
+        if self.player.as_ref().is_some_and(Player::uses_asio) {
+            drop(self.player.take());
+        }
+        // As playback hears it: a record-enabled audio track at its record level.
+        let session = self.engine.audio_session_arc();
+        #[cfg(test)]
+        {
+            self.opened_player_session = Some(std::sync::Arc::clone(&session));
+        }
         let player = reopen(&mut self.player, &self.ui.audio, || {
-            Player::with_generations(self.engine.session_arc(), self.engine.state_generations(), &self.ui.audio)
+            Player::in_place_of(own, session, self.engine.state_generations(), &self.ui.audio, how.after_reset(), how.input_first())
         });
         self.restore_refused_plugin_states(&player, &before, &polled, &captured);
         self.attach_midi(&player);
@@ -400,15 +1123,18 @@ impl SoundApp {
         let polled = self.stored_plugin_states();
         let unread = self.capture_plugin_states_checked();
         let captured = self.stored_plugin_states();
+        // As playback hears it: a record-enabled audio track at its record level.
+        let session = self.engine.audio_session_arc();
+        #[cfg(test)]
+        {
+            if self.player.as_ref().is_some_and(Player::output_answered) {
+                self.opened_player_session = Some(std::sync::Arc::clone(&session));
+            }
+        }
         let Some(p) = &self.player else { return };
-        let Some(player) = p.late_output(self.engine.session_arc(), self.engine.state_generations()) else {
+        let Some(player) = p.late_output(session, self.engine.state_generations()) else {
             if !p.output_pending() {
-                self.ui.say(
-                    crate::localization::text(
-                        "Audio output: the device cannot be opened. Check it, then use Reconnect audio device in Setup › Playback Engine.",
-                    )
-                    .into(),
-                );
+                self.ui.say(output_cannot_open().into());
             }
             return;
         };
@@ -417,14 +1143,26 @@ impl SoundApp {
         if self.is_playing() {
             self.stop_play();
         }
-        // The input feeds the player it was opened for; it reopens on the next record or monitor.
+        // The input feeds the player it was opened for; it reopens on the next record or monitor, one
+        // that failed too: it may have answered by now as well. On ASIO that one still waits for
+        // Reconnect audio device: a shared capture that failed reopened this output (see
+        // `input_open_failed`), and trying it again here would take the output down again, each time
+        // a slow driver answers.
+        // The late player brings the input it opened first, if any (`set_player` takes it up).
         self.recorder = None;
-        self.recorder_failed = false;
+        self.recorder_failed &= one_driver_per_process(&self.ui.audio);
         self.attach_midi(&player);
         player.locate(at);
         let mut said = crate::localized_format!("Audio output: “{name}” has answered and is in use.", name = player.device_name);
-        if let Some(lost) = unread_settings_status(self.engine.session(), &unread) {
+        if let Some(lost) = unread_settings_status(&named_plugins(self.engine.session(), &unread)) {
             said = format!("{said} {lost}");
+        }
+        self.unasked.clear();
+        if self.recorder_failed {
+            // Why the input failed was on the status line only until the wait for the output was said there.
+            let input =
+                crate::localization::text("The audio input did not open: use Reconnect audio device in Setup › Playback Engine to try it again.");
+            said = format!("{said} {input}");
         }
         self.ui.say(said);
         // The old player's plugin editors close with it, here on the main thread, and the engine's
@@ -435,30 +1173,59 @@ impl SoundApp {
 
     /// Says which plugins save command `id` wrote with older settings, because the current ones of those in `unread`
     /// could not be read: on the status line, where screen readers hear it, and in the command's `reply`
-    /// (`unread_plugins`, and a sentence in `warning`). Does nothing for other commands.
+    /// (`unread_plugins`, and a sentence in `warning`). Call only after a settings capture. Those that aren't asked at
+    /// all are left to [`Self::tell_unasked_settings`].
     pub(crate) fn report_settings_not_saved(&mut self, id: &str, unread: &[(soundcraft_model::TrackId, usize)], reply: &mut serde_json::Value) {
-        if !id.starts_with("session.save") {
-            return;
+        self.report_settings_from(id, &self.engine.session_arc(), unread, reply);
+    }
+
+    /// Resolve unread slots against the session used by the save or render.
+    pub(crate) fn report_settings_from(
+        &mut self,
+        id: &str,
+        session: &soundcraft_model::Session,
+        unread: &[(soundcraft_model::TrackId, usize)],
+        reply: &mut serde_json::Value,
+    ) {
+        let stems = id == soundcraft_engine::io::BOUNCE_STEMS_ID;
+        if stems && self.stems_note.take().is_some_and(|(number, note)| number == self.ui.announcements && note == self.ui.status) {
+            self.ui.status.clear();
         }
         // The note of a save before this one is out of date once the session file has the settings.
         if matches!(id, "session.save" | "session.save_as") && self.save_note.take().is_some_and(|note| note == self.ui.status) {
             self.ui.status.clear();
         }
-        let session = self.engine.session();
-        let Some(said) = unread_settings_status(session, unread) else { return };
-        let plugins = plugins_in(session, unread).into_iter().map(|(plugin, track)| serde_json::json!({"plugin": plugin, "track": track}));
+        let unread: Vec<_> = unread.iter().copied().filter(|slot| !self.is_unanswering(*slot)).collect();
+        let Some(said) = unread_settings_status(&named_plugins(session, &unread)) else { return };
+        let plugins = plugins_in(session, &unread).into_iter().map(|(plugin, track)| serde_json::json!({"plugin": plugin, "track": track}));
         reply["unread_plugins"] = plugins.collect();
         // What the save itself had to leave out comes first, there and on the status line.
         let before = reply["warning"].as_str().map(str::to_owned);
-        let said = before.iter().map(|why| crate::localization::error_text(why)).chain([said]).collect::<Vec<_>>().join(" ");
+        // Keep the localized render warnings of a render, including sentence breaks,
+        // when adding the warning about unread settings to the status line.
+        let rendered = crate::bounce::render_warning(id, reply);
+        let prior = rendered.or_else(|| before.as_deref().map(crate::localization::error_text));
+        let said = prior.into_iter().chain([said]).collect::<Vec<_>>().join(" ");
         // Replies are in English whatever the interface's language.
         let english = {
             let _english = crate::localization::enter(crate::localization::Language::English);
-            unread_settings_status(session, unread)
+            unread_settings_status(&named_plugins(session, &unread))
         };
         reply["warning"] = before.into_iter().chain(english).collect::<Vec<_>>().join("\n").into();
-        self.save_note = Some(said.clone());
+        if id.starts_with("session.save") {
+            self.save_note = Some(said.clone());
+        }
         self.ui.say(said);
+        if stems {
+            self.stems_note = Some((self.ui.announcements, self.ui.status.clone()));
+        }
+    }
+
+    /// Resolve names while the session being bounced is still current. A plugin that isn't asked any more is named by
+    /// [`Self::tell_unasked_settings`] and its counterparts, not here.
+    pub(crate) fn bounce_settings_warning(&self, unread: &[(soundcraft_model::TrackId, usize)]) -> Option<String> {
+        let unread: Vec<_> = unread.iter().copied().filter(|slot| !self.is_unanswering(*slot)).collect();
+        unread_settings_status(&named_plugins(self.engine.session(), &unread))
     }
 
     /// The state each plugin slot of the session holds now.
@@ -544,15 +1311,7 @@ impl SoundApp {
         if self.player.is_none() {
             return false;
         }
-        let session = self.session_to_play();
-        self.player.as_ref().is_some_and(|p| {
-            // A command during playback can put audio not read from disk yet under the playhead: a
-            // new render, one Redo or unmuting brings back, or the copies Save As plays from.
-            if self.engine.transport.playing {
-                soundcraft_mix::prime_streams(&session, self.engine.transport.position, self.play_loop.map(|l| l.start));
-            }
-            p.update_session_with(session, self.engine.state_generations(), auditions)
-        })
+        self.send_session_to_player(auditions)
     }
 
     /// Takes back the states read for the new device (`polled` from the editors, then `captured`,
@@ -585,6 +1344,151 @@ impl SoundApp {
     }
 }
 
+/// How a player opens: `after_reset`, it replaces one that a device reset asked to be reopened
+/// (`Player::reopened_after_reset`, at the rate the device runs at now); `input_first`, the input
+/// opens before the output where it is the output's own device (`Player::with_input`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Opening {
+    Plain,
+    InputFirst,
+    AfterReset,
+    AfterResetInputFirst,
+}
+
+/// How Apply, Reconnect and the automatic reopen after a reset (`after_reset`) open the devices:
+/// the input first where it is the output's own device, every time, as at launch.
+fn reopening(after_reset: bool) -> Opening {
+    opening(after_reset, true)
+}
+
+fn opening(after_reset: bool, input_first: bool) -> Opening {
+    match (after_reset, input_first) {
+        (false, false) => Opening::Plain,
+        (false, true) => Opening::InputFirst,
+        (true, false) => Opening::AfterReset,
+        (true, true) => Opening::AfterResetInputFirst,
+    }
+}
+
+impl Opening {
+    /// Whether the new player replaces one that a device reset asked to be reopened.
+    fn after_reset(self) -> bool {
+        matches!(self, Opening::AfterReset | Opening::AfterResetInputFirst)
+    }
+
+    /// Whether the input opens before the output.
+    fn input_first(self) -> bool {
+        matches!(self, Opening::InputFirst | Opening::AfterResetInputFirst)
+    }
+}
+
+/// The shortest time between two automatic reopens after a device reset (see
+/// `SoundApp::reopen_after_reset`).
+const AUTO_REOPEN_GAP: std::time::Duration = std::time::Duration::from_secs(10);
+
+/// Whether a device reset at `now` may be answered by reopening the device automatically, given
+/// the last automatic reopen `last`.
+fn may_reopen(last: Option<std::time::Instant>, now: std::time::Instant) -> bool {
+    last.is_none_or(|t| now.saturating_duration_since(t) >= AUTO_REOPEN_GAP)
+}
+
+/// The status line for an output problem `cause`, with what to do about it (`then`), by what
+/// the transport was doing; a recording says whether its take is `kept` or nothing was recorded
+/// yet ([`SoundApp::last_take_kept`]). The cause is a clause: the sentence ends after it, whether the cause
+/// came with its full stop or not.
+fn output_status(recording: bool, kept: bool, playing: bool, cause: &str, then: &str) -> String {
+    let cause = cause.trim_end_matches('.');
+    if recording && kept {
+        crate::localized_format!("Recording stopped: {cause}. The take is kept up to there. {then}", cause = cause, then = then)
+    } else if recording {
+        crate::localized_format!("Recording stopped: {cause}. Nothing was recorded yet. {then}", cause = cause, then = then)
+    } else if playing {
+        crate::localized_format!("Playback stopped: {cause}. {then}", cause = cause, then = then)
+    } else {
+        crate::localized_format!("Audio output: {cause}. {then}", cause = cause, then = then)
+    }
+}
+
+/// Which side of the device asked to be reopened.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum ResetSide {
+    Output,
+    Input,
+}
+
+/// A reopen after a device reset, waiting for the next frame: what to say once it is done.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct PendingReopen {
+    /// The device's own words, for example “X” asked to be reopened.
+    cause: String,
+    /// Which side asked.
+    side: ResetSide,
+    /// What the transport was doing when the reset stopped it.
+    recording: bool,
+    playing: bool,
+}
+
+/// The status line after the automatic reopen that followed a device reset. It keeps what the
+/// reset stopped (a take kept, a playback) and which side asked. A reopen that could not start an
+/// output stream falls back to the silent clock, which has no recovery of its own: the user must
+/// reconnect. The input comes back with the reopen where it opens first with the output (`input`:
+/// one is open now); elsewhere it opens with the next record or monitor.
+fn reset_reopen_status(pending: &PendingReopen, kept: bool, silent: bool, input: bool) -> String {
+    let PendingReopen { cause, side, recording, playing } = pending;
+    let then = match (silent, side) {
+        (true, _) => crate::localization::text("Use Reconnect audio device in Setup › Playback Engine."),
+        (false, ResetSide::Output) => crate::localization::text("SoundCraft reopened it."),
+        (false, ResetSide::Input) if input => crate::localization::text("SoundCraft reopened the device and its input."),
+        (false, ResetSide::Input) => crate::localization::text("SoundCraft reopened the device. The input opens again when you record or monitor."),
+    };
+    match side {
+        ResetSide::Output => output_status(*recording, kept, *playing, cause, then),
+        ResetSide::Input => input_status(*recording, kept, cause, then),
+    }
+}
+
+/// How long after a clock failure, stall or lost device stopped the transport the idle recovery's
+/// status still says so.
+const CLOCK_STOP_NOTICE: std::time::Duration = std::time::Duration::from_secs(30);
+
+/// Whether an output trouble that stopped the transport must keep its notice across an idle ASIO
+/// recovery that follows, so the recovery does not replace "Recording stopped: … The take is kept
+/// up to there." (or "Playback stopped: …") with "Audio output: …".
+fn keeps_stop_for_idle_recovery(trouble: OutputTrouble, recording: bool, playing: bool) -> bool {
+    (recording || playing) && matches!(trouble, OutputTrouble::ClockTooSlow | OutputTrouble::Stalled | OutputTrouble::Gone)
+}
+
+/// The status line for an idle ASIO recovery attempt on device `name`, if it did anything.
+/// `stopped` is what a clock failure, stall or lost device stopped (recording, playing): whatever
+/// the recovery found, a reopen, a device still away or a stream given up, keeps saying so, as the
+/// stop's own status line did.
+fn idle_recovery_status(outcome: soundcraft_playback::IdleRecovery, name: &str, stopped: Option<(bool, bool)>, kept: bool) -> Option<String> {
+    use soundcraft_playback::IdleRecovery;
+    let slow = crate::localization::text("stopped providing audio at its configured rate");
+    let (cause, then) = match outcome {
+        IdleRecovery::None => return None,
+        IdleRecovery::Reopened => (crate::localization::text("is available again"), crate::localization::text("SoundCraft reopened it.")),
+        IdleRecovery::ReopenedSlow => (slow, crate::localization::text("SoundCraft reopened it.")),
+        IdleRecovery::Waiting => (crate::localization::text("is unavailable"), crate::localization::text("SoundCraft reopens it when it is back.")),
+        IdleRecovery::GaveUp => (slow, crate::localization::text("Use Reconnect audio device in Setup › Playback Engine.")),
+    };
+    let (recording, playing) = stopped.unwrap_or((false, false));
+    Some(output_status(recording, kept, playing, &format!("“{name}” {cause}"), then))
+}
+
+/// The status line for an input problem `what`, with what to do about it (`then`), as
+/// [`output_status`].
+fn input_status(recording: bool, kept: bool, what: &str, then: &str) -> String {
+    let what = what.trim_end_matches('.');
+    if recording && kept {
+        crate::localized_format!("Recording stopped: {what}. The take is kept up to there. {then}", what = what, then = then)
+    } else if recording {
+        crate::localized_format!("Recording stopped: {what}. Nothing was recorded yet. {then}", what = what, then = then)
+    } else {
+        crate::localized_format!("Audio input: {what}. {then}", what = what, then = then)
+    }
+}
+
 /// The status line for an audio device problem `said` (`stopped_take`: it says that a recording
 /// stopped), given the problem line still shown, if any. When the input and the output fail
 /// together, the first says that the recording stopped and the second comes when it already has:
@@ -612,11 +1516,14 @@ fn plugins_in<'a>(s: &'a soundcraft_model::Session, slots: &[(soundcraft_model::
     slots.iter().filter_map(named).collect()
 }
 
-/// What to say about the plugins in `slots`, whose current settings could not be read before the
-/// player they ran in was replaced, or for a save: each by name and track. `None` when there are none.
-fn unread_settings_status(s: &soundcraft_model::Session, slots: &[(soundcraft_model::TrackId, usize)]) -> Option<String> {
-    let named: Vec<String> =
-        plugins_in(s, slots).into_iter().map(|(name, track)| crate::localized_format!("{name} on {track}", name = name, track = track)).collect();
+/// The plugins in `slots`, each by name and track.
+pub(super) fn named_plugins(s: &soundcraft_model::Session, slots: &[(soundcraft_model::TrackId, usize)]) -> Vec<String> {
+    plugins_in(s, slots).into_iter().map(|(name, track)| crate::localized_format!("{name} on {track}", name = name, track = track)).collect()
+}
+
+/// What to say about the plugins `named` (see [`named_plugins`]), whose current settings could not be read before they
+/// were saved, rendered or made again. `None` when there are none.
+pub(super) fn unread_settings_status(named: &[String]) -> Option<String> {
     if named.is_empty() {
         return None;
     }
@@ -624,6 +1531,12 @@ fn unread_settings_status(s: &soundcraft_model::Session, slots: &[(soundcraft_mo
         "The latest settings of these plugins could not be read, so they are as last saved: {plugins}.",
         plugins = named.join(", ")
     ))
+}
+
+/// Whether save `reply` warns of audio it had to leave out, and not only of the plugins
+/// [`SoundApp::report_settings_not_saved`] adds, which come on a line of their own.
+pub(crate) fn save_left_audio_out(reply: &serde_json::Value) -> bool {
+    reply["warning"].as_str().is_some_and(|why| reply["unread_plugins"].is_null() || why.contains('\n'))
 }
 
 /// An input SoundCraft opened: its audio system, device and rate.
@@ -644,7 +1557,7 @@ pub(crate) struct SignalWatch {
     /// The silence status shown, to go once the signal comes back or the devices open again.
     shown: Option<String>,
     /// The status that said the last take is silent, to go once the devices open again.
-    take_note: Option<String>,
+    pub(super) take_note: Option<String>,
     /// The recorded inputs (device channels) said to deliver only exact zeros now, while recording
     /// (see `SoundApp::watch_recorded_inputs`), and the status that said so.
     quiet: Vec<usize>,
@@ -679,18 +1592,29 @@ impl SoundApp {
         }
     }
 
-    /// Takes `said` out of the status line, if it still shows it. Low Latency Monitoring's own note
-    /// after it stays: that is still so.
+    /// Takes `said` out of the status line, if it still shows it. What [`Self::note_after`] finds behind it stays: that is
+    /// still so.
     fn take_back(&mut self, said: &str) {
         if let Some(note) = self.note_after(said) {
             self.ui.status = note.to_string();
         }
     }
 
-    /// While the status line still shows `said`: Low Latency Monitoring's own note after it, or nothing.
+    /// While the status line still shows `said`: what was put behind it, or nothing. That is what is said about the
+    /// session's plugins, Low Latency Monitoring's own note, or both.
     pub(super) fn note_after(&self, said: &str) -> Option<&str> {
-        let note = self.ui.status.strip_prefix(said)?.trim_start();
-        (note.is_empty() || self.low_latency_said.as_ref().is_some_and(|l| l.note() == note)).then_some(note)
+        let behind = self.ui.status.strip_prefix(said)?.trim_start_matches(['.', ' ']);
+        let plugins = self.document_command_status.as_deref().and_then(|told| behind.strip_prefix(told));
+        let note = plugins.unwrap_or(behind).trim_start();
+        (note.is_empty() || self.low_latency_said.as_ref().is_some_and(|l| l.note() == note)).then_some(behind)
+    }
+
+    /// The status line without Low Latency Monitoring's own note at its end, and that note, empty if it isn't there.
+    pub(super) fn before_note(&self) -> (&str, &str) {
+        let note = self.low_latency_said.as_ref().map(LowLatency::note);
+        let said = note.and_then(|note| self.ui.status.strip_suffix(note.as_str())).map_or(self.ui.status.len(), str::len);
+        let (said, note) = self.ui.status.split_at(said);
+        (said.trim_end(), note)
     }
 
     /// Say what the open input delivers, from what its stream measured
@@ -719,7 +1643,12 @@ impl SoundApp {
             }
             InputSignal::Silent => {
                 let channels = r.channels;
-                self.input_silent(here, channels);
+                // An input opened first at launch that nothing uses yet says nothing: a playback-only
+                // user has asked for no input, and zeros are all a microphone macOS does not let the
+                // app use delivers. It speaks once a record, a monitor or the tuner uses it.
+                if !self.input_unused() {
+                    self.input_silent(here, channels);
+                }
             }
         }
         self.watch_recorded_inputs();
@@ -874,7 +1803,9 @@ impl SoundApp {
 /// `whole_take` names (exact zeros from the take's first frame to its last) unless a placed clip
 /// holds a signal from that input, and those whose every sample in the placed clips `ids` is
 /// exactly zero, though the take around them was not (a punch keeps its range, not the pre- and
-/// post-roll). An input with a clip that plays from its file is named only by `whole_take`, since
+/// post-roll). A loop recording keeps every pass, not just the clip on the playlist: a track with
+/// numbered takes in `takes` (`PlacedRecording::take_sources`) is judged by all of them instead of
+/// by its clips. An input with a clip that plays from its file is named only by `whole_take`, since
 /// the session holds none of that clip's samples. `inputs` are each track's take's device
 /// channels, file channel `k` being input `k` (see `Recorder::take_inputs`); channels past the
 /// device's `channels` (a track with no input) are left out, as they record silence by design, and so
@@ -882,6 +1813,7 @@ impl SoundApp {
 pub(super) fn silent_where_kept(
     s: &soundcraft_model::Session,
     ids: &[soundcraft_model::ClipId],
+    takes: &[(soundcraft_model::TrackId, soundcraft_model::SourceId)],
     inputs: &[(soundcraft_model::TrackId, Vec<usize>)],
     channels: usize,
     whole_take: Vec<usize>,
@@ -894,11 +1826,17 @@ pub(super) fn silent_where_kept(
     // passes on each armed track.
     let wanted: std::collections::HashSet<_> = ids.iter().copied().collect();
     let found = s.tracks.iter().flat_map(|t| t.playlists.iter().flat_map(|p| &p.clips).filter(|c| wanted.contains(&c.id)).map(move |c| (t.id, c)));
-    for (track, clip) in found {
-        let soundcraft_model::ClipContent::Audio { source, offset } = &clip.content else { continue };
-        let (Some(audio), Some((_, recorded))) = (s.pool.get(*source), inputs.iter().find(|(t, _)| *t == track)) else { continue };
-        let from = usize::try_from(*offset).unwrap_or(0);
-        let to = from.saturating_add(usize::try_from(clip.length).unwrap_or(0));
+    let placed = found.filter(|(track, _)| !takes.iter().any(|(t, _)| t == track)).filter_map(|(track, clip)| match &clip.content {
+        soundcraft_model::ClipContent::Audio { source, offset } => {
+            let from = usize::try_from(*offset).unwrap_or(0);
+            Some((track, *source, from, from.saturating_add(usize::try_from(clip.length).unwrap_or(0))))
+        }
+        _ => None,
+    });
+    // A numbered take's file holds just what the take keeps.
+    let numbered = takes.iter().map(|&(track, source)| (track, source, 0, usize::MAX));
+    for (track, source, from, to) in placed.chain(numbered) {
+        let (Some(audio), Some((_, recorded))) = (s.pool.get(source), inputs.iter().find(|(t, _)| *t == track)) else { continue };
         for (samples, &input) in audio.buffer.channels.iter().zip(recorded).filter(|(_, input)| **input < channels) {
             // A long take plays from its file and the pool holds none of its samples, so there may be a signal in it: only
             // `whole_take`, from the take writer, can name its input, not another clip of the same take that is silent.
@@ -953,6 +1891,13 @@ pub(super) fn age_meters(snap: &mut soundcraft_playback::MeterSnapshot, fresh: b
     }
 }
 
+/// Whether an audio input that went away is closed without a word: it writes no take (`taking`)
+/// and finishes none (`tail`), no track needs it (`wanted`), and the input the configuration
+/// chooses is still `listed` (asked last: it lists the devices).
+fn quiet(taking: bool, tail: bool, wanted: bool, listed: impl FnOnce() -> bool) -> bool {
+    !taking && !tail && !wanted && listed()
+}
+
 /// Open the new device of `cfg` with `open` in place of the one in `slot`, and return it; the caller
 /// stores it, which closes the old one if it is still there.
 ///
@@ -975,15 +1920,58 @@ fn one_driver_per_process(cfg: &soundcraft_playback::AudioConfig) -> bool {
     cfg.system.as_deref().is_some_and(|s| s.eq_ignore_ascii_case("ASIO"))
 }
 
+/// How far a meter falls in `dt` seconds: ~26 dB/s.
+fn release(dt: f32) -> f32 {
+    10f32.powf(-26.0 * dt / 20.0)
+}
+
+/// The inserts of `track` with an open window that are gates, one bit per slot.
+pub(super) fn open_gates(s: &soundcraft_model::Session, windows: &[(TrackId, usize)], track: TrackId) -> u32 {
+    let is_gate = |slot: usize| {
+        let insert = s.track(track).and_then(|t| t.mixer.inserts.get(slot)?.as_ref());
+        insert.is_some_and(|i| i.plugin == "expander_gate")
+    };
+    let slots = windows.iter().filter(|(t, slot)| *t == track && is_gate(*slot)).filter_map(|(_, slot)| u32::try_from(*slot).ok());
+    slots.filter_map(|slot| 1u32.checked_shl(slot)).fold(0, |bits, bit| bits | bit)
+}
+
+/// Fold one reading of each insert into a strip's meter, falling as the strip's own does; `None` is silence. The
+/// reduction of `gates` (one bit per slot) is the least since the last reading, and falls ten times as fast: a gate takes
+/// off the most at rest, and the highest reading or a slow fall would hide that it opened for a short sound.
+pub(super) fn feed_inserts(d: &mut MeterDisplay, reading: Option<&soundcraft_mix::StripMeter>, gates: u32, dt: f32) {
+    let (fall, gate_fall) = (release(dt), release(10.0 * dt));
+    // Below `least`, less than what a window shows, a value is at rest.
+    let feed = |shown: &mut f32, now: f32, least: f32, fall: f32| {
+        let next = if now.is_finite() { now } else { 0.0 }.max(*shown * fall);
+        *shown = if next < least { 0.0 } else { next };
+    };
+    for (slot, (gr, levels)) in d.insert_gr.iter_mut().zip(&mut d.insert_levels).enumerate() {
+        let is_gate = gates.checked_shr(u32::try_from(slot).unwrap_or(u32::MAX)).is_some_and(|bits| bits & 1 == 1);
+        let least = reading.filter(|_| is_gate).and_then(|m| m.insert_least_reduction_db.as_ref());
+        let now = least.or(reading.map(|m| &m.insert_gain_reduction_db)).and_then(|taken| taken.get(slot)).copied().unwrap_or(0.0);
+        feed(gr, now, 0.05, if is_gate { gate_fall } else { fall });
+        let now = reading.and_then(|m| m.insert_levels.get(slot)).copied().unwrap_or_default();
+        for (shown, now) in levels.as_flattened_mut().iter_mut().zip(now.before.into_iter().chain(now.after)) {
+            feed(shown, now, 1e-5, fall);
+        }
+    }
+}
+
 /// Fold one reading into a strip's meter. `peak` is the stereo pair (a mono strip repeats its one
-/// channel), `peaks` every channel of the strip: channels from the third on read from `peaks`.
+/// channel), `peaks` every channel of the strip: channels from the third on read from `peaks`,
+/// and the last bar takes the loudest of the channels that have none of their own.
 pub(super) fn feed_meter(d: &mut MeterDisplay, peak: [f32; 2], peaks: &[f32], gr: f32, dt: f32) {
     // Instant attack, ~26 dB/s release, 2 s peak hold.
-    let fall = 10f32.powf(-26.0 * dt / 20.0);
+    let fall = release(dt);
     // Each channel times its own hold, so activity on one channel cannot keep another's hold up.
     let channels = d.level.iter_mut().zip(&mut d.hold).zip(&mut d.hold_age).enumerate();
     for (c, ((lvl, hold), age)) in channels {
-        let v = if c < 2 { peak.get(c) } else { peaks.get(c) }.copied().filter(|v| v.is_finite()).unwrap_or(0.0);
+        let of = match c {
+            0 | 1 => peak.get(c..=c),
+            _ if c + 1 == METER_BARS => peaks.get(c..),
+            _ => peaks.get(c..=c),
+        };
+        let v = of.unwrap_or_default().iter().copied().filter(|v| v.is_finite()).fold(0.0, f32::max);
         let nv = if v >= *lvl { v } else { (*lvl * fall).max(v) };
         *lvl = if nv < 1e-5 { 0.0 } else { nv };
         if v >= *hold {
@@ -1003,7 +1991,95 @@ pub(super) fn feed_meter(d: &mut MeterDisplay, peak: [f32; 2], peaks: &[f32], gr
 
 #[cfg(test)]
 mod tests {
-    use super::{MeterDisplay, feed_meter};
+    use super::{LowLatency, MeterDisplay, OutputTrouble, Trouble, feed_inserts, feed_meter};
+    use soundcraft_model::{ChannelFormat, Insert, TrackKind};
+
+    /// Puts a plugin that isn't installed on a track, with a player that can't start it.
+    fn add_a_missing_plugin(app: &mut crate::SoundApp) {
+        let track = app.engine.session_mut().add_track(TrackKind::Audio, ChannelFormat::Mono, Some("Vox"));
+        app.engine.session_mut().track_mut(track).unwrap().mixer.inserts[0] = Some(Insert::new("clap:no.such.plugin"));
+        app.player = Some(soundcraft_playback::Player::new(app.engine.session_arc()));
+    }
+
+    const NOT_LOADED: &str = "clap:no.such.plugin on Vox isn't installed or didn't load, so the session plays without it.";
+
+    /// The frame in which a device fails as it did before may be the one that names the plugins of a session.
+    #[test]
+    fn a_device_that_fails_again_is_named_before_the_plugins_that_do_not_play() {
+        let fails: [fn(&mut crate::SoundApp); 2] =
+            [|app| app.input_failed(Trouble::Device("“Mic” is unavailable".into())), |app| app.output_failed(OutputTrouble::Gone, "Speakers")];
+        for fail in fails {
+            let mut app = crate::SoundApp::new(soundcraft_engine::Engine::default(), None, crate::Services::default());
+            fail(&mut app);
+            app.tell_plugin_trouble();
+            let warning = app.ui.status.clone();
+            add_a_missing_plugin(&mut app);
+            fail(&mut app);
+            app.tell_plugin_trouble();
+            let both = format!("{warning} {NOT_LOADED}");
+            assert_eq!((app.ui.status.as_str(), app.ui.announcement.as_str()), (both.as_str(), both.as_str()));
+        }
+    }
+
+    /// MIDI news still doesn't replace what is said about a device with the plugins named behind it, and they stay named
+    /// once the device is back.
+    #[test]
+    fn what_is_said_about_a_device_holds_with_the_plugins_that_do_not_play_after_it() {
+        for problem in ["The audio stopped.", "No audio input: busy"] {
+            let mut app = crate::SoundApp::new(soundcraft_engine::Engine::default(), None, crate::Services::default());
+            app.say_audio_problem(problem.into(), false);
+            add_a_missing_plugin(&mut app);
+            app.tell_plugin_trouble();
+            assert!(app.ui.status.ends_with(NOT_LOADED) && app.shows_audio_problem(), "{}", app.ui.status);
+            let note = LowLatency { direct: true, output: "UFX".into(), input: "UFX".into() }.note();
+            app.show_low_latency_monitoring(Some(LowLatency { direct: true, output: "UFX".into(), input: "UFX".into() }));
+            assert!(app.ui.status.ends_with(&note) && app.shows_audio_problem(), "{}", app.ui.status);
+            app.take_back(problem);
+            assert_eq!(app.ui.status, format!("{NOT_LOADED} {note}"));
+        }
+    }
+
+    /// Low Latency Monitoring's note stands behind them if it is said in the same frame.
+    #[test]
+    fn what_was_said_about_the_plugins_goes_with_their_session_from_in_front_of_the_low_latency_note() {
+        for before in ["", "Opened Song."] {
+            let mut app = crate::SoundApp::new(soundcraft_engine::Engine::default(), None, crate::Services::default());
+            add_a_missing_plugin(&mut app);
+            app.ui.say(before.into());
+            app.tell_plugin_trouble();
+            app.show_low_latency_monitoring(Some(LowLatency { direct: false, output: "Speakers".into(), input: "UFX".into() }));
+            let said = app.ui.status.clone();
+            app.document_replaced();
+            assert!(said.contains(NOT_LOADED), "{said}");
+            assert_eq!(app.ui.status, said.replace(NOT_LOADED, "").replace("  ", " ").trim_start());
+        }
+    }
+
+    /// The message of a Separate that left a locked clip whole goes once a later Separate leaves nothing whole, also
+    /// when Low Latency Monitoring's note was put behind it; the note stays.
+    #[test]
+    fn the_locked_clip_message_of_separate_goes_from_in_front_of_the_low_latency_note() {
+        use soundcraft_model::{ChannelFormat, Clip, SourceId, TrackKind};
+        let mut s = soundcraft_model::Session::default();
+        let t = s.add_track(TrackKind::Audio, ChannelFormat::Mono, None);
+        let mut c = Clip::audio(s.new_clip_id(), "c", SourceId(1), 0, 0, 48_000);
+        c.time_locked = true;
+        let id = c.id;
+        s.track_mut(t).and_then(soundcraft_model::Track::playlist_mut).unwrap().clips.push(c);
+        s.edit.selected_tracks = vec![t];
+        s.edit.selection = soundcraft_time::Range::point(24_000);
+        let mut app = crate::SoundApp::new(soundcraft_engine::Engine::new(s), None, crate::Services::default());
+        app.run("edit.separate", serde_json::json!({})).unwrap();
+        let said = app.ui.status.clone();
+        assert!(said.starts_with("Separate left 1 locked clip whole"), "{said}");
+        app.show_low_latency_monitoring(Some(LowLatency { direct: true, output: "UFX".into(), input: "UFX".into() }));
+        let note = LowLatency { direct: true, output: "UFX".into(), input: "UFX".into() }.note();
+        assert_eq!(app.ui.status, format!("{said} {note}"));
+        app.run("clip.time_lock", serde_json::json!({"clips": [id.0]})).unwrap();
+        assert_eq!(app.run("edit.separate", serde_json::json!({})).unwrap()["separated"], 1);
+        assert_eq!(app.ui.status, note);
+        assert!(app.document_command_status.is_none());
+    }
 
     /// A save can leave out something of its own too, such as an import whose file is gone.
     #[test]
@@ -1016,6 +2092,39 @@ mod tests {
         app.report_settings_not_saved("session.save", &[(vox, 0)], &mut reply);
         for said in [&app.ui.status, reply["warning"].as_str().unwrap()] {
             assert!(said.starts_with("take.wav is gone") && said.contains("on Vox"), "{said}");
+        }
+    }
+
+    /// A drum hit can open a gate and be over between two readings, which then hold both states.
+    #[test]
+    fn a_gate_shows_that_it_opened_between_two_readings() {
+        let mut d = MeterDisplay::default();
+        let (mut reading, mut open) = (soundcraft_mix::StripMeter::default(), soundcraft_mix::StripMeter::default());
+        reading.insert_gain_reduction_db = [40.0; soundcraft_model::INSERT_SLOTS];
+        reading.insert_least_reduction_db = Some(reading.insert_gain_reduction_db);
+        feed_inserts(&mut d, Some(&reading), 0b10, 0.05);
+        let closed = d.insert_gr;
+        open.insert_least_reduction_db = Some(open.insert_gain_reduction_db);
+        reading.accumulate(&open);
+        feed_inserts(&mut d, Some(&reading), 0b10, 0.05);
+        assert!(d.insert_gr[1] < closed[1], "the gate opened");
+        assert_eq!(d.insert_gr[0], closed[0], "a compressor shows the most it took off");
+    }
+
+    #[test]
+    fn unread_settings_are_reported_for_renders_and_presets() {
+        let mut app = crate::SoundApp::new(soundcraft_engine::Engine::default(), None, crate::Services::default());
+        app.run("track.new", serde_json::json!({"name": "Vox"})).unwrap();
+        let vox = app.engine.session().tracks.last().unwrap().id;
+        app.run("mix.insert", serde_json::json!({"track": vox.0, "slot": 0, "plugin": "compressor"})).unwrap();
+        let slots = [(vox, 0)];
+        let warning = app.bounce_settings_warning(&slots).unwrap();
+        for id in ["track.commit", "track.save_preset", "track.bounce", "file.bounce_mix", soundcraft_engine::io::BOUNCE_STEMS_ID] {
+            let mut reply = serde_json::json!({});
+            app.report_settings_not_saved(id, &slots, &mut reply);
+            assert_eq!(reply["unread_plugins"][0]["track"], "Vox", "{id}");
+            assert_eq!(app.ui.status, warning);
+            assert!(app.save_note.is_none());
         }
     }
 
@@ -1034,6 +2143,17 @@ mod tests {
         let c = d.level.get(2).copied().unwrap_or_default();
         assert!(c > 0.0 && c < 0.3, "C falls, not drops: {c}");
         assert_eq!(d.hold.get(2).copied(), Some(0.3));
+    }
+
+    #[test]
+    fn a_strip_with_more_channels_than_bars_shows_the_rest_on_its_last_bar() {
+        let mut d = MeterDisplay::default();
+        let mut peaks = [0.1; 64];
+        peaks[40] = 1.0;
+        feed_meter(&mut d, [0.1, 0.1], &peaks, 0.0, 0.05);
+        assert_eq!(d.level.last(), Some(&1.0));
+        assert!(d.clip, "a clip on a channel without a bar lights the clip light");
+        assert!(d.level.iter().rev().skip(1).all(|v| *v == 0.1));
     }
 
     #[test]
@@ -1131,11 +2251,41 @@ impl LowLatency {
 }
 
 /// Whether a track needs the audio input opened: an audio track (or an aux) that is
-/// record-enabled or input-monitored, or an aux or folder that plays a hardware input. A MIDI or
-/// instrument track listens to MIDI devices, so arming one does not open an audio device or
-/// complain that there is none.
+/// record-enabled or input-monitored ([`takes_audio_input`]), or an aux or folder on a hardware input.
 pub(super) fn wants_audio_input(s: &soundcraft_model::Session) -> bool {
-    s.tracks.iter().any(|t| !t.kind.is_midi() && (t.mixer.input_monitor || t.mixer.record_arm) || soundcraft_mix::plays_live_input(t))
+    s.tracks.iter().any(|t| takes_audio_input(t) && (t.mixer.input_monitor || t.mixer.record_arm) || soundcraft_mix::plays_live_input(t))
+}
+
+/// Whether what a track records and monitors comes from the audio input. A MIDI or instrument
+/// track listens to MIDI devices, and one whose input is a bus or an instrument's output to the mix, so arming either does
+/// not open an audio device or complain that there is none. A basic folder has no audio path, so a
+/// Record or Input Monitor flag a session file left on one opens nothing either.
+pub(super) fn takes_audio_input(t: &soundcraft_model::Track) -> bool {
+    !t.kind.is_midi() && t.kind != soundcraft_model::TrackKind::BasicFolder && !soundcraft_mix::has_mix_input(t)
+}
+
+/// Why a record-enabled track can't record on the input `device`: its input names channels the device lacks, or the
+/// track has more channels than any input path of the device.
+pub(super) fn missing_input_text(m: &soundcraft_engine::io::MissingInput, device: &str) -> String {
+    if m.no_input_fits() {
+        return crate::localized_format!(
+            "“{track}” has {width} channels, but “{device}” has {n} input channel(s). Turn off the track's record enable, or use an input device with more channels.",
+            track = m.track,
+            width = m.width,
+            device = device,
+            n = m.available
+        );
+    }
+    // The channels of one track follow each other.
+    let (first, last) = (m.missing.first().map_or(1, |i| i + 1), m.missing.last().map_or(1, |i| i + 1));
+    let inputs = if first == last { first.to_string() } else { format!("{first}-{last}") };
+    crate::localized_format!(
+        "“{track}” records {inputs}, but “{device}” has {n} input channel(s). Choose another input for the track.",
+        track = m.track,
+        inputs = crate::localized_format!("In {}", inputs),
+        device = device,
+        n = m.available
+    )
 }
 
 /// An output that stopped asking for audio, until a device choice: reported, then reopened by
@@ -1301,7 +2451,7 @@ mod reopen_tests {
 
 #[cfg(test)]
 mod unread_settings_tests {
-    use super::unread_settings_status;
+    use super::{named_plugins, unread_settings_status};
     use serde_json::json;
 
     #[test]
@@ -1311,17 +2461,854 @@ mod unread_settings_tests {
         let effect = soundcraft_dsp::plugins().iter().find(|p| !p.is_instrument).unwrap();
         e.execute("mix.insert", &json!({"track": t, "slot": 2, "plugin": effect.id})).unwrap();
         let track = soundcraft_model::TrackId(t);
-        assert_eq!(unread_settings_status(e.session(), &[]), None);
-        assert_eq!(unread_settings_status(e.session(), &[(track, 0)]), None, "an empty slot has nothing to name");
-        let said = unread_settings_status(e.session(), &[(track, 2)]).unwrap();
+        assert_eq!(unread_settings_status(&named_plugins(e.session(), &[])), None);
+        assert_eq!(unread_settings_status(&named_plugins(e.session(), &[(track, 0)])), None, "an empty slot has nothing to name");
+        let said = unread_settings_status(&named_plugins(e.session(), &[(track, 2)])).unwrap();
         assert!(said.contains(&format!("{} on Voice", effect.name)), "{said}");
     }
 }
 
 #[cfg(test)]
+mod reset_tests {
+    use super::{
+        AUTO_REOPEN_GAP, CLOCK_STOP_NOTICE, OutputTrouble, PendingReopen, ResetSide, idle_recovery_status, input_status,
+        keeps_stop_for_idle_recovery, may_reopen, output_status, reset_reopen_status,
+    };
+    use super::{Opening, opening, reopening};
+    use soundcraft_playback::IdleRecovery;
+    use std::time::{Duration, Instant};
+
+    fn pending(side: ResetSide, recording: bool, playing: bool) -> PendingReopen {
+        PendingReopen { cause: "“Model Mixer ASIO” asked to be reopened".into(), side, recording, playing }
+    }
+
+    /// The automatic reopen after a reset opens the devices as launch, Apply and Reconnect do: the
+    /// input first where it is the output's own device (on two devices, or with no input opened
+    /// first, the player opens alone, as `Player::with_input` decides). Only the output rebuilt
+    /// after a failed input opens none first.
+    #[test]
+    fn a_reset_reopen_opens_the_input_first_as_apply_does() {
+        assert_eq!(reopening(true), Opening::AfterResetInputFirst, "the reset reopen keeps the launch order");
+        assert_eq!(reopening(false), Opening::InputFirst, "Apply and Reconnect");
+        assert_eq!(opening(true, false), Opening::AfterReset, "the output rebuilt after a failed input, after a reset");
+        assert_eq!(opening(false, false), Opening::Plain);
+        let flags = |how: Opening| (how.after_reset(), how.input_first());
+        assert_eq!(flags(reopening(true)), (true, true), "the reset reopen's player opens the input first");
+        assert_eq!(flags(reopening(false)), (false, true));
+        assert_eq!(flags(opening(true, false)), (true, false));
+    }
+
+    #[test]
+    fn a_reset_reopen_that_found_no_output_says_to_reconnect() {
+        // The reopen falls back to the silent clock when no output stream starts: then nothing
+        // plays, and the status line says to reconnect instead of "SoundCraft reopened it.".
+        let idle = pending(ResetSide::Output, false, false);
+        assert_eq!(reset_reopen_status(&idle, true, false, false), "Audio output: “Model Mixer ASIO” asked to be reopened. SoundCraft reopened it.");
+        assert_eq!(
+            reset_reopen_status(&idle, true, true, false),
+            "Audio output: “Model Mixer ASIO” asked to be reopened. Use Reconnect audio device in Setup › Playback Engine."
+        );
+    }
+
+    #[test]
+    fn a_reset_reopen_keeps_what_it_stopped_and_which_side_asked() {
+        assert_eq!(
+            reset_reopen_status(&pending(ResetSide::Output, true, true), true, false, false),
+            "Recording stopped: “Model Mixer ASIO” asked to be reopened. The take is kept up to there. SoundCraft reopened it."
+        );
+        assert_eq!(
+            reset_reopen_status(&pending(ResetSide::Output, false, true), true, false, false),
+            "Playback stopped: “Model Mixer ASIO” asked to be reopened. SoundCraft reopened it."
+        );
+        // An input's reset is not an output problem. Where the input does not open first with the
+        // output (two devices), the reopen leaves it to open with the next record or monitor.
+        let input = reset_reopen_status(&pending(ResetSide::Input, false, false), true, false, false);
+        assert!(input.starts_with("Audio input: “Model Mixer ASIO” asked to be reopened."), "{input}");
+        assert!(!input.contains("SoundCraft reopened it."), "{input}");
+        assert!(input.ends_with("The input opens again when you record or monitor."), "{input}");
+        // Where it opens first with the output, the reopen brought it back: nothing to do.
+        let back = reset_reopen_status(&pending(ResetSide::Input, false, false), true, false, true);
+        assert_eq!(back, "Audio input: “Model Mixer ASIO” asked to be reopened. SoundCraft reopened the device and its input.");
+        let take = reset_reopen_status(&pending(ResetSide::Input, true, true), true, false, false);
+        assert!(take.starts_with("Recording stopped: “Model Mixer ASIO” asked to be reopened. The take is kept up to there."), "{take}");
+    }
+
+    #[test]
+    fn an_idle_recovery_says_whether_the_device_is_back() {
+        // A device that goes away while idle (a Model 12 switched to its USB storage mode, or
+        // unplugged) and comes back is reopened by SoundCraft on its own: the status line says
+        // whether it is back instead of keeping the advice to reconnect.
+        assert_eq!(idle_recovery_status(IdleRecovery::None, "Model Mixer ASIO", None, true), None, "a quiet frame keeps the status");
+        assert_eq!(
+            idle_recovery_status(IdleRecovery::Waiting, "Model Mixer ASIO", None, true).as_deref(),
+            Some("Audio output: “Model Mixer ASIO” is unavailable. SoundCraft reopens it when it is back.")
+        );
+        assert_eq!(
+            idle_recovery_status(IdleRecovery::Reopened, "Model Mixer ASIO", None, true).as_deref(),
+            Some("Audio output: “Model Mixer ASIO” is available again. SoundCraft reopened it.")
+        );
+        // A driver still slow after the reopens allowed in a row is left to the user.
+        assert_eq!(
+            idle_recovery_status(IdleRecovery::GaveUp, "Model Mixer ASIO", None, true).as_deref(),
+            Some(
+                "Audio output: “Model Mixer ASIO” stopped providing audio at its configured rate. Use Reconnect audio device in Setup › Playback Engine."
+            )
+        );
+    }
+
+    #[test]
+    fn an_idle_reopen_of_a_slow_stream_does_not_say_the_device_was_away() {
+        // The stream was open the whole time: no “available again”, and a take a clock failure
+        // stopped is still said to be kept.
+        let quiet = idle_recovery_status(IdleRecovery::ReopenedSlow, "Model Mixer ASIO", None, true).unwrap();
+        assert_eq!(quiet, "Audio output: “Model Mixer ASIO” stopped providing audio at its configured rate. SoundCraft reopened it.");
+        let take = idle_recovery_status(IdleRecovery::ReopenedSlow, "Model Mixer ASIO", Some((true, true)), true).unwrap();
+        assert_eq!(
+            take,
+            "Recording stopped: “Model Mixer ASIO” stopped providing audio at its configured rate. The take is kept up to there. SoundCraft reopened it."
+        );
+        let given_up = idle_recovery_status(IdleRecovery::GaveUp, "Model Mixer ASIO", Some((false, true)), true).unwrap();
+        assert!(given_up.starts_with("Playback stopped: “Model Mixer ASIO” stopped providing audio at its configured rate."), "{given_up}");
+        // A reopen that fails (the device is gone) or finds the device back does not replace the
+        // notice of the stopped take either.
+        let away = idle_recovery_status(IdleRecovery::Waiting, "Model Mixer ASIO", Some((true, true)), true).unwrap();
+        assert_eq!(
+            away,
+            "Recording stopped: “Model Mixer ASIO” is unavailable. The take is kept up to there. SoundCraft reopens it when it is back."
+        );
+        let back = idle_recovery_status(IdleRecovery::Reopened, "Model Mixer ASIO", Some((true, true)), true).unwrap();
+        assert!(back.starts_with("Recording stopped: “Model Mixer ASIO” is available again. The take is kept up to there."), "{back}");
+    }
+
+    #[test]
+    fn a_take_stopped_by_a_stall_or_lost_device_keeps_its_notice_for_idle_recovery() {
+        for trouble in [OutputTrouble::ClockTooSlow, OutputTrouble::Stalled, OutputTrouble::Gone] {
+            assert!(keeps_stop_for_idle_recovery(trouble, true, true), "recording stopped by {trouble:?}");
+            assert!(keeps_stop_for_idle_recovery(trouble, false, true), "playback stopped by {trouble:?}");
+            assert!(!keeps_stop_for_idle_recovery(trouble, false, false), "idle {trouble:?} stopped nothing");
+        }
+        assert!(!keeps_stop_for_idle_recovery(OutputTrouble::Bug, true, true));
+        assert!(!keeps_stop_for_idle_recovery(OutputTrouble::Reset, true, true));
+
+        let mut app = super::SoundApp::new(soundcraft_engine::Engine::default(), None, crate::services::Services::default());
+        assert_eq!(app.note_output_stop(OutputTrouble::Gone, false, false), (false, false));
+        assert!(app.clock_stop.is_none());
+        assert_eq!(app.note_output_stop(OutputTrouble::Bug, true, true), (true, true));
+        assert!(app.clock_stop.is_none());
+        for trouble in [OutputTrouble::ClockTooSlow, OutputTrouble::Stalled, OutputTrouble::Gone] {
+            app.clock_stop = None;
+            assert_eq!(app.note_output_stop(trouble, true, true), (true, true), "{trouble:?}");
+            assert!(app.clock_stop.is_some(), "{trouble:?} records the stopped take");
+        }
+        // A follow-up loss or stall while idle keeps saying the take was kept.
+        assert_eq!(app.note_output_stop(OutputTrouble::Gone, false, false), (true, true));
+        assert_eq!(app.note_output_stop(OutputTrouble::Stalled, false, false), (true, true));
+        app.watch_output();
+        assert!(app.clock_stop.is_some(), "recent stop notice stays while recovery has not settled");
+        app.engine.transport.playing = true;
+        app.watch_output();
+        assert!(app.clock_stop.is_none(), "starting playback again clears the old stop notice");
+        app.engine.transport.playing = false;
+
+        if let Some(old) = Instant::now().checked_sub(CLOCK_STOP_NOTICE + Duration::from_secs(1)) {
+            app.clock_stop = Some((true, true, old));
+            app.watch_output();
+            assert!(app.clock_stop.is_none(), "expired stop notice is cleared");
+        }
+        close(&mut app);
+    }
+
+    /// The output still counts as running then, so nothing would say why playback stopped.
+    #[test]
+    fn a_clock_that_ran_too_slow_stays_on_the_status_line() {
+        let mut app = super::SoundApp::new(soundcraft_engine::Engine::default(), None, crate::services::Services::default());
+        let mut player = soundcraft_playback::Player::new(app.engine.session_arc());
+        player.silent = false;
+        app.player = Some(player);
+        app.output_failed(OutputTrouble::ClockTooSlow, "UFX");
+        let said = app.ui.status.clone();
+        app.watch_output();
+        assert!(said.contains("UFX") && app.ui.status == said, "{said} / {}", app.ui.status);
+        close(&mut app);
+    }
+
+    /// A device lost while no window draws, and replaced by none, is still said when a window is back.
+    #[test]
+    fn a_loss_no_window_drew_is_remembered_until_an_output_runs() {
+        let mut app = super::SoundApp::new(soundcraft_engine::Engine::default(), None, crate::services::Services::default());
+        let mut other = soundcraft_playback::Player::new(app.engine.session_arc());
+        app.player = Some(soundcraft_playback::Player::lost_for_tests(app.engine.session_arc(), "UFX", false));
+        app.watch_output();
+        for silent in [true, false] {
+            other.silent = silent;
+            std::mem::swap(app.player.as_mut().unwrap(), &mut other);
+            app.watch_output();
+            assert_eq!(app.lost_output, silent);
+            std::mem::swap(app.player.as_mut().unwrap(), &mut other);
+        }
+        close(&mut app);
+    }
+
+    #[test]
+    fn only_the_asio_system_drops_the_old_player_before_the_reopen() {
+        use soundcraft_playback::AudioConfig;
+        let on = |system: Option<&str>| super::one_driver_per_process(&AudioConfig { system: system.map(Into::into), ..AudioConfig::default() });
+        assert!(on(Some("ASIO")));
+        assert!(!on(Some("CoreAudio")));
+        assert!(!on(Some("WASAPI")));
+        assert!(!on(None));
+        let silent = soundcraft_playback::Player::new(std::sync::Arc::new(soundcraft_model::Session::default()));
+        assert!(!silent.uses_asio(), "a player on no ASIO device holds no driver");
+        silent.stop();
+    }
+
+    #[test]
+    fn a_reset_is_reopened_automatically_unless_one_was_just_reopened() {
+        let now = Instant::now();
+        assert!(may_reopen(None, now), "the first reset reopens the device");
+        assert!(!may_reopen(Some(now), now), "a device that resets again at once is left to the user");
+        assert!(!may_reopen(Some(now), now + AUTO_REOPEN_GAP - Duration::from_millis(1)));
+        assert!(may_reopen(Some(now), now + AUTO_REOPEN_GAP), "a later reset reopens it again");
+    }
+
+    const REOPENS: &str = "SoundCraft reopens it in a moment.";
+    const LEFT_TO_USER: &str = "Use Reconnect audio device in Setup › Playback Engine.";
+    const CAUSE: &str = "“ASIO4ALL v2” asked to be reopened";
+
+    /// An app whose device reset was just reopened automatically, as `watch_output` does on the
+    /// next frame.
+    fn app_after_an_automatic_reopen() -> super::SoundApp {
+        let mut app = super::SoundApp::new(soundcraft_engine::Engine::default(), None, crate::services::Services::default());
+        assert_eq!(app.reopen_after_reset(CAUSE, ResetSide::Output, false, false), REOPENS);
+        app.watch_output();
+        assert!(app.reopen_pending.is_none(), "the pending reopen is done");
+        app
+    }
+
+    fn close(app: &mut super::SoundApp) {
+        if let Some(p) = app.player.take() {
+            p.stop();
+        }
+    }
+
+    /// The automatic reopen after a device reset opens the player on the session as it is heard: an armed track at
+    /// −20 dB stays at its record level, without its volume lane.
+    #[test]
+    fn a_reset_reopen_hears_an_armed_track_at_its_record_level() {
+        use soundcraft_model::AutoParam;
+        let mut app = super::SoundApp::new(soundcraft_engine::Engine::default(), None, crate::services::Services::default());
+        app.run("track.new", serde_json::json!({"name": "Vox", "kind": "audio", "format": "mono"})).unwrap();
+        let vox = app.engine.session().track_by_name("Vox").unwrap().id;
+        app.engine.session_mut().track_mut(vox).unwrap().lane_mut(&AutoParam::Volume).set_point(0, -3.0);
+        app.run("mix.record_arm", serde_json::json!({"track": vox.0, "value": true})).unwrap();
+        app.run("mix.volume", serde_json::json!({"track": vox.0, "db": -20.0})).unwrap();
+        assert_eq!(app.reopen_after_reset(CAUSE, ResetSide::Output, false, false), REOPENS);
+        app.watch_output();
+        assert!(app.reopen_pending.is_none(), "the pending reopen is done");
+        let s = app.opened_player_session.clone().expect("the reset reopened the player");
+        let tr = s.track(vox).unwrap();
+        assert_eq!((tr.mixer.volume_db, tr.lane(&AutoParam::Volume).is_some()), (-20.0, false));
+        close(&mut app);
+    }
+
+    #[test]
+    fn a_driver_that_resets_again_on_its_own_is_left_to_the_user() {
+        let mut app = app_after_an_automatic_reopen();
+        assert_eq!(app.reopen_after_reset(CAUSE, ResetSide::Output, false, false), LEFT_TO_USER);
+        assert!(app.reopen_pending.is_none(), "no second automatic reopen within the gap");
+        close(&mut app);
+    }
+
+    #[test]
+    fn a_reset_after_a_user_open_is_reopened_automatically() {
+        // ASIO4ALL asks for a reset about 500 ms after an Apply: a user's open ends the guard, so
+        // that reset is reopened automatically even within `AUTO_REOPEN_GAP` of an automatic one.
+        let mut app = app_after_an_automatic_reopen();
+        app.apply_audio_config(app.ui.audio.clone()).unwrap();
+        assert_eq!(app.reopen_after_reset(CAUSE, ResetSide::Output, false, false), REOPENS, "after Apply");
+        app.watch_output();
+
+        app.reconnect_audio();
+        assert_eq!(app.reopen_after_reset(CAUSE, ResetSide::Output, false, false), REOPENS, "after Reconnect");
+        app.watch_output();
+
+        let mut cfg = app.ui.audio.clone();
+        cfg.output = Some("Elsewhere".into());
+        app.apply_audio_config(cfg).unwrap();
+        assert_eq!(app.reopen_after_reset(CAUSE, ResetSide::Output, false, false), REOPENS, "after a device change");
+        app.watch_output();
+
+        // The automatic reopens themselves still count: the driver resetting on its own now is
+        // left to the user.
+        assert_eq!(app.reopen_after_reset(CAUSE, ResetSide::Output, false, false), LEFT_TO_USER);
+        close(&mut app);
+    }
+
+    #[test]
+    fn the_cause_and_the_advice_are_separate_sentences() {
+        let (cause, then) = ("“UFX” asked to be reopened", "SoundCraft reopened it.");
+        assert_eq!(output_status(false, true, true, cause, then), "Playback stopped: “UFX” asked to be reopened. SoundCraft reopened it.");
+        assert_eq!(output_status(false, true, false, cause, then), "Audio output: “UFX” asked to be reopened. SoundCraft reopened it.");
+        assert_eq!(
+            output_status(true, true, true, cause, then),
+            "Recording stopped: “UFX” asked to be reopened. The take is kept up to there. SoundCraft reopened it."
+        );
+        assert_eq!(input_status(false, true, "“Mic In” is unavailable", "Reconnect it."), "Audio input: “Mic In” is unavailable. Reconnect it.");
+        assert_eq!(
+            input_status(true, true, "“Mic In” is unavailable", "Reconnect it."),
+            "Recording stopped: “Mic In” is unavailable. The take is kept up to there. Reconnect it."
+        );
+    }
+}
+
+/// The status line when there is no output device to play on.
+fn output_cannot_open() -> &'static str {
+    crate::localization::text("Audio output: the device cannot be opened. Check it, then use Reconnect audio device in Setup › Playback Engine.")
+}
+
+/// The status line when the input cannot open. The input is not tried again until Reconnect
+/// audio device (or a new device choice). When a shared ASIO capture took the output down
+/// (`output_reopened`), the output was reopened and the transport stopped: say so, and how to try
+/// the input again.
+fn input_failure_status(message: &str, output_reopened: bool, was_playing: bool) -> String {
+    if !output_reopened {
+        return crate::localized_format!("No audio input: {e}", e = message);
+    }
+    let then = crate::localization::text("Use Reconnect audio device in Setup › Playback Engine.");
+    if was_playing {
+        crate::localized_format!("Playback stopped: {cause} {then}", cause = message, then = then)
+    } else {
+        crate::localized_format!("Audio input: {what} {then}", what = message, then = then)
+    }
+}
+
+#[cfg(test)]
 mod audio_input_tests {
-    use super::{LowLatency, wants_audio_input};
+    use super::{LowLatency, input_failure_status, quiet, wants_audio_input};
     use soundcraft_model::{ChannelFormat, Route, Session, TrackKind};
+    use soundcraft_playback::record::Recorder;
+
+    /// An input whose device went away, as an input opened first with the output.
+    fn gone(name: &str) -> Recorder {
+        let mut r = Recorder::detached(name, 48_000, 1);
+        r.opened_first = true;
+        r.lose_for_test();
+        r
+    }
+
+    fn app() -> crate::SoundApp {
+        crate::SoundApp::new(soundcraft_engine::Engine::default(), None, crate::Services::default())
+    }
+
+    /// The input opened first with the output goes away (Apply at another rate, another app
+    /// changing the rate, a driver's reset) while no track is armed or monitored: nobody used it,
+    /// so it is closed without a word and nothing blocks the next record or monitor from opening an
+    /// input (the open itself needs a player, which this test has none of).
+    #[test]
+    fn an_idle_input_that_goes_away_opens_again_on_the_next_record() {
+        let mut app = app();
+        app.adopt_input(Some(gone("Interface")));
+        app.watch_input();
+        assert!(app.recorder.is_none(), "the lost input is closed");
+        assert!(!app.recorder_failed, "nobody used it: the next arm has to open an input");
+        assert_eq!(app.ui.status, "", "nothing to act on: the next record opens an input");
+    }
+
+    /// The tuner listens to the input that opened first with the output and is closed again: the
+    /// input stays open, as it was before the tuner, so the next record or monitor still uses an
+    /// input that runs ahead of the output in each device cycle. An input the tuner opened itself
+    /// closes with it, as before.
+    #[test]
+    fn closing_the_tuner_keeps_an_input_opened_first_with_the_output() {
+        for first in [true, false] {
+            let mut app = app();
+            let mut r = Recorder::detached("Interface", 48_000, 2);
+            r.opened_first = first;
+            app.adopt_input(Some(r));
+            // Opened: the tuner takes the input that is open, and opens none of its own.
+            app.ui.show_tuner = true;
+            app.ensure_input();
+            assert!(!app.tuner_opened_input, "the tuner reuses the open input");
+            assert!(app.recorder.as_ref().unwrap().tune(Some(0)), "the tuner listens to it");
+            // Closed.
+            app.ui.show_tuner = false;
+            app.release_tuner_input();
+            assert_eq!(app.recorder.is_some(), first, "opened first: {first}");
+            if first {
+                assert!(!app.recorder.as_ref().unwrap().tune(None), "the tuner no longer listens");
+                assert!(!app.recorder_failed);
+            }
+        }
+    }
+
+    /// The input that opened first goes away while the tuner listens to it: it was in use, so its
+    /// loss is said, as for an input a track uses, and not closed without a word.
+    #[test]
+    fn an_input_opened_first_that_goes_away_while_the_tuner_listens_is_said() {
+        let mut app = app();
+        app.adopt_input(Some(gone("Interface")));
+        app.ui.show_tuner = true;
+        app.watch_input();
+        assert!(app.recorder.is_none());
+        assert!(app.recorder_failed, "said, as for any input in use");
+        assert_ne!(app.ui.status, "", "the loss is said");
+        // Only the tuner used it: once the tuner is closed, the next record opens an input again.
+        app.ui.show_tuner = false;
+        app.release_tuner_input();
+        assert!(!app.recorder_failed, "what only the tuner met is forgotten with it");
+    }
+
+    /// The tuner shown with an input that opened first with the output and is still to be checked
+    /// against the system default input: the frame checks it, as a record would, so the tuner does
+    /// not listen to another device than the next take records. Checked once while it is shown; the
+    /// first record's own check stays due.
+    #[test]
+    fn the_tuner_checks_an_input_opened_first_against_the_default_input() {
+        let mut app = app();
+        let mut r = Recorder::detached("Interface", 48_000, 2);
+        r.opened_first = true;
+        app.adopt_input(Some(r));
+        assert!(!app.input_wanted_now(), "nothing asks");
+        app.ui.show_tuner = true;
+        assert!(app.input_wanted_now(), "the tuner asks for the check");
+        app.ensure_input();
+        assert!(app.default_input_unchecked, "the record's check is not the tuner's");
+        assert!(!app.input_wanted_now(), "once");
+    }
+
+    /// The tuner is opened and closed before the first track is armed, and the system default
+    /// microphone is changed in between: the first record or monitor still finds the input moved
+    /// and opens the default of that moment. The tuner's own look is not the record's check.
+    #[test]
+    fn a_default_input_change_between_closing_the_tuner_and_the_first_arm_is_found() {
+        let (stays, moves) = (|_: &Recorder, _: &soundcraft_playback::AudioConfig| false, |_: &Recorder, _: &soundcraft_playback::AudioConfig| true);
+        let mut app = app();
+        let mut r = Recorder::detached("Interface", 48_000, 2);
+        r.opened_first = true;
+        app.adopt_input(Some(r));
+        // The tuner is shown: the default is still the input's.
+        app.ui.show_tuner = true;
+        app.recheck_default_input_with(stays);
+        assert!(app.recorder.is_some() && app.default_input_unchecked, "the tuner's look leaves the record's check due");
+        // Shown again later, it looks again; the record's check is still due.
+        app.ui.show_tuner = false;
+        app.release_tuner_input();
+        assert!(app.recorder.is_some(), "an input opened first stays with the tuner closed");
+        app.ui.show_tuner = true;
+        assert!(app.input_wanted_now(), "a tuner shown anew looks again");
+        app.ui.show_tuner = false;
+        // The system default changes, then the first track is armed.
+        let s = app.engine.session_mut();
+        let id = s.add_track(TrackKind::Audio, ChannelFormat::Mono, None);
+        s.track_mut(id).unwrap().mixer.record_arm = true;
+        app.recheck_default_input_with(moves);
+        assert!(app.recorder.is_none(), "the first arm reopens the input on the default of the moment");
+        assert!(!app.default_input_unchecked, "nothing is left to check");
+    }
+
+    /// A track armed while the tuner is shown and has looked already: the record's check is its own.
+    #[test]
+    fn a_track_armed_while_the_tuner_is_shown_still_checks_the_default_input() {
+        let mut app = app();
+        let mut r = Recorder::detached("Interface", 48_000, 2);
+        r.opened_first = true;
+        app.adopt_input(Some(r));
+        app.ui.show_tuner = true;
+        app.recheck_default_input_with(|_, _| false);
+        let s = app.engine.session_mut();
+        let id = s.add_track(TrackKind::Audio, ChannelFormat::Mono, None);
+        s.track_mut(id).unwrap().mixer.record_arm = true;
+        app.recheck_default_input_with(|_, _| true);
+        assert!(app.recorder.is_none(), "the armed track's check found the move");
+    }
+
+    /// The tuner alone finding the default moved replaces the input it listens to: what opens next
+    /// is the default of that moment, so nothing is left to check.
+    #[test]
+    fn the_tuner_finding_the_default_input_moved_leaves_no_check_due() {
+        let mut app = app();
+        let mut r = Recorder::detached("Interface", 48_000, 2);
+        r.opened_first = true;
+        app.adopt_input(Some(r));
+        app.ui.show_tuner = true;
+        app.recheck_default_input_with(|_, _| true);
+        assert!(app.recorder.is_none());
+        assert!(!app.default_input_unchecked);
+    }
+
+    /// An input taken up from the player replaces the one the tuner opened: closing the tuner then
+    /// leaves it open.
+    #[test]
+    fn an_input_taken_up_from_the_player_is_not_the_tuners() {
+        let mut app = app();
+        (app.tuner_opened_input, app.tuner_only_input) = (true, true);
+        let mut r = Recorder::detached("Interface", 48_000, 2);
+        r.opened_first = true;
+        app.adopt_input(Some(r));
+        assert!(!app.tuner_opened_input && !app.tuner_only_input);
+        app.release_tuner_input();
+        assert!(app.recorder.is_some());
+    }
+
+    /// The input opened first with the output asks to be reopened (Core Audio reports another
+    /// app's rate change so, and a driver's reset) while no track is armed or monitored: closed
+    /// without a word, as when it goes away, and the devices are not reopened for it (an output
+    /// that needs it asks on its own): nothing was lost, and no reopen loop can start from an input
+    /// nobody uses.
+    #[test]
+    fn an_idle_input_opened_first_that_asks_to_be_reopened_is_closed_without_a_reopen() {
+        let mut app = app();
+        let mut r = Recorder::detached("Interface", 48_000, 1);
+        r.opened_first = true;
+        r.reset_for_test();
+        app.adopt_input(Some(r));
+        app.watch_input();
+        assert!(app.recorder.is_none(), "the input is closed");
+        assert!(!app.recorder_failed, "nobody used it: the next arm opens an input");
+        assert!(app.reopen_pending.is_none(), "no reopen of the devices for an unused input");
+        assert_eq!(app.ui.status, "", "nothing to act on");
+    }
+
+    /// An armed track's input that asks to be reopened still reopens the devices, as on `main`.
+    #[test]
+    fn a_used_input_that_asks_to_be_reopened_still_reopens_the_devices() {
+        let mut app = app();
+        let s = app.engine.session_mut();
+        let id = s.add_track(TrackKind::Audio, ChannelFormat::Mono, None);
+        s.track_mut(id).unwrap().mixer.record_arm = true;
+        let mut r = Recorder::detached("Interface", 48_000, 1);
+        r.opened_first = true;
+        r.reset_for_test();
+        app.adopt_input(Some(r));
+        app.watch_input();
+        assert!(app.recorder.is_none());
+        assert!(app.reopen_pending.is_some(), "the reset reopens the devices: {}", app.ui.status);
+    }
+
+    /// An input opened first that is lost during a take is reported at once, as any input in use.
+    #[test]
+    fn an_input_opened_first_lost_during_a_take_is_reported() {
+        let mut app = app();
+        app.adopt_input(Some(gone("Interface")));
+        app.engine.transport.recording = true;
+        app.engine.transport.playing = true;
+        app.watch_input();
+        assert!(app.recorder.is_none() && app.recorder_failed);
+        assert!(app.ui.status.starts_with("Recording stopped:"), "{}", app.ui.status);
+    }
+
+    /// A MIDI-only pass records without the audio input: losing the unused input does not stop it.
+    #[test]
+    fn a_midi_only_pass_goes_on_when_the_unused_input_goes_away() {
+        let mut app = app();
+        let s = app.engine.session_mut();
+        let keys = s.add_track(TrackKind::Midi, ChannelFormat::Stereo, None);
+        s.track_mut(keys).unwrap().mixer.record_arm = true;
+        app.adopt_input(Some(gone("Interface")));
+        app.engine.transport.recording = true;
+        app.engine.transport.playing = true;
+        app.take_plan = Some(soundcraft_engine::io::Recording {
+            start: 0,
+            pass: None,
+            punch: None,
+            placement_offset: 0,
+            record_offset: 0,
+            rate: 48_000,
+            takes: Vec::new(),
+            new_playlists: false,
+            placed: Vec::new(),
+        });
+        app.watch_input();
+        assert!(app.engine.transport.recording, "the MIDI take goes on: {}", app.ui.status);
+        assert!(app.recorder.is_none(), "the lost input is closed");
+    }
+
+    /// An input chosen by name that is no longer there (unplugged) while unused is said, as before:
+    /// opened again on the next arm it would be the system default in its place.
+    #[test]
+    fn a_chosen_input_that_is_gone_while_unused_is_said() {
+        let mut app = app();
+        app.ui.audio.input = Some("No Such Mic (test)".into());
+        app.adopt_input(Some(gone("No Such Mic (test)")));
+        app.watch_input();
+        assert!(app.recorder.is_none());
+        assert!(app.recorder_failed, "the next arm must not open the default in its place");
+        assert!(app.ui.status.starts_with("Audio input:"), "{}", app.ui.status);
+    }
+
+    /// An armed track did use the input: losing it is said, and waits for Reconnect, as before.
+    #[test]
+    fn a_used_input_that_goes_away_still_asks_for_reconnect() {
+        let mut app = app();
+        let s = app.engine.session_mut();
+        let id = s.add_track(TrackKind::Audio, ChannelFormat::Mono, None);
+        s.track_mut(id).unwrap().mixer.record_arm = true;
+        app.adopt_input(Some(gone("Interface")));
+        app.watch_input();
+        assert!(app.recorder.is_none());
+        assert!(app.recorder_failed, "an armed track's input waits for Reconnect");
+        assert!(app.ui.status.starts_with("Audio input:"), "{}", app.ui.status);
+    }
+
+    /// An input a record or monitor opened (not opened first with the output) that goes away is
+    /// said and waits for Reconnect, as before: an input lost again after it reopened does not
+    /// reopen in a loop.
+    #[test]
+    fn an_input_opened_by_a_record_that_goes_away_is_said() {
+        let mut app = app();
+        let mut r = gone("Interface");
+        r.opened_first = false;
+        app.recorder = Some(r);
+        app.watch_input();
+        assert!(app.recorder.is_none());
+        assert!(app.recorder_failed, "{}", app.ui.status);
+        assert!(app.ui.status.starts_with("Audio input:"), "{}", app.ui.status);
+    }
+
+    #[test]
+    fn only_an_input_nobody_uses_is_closed_without_a_word() {
+        let listed = || true;
+        assert!(quiet(false, false, false, listed));
+        assert!(!quiet(true, false, false, listed), "it writes a take");
+        assert!(!quiet(false, true, false, listed), "a punch's tail takes in");
+        assert!(!quiet(false, false, true, listed), "a track is armed or monitored");
+        assert!(!quiet(false, false, false, || false), "the chosen input is gone: the default would open in its place");
+        assert!(!quiet(true, false, false, || panic!("devices listed although the input is in use")));
+    }
+
+    /// The input opened first is checked against the system default once, at the first record or
+    /// monitor; an input of unknown identity is not taken for another device. (Whether it reopens
+    /// is `Recorder::default_input_moved`'s.)
+    #[test]
+    fn the_default_input_is_checked_once_at_the_first_record_or_monitor() {
+        let mut app = app();
+        app.adopt_input(Some(Recorder::detached("Interface", 48_000, 1)));
+        assert!(app.default_input_unchecked, "opened with the output");
+        let s = app.engine.session_mut();
+        let id = s.add_track(TrackKind::Audio, ChannelFormat::Mono, None);
+        s.track_mut(id).unwrap().mixer.record_arm = true;
+        app.ensure_input();
+        assert!(!app.default_input_unchecked, "checked at the first record or monitor");
+        assert!(app.recorder.is_some(), "an input of unknown identity is not taken for another device");
+        app.adopt_input(None);
+        assert!(!app.default_input_unchecked, "nothing opened with the output");
+    }
+
+    /// Back at a rate the input had not opened at (Windows 11, RME native ASIO), the input recorded
+    /// but the status line still said "Cannot record: no audio input device". An input that opens
+    /// clears it; a newer status stays.
+    #[test]
+    fn an_input_that_opens_clears_the_cannot_record_it_caused() {
+        let mut app = app();
+        app.input_problem = Some("Cannot record: no audio input device".into());
+        app.ui.status = "Cannot record: no audio input device".into();
+        app.adopt_input(Some(Recorder::detached("Interface", 48_000, 1)));
+        assert_eq!(app.ui.status, "", "the input is there now");
+        app.input_problem = Some("Cannot record: no audio input device".into());
+        app.ui.status = "Saved".into();
+        app.input_back();
+        assert_eq!(app.ui.status, "Saved", "a newer status stays");
+    }
+    use soundcraft_playback::record::InputOpenError;
+
+    /// A shared ASIO capture that fails reopens the output and stops the transport; the input is
+    /// tried again only on Reconnect audio device, so the status says both.
+    #[test]
+    fn a_failed_shared_capture_says_playback_stopped_and_how_to_retry() {
+        let reconnect = "Use Reconnect audio device in Setup › Playback Engine.";
+        let playing = input_failure_status("duplex build refused", true, true);
+        assert!(playing.starts_with("Playback stopped: duplex build refused"), "{playing}");
+        assert!(playing.ends_with(reconnect), "{playing}");
+        let stopped = input_failure_status("duplex build refused", true, false);
+        assert!(stopped.starts_with("Audio input: duplex build refused"), "{stopped}");
+        assert!(stopped.ends_with(reconnect), "{stopped}");
+        assert_eq!(input_failure_status("no audio input device", false, true), "No audio input: no audio input device");
+    }
+
+    /// The output reopened after a failed shared capture is the one the engine asks for plugin text
+    /// and values, as after Apply and Reconnect.
+    #[test]
+    fn the_output_reopened_after_a_failed_shared_capture_is_the_engines_plugin_source() {
+        let engine = soundcraft_engine::Engine::default();
+        let player = soundcraft_playback::Player::new(engine.session_arc());
+        let mut app = crate::SoundApp::new(engine, Some(player), crate::Services::default());
+        // Nothing installed now, so only the reopen can install a source.
+        app.engine.set_live_plugins(None);
+        app.input_open_failed(&InputOpenError { message: "duplex build refused".into(), rebuild_output: true }, |app| app.reopen_output(false));
+        assert!(app.engine.has_live_plugins(), "the reopened player is the engine's plugin source");
+    }
+
+    /// The output a failed shared ASIO capture took down is reopened where the transport was, with
+    /// the transport stopped; a capture that failed on its own leaves the output alone.
+    #[test]
+    fn a_shared_capture_that_took_the_output_down_reopens_it_where_it_was() {
+        let engine = soundcraft_engine::Engine::default();
+        let player = soundcraft_playback::Player::new(engine.session_arc());
+        let mut app = crate::SoundApp::new(engine, Some(player), crate::Services::default());
+        let mark = |app: &mut crate::SoundApp| app.player.as_mut().unwrap().device_name = "the player before".into();
+        let name = |app: &crate::SoundApp| app.player.as_ref().unwrap().device_name.clone();
+        app.engine.execute("edit.select", &serde_json::json!({"start": 96_000, "end": 96_000})).unwrap();
+        mark(&mut app);
+        app.input_open_failed(&InputOpenError { message: "no input".into(), rebuild_output: false }, |app| app.reopen_output(false));
+        assert_eq!(name(&app), "the player before", "an input that failed alone keeps the output");
+        app.recorder_failed = false;
+        app.input_open_failed(&InputOpenError { message: "duplex build refused".into(), rebuild_output: true }, |app| app.reopen_output(false));
+        assert_ne!(name(&app), "the player before", "the output is reopened");
+        assert_eq!(app.player.as_ref().unwrap().position(), 96_000, "where the transport was");
+        assert!(app.recorder_failed, "the input waits for Reconnect audio device");
+        // While playing: the transport stops.
+        app.recorder_failed = false;
+        app.engine.execute("transport.play", &serde_json::json!({})).unwrap();
+        app.handle_transport(1.0 / 60.0);
+        assert!(app.is_playing());
+        mark(&mut app);
+        app.input_open_failed(&InputOpenError { message: "duplex build refused".into(), rebuild_output: true }, |app| app.reopen_output(false));
+        assert_ne!(name(&app), "the player before");
+        assert!(!app.is_playing(), "the transport stops");
+        assert!(app.ui.status.starts_with("Playback stopped"), "{}", app.ui.status);
+        app.player.as_ref().unwrap().stop();
+    }
+
+    /// A failed shared ASIO capture that only the tuner asked for still waits for Reconnect audio device: closing the
+    /// tuner doesn't forget it, so opening the tuner again or arming a track doesn't take the output down again.
+    #[test]
+    fn a_failed_shared_capture_the_tuner_asked_for_waits_for_reconnect() {
+        let engine = soundcraft_engine::Engine::default();
+        let player = soundcraft_playback::Player::new(engine.session_arc());
+        let mut app = crate::SoundApp::new(engine, Some(player), crate::Services::default());
+        (app.tuner_opened_input, app.tuner_only_input) = (true, true);
+        app.input_open_failed(&InputOpenError { message: "duplex build refused".into(), rebuild_output: true }, |app| app.reopen_output(false));
+        assert!(app.recorder_failed);
+        app.release_tuner_input();
+        assert!(app.recorder_failed, "closing the tuner keeps the failure");
+        assert!(!app.tuner_only_input, "and a track that arms later doesn't forget it either");
+        // A failure that took nothing down stays the tuner's own, as before.
+        app.recorder_failed = false;
+        app.tuner_only_input = true;
+        app.input_open_failed(&InputOpenError { message: "no input".into(), rebuild_output: false }, |app| app.reopen_output(false));
+        app.release_tuner_input();
+        assert!(!app.recorder_failed);
+    }
+
+    /// Shows frames until the output that had not answered has, or can't be opened.
+    fn wait_for_output(app: &mut crate::SoundApp) {
+        let start = std::time::Instant::now();
+        while app.player.as_ref().unwrap().output_pending() && start.elapsed() < std::time::Duration::from_secs(5) {
+            app.await_output();
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        assert!(!app.player.as_ref().unwrap().output_pending(), "the output has answered");
+    }
+
+    /// The output a failed shared ASIO capture took down can take longer than the time limit to
+    /// reopen. Taking up its late answer must not try the input again: it would fail again and
+    /// take the output down once more, over and over. On another audio system the input can't take
+    /// the output down, and may be there by now as well: it is tried again.
+    #[test]
+    fn an_output_that_answers_late_retries_a_failed_input_except_on_asio() {
+        for (system, still_failed) in [("ASIO", true), ("WASAPI", false)] {
+            let engine = soundcraft_engine::Engine::default();
+            let (answer, answered) = std::sync::mpsc::channel();
+            let player = soundcraft_playback::Player::waiting_for_output(engine.session_arc(), answered);
+            let mut app = crate::SoundApp::new(engine, Some(player), crate::Services::default());
+            app.ui.audio.system = Some(system.into());
+            app.recorder_failed = true;
+            answer.send(true).unwrap();
+            wait_for_output(&mut app);
+            assert_eq!(app.player.as_ref().unwrap().device_name, "Late device", "the late output is taken up");
+            assert_eq!(app.recorder_failed, still_failed, "{system}: the input waits for Reconnect audio device");
+            assert_eq!(app.ui.status.contains("Reconnect audio device"), still_failed, "and the user is told: {}", app.ui.status);
+        }
+    }
+
+    /// A pass that records only MIDI runs without the audio input. Arming an audio track meanwhile opens it, and a
+    /// shared ASIO capture that fails then ends the pass: the status says that a recording stopped, not just playback.
+    #[test]
+    fn a_shared_capture_that_ends_a_midi_recording_says_the_recording_stopped() {
+        let engine = soundcraft_engine::Engine::default();
+        let player = soundcraft_playback::Player::new(engine.session_arc());
+        let mut app = crate::SoundApp::new(engine, Some(player), crate::Services::default());
+        app.engine.execute("transport.play", &serde_json::json!({})).unwrap();
+        app.handle_transport(1.0 / 60.0);
+        app.engine.transport.recording = true;
+        app.input_open_failed(&InputOpenError { message: "duplex build refused".into(), rebuild_output: true }, |app| app.reopen_output(false));
+        assert!(!app.engine.transport.recording && !app.is_playing());
+        assert!(app.ui.status.starts_with("Recording stopped: duplex build refused"), "{}", app.ui.status);
+        assert!(app.ui.status.contains("The take is kept"), "{}", app.ui.status);
+    }
+
+    /// An output that can't be reopened at once leaves the silent clock with nothing pending: the status says that
+    /// there is no output, not only that the input failed.
+    #[test]
+    fn a_failed_shared_capture_says_when_the_output_is_gone_too() {
+        let engine = soundcraft_engine::Engine::default();
+        let player = soundcraft_playback::Player::new(engine.session_arc());
+        let mut app = crate::SoundApp::new(engine, Some(player), crate::Services::default());
+        app.input_open_failed(&InputOpenError { message: "duplex build refused".into(), rebuild_output: true }, |app| {
+            let (answer, answered) = std::sync::mpsc::channel();
+            let player = soundcraft_playback::Player::waiting_for_output(app.engine.session_arc(), answered);
+            answer.send(false).unwrap();
+            while player.output_pending() {
+                assert!(player.late_output(app.engine.session_arc(), app.engine.state_generations()).is_none());
+            }
+            player
+        });
+        assert!(app.player.as_ref().unwrap().silent);
+        assert!(app.ui.status.starts_with("Audio input: duplex build refused"), "{}", app.ui.status);
+        assert!(app.ui.status.contains("cannot be opened"), "{}", app.ui.status);
+    }
+
+    /// A shared ASIO capture that fails, and then an output that can't be reopened either: the
+    /// transport is stopped where it was, the status says that there is no output and how to get it
+    /// back, neither device is tried over and over, and Play still runs, silently.
+    #[test]
+    fn a_failed_shared_capture_whose_output_does_not_come_back_leaves_a_working_silent_transport() {
+        let engine = soundcraft_engine::Engine::default();
+        let player = soundcraft_playback::Player::new(engine.session_arc());
+        let mut app = crate::SoundApp::new(engine, Some(player), crate::Services::default());
+        app.ui.audio.system = Some("ASIO".into());
+        app.engine.execute("edit.select", &serde_json::json!({"start": 96_000, "end": 96_000})).unwrap();
+        app.engine.execute("transport.play", &serde_json::json!({})).unwrap();
+        app.handle_transport(1.0 / 60.0);
+        assert!(app.is_playing());
+        let (answer, answered) = std::sync::mpsc::channel();
+        let failed = InputOpenError { message: "duplex build refused".into(), rebuild_output: true };
+        app.input_open_failed(&failed, |app| soundcraft_playback::Player::waiting_for_output(app.engine.session_arc(), answered));
+        answer.send(false).unwrap();
+        wait_for_output(&mut app);
+        let player = app.player.as_ref().unwrap();
+        assert!(player.silent && !app.is_playing(), "stopped, with no output");
+        assert!(player.position() >= 96_000, "where the transport was");
+        assert!(app.ui.status.contains("cannot be opened") && app.ui.status.contains("Reconnect audio device"), "{}", app.ui.status);
+        let said = app.ui.status.clone();
+        app.ensure_input();
+        assert!(app.recorder.is_none() && app.recorder_failed, "the input waits for Reconnect audio device");
+        assert_eq!(app.ui.status, said, "and isn't tried again meanwhile");
+        app.engine.execute("transport.play", &serde_json::json!({})).unwrap();
+        app.handle_transport(1.0 / 60.0);
+        assert!(app.is_playing(), "the silent clock runs");
+        app.player.as_ref().unwrap().stop();
+    }
+
+    /// A track on a channel the input lacks is refused with the reason.
+    #[test]
+    fn a_track_on_a_missing_channel_is_refused_with_the_reason() {
+        let m = soundcraft_engine::io::MissingInput { track: "Gtr".into(), missing: vec![2, 3], available: 2, width: 2 };
+        let text = super::missing_input_text(&m, "UFX");
+        assert!(text.starts_with("“Gtr” records In 3-4, but “UFX” has 2 input channel(s)."), "{text}");
+    }
+
+    /// No input of a two-channel device fits a 5.1 track, so the refusal doesn't ask for another one. A one-channel
+    /// input does record such a track, from In 1.
+    #[test]
+    fn a_track_wider_than_the_input_is_not_told_to_choose_another() {
+        let mut m = soundcraft_engine::io::MissingInput { track: "Room".into(), missing: vec![2, 3, 4, 5], available: 2, width: 6 };
+        let text = super::missing_input_text(&m, "UFX");
+        assert!(text.contains("record enable") && !text.contains("Choose another input"), "{text}");
+        m.available = 1;
+        let text = super::missing_input_text(&m, "UFX");
+        assert!(text.contains("Choose another input"), "{text}");
+    }
 
     /// Low Latency Monitoring can leave a monitored track silent, or do nothing at all: the status line says which, and
     /// stops saying it once the option is off, without wiping anything said since.
@@ -1370,6 +3357,35 @@ mod audio_input_tests {
         assert!(wants_audio_input(&s));
     }
 
+    /// It listens to the mix.
+    #[test]
+    fn an_audio_track_whose_input_is_a_bus_does_not_ask_for_the_audio_input() {
+        let mut s = Session::default();
+        let vox = s.add_track(TrackKind::Audio, ChannelFormat::Stereo, None);
+        let bus = s.add_bus("Mix", ChannelFormat::Stereo);
+        let mixer = &mut s.track_mut(vox).unwrap().mixer;
+        (mixer.record_arm, mixer.input_monitor) = (true, true);
+        assert!(wants_audio_input(&s));
+        s.track_mut(vox).unwrap().mixer.input = Route::Bus(bus);
+        assert!(!wants_audio_input(&s));
+    }
+
+    /// A basic folder has no audio path: Record or Input Monitor left on one (as a session file
+    /// may) does not open the audio input, while its armed audio member still does.
+    #[test]
+    fn an_armed_or_monitored_basic_folder_does_not_ask_for_the_audio_input() {
+        let mut s = Session::default();
+        let drums = s.add_track(TrackKind::BasicFolder, ChannelFormat::Stereo, Some("Drums"));
+        let kick = s.add_track(TrackKind::Audio, ChannelFormat::Mono, Some("Kick"));
+        s.track_mut(kick).unwrap().folder = Some(drums);
+        let folder = s.track_mut(drums).unwrap();
+        folder.mixer.record_arm = true;
+        folder.mixer.input_monitor = true;
+        assert!(!wants_audio_input(&s), "an armed, monitored basic folder records and hears nothing");
+        s.track_mut(kick).unwrap().mixer.record_arm = true;
+        assert!(wants_audio_input(&s), "its armed audio member still opens the input");
+    }
+
     #[test]
     fn an_aux_or_folder_on_a_hardware_input_asks_for_the_audio_input() {
         for kind in [TrackKind::Aux, TrackKind::Folder] {
@@ -1383,6 +3399,127 @@ mod audio_input_tests {
             s.track_mut(t).unwrap().inactive = true;
             assert!(!wants_audio_input(&s), "an inactive {kind:?} plays nothing");
         }
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    fn wait_for_width(width: &mut super::InputWidth, expected: Option<usize>) {
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
+        while width.poll() != expected && std::time::Instant::now() < deadline {
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        assert_eq!(width.poll(), expected);
+    }
+
+    /// Probing the input width runs off the caller's thread, never spawns a second probe while one
+    /// is stalled, and caches the answer once it arrives.
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn input_width_probe_never_blocks_and_caches_off_thread() {
+        use std::sync::{
+            Arc,
+            atomic::{AtomicUsize, Ordering},
+            mpsc,
+        };
+        let cfg = soundcraft_playback::AudioConfig::default();
+        let mut width = super::InputWidth::default();
+        let calls = Arc::new(AtomicUsize::new(0));
+        let (release_tx, release_rx) = mpsc::channel();
+        let (started_tx, started_rx) = mpsc::channel();
+        let calls_first = Arc::clone(&calls);
+        assert_eq!(
+            width.get_or_probe(&cfg, move |_| {
+                calls_first.fetch_add(1, Ordering::SeqCst);
+                let _ = started_tx.send(());
+                (release_rx.recv().unwrap(), Vec::new())
+            }),
+            None
+        );
+        started_rx.recv_timeout(std::time::Duration::from_secs(2)).unwrap();
+        // A second request while the first is stalled returns immediately without spawning another thread.
+        let calls_second = Arc::clone(&calls);
+        assert_eq!(
+            width.get_or_probe(&cfg, move |_| {
+                calls_second.fetch_add(1, Ordering::SeqCst);
+                (9, Vec::new())
+            }),
+            None
+        );
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
+        release_tx.send(1).unwrap();
+        wait_for_width(&mut width, Some(1));
+        let calls_third = Arc::clone(&calls);
+        assert_eq!(
+            width.get_or_probe(&cfg, move |_| {
+                calls_third.fetch_add(1, Ordering::SeqCst);
+                (4, Vec::new())
+            }),
+            Some(1)
+        );
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
+    }
+
+    /// Replacing the player (`reset`) discards an in-flight answer from the old device so the next
+    /// request probes afresh once that thread ends.
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn input_width_reset_discards_stale_probe_result() {
+        use std::sync::mpsc;
+        let cfg = soundcraft_playback::AudioConfig::default();
+        let mut width = super::InputWidth::default();
+        let (old_tx, old_rx) = mpsc::channel();
+        let (started_tx, started_rx) = mpsc::channel();
+        assert_eq!(
+            width.get_or_probe(&cfg, move |_| {
+                let _ = started_tx.send(());
+                (old_rx.recv().unwrap(), Vec::new())
+            }),
+            None
+        );
+        started_rx.recv_timeout(std::time::Duration::from_secs(2)).unwrap();
+        width.reset();
+        // Release the old device's answer; it must be discarded.
+        old_tx.send(2).unwrap();
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
+        while width.in_flight.is_some() && std::time::Instant::now() < deadline {
+            assert_eq!(width.poll(), None);
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        assert!(width.in_flight.is_none());
+        assert_eq!(width.poll(), None);
+        // The next request probes the new device and keeps its answer.
+        assert_eq!(width.get_or_probe(&cfg, |_| (1, Vec::new())), None);
+        wait_for_width(&mut width, Some(1));
+    }
+
+    /// Opening or running a session without creating an audio track never starts an input probe;
+    /// `track.new` reads the open recorder for audio tracks without spawning a probe and leaves
+    /// `device_inputs` untouched for MIDI tracks.
+    #[test]
+    fn input_width_is_not_probed_until_needed_and_applies_only_to_audio_tracks() {
+        let mut app = crate::SoundApp::new(soundcraft_engine::Engine::default(), None, crate::Services::default());
+        let ctx = egui::Context::default();
+        let mut output = ctx.run_ui(egui::RawInput::default(), |ui| app.logic(&ui.ctx().clone()));
+        output.textures_delta.clear();
+        assert!(app.input_width.known.is_none());
+        #[cfg(not(target_arch = "wasm32"))]
+        assert!(app.input_width.in_flight.is_none());
+        app.run("track.new", serde_json::json!({"kind": "midi", "name": "Keys"})).unwrap();
+        assert_eq!(app.engine.device_inputs, None);
+        #[cfg(not(target_arch = "wasm32"))]
+        assert!(app.input_width.in_flight.is_none());
+        // With an open 1-channel recorder, audio tracks use its width immediately without probing,
+        // so both mono audio tracks stay on In 1.
+        app.recorder = Some(soundcraft_playback::record::Recorder::detached("Mic", 48_000, 1));
+        app.run("track.new", serde_json::json!({"name": "Vox"})).unwrap();
+        app.run("track.new", serde_json::json!({"name": "Gtr"})).unwrap();
+        assert_eq!(app.engine.device_inputs, Some(1));
+        #[cfg(not(target_arch = "wasm32"))]
+        assert!(app.input_width.in_flight.is_none());
+        let audio_inputs: Vec<_> = app.engine.session().tracks.iter().filter(|t| t.kind == TrackKind::Audio).map(|t| t.mixer.input.clone()).collect();
+        assert_eq!(audio_inputs, vec![Route::Hardware("In 1".into()), Route::Hardware("In 1".into())]);
+        app.engine.device_inputs = None;
+        app.run("track.new", serde_json::json!({"kind": "midi", "name": "Synth"})).unwrap();
+        assert_eq!(app.engine.device_inputs, None);
     }
 }
 
@@ -1539,6 +3676,31 @@ mod signal_tests {
         assert_eq!(app.signal.heard, Some(OpenInput { system: app.ui.audio.system.clone(), device: DEV.into(), rate: dead }));
     }
 
+    /// An input opened first with the output, at launch, is open whether or not anything uses it:
+    /// zeros from it say nothing to a user who only plays back, until a record or the tuner uses it.
+    #[test]
+    fn an_input_opened_first_that_nothing_uses_says_nothing_about_silence() {
+        let mut app = app();
+        let mut r = zeros(48_000, 1.0);
+        r.opened_first = true;
+        app.recorder = Some(r);
+        app.watch_signal();
+        assert_eq!(app.ui.status, "", "nothing uses the input");
+        app.ui.show_tuner = true;
+        app.watch_signal();
+        assert!(app.ui.status.contains("delivers only silence"), "the tuner uses it: {}", app.ui.status);
+        // Recording uses it too, and an input that opened later is always said.
+        for (first, recording, said) in [(true, true, true), (false, false, true)] {
+            let mut other = super::SoundApp::new(soundcraft_engine::Engine::default(), None, crate::services::Services::default());
+            let mut r = zeros(48_000, 1.0);
+            r.opened_first = first;
+            other.recorder = Some(r);
+            other.engine.transport.recording = recording;
+            other.watch_signal();
+            assert_eq!(other.ui.status.contains("delivers only silence"), said, "opened first: {first}, recording: {recording}");
+        }
+    }
+
     /// Low Latency Monitoring can add its note after a silence status, as when the output moves to
     /// another device. The silence status still goes once the signal is back, and the note stays.
     #[test]
@@ -1613,7 +3775,28 @@ mod signal_tests {
                 s.track_mut(track).unwrap().playlist_mut().unwrap().clips.push(take);
                 ids.push(clip);
             }
-            assert_eq!(super::silent_where_kept(&s, &ids, &[(track, vec![4])], 12, whole_take), named);
+            assert_eq!(super::silent_where_kept(&s, &ids, &[], &[(track, vec![4])], 12, whole_take), named);
+        }
+    }
+
+    /// A loop recording keeps every pass as a take, so a signal in an earlier one counts, though the
+    /// clip on the playlist, the last pass, is silent. An input silent in every take is named.
+    #[test]
+    fn a_loop_recording_judges_an_input_by_all_its_takes() {
+        for (first, named) in [(0.5, vec![]), (0.0, vec![4])] {
+            let mut s = soundcraft_model::Session::default();
+            let track = s.add_track(soundcraft_model::TrackKind::Audio, soundcraft_model::ChannelFormat::Mono, None);
+            let mut takes = Vec::new();
+            for (value, id) in [(first, 902), (0.0, 903)] {
+                let audio = craft_audio::AudioBuffer { sample_rate: 48_000, channels: vec![vec![value; 100]] };
+                let source = soundcraft_model::SourceId(id);
+                s.pool.insert(source, std::sync::Arc::new(soundcraft_model::SourceAudio::new(audio)));
+                takes.push((track, source));
+            }
+            let clip = s.new_clip_id();
+            let last = soundcraft_model::Clip::audio(clip, "Take", soundcraft_model::SourceId(903), 0, 0, 100);
+            s.track_mut(track).unwrap().playlist_mut().unwrap().clips.push(last);
+            assert_eq!(super::silent_where_kept(&s, &[clip], &takes, &[(track, vec![4])], 12, Vec::new()), named);
         }
     }
 
@@ -1654,6 +3837,66 @@ mod signal_tests {
         app.ui.status = "Saved".into();
         app.reconnect_audio();
         assert_eq!(app.ui.status, "Saved");
+        if let Some(p) = app.player.take() {
+            p.stop();
+        }
+    }
+
+    /// An output device that answers late is taken up with the session as it is heard: a record-enabled audio track at
+    /// its record level, without its volume lane.
+    #[test]
+    fn a_late_output_hears_an_armed_track_at_its_record_level() {
+        use soundcraft_model::AutoParam;
+        let mut app = app();
+        app.run("track.new", serde_json::json!({"name": "Vox", "kind": "audio", "format": "mono"})).unwrap();
+        let vox = app.engine.session().track_by_name("Vox").unwrap().id;
+        app.engine.session_mut().track_mut(vox).unwrap().lane_mut(&AutoParam::Volume).set_point(0, -3.0);
+        app.run("mix.record_arm", serde_json::json!({"track": vox.0, "value": true})).unwrap();
+        app.run("mix.volume", serde_json::json!({"track": vox.0, "db": -20.0})).unwrap();
+        let (answer, answered) = std::sync::mpsc::channel();
+        app.player = Some(soundcraft_playback::Player::waiting_for_output(app.engine.session_arc(), answered));
+        answer.send(true).unwrap();
+        let came = (0..1_000).any(|_| {
+            std::thread::sleep(std::time::Duration::from_millis(5));
+            app.player.as_ref().is_some_and(soundcraft_playback::Player::output_answered)
+        });
+        assert!(came, "the device did not answer");
+        app.await_output();
+        assert!(app.player.as_ref().is_some_and(|p| !p.silent), "the late device is taken up");
+        let s = app.opened_player_session.clone().expect("the late device's player got a session");
+        let tr = s.track(vox).unwrap();
+        assert_eq!((tr.mixer.volume_db, tr.lane(&AutoParam::Volume).is_some()), (-20.0, false));
+        if let Some(p) = app.player.take() {
+            p.stop();
+        }
+    }
+
+    /// A device change (Apply) or Reconnect opens the player on the session as it is heard: a
+    /// record-enabled audio track at its record level, without its volume lane, not at its play
+    /// level until the next edit or Play.
+    #[test]
+    fn a_reopened_player_hears_an_armed_track_at_its_record_level() {
+        use soundcraft_model::AutoParam;
+        let mut app = app();
+        app.run("track.new", serde_json::json!({"name": "Vox", "kind": "audio", "format": "mono"})).unwrap();
+        let vox = app.engine.session().track_by_name("Vox").unwrap().id;
+        app.run("mix.volume", serde_json::json!({"track": vox.0, "db": 0.0})).unwrap();
+        app.engine.session_mut().track_mut(vox).unwrap().lane_mut(&AutoParam::Volume).set_point(0, -3.0);
+        app.run("mix.record_arm", serde_json::json!({"track": vox.0, "value": true})).unwrap();
+        app.run("mix.volume", serde_json::json!({"track": vox.0, "db": -20.0})).unwrap();
+        let heard = |app: &super::SoundApp| {
+            let s = app.opened_player_session.clone().expect("a player was opened");
+            let tr = s.track(vox).unwrap();
+            (tr.mixer.volume_db, tr.lane(&AutoParam::Volume).is_some())
+        };
+        app.apply_audio_config(app.ui.audio.clone()).unwrap();
+        assert_eq!(heard(&app), (-20.0, false), "Apply");
+        app.opened_player_session = None;
+        app.reconnect_audio();
+        assert_eq!(heard(&app), (-20.0, false), "Reconnect");
+        app.run("mix.record_arm", serde_json::json!({"track": vox.0, "value": false})).unwrap();
+        app.reconnect_audio();
+        assert_eq!(heard(&app), (0.0, true), "disarmed: the play level and its automation");
         if let Some(p) = app.player.take() {
             p.stop();
         }

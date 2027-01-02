@@ -40,7 +40,7 @@ fn import_command_reports_retention_and_the_remaining_playback_limit() {
     let mut e = Engine::default();
     let result = e.execute("file.import_midi", &serde_json::json!({"path":path})).unwrap();
     assert_eq!(result["sysex_packets"], 3);
-    assert!(result["warnings"][0].as_str().unwrap().contains("playback is not supported"));
+    assert!(result["warnings"][0].as_str().unwrap().contains("plug-in instrument only"));
     std::fs::remove_file(path).unwrap();
 }
 
@@ -114,7 +114,7 @@ fn splitting_and_consolidating_keep_packet_times_and_order() {
 fn trimming_drops_packets_before_the_new_start_and_reanchors_the_rest() {
     let mut e = Engine::default();
     let track = io::import_midi_bytes(&mut e, &fixture(), 0, false).unwrap()[0];
-    assert_eq!(edit::trim_start_to(e.session_mut(), track, 12_000), 1);
+    assert_eq!(edit::trim_start_to(e.session_mut(), track, 12_000, false), 1);
     let packets = exported(&e);
     assert_eq!(packets.iter().map(|e| e.tick).collect::<Vec<_>>(), [480, 960]);
     assert_eq!(packets[0].status, 0xF7);

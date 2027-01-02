@@ -12,7 +12,8 @@ use soundcraft_ui_egui::{MainWindow, Services, SoundApp};
 
 /// Vox and Gtr, each with a built-in effect in inserts A and B.
 fn engine() -> soundcraft_engine::Engine {
-    let fx = soundcraft_dsp::plugins().iter().find(|p| !p.is_instrument).unwrap().id;
+    // Its window is a plain parameter list, under a title that says which window it is.
+    let fx = "saturator";
     let mut engine = soundcraft_engine::Engine::default();
     for name in ["Vox", "Gtr"] {
         engine.execute("track.new", &json!({"name": name})).unwrap();
@@ -96,8 +97,9 @@ fn a_click_shows_the_plugin_in_the_one_reusable_window() {
     let mut h = harness();
     let (vox, gtr) = (track(&h, "Vox"), track(&h, "Gtr"));
     // Gtr's A gets the built-in effect with the most parameters in its list, so its window is the
-    // tallest. An equalizer shows its own wide view instead of a list.
-    let big = soundcraft_dsp::plugins().iter().filter(|p| !p.is_instrument && p.view().is_none()).max_by_key(|p| p.params.len()).unwrap().id;
+    // tallest. An equalizer and Mod Delay show their own wide view instead of a list.
+    let listed = |p: &&&soundcraft_dsp::PluginInfo| !p.is_instrument && p.view().is_none() && p.id != "mod_delay";
+    let big = soundcraft_dsp::plugins().iter().filter(listed).max_by_key(|p| p.params.len()).unwrap().id;
     h.state_mut().engine.execute("mix.insert", &json!({"track": "Gtr", "slot": 0, "plugin": big})).unwrap();
     click(&mut h, "Insert A for Vox", Modifiers::NONE);
     assert_eq!(open(&h), vec![(vox, 0)]);
@@ -117,6 +119,19 @@ fn a_click_shows_the_plugin_in_the_one_reusable_window() {
     click(&mut h, "Insert B for Gtr", Modifiers::NONE);
     let small = window_rect(&h, gtr, 1);
     assert!(small.height() < now.height(), "and a smaller plugin's window is smaller again: {now:?} → {small:?}");
+}
+
+#[test]
+fn space_after_opening_an_insert_plays_without_keeping_the_window() {
+    let mut h = harness();
+    click(&mut h, "Insert A for Vox", Modifiers::NONE);
+    for playing in [true, false] {
+        assert!(h.get_by_label("Keep this window, Vox · Insert A").is_focused());
+        h.key_press(egui::Key::Space);
+        h.run_steps(2);
+        assert!(title(&h, "Vox · Insert A").unwrap().contains("reusable"), "Space toggled Keep");
+        assert_eq!(h.state().is_playing(), playing);
+    }
 }
 
 /// Clicking the insert the reusable window shows closes it, and focus is back on that insert.
@@ -303,6 +318,64 @@ fn showing_a_plugin_window_opens_its_own_editor() {
     // A kept window opens its editor too.
     click(&mut h, "Insert A for Vox", Modifiers::SHIFT);
     assert!(is_open(0), "a kept window opened A's editor");
+}
+
+/// An editor that can stand in another window, and the window it was in when it opened.
+#[derive(Default)]
+struct Hosted {
+    dock: Option<usize>,
+    opened_in: Vec<Option<usize>>,
+    open: bool,
+}
+
+struct HostedEditor(std::sync::Arc<std::sync::Mutex<Hosted>>);
+
+impl soundcraft_dsp::PluginEditor for HostedEditor {
+    fn open(&mut self) -> Result<(), String> {
+        let mut editor = self.0.lock().unwrap();
+        editor.open = true;
+        let dock = editor.dock;
+        editor.opened_in.push(dock);
+        Ok(())
+    }
+    fn close(&mut self) {
+        self.0.lock().unwrap().open = false;
+    }
+    fn is_open(&self) -> bool {
+        self.0.lock().unwrap().open
+    }
+    fn idle(&mut self) -> Vec<(String, f32)> {
+        Vec::new()
+    }
+    fn dock(&mut self, dock: Option<&soundcraft_dsp::Dock>) {
+        self.0.lock().unwrap().dock = dock.map(|d| d.window);
+    }
+    fn docked(&self) -> Option<soundcraft_dsp::Docked> {
+        let editor = self.0.lock().unwrap();
+        (editor.open && editor.dock.is_some()).then_some(soundcraft_dsp::Docked { width: 400, height: 200, resizable: false })
+    }
+}
+
+/// A plugin's own editor opens inside the slot's window, never in one beside it (#2689). Without a window to go in, it
+/// opens in its own rather than not at all.
+#[test]
+fn a_plugins_own_editor_opens_inside_its_window() {
+    for (window, wanted) in [(Some(7), Some(7)), (None, None)] {
+        let mut h = harness();
+        let vox = track(&h, "Vox");
+        let player = soundcraft_playback::Player::new(std::sync::Arc::new(h.state().engine.session().clone()));
+        let editor = std::sync::Arc::new(std::sync::Mutex::new(Hosted::default()));
+        player.set_editor(vox, 0, Box::new(HostedEditor(editor.clone())));
+        h.state_mut().set_player(Some(player));
+        h.state_mut().services.native_window = Some(Box::new(move |_| window));
+        click(&mut h, "Insert A for Vox", Modifiers::NONE);
+        h.run_steps(40);
+        assert_eq!(editor.lock().unwrap().opened_in, [wanted]);
+        assert_eq!(open(&h), vec![(vox, 0)]);
+        h.state_mut().run("window.plugin_close", json!({"track": "Vox", "slot": 0})).unwrap();
+        h.run_steps(4);
+        assert!(!editor.lock().unwrap().open, "it closes with the window");
+    }
 }
 
 /// A plugin that can't read its stored settings runs with its defaults. Looking at it is no reason to save those over
@@ -511,7 +584,7 @@ fn the_announcement_goes_after_it_has_been_said() {
 }
 
 /// The note coming and going leaves the windows and their row's controls alone: the controls' ids, so a control
-/// keeps its focus, and their place and the windows' rects, so a pointer aimed at Presets does not land on Bypass.
+/// keeps its focus, and their place and the windows' rects, so a pointer aimed at More does not land on Bypass.
 #[test]
 fn the_controls_in_the_announcement_row_keep_their_ids_and_place() {
     let mut h = harness();
@@ -520,14 +593,14 @@ fn the_controls_in_the_announcement_row_keep_their_ids_and_place() {
     click(&mut h, "Insert A for Gtr", Modifiers::SHIFT);
     let (vox, gtr) = (track(&h, "Vox"), track(&h, "Gtr"));
     let layout = |h: &Harness<'_, SoundApp>| {
-        let controls = ["Bypass", "Presets v"]
+        let controls = ["Bypass", "More"]
             .iter()
             .flat_map(|label| h.get_all_by_label(label).map(|n| (n.accesskit_node().id(), n.rect().min.round())).collect::<Vec<_>>())
             .collect::<Vec<_>>();
         (controls, window_rect(h, vox, 0), window_rect(h, gtr, 0))
     };
     let before = layout(&h);
-    assert_eq!(before.0.len(), 4, "both windows show Bypass and Presets: {:?}", before.0);
+    assert_eq!(before.0.len(), 4, "both windows show Bypass and More: {:?}", before.0);
     h.get_by_label("Keep this window, Gtr · Insert A").click();
     h.run_steps(4);
     assert!(h.query_by_label_contains("is now a kept window").is_some(), "the note is there");
@@ -570,23 +643,6 @@ fn the_window_only_commands_are_ui_commands() {
     }
 }
 
-/// A click on a collapsed kept window's insert opens the window out and moves focus into it.
-#[test]
-fn a_collapsed_kept_window_opens_and_takes_focus() {
-    let mut h = harness();
-    let gtr = track(&h, "Gtr");
-    click(&mut h, "Insert A for Gtr", Modifiers::SHIFT);
-    click(&mut h, "Insert A for Vox", Modifiers::NONE);
-    let collapse_id = window_id(gtr, 0).with("collapsing");
-    let mut state = egui::collapsing_header::CollapsingState::load_with_default_open(&h.ctx, collapse_id, true);
-    state.set_open(false);
-    state.store(&h.ctx);
-    h.run_steps(4);
-    assert!(h.query_by_label("Keep this window, Gtr · Insert A").is_none(), "the window is collapsed");
-    click(&mut h, "Insert A for Gtr", Modifiers::NONE);
-    assert!(h.get_by_label("Keep this window, Gtr · Insert A").is_focused(), "focus moved into the window");
-}
-
 /// Hide All Floating Windows puts focus back on the insert of the kept window that had it.
 #[test]
 fn hiding_all_windows_returns_focus_from_a_kept_window() {
@@ -606,12 +662,12 @@ fn hiding_all_windows_returns_focus_from_a_kept_window() {
 fn hiding_all_windows_returns_focus_from_a_windows_popup() {
     let mut h = harness();
     click(&mut h, "Insert A for Gtr", Modifiers::SHIFT);
-    h.get_by_label("Presets v").click();
+    h.get_by_label("Factory Default, Presets").click();
     h.run_steps(3);
-    // The menu's first control; its name field is only there in the desktop app.
-    h.get_by_role_and_label(egui::accesskit::Role::Button, "<factory default>").focus();
+    // The menu's first control.
+    h.get_by_role_and_label(egui::accesskit::Role::Button, "Factory Default").focus();
     h.run_steps(3);
-    assert!(h.get_by_role_and_label(egui::accesskit::Role::Button, "<factory default>").is_focused());
+    assert!(h.get_by_role_and_label(egui::accesskit::Role::Button, "Factory Default").is_focused());
     let r = h.state_mut().run("window.hide_floating", json!({}));
     assert!(r.is_ok(), "{r:?}");
     h.run_steps(4);

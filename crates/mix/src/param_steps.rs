@@ -1,5 +1,6 @@
 //! Plugin parameters under automation, read inside the block. Built-in plugins take a parameter
-//! for a whole `process` call, so where a lane moves the mixer runs them in short calls. The steps
+//! for a whole `process` call, so where a lane moves the mixer runs them in short calls. A hosted
+//! plugin always gets the whole block, and the values in it if its format has a way. The steps
 //! lie on the timeline, not in the block: every block size, playback and a bounce read the same
 //! values at the same samples.
 
@@ -50,6 +51,7 @@ fn moves<'a>(lanes: impl Iterator<Item = &'a AutomationLane> + Clone, pos: Sampl
 pub(crate) struct Ran {
     pub(crate) latency: usize,
     pub(crate) gain_reduction_db: f32,
+    pub(crate) least_reduction_db: f32,
 }
 
 /// Runs the plugin of slot `i` over a block of `buf`, whose sound `clock` places on the timeline;
@@ -66,19 +68,31 @@ pub(crate) fn run_plugin(
 ) -> Ran {
     let (pos, end) = (clock.at(0), clock.at(frames));
     // While stopped the position stands still, and so do the lanes.
-    let stepped = playing && frames > 0 && !super::is_third_party(&ins.plugin) && moves(slot.driving(t), pos, end);
+    let moving = playing && frames > 0 && moves(slot.driving(t), pos, end);
+    let stepped = moving && !super::is_third_party(&ins.plugin);
+    if moving && !stepped && slot.plugin.takes_points() {
+        let mut at = step_at(slot.driving(t), pos).1;
+        while at < end {
+            apply_params_at(slot, ins, t, i, (pos, clock.frame(at)), at);
+            at = step_at(slot.driving(t), at).1;
+        }
+    }
     let (Some(steps), true) = (steps.get_mut(..buf.len()), stepped) else {
-        slot.plugin.process(buf, frames);
-        return Ran { latency: slot.plugin.latency(), gain_reduction_db: slot.plugin.gain_reduction_db() };
+        slot.process(buf, frames);
+        return Ran {
+            latency: slot.plugin.latency(),
+            gain_reduction_db: slot.plugin.gain_reduction_db(),
+            least_reduction_db: slot.plugin.least_gain_reduction_db(),
+        };
     };
     // The block was lined up with the latency at its start (`note_insert_latency`).
     let latency = slot.plugin.latency();
-    let mut gain_reduction_db = 0.0f32;
+    let (mut gain_reduction_db, mut least) = (0.0f32, f32::INFINITY);
     let mut done = 0;
     while done < frames {
         let at = clock.at(done);
         if done > 0 {
-            apply_params_at(slot, ins, t, i, pos, at);
+            apply_params_at(slot, ins, t, i, (pos, done), at);
         }
         let (_, next) = step_at(slot.driving(t), at);
         let n = clock.frame(next).saturating_sub(done).clamp(1, PARAM_STEP).min(frames - done);
@@ -87,8 +101,9 @@ pub(crate) fn run_plugin(
                 d.copy_from_slice(s);
             }
         }
-        slot.plugin.process(steps, n);
+        slot.process(steps, n);
         gain_reduction_db = gain_reduction_db.max(slot.plugin.gain_reduction_db());
+        least = least.min(slot.plugin.least_gain_reduction_db());
         for (step, c) in steps.iter().zip(buf.iter_mut()) {
             if let (Some(d), Some(s)) = (c.get_mut(done..done + n), step.get(..n)) {
                 d.copy_from_slice(s);
@@ -96,7 +111,7 @@ pub(crate) fn run_plugin(
         }
         done += n;
     }
-    Ran { latency, gain_reduction_db }
+    Ran { latency, gain_reduction_db, least_reduction_db: least.min(gain_reduction_db) }
 }
 
 #[cfg(test)]

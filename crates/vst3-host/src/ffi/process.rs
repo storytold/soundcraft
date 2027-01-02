@@ -2,11 +2,25 @@ use super::{
     Arc, AtomicI32, AtomicU32, AtomicU64, Class, ComWrapper, IBStreamTrait, IEventListTrait, IParamValueQueueTrait, IParameterChangesTrait,
     MAX_BUS_CHANNELS, MAX_BUSES, MAX_STATE_BYTES, Mutex, Ordering, PoisonError, c_void, sb, sv,
 };
+use soundcraft_dsp::{SysExQueue, SysExSpan};
+use std::cmp::Reverse;
 
 /// Points one input queue holds per block. Host values and controller points for one parameter
 /// rarely number more than a few per block; a fuller queue keeps the latest state (see
 /// [`ParamQueue::insert`]).
 pub(crate) const QUEUE_POINTS: usize = 8;
+
+/// A point the host has for one `process` call, before it has a queue.
+#[derive(Debug, Clone, Copy)]
+pub(super) struct HostPoint {
+    pub offset: i32,
+    /// Which host call made it (see [`Point::order`]).
+    pub order: u64,
+    /// Its place as handed over, to tell apart points of one call order.
+    pub seq: usize,
+    pub id: u32,
+    pub value: f64,
+}
 
 /// One automation point.
 #[derive(Default)]
@@ -162,6 +176,19 @@ impl ParamChanges {
         q.points.store(0, Ordering::Relaxed);
         self.count.store(n + 1, Ordering::Relaxed);
         Some((n, q))
+    }
+
+    /// Host side: the points of one call. A plugin may apply equal offsets queue by queue, so only
+    /// the latest write of a parameter at an offset takes part, and queues are made in the order of
+    /// the points that remain: by offset, then by call. A queue keeps its place for its later
+    /// points. Sorts `points` in place, without allocating.
+    pub(super) fn set_all(&self, points: &mut Vec<HostPoint>) {
+        points.sort_unstable_by_key(|p| (p.offset, p.id, Reverse((p.order, p.seq))));
+        points.dedup_by_key(|p| (p.offset, p.id));
+        points.sort_unstable_by_key(|p| (p.offset, p.order, p.seq));
+        for p in points.iter() {
+            self.set(p.id, p.offset, p.value, p.order);
+        }
     }
 
     /// Host side: a point for `id` at `offset`, made by the `order`-th call (see
@@ -359,44 +386,56 @@ impl IBStreamTrait for MemoryStream {
 
 // ---- events and buffers --------------------------------------------------------------------
 
-/// A host → plugin note event, safe to build anywhere; converted inside `process`.
+/// A host → plugin note or SysEx event, safe to build anywhere; converted inside `process`.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub(crate) enum NoteEvent {
-    On { time: u32, key: u8, velocity: f32 },
-    Off { time: u32, key: u8 },
-    Pressure { time: u32, key: u8, pressure: f32 },
+    On { time: u32, channel: u8, key: u8, velocity: f32 },
+    Off { time: u32, channel: u8, key: u8 },
+    Pressure { time: u32, channel: u8, key: u8, pressure: f32 },
+    SysEx { time: u32, message: SysExSpan },
 }
 
 impl NoteEvent {
     pub fn time(&self) -> u32 {
         match *self {
-            NoteEvent::On { time, .. } | NoteEvent::Off { time, .. } | NoteEvent::Pressure { time, .. } => time,
+            NoteEvent::On { time, .. } | NoteEvent::Off { time, .. } | NoteEvent::Pressure { time, .. } | NoteEvent::SysEx { time, .. } => time,
         }
     }
     pub fn set_time(&mut self, t: u32) {
         match self {
-            NoteEvent::On { time, .. } | NoteEvent::Off { time, .. } | NoteEvent::Pressure { time, .. } => *time = t,
+            NoteEvent::On { time, .. } | NoteEvent::Off { time, .. } | NoteEvent::Pressure { time, .. } | NoteEvent::SysEx { time, .. } => *time = t,
         }
     }
 
-    pub(super) fn to_raw(self, offset: u32) -> sv::Event {
+    /// The bytes of a SysEx message stay those of `sysex`.
+    pub(super) fn to_raw(self, sysex: &SysExQueue, offset: u32) -> sv::Event {
         // SAFETY: `Event` is plain data (numbers and a union of plain structs); all-zero is valid.
         let mut e: sv::Event = unsafe { std::mem::zeroed() };
         e.busIndex = 0;
         e.sampleOffset = i32::try_from(self.time().saturating_sub(offset)).unwrap_or(0);
         e.flags = sv::Event_::EventFlags_::kIsLive as u16;
         match self {
-            NoteEvent::On { key, velocity, .. } => {
+            NoteEvent::On { channel, key, velocity, .. } => {
                 e.r#type = sv::Event_::EventTypes_::kNoteOnEvent as u16;
-                e.__field0.noteOn = sv::NoteOnEvent { channel: 0, pitch: i16::from(key), tuning: 0.0, velocity, length: 0, noteId: -1 };
+                e.__field0.noteOn =
+                    sv::NoteOnEvent { channel: i16::from(channel), pitch: i16::from(key), tuning: 0.0, velocity, length: 0, noteId: -1 };
             }
-            NoteEvent::Off { key, .. } => {
+            NoteEvent::Off { channel, key, .. } => {
                 e.r#type = sv::Event_::EventTypes_::kNoteOffEvent as u16;
-                e.__field0.noteOff = sv::NoteOffEvent { channel: 0, pitch: i16::from(key), velocity: 0.0, noteId: -1, tuning: 0.0 };
+                e.__field0.noteOff = sv::NoteOffEvent { channel: i16::from(channel), pitch: i16::from(key), velocity: 0.0, noteId: -1, tuning: 0.0 };
             }
-            NoteEvent::Pressure { key, pressure, .. } => {
+            NoteEvent::Pressure { channel, key, pressure, .. } => {
                 e.r#type = sv::Event_::EventTypes_::kPolyPressureEvent as u16;
-                e.__field0.polyPressure = sv::PolyPressureEvent { channel: 0, pitch: i16::from(key), pressure, noteId: -1 };
+                e.__field0.polyPressure = sv::PolyPressureEvent { channel: i16::from(channel), pitch: i16::from(key), pressure, noteId: -1 };
+            }
+            NoteEvent::SysEx { message, .. } => {
+                let bytes = sysex.get(message);
+                e.r#type = sv::Event_::EventTypes_::kDataEvent as u16;
+                e.__field0.data = sv::DataEvent {
+                    size: u32::try_from(bytes.len()).unwrap_or(0),
+                    r#type: sv::DataEvent_::DataTypes_::kMidiSysEx as u32,
+                    bytes: bytes.as_ptr(),
+                };
             }
         }
         e

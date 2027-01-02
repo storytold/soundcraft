@@ -140,6 +140,20 @@ fn alt_right_lengthens_and_plus_nudges_the_selected_notes_only() {
     assert!(notes(&nudged)[first].start > notes(&before)[0].start);
 }
 
+/// Alt+Right lengthens the selected notes and nothing else: it must not also audition the selection's end.
+#[test]
+fn alt_right_with_notes_selected_lengthens_them_and_starts_no_audition() {
+    let auditions = |h: &Harness<'_, SoundApp>| h.state().engine.journal.iter().filter(|(id, _)| id == "transport.audition").count();
+    let mut h = harness();
+    h.state_mut().run("options.pre_roll", json!({"length": 30})).unwrap();
+    h.state_mut().run("edit.select", json!({"start": 400, "end": 600})).unwrap();
+    h.state_mut().midi.selected = vec![0, 1];
+    let (before, _) = clip(&h);
+    press(&mut h, Key::ArrowRight, Modifiers::ALT);
+    assert!(notes(&clip(&h).0)[0].length > notes(&before)[0].length, "the notes get longer");
+    assert_eq!(auditions(&h), 0, "and no audition starts");
+}
+
 #[test]
 fn alt_shift_arrows_move_a_notes_start_and_keep_its_end() {
     let mut h = harness();
@@ -526,6 +540,34 @@ fn escape_closes_note_properties_with_the_tab_focused() {
     assert!(h.state().ui.output_window.is_none(), "the next one is the floating window's");
 }
 
+/// One Escape closes Note Properties and discards pending changes while one of its Craft number fields has focus,
+/// without also closing a floating window behind it.
+#[test]
+fn escape_closes_note_properties_from_velocity_and_discards_changes() {
+    let mut h = harness();
+    let track = h.state().engine.session().tracks[0].id;
+    h.state_mut().ui.output_window = Some(track);
+    let velocity_before = notes(&clip(&h).0)[0].velocity;
+    press(&mut h, Key::F10, Modifiers::SHIFT);
+    h.run_steps(2);
+    h.get_by_label("Note Properties").click();
+    h.run_steps(2);
+    assert!(h.state().midi.properties.is_some());
+    h.get_by_role_and_label(egui::accesskit::Role::SpinButton, "Velocity").focus();
+    h.run_steps(3);
+    h.event(Event::Text("42".into()));
+    h.run_steps(2);
+    press(&mut h, Key::Escape, Modifiers::NONE);
+    h.run_steps(2);
+    assert!(h.state().midi.properties.is_none(), "Escape closes Note Properties from Velocity");
+    assert_eq!(notes(&clip(&h).0)[0].velocity, velocity_before, "pending changes are discarded");
+    assert!(h.state().ui.output_window.is_some(), "a floating window behind it stays open");
+    send(&mut h, Event::Key { key: Key::Escape, physical_key: None, pressed: false, repeat: false, modifiers: Modifiers::NONE });
+    press(&mut h, Key::Escape, Modifiers::NONE);
+    h.run_steps(2);
+    assert!(h.state().ui.output_window.is_none(), "the next Escape closes the floating window");
+}
+
 #[test]
 fn delete_during_a_held_note_trim_changes_no_other_note() {
     let mut h = harness();
@@ -675,4 +717,66 @@ fn a_cut_event_of_keys_given_to_a_command_leaves_the_notes_alone() {
     press(&mut h, Key::X, Modifiers::COMMAND);
     assert!(h.state().ui.show_shortcuts, "the command runs");
     assert_eq!(notes(&clip(&h).0), notes(&before));
+}
+
+/// Arrows and Tab walk through every enabled row of the Shift+F10 note menu, across rows both with
+/// and without shortcut text, and Enter activates whichever row is focused.
+#[test]
+fn the_arrows_and_tab_go_through_the_keyboards_note_menu() {
+    let mut h = harness();
+    let before = notes(&clip(&h).0).len();
+    press(&mut h, Key::F10, Modifiers::SHIFT);
+    h.run_steps(3);
+    assert!(h.get_by_label_contains("Cut").is_focused(), "menu opens on Cut");
+
+    press(&mut h, Key::ArrowDown, Modifiers::NONE);
+    h.run_steps(2);
+    assert!(h.get_by_label_contains("Copy").is_focused(), "ArrowDown moves Cut -> Copy");
+
+    press(&mut h, Key::ArrowDown, Modifiers::NONE);
+    h.run_steps(2);
+    assert!(h.get_by_label_contains("Duplicate").is_focused(), "ArrowDown skips disabled Paste Here -> Duplicate");
+
+    press(&mut h, Key::Tab, Modifiers::NONE);
+    h.run_steps(2);
+    assert!(h.get_by_label("Delete").is_focused(), "Tab moves Duplicate (shortcut) -> Delete (no shortcut)");
+
+    press(&mut h, Key::Tab, Modifiers::NONE);
+    h.run_steps(2);
+    assert!(h.get_by_label_contains("Split Here").is_focused(), "Tab moves Delete (no shortcut) -> Split Here (shortcut)");
+
+    press(&mut h, Key::ArrowDown, Modifiers::NONE);
+    h.run_steps(2);
+    assert!(h.get_by_label("Split on Grid").is_focused(), "ArrowDown moves Split Here -> Split on Grid");
+
+    press(&mut h, Key::ArrowUp, Modifiers::NONE);
+    h.run_steps(2);
+    assert!(h.get_by_label_contains("Split Here").is_focused(), "ArrowUp moves Split on Grid -> Split Here");
+
+    press(&mut h, Key::ArrowUp, Modifiers::NONE);
+    h.run_steps(2);
+    assert!(h.get_by_label("Delete").is_focused(), "ArrowUp moves Split Here -> Delete");
+
+    press(&mut h, Key::Tab, Modifiers::SHIFT);
+    h.run_steps(2);
+    assert!(h.get_by_label_contains("Duplicate").is_focused(), "Shift+Tab moves Delete -> Duplicate");
+
+    press(&mut h, Key::Enter, Modifiers::NONE);
+    h.run_steps(3);
+    assert_eq!(notes(&clip(&h).0).len(), before + 2, "Enter activates the focused shortcut row (Duplicate)");
+    assert!(h.query_by_label_contains("Duplicate").is_none(), "Duplicate closed the menu");
+
+    // Reopen and verify Enter also activates a non-shortcut row reached by keys.
+    press(&mut h, Key::F10, Modifiers::SHIFT);
+    h.run_steps(3);
+    assert!(h.get_by_label_contains("Cut").is_focused());
+    for (key, mods) in [(Key::ArrowDown, Modifiers::NONE), (Key::ArrowDown, Modifiers::NONE), (Key::Tab, Modifiers::NONE)] {
+        press(&mut h, key, mods);
+        h.run_steps(2);
+    }
+    assert!(h.get_by_label("Delete").is_focused(), "reached Delete by keyboard");
+    press(&mut h, Key::Enter, Modifiers::NONE);
+    h.run_steps(3);
+    assert_eq!(notes(&clip(&h).0).len(), before, "Enter activates the focused non-shortcut row (Delete)");
+    assert!(h.query_by_label("Delete").is_none(), "Delete closed the menu");
 }

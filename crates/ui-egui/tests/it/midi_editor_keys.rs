@@ -140,7 +140,8 @@ mod during_a_trim {
             frame(&ctx, &mut app, vec![]);
         }
         let body = ctx.data(|d| d.get_temp::<Rect>(Id::unique("soundcraft-midi-body"))).unwrap();
-        let rows = [(200.0, 40.0), (300.0, 60.0), (400.0, 80.0)];
+        // Below the header and the toolbar.
+        let rows = [(200.0, 90.0), (300.0, 110.0), (400.0, 130.0)];
         for (x, y) in rows {
             let at = pos2(body.left() + x, body.top() + y);
             frame(&ctx, &mut app, vec![Event::PointerMoved(at)]);
@@ -224,14 +225,14 @@ mod during_a_trim {
                 frame(&ctx, app, vec![event]);
             }
         };
-        let corner = body + vec2(150.0, 120.0);
+        let corner = body + vec2(150.0, 170.0);
         drag(&mut app, corner, corner + vec2(100.0, -40.0));
         assert!(app.midi.band.is_some(), "a box is held");
         app.run("window.mix", json!({"value": true})).unwrap();
         frame(&ctx, &mut app, vec![button(corner, false)]);
         app.run("window.edit", json!({"value": true})).unwrap();
         frame(&ctx, &mut app, vec![]);
-        let (first, to) = (body + vec2(170.0, 40.0), body + vec2(420.0, 40.0));
+        let (first, to) = (body + vec2(170.0, 90.0), body + vec2(420.0, 90.0));
         drag(&mut app, first, to);
         assert!(app.midi.drag.as_ref().is_some_and(|d| d.trim.is_none() && d.index == 0), "the first note is held, not its end");
         frame(&ctx, &mut app, vec![button(to, false)]);

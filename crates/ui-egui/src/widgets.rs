@@ -26,7 +26,7 @@ pub fn vgradient(p: &Painter, r: Rect, top: Color32, bottom: Color32) {
 }
 
 /// A rounded rectangle shaded from `top` to `bottom`, with egui's anti-aliased edges.
-pub fn rounded_vgradient(p: &Painter, r: Rect, radius: f32, top: Color32, bottom: Color32) {
+pub fn rounded_vgradient(p: &Painter, r: Rect, radius: impl Into<egui::CornerRadius>, top: Color32, bottom: Color32) {
     let options = p.ctx().tessellation_options(|o| *o);
     let mut tessellator = egui::epaint::Tessellator::new(p.pixels_per_point(), options, [1, 1], Vec::new());
     let mut mesh = Mesh::default();
@@ -46,6 +46,23 @@ pub fn raised_key(p: &Painter, r: Rect, faces: [Color32; 2], hovered: bool) -> C
     rounded_vgradient(p, r.shrink(1.0), 2.0, top, bottom);
     p.hline(r.min.x + 2.0..=r.max.x - 2.0, r.min.y + 1.5, Stroke::new(1.0, shade(top, 0.17)));
     top
+}
+
+/// The dark rim behind a button made of several segments that fill `r`, drawn before them.
+pub fn segments_rim(p: &Painter, r: Rect) {
+    p.rect_filled(r.expand(1.0), 3.0, shade(Tokens::current().slot_well, -0.3));
+}
+
+/// One segment of a button drawn like a [`raised_key`], flush with its neighbours: rounded only at the button's
+/// `first` and `last` ends, with a lit line at its left edge where it meets the segment before.
+pub fn key_segment(p: &Painter, r: Rect, faces: [Color32; 2], hovered: bool, [first, last]: [bool; 2]) {
+    let [top, bottom] = if hovered { faces.map(|c| shade(c, 0.06)) } else { faces };
+    let end = |round: bool| if round { 2 } else { 0 };
+    rounded_vgradient(p, r, egui::CornerRadius { nw: end(first), sw: end(first), ne: end(last), se: end(last) }, top, bottom);
+    p.hline(r.x_range(), r.min.y + 0.5, Stroke::new(1.0, shade(top, 0.17)));
+    if !first {
+        p.vline(r.min.x + 0.5, r.y_range(), Stroke::new(1.0, shade(top, 0.25)));
+    }
 }
 
 /// A groove across a raised key whose face starts at `top`: a dark line, then a light one.
@@ -273,10 +290,91 @@ pub fn close_button(ui: &mut Ui, label: &'static str) -> Response {
     craft_ui::buttons::IconButton::new(craft_behavior::IconId::new("close")).label(crate::localization::text(label)).show(ui).response
 }
 
+/// The rendered size of [`close_button`] in `ui`, for aligning fixed-height list rows and columns.
+pub(crate) fn close_button_size(ui: &Ui) -> egui::Vec2 {
+    use craft_ui::contract::Show as _;
+    craft_ui::buttons::IconButton::new(craft_behavior::IconId::new("close")).measure_in(ui, craft_behavior::Proposal::Ideal)
+}
+
+/// A long list in `area` that builds only the rows in sight, each `height` high. `add` draws a row and says whether the
+/// keyboard focus or a drag is in it. That row and its neighbors are built out of sight too: Tab goes on through the
+/// whole list, and scrolling doesn't take a field away while something is typed there or its value is dragged.
+pub(crate) fn long_list(ui: &mut Ui, area: egui::ScrollArea, height: f32, count: usize, mut add: impl FnMut(&mut Ui, usize) -> bool) {
+    let gap = ui.spacing().item_spacing.y;
+    area.show_viewport(ui, |ui, view| {
+        ui.set_height(((height + gap) * count as f32 - gap).max(0.0));
+        let key = ui.scope_id().with("focused_rows");
+        let first = (view.min.y / (height + gap)).floor().max(0.0) as usize;
+        let last = ((view.max.y / (height + gap)).ceil().max(0.0) as usize + 1).min(count);
+        let mut rows: Vec<usize> = (first.min(last)..last).collect();
+        // Two while the focus moves: the row that loses it is built once more, to take over what was typed.
+        for row in ui.data(|d| d.get_temp::<Vec<usize>>(key)).unwrap_or_default() {
+            rows.extend(row.saturating_sub(1)..(row + 2).min(count));
+        }
+        rows.sort_unstable();
+        rows.dedup();
+        let list = ui.max_rect();
+        let mut focused = Vec::new();
+        for row in rows {
+            let place = Rect::from_min_size(pos2(list.left(), list.top() + row as f32 * (height + gap)), vec2(list.width(), height));
+            // An id of its own: which rows are built must not change those of the others.
+            let builder = egui::UiBuilder::new().scope_id(ui.scope_id().with(row)).max_rect(place);
+            if ui.scope_builder(builder, |ui| add(ui, row)).inner {
+                focused.push(row);
+            }
+        }
+        ui.data_mut(|d| if focused.is_empty() { d.remove::<Vec<usize>>(key) } else { _ = d.insert_temp(key, focused) });
+    });
+}
+
+/// A control the keyboard moves to is scrolled into view, sideways too. Says whether it has the focus, also while
+/// another app is in front: a field in a [`long_list`] keeps what was typed until the focus moves on.
+pub(crate) fn follow_focus(resp: &Response) -> bool {
+    if resp.gained_focus() {
+        resp.scroll_to_me(None);
+    }
+    resp.ctx.memory(|m| m.has_focus(resp.id))
+}
+
 /// The button that carries out a dialog (OK, Recover): the accent, with text that reads on it.
-pub(crate) fn primary_button(label: &str) -> egui::Button<'static> {
+pub(crate) fn primary_button(label: &str) -> crate::controls::Action {
     let t = Tokens::current();
-    egui::Button::new(egui::RichText::new(label).strong().color(t.on_selection)).fill(t.accent)
+    crate::controls::Action::new(egui::RichText::new(label).strong().color(t.on_selection)).fill(t.accent)
+}
+
+/// Lay out a track name with an italic face when its signal path is inactive.
+pub(crate) fn track_name_galley(painter: &egui::Painter, name: &str, size: f32, color: Color32, inactive: bool) -> std::sync::Arc<egui::Galley> {
+    let format = egui::TextFormat { font_id: bold(size), color, italics: inactive, ..Default::default() };
+    painter.layout_job(egui::text::LayoutJob::single_section(name.to_owned(), format))
+}
+
+/// Gives a hand-painted click area the push-button role and `name`, so screen readers hear a named
+/// button instead of an unnamed object of unknown type. `name` is already translated.
+pub fn expose_button(resp: &Response, name: &str) {
+    resp.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, resp.enabled(), name));
+}
+
+/// Gives a hand-painted on/off control the toggle-button role, `name` and its pressed state.
+pub fn expose_toggle(resp: &Response, name: &str, on: bool) {
+    resp.widget_info(|| egui::WidgetInfo::selected(egui::Role::Button, resp.enabled(), on, name));
+}
+
+/// Gives a hand-painted control that opens a menu the button role, `name` and a menu popup.
+pub fn expose_menu_button(resp: &Response, name: &str) {
+    expose_button(resp, name);
+    resp.ctx.accesskit_node_builder(resp.id, |b| b.set_has_popup(egui::accesskit::HasPopup::Menu));
+}
+
+/// Reports a button that runs an action (and stays up) as a push button. The shared icon and text
+/// buttons always report a pressed state, which screen readers announce as a toggle button.
+pub fn as_push_button(resp: Response) -> Response {
+    resp.ctx.accesskit_node_builder(resp.id, |b| b.clear_toggled());
+    resp
+}
+
+/// An icon button that runs an action and has no on/off state, such as Zoom In or Rewind.
+pub fn icon_action(ui: &mut Ui, size: egui::Vec2, icon: &str, tip: &str) -> Response {
+    as_push_button(icon_button(ui, size, icon, false, tip))
 }
 
 /// Square text toggle used for S / M / I / record etc.
@@ -284,9 +382,11 @@ pub fn text_toggle(ui: &mut Ui, size: egui::Vec2, text: &str, on: bool, on_color
     let t = Tokens::current();
     let (r, resp) = ui.allocate_exact_size(size, Sense::click());
     resp.widget_info(|| egui::WidgetInfo::selected(egui::Role::Button, ui.is_enabled(), on, tip));
-    key(ui.painter(), r, &resp, if on { on_color } else { key_fill(&resp) });
-    // A see-through accent shows the panel behind the key.
-    let col = if on { t.text_on(crate::theme::composite(on_color, t.panel_bg)) } else { t.text };
+    // A see-through accent is blended with the panel colour here: the key also sits on other colours, such as the
+    // toolbar's, and its letters must read there too.
+    let lit = crate::theme::composite(on_color, t.panel_bg);
+    key(ui.painter(), r, &resp, if on { lit } else { key_fill(&resp) });
+    let col = if on { t.text_on(lit) } else { t.text };
     ui.painter().text(r.center(), Align2::CENTER_CENTER, text, bold((size.y * 0.62).clamp(8.0, 13.0)), col);
     resp.on_hover_text(tip)
 }
@@ -294,20 +394,14 @@ pub fn text_toggle(ui: &mut Ui, size: egui::Vec2, text: &str, on: bool, on_color
 /// Record-enable button (red dot); the caller owns track arming and command dispatch.
 pub fn rec_toggle(ui: &mut Ui, size: egui::Vec2, on: bool, tip: &str) -> Response {
     let t = Tokens::current();
-    let style = button_style(t.rec, Color32::from_rgb(218, 112, 106), 2);
+    let style = button_style(t.rec, t.rec_light, 2);
     let resp = IconButton::new(tip, size, &style).selected(on).single_shape_frame().show(ui, |ui, r, tint| {
         key_light(ui.painter(), r.shrink(1.0));
         let rad = size.y * 0.24;
         if on {
             ui.painter().circle_filled(r.center(), rad, tint);
         } else {
-            rounded_vgradient(
-                ui.painter(),
-                Rect::from_center_size(r.center(), Vec2::splat(2.0 * rad)),
-                2.0 * rad,
-                tint,
-                Color32::from_rgb(176, 76, 72),
-            );
+            rounded_vgradient(ui.painter(), Rect::from_center_size(r.center(), Vec2::splat(2.0 * rad)), 2.0 * rad, tint, t.rec_deep);
         }
         ui.painter().circle_stroke(r.center(), rad, Stroke::new(1.0, Color32::from_black_alpha(90)));
     });
@@ -344,6 +438,15 @@ pub(crate) struct SelectorLabels<'a> {
     pub tooltip: &'a str,
 }
 
+/// `text` laid out on one line at most `width` wide, ending in "…" where it does not fit.
+pub(crate) fn one_line(painter: &egui::Painter, text: &str, font: egui::FontId, color: Color32, width: f32) -> std::sync::Arc<egui::Galley> {
+    let mut job = egui::text::LayoutJob::simple(text.to_owned(), font, color, width.max(1.0));
+    job.wrap.max_rows = 1;
+    job.wrap.break_anywhere = true;
+    job.wrap.overflow_character = Some('…');
+    painter.layout_job(job)
+}
+
 /// A selector whose accessible name is unique (for example per track), with its current value
 /// published separately in the accessibility tree.
 pub(crate) fn selector_box_named(ui: &mut Ui, width: f32, height: f32, text: &str, color: Color32, labels: SelectorLabels<'_>) -> Response {
@@ -369,29 +472,32 @@ pub(crate) fn selector_box_hovering(ui: &mut Ui, width: f32, height: f32, text: 
     let tr = Rect::from_min_max(pos2(r.max.x - height * 0.8, r.min.y), r.max);
     icons::draw(ui.painter(), tr.shrink(height * 0.15), "triangle_down", t.text_dim);
     let text_rect = Rect::from_min_max(r.min + vec2(3.0, 1.0), pos2(tr.left() - 2.0, r.bottom() - 1.0));
-    let mut job = egui::text::LayoutJob::simple(text.to_owned(), regular((height * 0.62).clamp(8.0, 12.0)), color, text_rect.width().max(1.0));
-    job.wrap.max_rows = 1;
-    job.wrap.break_anywhere = true;
-    job.wrap.overflow_character = Some('…');
-    let galley = ui.painter().layout_job(job);
+    let galley = one_line(ui.painter(), text, regular((height * 0.62).clamp(8.0, 12.0)), color, text_rect.width());
     let pos = text_rect.center() - galley.size() * 0.5;
     ui.painter().with_clip_rect(r.shrink(1.0)).galley(pos, galley, color);
     resp.on_hover_text(tooltip)
 }
 
 /// Rotary knob for pan / send pan (-1..1). Drag vertically; double-click resets. While Ctrl
-/// (Command on a Mac) is held, a drag turns it a tenth as far, as on a [`fader`].
-pub fn pan_knob(ui: &mut Ui, size: f32, value: &mut f32, tip: &str) -> Response {
+/// (Command on a Mac) is held, a drag turns it a tenth as far, as on a [`fader`]. The arrow keys and assistive
+/// technology turn it as a slider in percent, like those of a [`surround_panner`].
+pub fn pan_knob(ui: &mut Ui, size: f32, value: &mut f32, tip: &str) -> (Response, SliderPass) {
     let t = Tokens::current();
     let (r, resp) = ui.allocate_exact_size(vec2(size, size), Sense::click_and_drag());
-    resp.widget_info(|| egui::WidgetInfo::slider(ui.is_enabled(), f64::from(*value), tip));
-    if resp.dragged() {
+    let scale = Scale::Percent { min: -1.0 };
+    slider_info(ui, &resp, tip, *value, scale);
+    let pointer = if resp.double_clicked() {
+        Some(0.0)
+    } else if resp.dragged() {
         let d = resp.drag_delta();
         let fine = ui.input(|i| i.modifiers.command || i.modifiers.ctrl);
-        *value = (*value + (d.x - d.y) * if fine { 0.001 } else { 0.01 }).clamp(-1.0, 1.0);
-    }
-    if resp.double_clicked() {
-        *value = 0.0;
+        Some((*value + (d.x - d.y) * if fine { 0.001 } else { 0.01 }).clamp(-1.0, 1.0))
+    } else {
+        None
+    };
+    let (to, pass) = slider_pass(ui, &resp, *value, scale, pointer);
+    if let Some(to) = to {
+        *value = to;
     }
     let p = ui.painter();
     let c = r.center();
@@ -418,7 +524,7 @@ pub fn pan_knob(ui: &mut Ui, size: f32, value: &mut f32, tip: &str) -> Response 
     let d = vec2(at.cos(), at.sin());
     p.line_segment([c + d * rad * 0.15, c + d * (rad - 2.5)], Stroke::new(2.0, t.knob_pointer));
     show_focus(p, r, &resp);
-    resp.on_hover_text(tip)
+    (resp.on_hover_text(tip), pass)
 }
 
 /// Format a pan value like a console: "<45", "0", "45>".
@@ -518,12 +624,23 @@ pub(crate) fn focus_ring(p: &Painter, r: Rect) {
 /// The tones of [`focus_ring`] along the inside of `r` while `resp` has the keyboard focus. Every control that paints
 /// itself calls this: inside its own edge no neighbour paints over it, and no clip rectangle cuts it off.
 pub(crate) fn show_focus(p: &Painter, r: Rect, resp: &Response) {
+    show_focus_round(p, r, egui::CornerRadius::ZERO, resp);
+}
+
+/// [`show_focus`] for a control with round `corners`.
+pub(crate) fn show_focus_round(p: &Painter, r: Rect, corners: egui::CornerRadius, resp: &Response) {
     if !resp.has_focus() {
         return;
     }
     let [outer, inner] = focus_ring_colors(&Tokens::current());
-    p.rect_stroke(r, 0.0, Stroke::new(1.0, outer), StrokeKind::Inside);
-    p.rect_stroke(r.shrink(1.0), 0.0, Stroke::new(1.0, inner), StrokeKind::Inside);
+    p.rect_stroke(r, corners, Stroke::new(1.0, outer), StrokeKind::Inside);
+    p.rect_stroke(r.shrink(1.0), inside(corners), Stroke::new(1.0, inner), StrokeKind::Inside);
+}
+
+/// The corners of a rectangle one point inside one with these `corners`.
+pub(crate) fn inside(corners: egui::CornerRadius) -> egui::CornerRadius {
+    let egui::CornerRadius { nw, ne, sw, se } = corners;
+    egui::CornerRadius { nw: nw.saturating_sub(1), ne: ne.saturating_sub(1), sw: sw.saturating_sub(1), se: se.saturating_sub(1) }
 }
 
 /// The dB scale of a [`meter`] drawn in `r`, its numbers ending at `x`.
@@ -577,12 +694,48 @@ pub fn fader_slot(r: Rect) -> Rect {
     Rect::from_center_size(r.center(), vec2(4.0, r.height() - FADER_CAP_H))
 }
 
-/// A fader: returns the new dB value when dragged. `db` in -144..12. `name` is its accessible
+/// A fader: returns the new dB value when it is dragged, stepped with the arrow keys or set by assistive technology,
+/// also when a step finds it at the end of its range. `db` in -144..12. `name` is its accessible
 /// name; it must be unique enough that a label query picks one strip's control.
-pub fn fader(ui: &mut Ui, r: Rect, db: f32, id: egui::Id, name: &str) -> Option<f32> {
+pub fn fader(ui: &mut Ui, r: Rect, db: f32, id: egui::Id, name: &str) -> (Option<f32>, SliderPass) {
+    track_fader(ui, r, db, id, name, false)
+}
+
+/// A track's volume [`fader`]; `record` draws its cap red, as a record-enabled audio track's
+/// fader is while it shows and sets the record level, marks it with an
+/// "R", and gives it the accessible description "Record level". A press holds to the level it
+/// began on: while `record` differs from what it was then, the drag or click returns nothing.
+pub fn track_fader(ui: &mut Ui, r: Rect, db: f32, id: egui::Id, name: &str, record: bool) -> (Option<f32>, SliderPass) {
+    let (_, moved, pass) = track_fader_response(ui, r, db, id, name, record);
+    (moved, pass)
+}
+
+/// [`fader`], with the fader's response too.
+pub(crate) fn fader_response(ui: &mut Ui, r: Rect, db: f32, id: egui::Id, name: &str) -> (Response, Option<f32>, SliderPass) {
+    track_fader_response(ui, r, db, id, name, false)
+}
+
+/// [`track_fader`], with the fader's response too.
+pub(crate) fn track_fader_response(ui: &mut Ui, r: Rect, db: f32, id: egui::Id, name: &str, record: bool) -> (Response, Option<f32>, SliderPass) {
     let t = Tokens::current();
     let resp = ui.interact(r, id, Sense::click_and_drag());
-    resp.widget_info(|| egui::WidgetInfo::slider(ui.is_enabled(), f64::from(db), name));
+    // Read before it is forgotten: a click is reported on the pass the button is already up.
+    let press_key = id.with("pressed_level");
+    let pressed_on = ui.data(|d| d.get_temp::<bool>(press_key));
+    if !resp.is_pointer_button_down_on() {
+        ui.data_mut(|d| d.remove::<bool>(press_key));
+    } else if pressed_on.is_none() {
+        ui.data_mut(|d| d.insert_temp(press_key, record));
+    }
+    slider_info(ui, &resp, name, db, Scale::Level);
+    say_value(&resp, || format!("{} dB", db_text(db)));
+    // Without one VoiceOver calls it a circular slider, which only a knob is.
+    ui.ctx().accesskit_node_builder(resp.id, |node| node.set_orientation(egui::accesskit::Orientation::Vertical));
+    if record {
+        // The red cap is not the only sign: assistive technology reads which level the fader sets,
+        // also when the record and play levels are equal.
+        let _ = ui.ctx().accesskit_node_builder(id, |node| node.set_description(crate::localization::text("Record level")));
+    }
     let p = ui.painter();
     let slot = fader_slot(r);
     let cap_w = (r.width() * 0.4).clamp(16.0, 18.0);
@@ -606,8 +759,16 @@ pub fn fader(ui: &mut Ui, r: Rect, db: f32, id: egui::Id, name: &str) -> Option<
     let g = Color32::from_gray;
     p.rect_filled(cap, 3.0, g(34));
     let face = cap.shrink(1.0);
-    rounded_vgradient(p, face, 2.0, g(236), g(104));
-    vgradient(p, Rect::from_x_y_ranges(face.x_range(), y + 1.0..=face.max.y - 2.0), g(214), g(150));
+    let lower = Rect::from_x_y_ranges(face.x_range(), y + 1.0..=face.max.y - 2.0);
+    if record {
+        rounded_vgradient(p, face, 2.0, t.rec.lerp_to_gamma(Color32::WHITE, 0.35), t.rec.lerp_to_gamma(Color32::BLACK, 0.3));
+        p.rect_filled(lower, 0.0, t.rec);
+        // An "R" on the cap, so the mode shows without the colour.
+        p.text(pos2(face.center().x, face.min.y + 9.0), Align2::CENTER_CENTER, "R", bold(10.0), Color32::BLACK);
+    } else {
+        rounded_vgradient(p, face, 2.0, g(236), g(104));
+        vgradient(p, lower, g(214), g(150));
+    }
     p.hline(face.min.x + 2.0..=face.max.x - 2.0, face.min.y + 1.5, Stroke::new(1.0, Color32::from_white_alpha(110)));
     p.hline(face.x_range(), y, Stroke::new(2.0, g(30)));
     for (x, dx) in [(cap.min.x, 2.5), (cap.max.x, -2.5)] {
@@ -616,19 +777,24 @@ pub fn fader(ui: &mut Ui, r: Rect, db: f32, id: egui::Id, name: &str) -> Option<
     if resp.has_focus() {
         focus_ring(p, cap);
     }
-    if resp.double_clicked() || (resp.clicked() && ui.input(|i| i.modifiers.alt)) {
-        return Some(0.0);
-    }
-    if resp.dragged() {
+    // Arming, disarming or Link changed the level under a held button: it moves neither.
+    let pointer = if pressed_on.is_some_and(|level| level != record) {
+        None
+    } else if resp.double_clicked() || (resp.clicked() && ui.input(|i| i.modifiers.alt)) {
+        Some(0.0)
+    } else if resp.dragged() {
         // `drag_delta` accumulates from the drag start. Apply only this frame's movement because
         // `db` is already the value committed by the preceding frame; otherwise a held fader
         // keeps reapplying the old movement and fights Touch/Latch automation.
         let (dy, fine) = ui.input(|i| (i.pointer.delta().y, i.modifiers.command || i.modifiers.ctrl));
         let dy = dy / slot.height() * if fine { 0.1 } else { 1.0 };
         let np = (pos - dy).clamp(0.0, 1.0);
-        return Some(soundcraft_model::fader_pos_to_db(np).clamp(-144.0, 12.0));
-    }
-    None
+        Some(soundcraft_model::fader_pos_to_db(np).clamp(-144.0, 12.0))
+    } else {
+        None
+    };
+    let (to, pass) = slider_pass(ui, &resp, db, Scale::Level, pointer);
+    (resp, to.or(pass.stepped.then_some(db)), pass)
 }
 
 pub fn db_text(db: f32) -> String {
@@ -897,9 +1063,17 @@ pub fn add_slider(ui: &mut Ui, slider: egui::Slider<'_>) -> Response {
     for state in [&mut w.inactive, &mut w.hovered, &mut w.active] {
         state.bg_fill = edge;
     }
+    // The outline of the number box beside the rail.
+    w.inactive.bg_stroke = Stroke::new(1.0, edge);
     let resp = ui.add(slider);
     ui.set_style(own);
     resp
+}
+
+/// Gives a number box or a drop-down list the outline of a text field. egui paints both as buttons, so they are told
+/// apart here. The tempo in the toolbar and the trim in the Mix window are painted by their own surroundings.
+pub fn value_box<W: egui::class::HasClasses>(widget: W) -> W {
+    widget.with_class(crate::theme::VALUE_BOX)
 }
 
 /// egui's radio button with the outline of a tick box. Every radio button goes through here.
@@ -971,6 +1145,7 @@ pub fn surround_panner(
     z: Option<f32>,
     track: &str,
 ) -> (PannerEdit, PannerGesture) {
+    const ACROSS: Scale = Scale::Percent { min: -1.0 };
     let t = Tokens::current();
     let mut edit = PannerEdit::default();
     let (r, resp) = ui.allocate_exact_size(vec2(size, size), Sense::click_and_drag());
@@ -978,8 +1153,8 @@ pub fn surround_panner(
     let mut gesture = PannerGesture { boundary: gesture_boundary(&resp) || gesture_boundary(&depth), clicked: resp.clicked() || depth.clicked() };
     let across_name = crate::localized_format!("Surround pan left to right, {track}", track = track);
     let depth_name = crate::localized_format!("Surround pan back to front, {track}", track = track);
-    slider_info(ui, &resp, &across_name, puck.0, -1.0);
-    slider_info(ui, &depth, &depth_name, puck.1, -1.0);
+    slider_info(ui, &resp, &across_name, puck.0, ACROSS);
+    slider_info(ui, &depth, &depth_name, puck.1, ACROSS);
     let square_focus = resp.has_focus() || depth.has_focus();
     let keys = if square_focus { Keys::Square } else { Keys::Off };
     let half = size * 0.5 - 6.0;
@@ -996,25 +1171,26 @@ pub fn surround_panner(
     {
         pointer = Some((((p.x - c.x) / half).clamp(-1.0, 1.0), ((c.y - p.y) / half).clamp(-1.0, 1.0)));
     }
-    if let Some(to) = slider_events(ui, puck, [resp.id, depth.id], -1.0, keys, pointer) {
+    if let Some(to) = slider_events(ui, puck, [resp.id, depth.id], ACROSS, keys, pointer).to {
         edit.position = Some(to);
     }
     let to_screen = |x: f32, y: f32| pos2(c.x + x * half, c.y - y * half);
     let painter = ui.painter_at(r.expand(1.0));
-    painter.rect(r, CornerRadius::same(2), Color32::from_rgb(14, 18, 22), Stroke::new(1.0, Color32::from_rgb(70, 74, 80)), StrokeKind::Inside);
-    let grid = Stroke::new(1.0, Color32::from_rgb(38, 44, 50));
+    let colours = t.surround;
+    painter.rect(r, CornerRadius::same(2), colours.panner, Stroke::new(1.0, colours.panner_edge), StrokeKind::Inside);
+    let grid = Stroke::new(1.0, colours.panner_grid);
     painter.line_segment([to_screen(-1.0, 0.0), to_screen(1.0, 0.0)], grid);
     painter.line_segment([to_screen(0.0, -1.0), to_screen(0.0, 1.0)], grid);
     painter.rect_stroke(Rect::from_two_pos(to_screen(-1.0, -1.0), to_screen(1.0, 1.0)), 0.0, grid, StrokeKind::Middle);
     // "Front" marker.
-    painter.line_segment([pos2(c.x - 5.0, r.min.y + 2.0), pos2(c.x + 5.0, r.min.y + 2.0)], Stroke::new(2.0, Color32::from_rgb(90, 110, 130)));
+    painter.line_segment([pos2(c.x - 5.0, r.min.y + 2.0), pos2(c.x + 5.0, r.min.y + 2.0)], Stroke::new(2.0, colours.front));
     for s in speakers {
         let (x, y) = if s.height { (s.x * 0.55, s.y * 0.55) } else { (s.x, s.y) };
         let p = to_screen(x, y);
         if s.height {
-            painter.circle_stroke(p, 2.5, Stroke::new(1.0, Color32::from_rgb(150, 150, 170)));
+            painter.circle_stroke(p, 2.5, Stroke::new(1.0, colours.height_mark));
         } else {
-            painter.circle_filled(p, 3.0, Color32::from_rgb(170, 170, 176));
+            painter.circle_filled(p, 3.0, colours.speaker_mark);
         }
         if size >= 70.0 && !s.height {
             let inward = vec2(-(x.signum() * if x.abs() > 0.5 { 1.0 } else { 0.0 }), if y.abs() > 0.5 { y.signum() } else { 0.0 });
@@ -1026,9 +1202,9 @@ pub fn surround_panner(
     let pp = to_screen(px, py);
     let div = edit.divergence.unwrap_or(divergence);
     if div > 0.01 {
-        painter.circle(pp, 5.0 + div * half, Color32::from_rgba_unmultiplied(80, 160, 230, 28), Stroke::new(1.0, Color32::from_rgb(70, 130, 190)));
+        painter.circle(pp, 5.0 + div * half, colours.spread, Stroke::new(1.0, colours.spread_edge));
     }
-    painter.circle(pp, 5.0, t.counter_text, Stroke::new(1.0, Color32::BLACK));
+    painter.circle(pp, 5.0, colours.puck, Stroke::new(1.0, Color32::BLACK));
     if resp.has_focus() || depth.has_focus() {
         focus_ring(ui.painter(), r);
     }
@@ -1043,7 +1219,7 @@ pub fn surround_panner(
         let (sr, sresp) = ui.allocate_exact_size(vec2(size, 11.0), Sense::click_and_drag());
         gesture.boundary |= gesture_boundary(&sresp);
         gesture.clicked |= sresp.clicked();
-        slider_info(ui, &sresp, &name, v, 0.0);
+        slider_info(ui, &sresp, &name, v, Scale::Percent { min: 0.0 });
         let keys = if sresp.has_focus() { Keys::Slider } else { Keys::Off };
         if sresp.has_focus() {
             // Close round the rail, clear of the label of the slider above.
@@ -1051,11 +1227,11 @@ pub fn surround_panner(
         }
         let track = Rect::from_min_max(pos2(sr.min.x + 16.0, sr.center().y - 2.0), pos2(sr.max.x - 2.0, sr.center().y + 2.0));
         ui.painter().text(pos2(sr.min.x + 1.0, sr.center().y), Align2::LEFT_CENTER, label, regular(8.0), t.text_dim);
-        ui.painter().rect_filled(track, 1.0, Color32::from_rgb(24, 26, 30));
+        ui.painter().rect_filled(track, 1.0, colours.rail);
         ui.painter().rect_filled(
             Rect::from_min_max(track.min, pos2(track.min.x + track.width() * v.clamp(0.0, 1.0), track.max.y)),
             1.0,
-            t.counter_text,
+            colours.puck,
         );
         let mut pointer = None;
         if sresp.double_clicked() {
@@ -1065,7 +1241,7 @@ pub fn surround_panner(
         {
             pointer = Some((((p.x - track.min.x) / track.width().max(1.0)).clamp(0.0, 1.0), 0.0));
         }
-        if let Some((to, _)) = slider_events(ui, (v, 0.0), [sresp.id, sresp.id], 0.0, keys, pointer) {
+        if let Some((to, _)) = slider_events(ui, (v, 0.0), [sresp.id, sresp.id], Scale::Percent { min: 0.0 }, keys, pointer).to {
             *if kind == 0 { &mut edit.divergence } else { &mut edit.height } = Some(to);
         }
         let _ =
@@ -1089,29 +1265,142 @@ fn nudged(v: f32, presses: f32, step: f32, min: f32) -> f32 {
     ((whole + presses) * step).clamp(min, 1.0)
 }
 
-fn focused_panner_key() -> egui::Id {
-    egui::Id::unique("surround_panner_focused")
+/// Below this level a step of a [`fader`] goes to silence, and the first step up from there comes back to it, so that
+/// one step undoes the other. A drag and a value set reach the levels between.
+const FADER_STEP_FLOOR: f32 = -80.0;
+
+/// What a painted slider holds, and how assistive technology and the arrow keys count it.
+#[derive(Clone, Copy)]
+enum Scale {
+    /// A share from `min` to 1, in percent.
+    Percent { min: f32 },
+    /// A fader's level, in dB.
+    Level,
 }
 
-/// Whether a control of a [`surround_panner`] has the keyboard. The shortcuts then still run Undo, Redo and the
-/// Space chords, none of which it uses itself.
-pub(crate) fn surround_panner_has_keyboard(ctx: &egui::Context) -> bool {
-    let panner = ctx.data(|d| d.get_temp::<egui::Id>(focused_panner_key()));
-    panner.is_some() && ctx.memory(|m| m.focused()) == panner
+impl Scale {
+    fn range(self) -> (f32, f32) {
+        match self {
+            Self::Percent { min } => (min, 1.0),
+            Self::Level => (-144.0, 12.0),
+        }
+    }
+
+    /// `v` as assistive technology reads it.
+    fn shown(self, v: f32) -> f64 {
+        match self {
+            Self::Percent { .. } => f64::from((v * 100.0).round()),
+            Self::Level => f64::from(v),
+        }
+    }
+
+    /// The value for what assistive technology asks for.
+    fn asked(self, shown: f64) -> f32 {
+        let (min, max) = self.range();
+        let v = if matches!(self, Self::Percent { .. }) { shown / 100.0 } else { shown };
+        v.clamp(f64::from(min), f64::from(max)) as f32
+    }
+
+    /// The usual step, as assistive technology reads it.
+    fn step(self) -> f64 {
+        if matches!(self, Self::Percent { .. }) { 5.0 } else { 1.0 }
+    }
+
+    /// `v` moved by `presses` steps. A share lands on whole steps; a level moves by the whole step from where it is, as
+    /// shown, so that two presses are 2 dB.
+    fn nudged(self, v: f32, presses: f32, fine: bool) -> f32 {
+        match self {
+            Self::Percent { min } => nudged(v, presses, if fine { 0.01 } else { 0.05 }, min),
+            Self::Level if presses == 0.0 => v,
+            Self::Level if v < FADER_STEP_FLOOR => {
+                if presses > 0.0 {
+                    FADER_STEP_FLOOR
+                } else {
+                    -144.0
+                }
+            }
+            Self::Level => {
+                let to = ((v * 10.0).round() + presses * if fine { 1.0 } else { 10.0 }) / 10.0;
+                if to < FADER_STEP_FLOOR { -144.0 } else { to.min(12.0) }
+            }
+        }
+    }
 }
 
-/// Makes a painted control from `min` to 1 a slider to assistive technology, in percent, and keeps the arrow keys for
-/// it while it has the focus.
-fn slider_info(ui: &Ui, resp: &Response, name: &str, v: f32, min: f32) {
+/// What a pass of a [`fader`] or a [`pan_knob`] means for the undo step and for a ride. The focus can stay on one for
+/// long: the steps of the arrow keys during that visit are one undo step.
+#[derive(Debug, Clone, Copy)]
+pub struct SliderPass {
+    pub id: egui::Id,
+    pub focused: bool,
+    /// The focus left: the visit's undo step is over.
+    pub left: bool,
+    /// It was clicked: that edit is an undo step of its own too, and the keys that follow start another.
+    pub clicked: bool,
+    /// An arrow key or assistive technology stepped it or set its value, also at the end of its range.
+    pub stepped: bool,
+    /// As `stepped`, by more than the repeats of a key held down.
+    pub pressed: bool,
+    /// An arrow key is held down on it.
+    pub key_down: bool,
+}
+
+/// The keys, the requests and the pointer's edit (`pointer`) of this pass on a painted slider with one value `v`.
+fn slider_pass(ui: &Ui, resp: &Response, v: f32, scale: Scale, pointer: Option<f32>) -> (Option<f32>, SliderPass) {
+    let focused = resp.has_focus();
+    let keys = if focused { Keys::Slider } else { Keys::Off };
+    let moves = slider_events(ui, (v, 0.0), [resp.id, resp.id], scale, keys, pointer.map(|v| (v, 0.0)));
+    let arrows = [egui::Key::ArrowUp, egui::Key::ArrowDown, egui::Key::ArrowLeft, egui::Key::ArrowRight];
+    let pass = SliderPass {
+        id: resp.id,
+        focused,
+        left: resp.lost_focus(),
+        clicked: resp.clicked_by(egui::PointerButton::Primary),
+        stepped: moves.stepped,
+        pressed: moves.pressed,
+        key_down: focused && ui.input(|i| i.focused && arrows.iter().any(|key| i.key_down(*key))),
+    };
+    (moves.to.map(|(v, _)| v), pass)
+}
+
+fn focused_slider_key() -> egui::Id {
+    egui::Id::unique("painted_slider_focused")
+}
+
+/// Whether a [`fader`], a [`pan_knob`] or a control of a [`surround_panner`] has the keyboard. The shortcuts then still
+/// run Undo, Redo and the Space chords, none of which it uses itself.
+pub(crate) fn painted_slider_has_keyboard(ctx: &egui::Context) -> bool {
+    let slider = ctx.data(|d| d.get_temp::<egui::Id>(focused_slider_key()));
+    slider.is_some() && ctx.memory(|m| m.focused()) == slider
+}
+
+/// Whether assistive technology may set the value of a painted slider, besides stepping it. Not on a Mac: where a set
+/// value was taken, VoiceOver's slider keys (macOS 13) set one 5% of the range away instead of making a step. A level
+/// reaches macOS as text, which they counted as 0, so each press put a fader at +7.8 or -7.8 dB. macOS shows the value as
+/// settable all the same (AccessKit/accesskit#900), so it is not enough to leave the action out: a set value is ignored.
+fn takes_values(ctx: &egui::Context) -> bool {
+    !ctx.os().is_mac()
+}
+
+/// Makes a painted control a slider to assistive technology, and keeps the arrow keys for it while it has the focus.
+fn slider_info(ui: &Ui, resp: &Response, name: &str, v: f32, scale: Scale) {
     use egui::accesskit::Action;
-    let percent = |v: f32| f64::from((v * 100.0).round());
-    resp.widget_info(|| egui::WidgetInfo::slider(ui.is_enabled(), percent(v), name));
+    resp.widget_info(|| egui::WidgetInfo::slider(ui.is_enabled(), scale.shown(v), name));
+    let takes_values = takes_values(ui.ctx());
     let _ = ui.ctx().accesskit_node_builder(resp.id, |node| {
-        node.set_min_numeric_value(percent(min));
-        node.set_max_numeric_value(100.0);
-        node.set_numeric_value_step(5.0);
-        for action in [Action::SetValue, Action::Increment, Action::Decrement] {
+        let (min, max) = scale.range();
+        node.set_min_numeric_value(scale.shown(min));
+        node.set_max_numeric_value(scale.shown(max));
+        node.set_numeric_value_step(scale.step());
+        // One that is off can't be moved.
+        if !ui.is_enabled() {
+            return;
+        }
+        for action in [Action::Increment, Action::Decrement] {
             node.add_action(action);
+        }
+        if takes_values {
+            node.add_action(Action::SetValue);
         }
     });
     if resp.has_focus() {
@@ -1125,11 +1414,11 @@ fn slider_info(ui: &Ui, resp: &Response, name: &str, v: f32, min: f32) {
             }
             m.set_focus_lock_filter(resp.id, arrows);
         });
-        ui.data_mut(|d| d.insert_temp(focused_panner_key(), resp.id));
+        ui.data_mut(|d| d.insert_temp(focused_slider_key(), resp.id));
     }
 }
 
-/// What the arrow keys move while a control of a [`surround_panner`] has the focus.
+/// What the arrow keys move while a painted slider has the focus.
 #[derive(Clone, Copy, PartialEq)]
 enum Keys {
     /// Nothing has the focus.
@@ -1144,35 +1433,42 @@ enum Keys {
 /// and the second value; the same node for a slider with one), the arrow keys (`keys`) and the edit of the pointer
 /// (`pointer`) of this pass. They apply in the order they came, so a value set after a step replaces it, and a step
 /// after a value set moves from it. The pointer counts at its last event of the pass, or first when it had none (a
-/// drag held still). Returns the values when they changed, or the pointer edited them.
-fn slider_events(ui: &Ui, start: (f32, f32), ids: [egui::Id; 2], min: f32, keys: Keys, pointer: Option<(f32, f32)>) -> Option<(f32, f32)> {
+/// drag held still).
+fn slider_events(ui: &Ui, start: (f32, f32), ids: [egui::Id; 2], scale: Scale, keys: Keys, pointer: Option<(f32, f32)>) -> SliderMoves {
     use egui::accesskit::{Action, ActionData, TreeId};
+    if !ui.is_enabled() {
+        return SliderMoves::default();
+    }
+    let takes_values = takes_values(ui.ctx());
     ui.input(|i| {
+        let (mut stepped, mut pressed) = (false, false);
         let at =
             i.events.iter().rposition(|e| matches!(e, egui::Event::PointerButton { .. } | egui::Event::PointerMoved(_) | egui::Event::Touch { .. }));
         let mut now = if at.is_none() { pointer.unwrap_or(start) } else { start };
         for (index, e) in i.events.iter().enumerate() {
             let (x, y) = now;
             now = match e {
-                egui::Event::AccessKitActionRequest(r) if r.target_tree == TreeId::ROOT => match ids
-                    .iter()
-                    .position(|id| r.target_node == id.accesskit_id())
-                {
-                    Some(axis) => {
-                        let v = if axis == 0 { x } else { y };
-                        let v = match (r.action, &r.data) {
-                            (Action::SetValue, Some(ActionData::NumericValue(p))) if p.is_finite() => (p / 100.0).clamp(f64::from(min), 1.0) as f32,
-                            (Action::Increment, _) => nudged(v, 1.0, 0.05, min),
-                            (Action::Decrement, _) => nudged(v, -1.0, 0.05, min),
-                            _ => v,
-                        };
-                        if axis == 0 { (v, y) } else { (x, v) }
+                egui::Event::AccessKitActionRequest(r) if r.target_tree == TreeId::ROOT => {
+                    match ids.iter().position(|id| r.target_node == id.accesskit_id()) {
+                        Some(axis) => {
+                            let v = if axis == 0 { x } else { y };
+                            let to = match (r.action, &r.data) {
+                                (Action::SetValue, Some(ActionData::NumericValue(p))) if takes_values && p.is_finite() => Some(scale.asked(*p)),
+                                (Action::Increment, _) => Some(scale.nudged(v, 1.0, false)),
+                                (Action::Decrement, _) => Some(scale.nudged(v, -1.0, false)),
+                                _ => None,
+                            };
+                            stepped |= to.is_some();
+                            pressed |= to.is_some();
+                            let v = to.unwrap_or(v);
+                            if axis == 0 { (v, y) } else { (x, v) }
+                        }
+                        None => (x, y),
                     }
-                    None => (x, y),
-                },
+                }
                 // Each press has its own modifiers, as Ctrl may be let go in the same pass: Ctrl (Command on a Mac)
-                // makes the step a fifth of the usual one.
-                egui::Event::Key { key, pressed: true, modifiers, .. } if keys != Keys::Off => {
+                // makes the step smaller.
+                egui::Event::Key { key, pressed: true, repeat, modifiers, .. } if keys != Keys::Off => {
                     let arrow = match key {
                         egui::Key::ArrowRight => Some((1.0, 0.0)),
                         egui::Key::ArrowLeft => Some((-1.0, 0.0)),
@@ -1180,10 +1476,12 @@ fn slider_events(ui: &Ui, start: (f32, f32), ids: [egui::Id; 2], min: f32, keys:
                         egui::Key::ArrowDown => Some((0.0, -1.0)),
                         _ => None,
                     };
-                    let step = if modifiers.command || modifiers.ctrl { 0.01 } else { 0.05 };
+                    stepped |= arrow.is_some();
+                    pressed |= arrow.is_some() && !repeat;
+                    let fine = modifiers.command || modifiers.ctrl;
                     match (arrow, keys) {
-                        (Some((right, up)), Keys::Slider) => (nudged(x, right + up, step, min), y),
-                        (Some((right, up)), _) => (nudged(x, right, step, min), nudged(y, up, step, min)),
+                        (Some((right, up)), Keys::Slider) => (scale.nudged(x, right + up, fine), y),
+                        (Some((right, up)), _) => (scale.nudged(x, right, fine), scale.nudged(y, up, fine)),
                         (None, _) => (x, y),
                     }
                 }
@@ -1193,8 +1491,19 @@ fn slider_events(ui: &Ui, start: (f32, f32), ids: [egui::Id; 2], min: f32, keys:
                 now = pointer.unwrap_or(now);
             }
         }
-        (now != start || pointer.is_some()).then_some(now)
+        SliderMoves { to: (now != start || pointer.is_some()).then_some(now), stepped, pressed }
     })
+}
+
+/// What [`slider_events`] made of a pass.
+#[derive(Default)]
+struct SliderMoves {
+    /// The values, when they changed or the pointer edited them.
+    to: Option<(f32, f32)>,
+    /// See [`SliderPass::stepped`].
+    stepped: bool,
+    /// See [`SliderPass::pressed`].
+    pressed: bool,
 }
 
 /// A bank of thin vertical peak meters, one per channel with its peak hold (`holds`, matched by
@@ -1235,11 +1544,33 @@ pub fn checkbox(ui: &mut Ui, on: &mut bool, label: &str) -> Response {
     checkbox_enabled(ui, true, on, label)
 }
 
+/// A [`checkbox`] whose caption is painted in `color` when `Some`, using a scoped Craft theme so the box, hit target,
+/// keyboard focus and accessibility stay Craft's own (used for Preferences search highlights).
+pub fn checkbox_colored(ui: &mut Ui, on: &mut bool, label: &str, color: Option<Color32>) -> Response {
+    let Some(color) = color else {
+        return checkbox(ui, on, label);
+    };
+    use craft_ui::contract::{Bind, Gap, Props as _, Show as _, ShowContainer as _, ThemeScope};
+    let scope = ThemeScope::new().theme(crate::theme::theme_with_text_color(color));
+    let mut response = None;
+    let shown = craft_ui::layout_components::Row::new().gap(Gap::None).theme(scope).show(ui, |ui, _| {
+        response = Some(craft_ui::choice::Checkbox::new(Bind::bound(on)).label(label.to_owned()).show(ui).response);
+    });
+    response.unwrap_or(shown.output)
+}
+
 /// A [`checkbox`] that is disabled unless `enabled`, in the caller's own `Ui`, so a drag from its neighbours still
 /// reaches it (and passes over it without changing it while disabled).
 pub fn checkbox_enabled(ui: &mut Ui, enabled: bool, on: &mut bool, label: &str) -> Response {
     use craft_ui::contract::{Bind, Props as _, Show as _};
-    craft_ui::choice::Checkbox::new(Bind::bound(on)).label(label.to_owned()).enabled(enabled).show(ui).response
+    let check = craft_ui::choice::Checkbox::new(Bind::bound(on)).label(label.to_owned()).enabled(enabled);
+    // A menu column justifies its children. Give each checkbox a natural-width row
+    // so Craft lays out both the box and its label, including in scrolling menus.
+    if egui::containers::menu::is_in_menu(ui) && !ui.layout().main_dir().is_horizontal() {
+        ui.horizontal(|ui| check.show(ui).response).inner
+    } else {
+        check.show(ui).response
+    }
 }
 
 #[cfg(test)]
@@ -1251,6 +1582,23 @@ mod tests {
         Harness,
         kittest::{NodeT, Queryable},
     };
+
+    /// A selector's text that does not fit ends in an ellipsis within the key, not cut off at both edges.
+    #[test]
+    fn one_line_text_ends_in_an_ellipsis_within_its_width() {
+        let ctx = egui::Context::default();
+        let mut output = ctx.run_ui(egui::RawInput::default(), |ui| {
+            let painter = ui.painter();
+            let long = "IAC Driver Bus 1 with a very long name ch 2 (unavailable)";
+            let galley = super::one_line(painter, long, crate::theme::bold(10.0), egui::Color32::WHITE, 80.0);
+            assert!(galley.size().x <= 80.0, "{} wide", galley.size().x);
+            assert_eq!(galley.rows.len(), 1);
+            assert!(galley.elided && galley.rows[0].glyphs.last().is_some_and(|g| g.chr == '…'), "no ellipsis");
+            let short = super::one_line(painter, "UM-ONE ch 1", crate::theme::bold(10.0), egui::Color32::WHITE, 80.0);
+            assert!(!short.elided);
+        });
+        output.textures_delta.clear();
+    }
 
     fn press<S>(h: &mut Harness<'_, S>, pos: Pos2, pressed: bool) {
         h.event(Event::PointerButton { pos, button: PointerButton::Primary, pressed, modifiers: Modifiers::NONE });
@@ -1455,7 +1803,7 @@ mod tests {
         let r = Rect::from_min_size(Pos2::new(20.0, 20.0), vec2(40.0, 240.0));
         let mut h = Harness::new_ui_state(
             move |ui, db: &mut f32| {
-                if let Some(next) = super::fader(ui, r, *db, egui::Id::unique("held fader"), "Level") {
+                if let Some(next) = super::fader(ui, r, *db, egui::Id::unique("held fader"), "Level").0 {
                     *db = next;
                 }
             },
@@ -1728,6 +2076,13 @@ mod selector_visual_regressions {
     }
 }
 
+/// `text` on one line, cut with an ellipsis where it is wider than `width`.
+pub(crate) fn elided(painter: &egui::Painter, text: &str, font: egui::FontId, color: Color32, width: f32) -> std::sync::Arc<egui::Galley> {
+    let mut job = egui::text::LayoutJob::simple_singleline(text.to_owned(), font, color);
+    job.wrap = egui::text::TextWrapping::truncate_at_width(width.max(0.0));
+    painter.layout_job(job)
+}
+
 /// True while the keyboard is opening `resp`'s context menu: Shift+F10 pressed on it this frame, or a menu
 /// it opened that has not yet handed the focus to its first item. A click on `resp` then is an Enter or
 /// Space typed right behind the menu key, meant for the menu, so the control should not act on it.
@@ -1739,9 +2094,15 @@ pub fn context_menu_by_key(resp: &Response) -> bool {
 }
 
 /// `Ui::menu_button` for a menu with a text field in it: a click inside leaves the menu open, so the field can be typed
-/// in. Its items close it themselves (`Ui::close`).
+/// in. Its items close it themselves (`Ui::close`). While a Craft popup opened from that field (its right-click edit
+/// menu) is up, clicks outside this popup's rect are ignored so rows extending past its edge run without closing it.
 pub fn menu_with_a_field<R>(ui: &mut egui::Ui, label: &str, items: impl FnOnce(&mut egui::Ui) -> R) -> egui::InnerResponse<Option<R>> {
-    let stays = egui::containers::menu::MenuConfig::new().close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside);
+    let close = if crate::framework::craft_popup_open(ui.ctx()) {
+        egui::PopupCloseBehavior::IgnoreClicks
+    } else {
+        egui::PopupCloseBehavior::CloseOnClickOutside
+    };
+    let stays = egui::containers::menu::MenuConfig::new().close_behavior(close);
     let (response, menu) = egui::containers::menu::MenuButton::new(label).config(stays).ui(ui, items);
     egui::InnerResponse::new(menu.map(|menu| menu.inner), response)
 }
@@ -1753,8 +2114,17 @@ pub(crate) fn menu_field_has_keys(field: &egui::Response) {
     let pass = menu_pass(ctx);
     let drawn = ctx.data_mut(|d| d.get_temp_mut_or_default::<Option<(egui::ViewportId, u64)>>(field.id.with("drawn")).replace(pass));
     let opens = !drawn.is_some_and(|drawn| drawn_last_pass(ctx, drawn));
-    if (opens || ctx.memory(|m| m.focused()).is_none()) && !ctx.input(|i| i.key_pressed(egui::Key::Escape)) {
-        field.request_focus();
+    if opens {
+        // An Enter still down from opening the menu is not the user's Enter in the field: [`entered`] waits for its release.
+        let down = enter_is_down(ctx);
+        ctx.data_mut(|d| d.insert_temp(field.id.with("enter_held_since_open"), down));
+    }
+    // Escape closes the menu and Tab / Shift+Tab move on to its other items (`controls::Input`): neither takes the keys
+    // back to the field.
+    let leaving = ctx.input(|i| i.key_pressed(egui::Key::Escape) || i.key_pressed(egui::Key::Tab))
+        || craft_ui::runtime::keys::pass_events(ctx).iter().any(|(_, e)| matches!(e, egui::Event::Key { key: egui::Key::Tab, pressed: true, .. }));
+    if (opens || ctx.memory(|m| m.focused()).is_none()) && !leaving {
+        crate::controls::take_input_focus(field);
     }
 }
 
@@ -1762,7 +2132,29 @@ pub(crate) fn menu_field_has_keys(field: &egui::Response) {
 /// held down from opening the menu doesn't.
 pub(crate) fn entered(field: &egui::Response) -> bool {
     let enter = |e: &egui::Event| matches!(e, egui::Event::Key { key: egui::Key::Enter, pressed: true, repeat: false, .. });
-    field.lost_focus() && field.ctx.input(|i| i.events.iter().any(enter))
+    let held = enter_is_down(&field.ctx);
+    let still = held && field.ctx.data(|d| d.get_temp::<bool>(field.id.with("enter_held_since_open"))).unwrap_or(false);
+    if !held {
+        field.ctx.data_mut(|d| d.remove_temp::<bool>(field.id.with("enter_held_since_open")));
+    }
+    !still
+        && ((field.lost_focus() && field.ctx.input(|i| i.events.iter().any(enter)))
+            || (crate::controls::input_submitted(field) && fresh_press(&field.ctx, |key, _| key == egui::Key::Enter)))
+}
+
+/// Whether this pass has a press of a key `wanted` says yes to that is not a repeat: neither flagged so, nor of a key
+/// Craft's key stage saw pressed again with no release since the last press, which is how a held key arrives when the
+/// platform does not flag it. Reads the stage's record because a press it routes to a focused control is gone from the
+/// raw input.
+pub(crate) fn fresh_press(ctx: &egui::Context, wanted: impl Fn(egui::Key, egui::Modifiers) -> bool) -> bool {
+    craft_ui::runtime::keys::pass_events(ctx).iter().any(|(place, e)| {
+        matches!(e, egui::Event::Key { key, pressed: true, repeat: false, modifiers, .. } if wanted(*key, *modifiers))
+            && craft_ui::runtime::keys::key_repeat_at(ctx, *place) != Some(true)
+    })
+}
+
+fn enter_is_down(ctx: &egui::Context) -> bool {
+    ctx.input(|i| i.key_down(egui::Key::Enter)) || craft_ui::runtime::keys::key_down(ctx, craft_keymap::Key::Enter)
 }
 
 /// The pass that draws a menu with a name field in it, for [`drawn_last_pass`]. Each viewport counts its own passes.
@@ -1814,8 +2206,8 @@ pub fn focus_first_item(menu: &Response, pending: egui::Id) {
 /// A right-click menu on `resp` that the keyboard opens too: Shift+F10 while `resp` has the focus.
 /// Opened that way it sits below the control and its first item takes the focus, so Enter or Space
 /// chooses it and Tab walks on through the rest. When a menu that had the focus closes, by Escape or by
-/// choosing an item, the focus goes back to `resp` unless something else has taken it, or `give_back` is
-/// false: pass false while a dialog the menu opened is up, so the control behind it takes no keys; the
+/// choosing an item with the keyboard, the focus goes back to `resp` unless something else has taken it, the pointer
+/// was used in the menu, or `give_back` is false: pass false while a dialog the menu opened is up, so the control behind it takes no keys; the
 /// dialog gives the focus back when it closes.
 pub fn context_menu(resp: &Response, give_back: bool, add_contents: impl FnOnce(&mut Ui)) {
     let ctx = &resp.ctx;
@@ -1839,11 +2231,12 @@ pub fn context_menu(resp: &Response, give_back: bool, add_contents: impl FnOnce(
 
 /// The menu a press of the button `resp` opens, by the pointer or by Enter or Space, with the
 /// keyboard and focus rules of [`context_menu`]. Opened by the pointer it leaves the focus alone until an
-/// arrow key is pressed, so Space still plays after a choice made with the pointer.
-pub fn button_menu(resp: &Response, give_back: bool, add_contents: impl FnOnce(&mut Ui)) {
+/// arrow key is pressed, so Space still plays after a choice made with the pointer. `close` says whether a choice
+/// closes the menu.
+pub fn button_menu(resp: &Response, give_back: bool, close: egui::PopupCloseBehavior, add_contents: impl FnOnce(&mut Ui)) {
     let by_key = resp.clicked() && !resp.clicked_by(egui::PointerButton::Primary);
     let popup_id = egui::Popup::default_response_id(resp);
-    show_menu(resp, egui::Popup::menu(resp), popup_id, by_key, give_back, add_contents);
+    show_menu(resp, egui::Popup::menu(resp).close_behavior(close), popup_id, by_key, give_back, add_contents);
     let ctx = &resp.ctx;
     let arrow = ctx.input(|i| i.key_pressed(egui::Key::ArrowDown) || i.key_pressed(egui::Key::ArrowUp));
     if arrow && egui::Popup::is_id_open(ctx, popup_id) && !crate::framework::widget_has_keyboard(ctx) {
@@ -1860,13 +2253,15 @@ fn show_menu(resp: &Response, popup: egui::Popup<'_>, popup_id: egui::Id, by_key
     if by_key {
         ctx.data_mut(|d| d.insert_temp(pending, true));
     }
+    // Used, or closed, by the pointer: then the focus does not go back to `resp`, so Space still plays.
+    let pointer = ctx.input(|i| i.pointer.any_pressed() || i.pointer.any_click());
     let Some(shown) = popup.show(add_contents) else {
         ctx.data_mut(|d| d.remove::<bool>(pending));
         // Escape clears the focus as it closes the menu, and a chosen item's focus dies with the menu:
         // give it back to the control the menu belongs to.
-        if let Some(item) = ctx.data(|d| d.get_temp::<egui::Id>(focus_inside)) {
-            ctx.data_mut(|d| d.remove::<egui::Id>(focus_inside));
-            if give_back && ctx.memory(|m| m.focused()).is_none_or(|f| f == item) {
+        if let Some((item, by_keys)) = ctx.data(|d| d.get_temp::<(egui::Id, bool)>(focus_inside)) {
+            ctx.data_mut(|d| d.remove::<(egui::Id, bool)>(focus_inside));
+            if give_back && by_keys && !pointer && ctx.memory(|m| m.focused()).is_none_or(|f| f == item) {
                 ctx.memory_mut(|m| m.request_focus(resp.id));
             }
         }
@@ -1877,7 +2272,12 @@ fn show_menu(resp: &Response, popup: egui::Popup<'_>, popup_id: egui::Id, by_key
     if let Some(f) = ctx.memory(|m| m.focused())
         && in_menu(ctx, menu, f)
     {
-        ctx.data_mut(|d| d.insert_temp(focus_inside, f));
+        // Whether the keyboard or a click, on a number field say, brought the focus there.
+        let before = ctx.data(|d| d.get_temp::<(egui::Id, bool)>(focus_inside));
+        let by_keys = !pointer && before.is_none_or(|(was, by_keys)| was != f || by_keys);
+        ctx.data_mut(|d| d.insert_temp(focus_inside, (f, by_keys)));
+    } else if pointer || ctx.memory(|m| m.focused()).is_some_and(|f| f != resp.id) {
+        ctx.data_mut(|d| d.remove::<(egui::Id, bool)>(focus_inside));
     }
 }
 
