@@ -682,7 +682,14 @@ fn paste(e: &mut Engine, p: &Value) -> Result<Value> {
                         }
                         continue;
                     }
-                    if !curve {
+                    if !curve && cb.named_clips && !sh {
+                        // What lies between the clips stays, and plays as it did.
+                        for (was, now) in copied.iter().zip(clips) {
+                            let under = l.points.iter().filter(|p| was.range().contains(p.at));
+                            let points: Vec<_> = under.map(|p| soundcraft_model::AutomationPoint { at: p.at - was.start, value: p.value }).collect();
+                            ops::write_curve_unlocked(s, *t, &l.param, at + now.start, now.length, &points, &placed);
+                        }
+                    } else if !curve {
                         // Shuffle made `room`, and what is behind it was pushed along with its own automation.
                         let (points, len) =
                             if sh { (ops::shuffled_points(s, *t, l, (at, room), &cb, (copied, clips)), room) } else { (l.points.clone(), cb.length) };

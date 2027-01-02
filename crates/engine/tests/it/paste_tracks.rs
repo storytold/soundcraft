@@ -3,7 +3,7 @@
 use serde_json::json;
 use soundcraft_engine::Engine;
 use soundcraft_engine::edit as ops;
-use soundcraft_model::{ChannelFormat, Clip, Session, SourceId, TrackId, TrackKind};
+use soundcraft_model::{AutoParam, ChannelFormat, Clip, Session, SourceId, TrackId, TrackKind};
 
 struct Rig {
     e: Engine,
@@ -632,4 +632,34 @@ fn a_paste_of_clips_cut_by_id_keeps_the_clip_between_them() {
     assert!(e.undo());
     e.execute("edit.paste_repeat_to_fill", &json!({"tracks": [a.0], "start": 1_000, "end": 8_000})).unwrap();
     assert_eq!(spans(&e), whole);
+}
+
+/// The clip between the ones cut by id keeps its volume too, where they came from and where another clip lies between them.
+#[test]
+fn a_paste_of_clips_cut_by_id_keeps_the_volume_between_them() {
+    let mut s = Session::default();
+    let a = s.add_track(TrackKind::Audio, ChannelFormat::Mono, Some("A"));
+    let mut ids = Vec::new();
+    for start in [1_000, 4_000, 7_000, 24_000] {
+        let id = s.new_clip_id();
+        ops::place_clip(&mut s, a, Clip::audio(id, "c", SourceId(1), 0, start, 1_000));
+        ids.push(id);
+    }
+    let volume = s.track_mut(a).unwrap().lane_mut(&AutoParam::Volume);
+    for (at, db) in [(500, 0.0), (1_500, -6.0), (4_500, -12.0), (7_500, -3.0), (20_000, 0.0), (24_500, -9.0), (30_000, 0.0)] {
+        volume.set_point(at, db);
+    }
+    let mut e = Engine::new(s);
+    let heard = |e: &Engine, r: std::ops::Range<i64>| {
+        let t = e.session().track(a).unwrap();
+        r.map(|at| t.lane(&AutoParam::Volume).unwrap().value_at(at, 0.0)).collect::<Vec<_>>()
+    };
+    let same = |was: &[f32], now: &[f32]| was.iter().zip(now).all(|(a, b)| (a - b).abs() < 0.01);
+    let whole = heard(&e, 0..31_000);
+    e.execute("edit.cut", &json!({"clips": [ids[0].0, ids[2].0]})).unwrap();
+    e.execute("edit.paste", &json!({"tracks": [a.0], "at": 1_000})).unwrap();
+    assert!(same(&whole, &heard(&e, 0..31_000)), "back where they came from");
+    e.execute("edit.paste", &json!({"tracks": [a.0], "at": 21_000})).unwrap();
+    assert!(same(&whole[22_000..27_000], &heard(&e, 22_000..27_000)), "what lies between them keeps its volume");
+    assert!((heard(&e, 21_500..21_501)[0] + 6.0).abs() < 0.01, "and the pasted clips bring theirs");
 }
