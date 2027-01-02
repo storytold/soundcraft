@@ -21,7 +21,6 @@ const KNOWN_UNREACHED: &[&str] = &[
     "mix.phase_invert",
     "mix.send_surround_pan",
     "setup.reset_edit_state",
-    "track.load_preset",
     "track.pin",
     "track.trim_automation_write",
     "transport.status",

@@ -344,6 +344,7 @@ impl SoundApp {
             frame_ms: 0.0,
             last_frame: None,
             menu_scans: Default::default(),
+            native_presets: None,
             last_meter_poll: f64::NEG_INFINITY,
             last_meter_block: f64::NEG_INFINITY,
             video: video_track::VideoPool::default(),

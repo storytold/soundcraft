@@ -964,6 +964,9 @@ pub fn invoke_menu(app: &mut SoundApp, id: &str, path: &str) {
         app.ui.audiosuite = p.get("process").and_then(Value::as_str).map(str::to_string);
         return;
     }
+    if track_preset_dialog(app, id) {
+        return;
+    }
     if id == "event.meter" {
         let s = app.engine.session();
         let tick = s.tempo.samples_to_ticks(s.edit.selection.start, s.sample_rate);
@@ -1118,7 +1121,27 @@ pub fn invoke_shortcut_dialog(app: &mut SoundApp, id: &str) -> bool {
         }
         return true;
     }
-    (wants_dialog(id) && app.dialogs.open_for_command(&app.engine, id)) || menu_only(app, id) || crate::dialogs::ask_to_save(app, id, &json!({}))
+    track_preset_dialog(app, id)
+        || (wants_dialog(id) && app.dialogs.open_for_command(&app.engine, id))
+        || menu_only(app, id)
+        || crate::dialogs::ask_to_save(app, id, &json!({}))
+}
+
+/// Save Track Preset... and Recall Track Preset from File... open their own dialogs, from the menu and
+/// from a key given to the command alike, rather than the plain path prompt that a command taking a
+/// path opens. True when a dialog opened; Save without a Track Presets folder (the web build) is not one.
+fn track_preset_dialog(app: &mut SoundApp, id: &str) -> bool {
+    match id {
+        "track.save_preset" => {
+            let track = app.engine.target_tracks().first().copied();
+            track.is_some_and(|track| crate::track_presets::open_save(app, track))
+        }
+        "track.load_preset" => {
+            crate::track_presets::open_recall(app);
+            true
+        }
+        _ => false,
+    }
 }
 
 /// Commands that open a dialog first: the listed ones, Score Setup, and anything that needs a path.
