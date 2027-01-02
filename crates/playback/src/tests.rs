@@ -1611,6 +1611,26 @@ fn a_punch_during_loop_playback_keeps_the_round_it_began_in() {
     assert!(later.at > want + Duration::from_millis(100), "{later:?}");
 }
 
+/// A callback that starts where the loop wraps outputs the loop start first, so that is the
+/// sample its stamp names, not the loop end.
+#[test]
+fn a_callback_at_the_loop_end_stamps_the_loop_start() {
+    use std::time::{Duration, Instant};
+    let (mut st, tx) = audio_output_state_and_commands(soundcraft_model::ChannelFormat::Stereo, vec![vec![0.0; 4_800]; 2]);
+    st.shared.output_latency.observe(Some(Duration::from_micros(6_750)), 256, 48_000);
+    tx.send(Cmd::Play { id: 0, from: 0, end: None, looped: Some(Range::new(0, 1_024)) }).unwrap();
+    // 256 frames a callback at 48 kHz: four play the whole loop, the fifth starts at its start.
+    let t0 = Instant::now();
+    let at = |k: u32| t0 + Duration::from_micros(u64::from(k) * 16_000 / 3);
+    for k in 0..5 {
+        st.callback_at = Some(at(k));
+        st.fill(&mut [0.0; 512], 2);
+    }
+    let (heard, _) = st.shared.heard.heard_at(128.0, 48_000.0).unwrap();
+    let want = at(4) + Duration::from_micros(6_750) + Duration::from_secs_f64(128.0 / 48_000.0);
+    assert!(heard.at.max(want).duration_since(heard.at.min(want)) < Duration::from_micros(2), "{heard:?} vs {want:?}");
+}
+
 #[test]
 fn the_output_callback_notes_when_the_play_start_and_later_samples_are_heard() {
     use std::time::{Duration, Instant};
@@ -4637,6 +4657,37 @@ fn monitor_session(session_rate: u32, device_rate: u32) -> (AudioState, Sender<C
     let ring = record::InputRing::new(1, device_rate);
     tx.send(Cmd::Input(Arc::clone(&ring), false)).unwrap();
     (st, tx, ring, s, t)
+}
+
+/// The input runs first in each device cycle (it opened before the output on the device) while a
+/// loop plays: a callback at the loop's wrap renders a short block and then the rest, and the
+/// monitor still reads what the whole callback needs. No gap at any wrap, at a few buffer sizes
+/// and with the session at another rate than the device (the mix resamples).
+#[test]
+fn monitoring_an_input_that_runs_first_has_no_gap_at_the_loop_wraps() {
+    for (session_rate, device_rate) in [(48_000, 48_000), (44_100, 48_000)] {
+        for n in [64usize, 256, 512, 1024] {
+            let (mut st, tx, ring, mut s, t) = monitor_session(session_rate, device_rate);
+            s.track_mut(t).unwrap().mixer.input_monitor = true;
+            tx.send(Cmd::Session(Arc::new(s), Vec::new(), None)).unwrap();
+            // A loop that is not a whole number of callbacks, so the wraps fall inside them.
+            tx.send(Cmd::Play { id: 0, from: 0, end: None, looped: Some(Range::new(0, 1_000)) }).unwrap();
+            let mut out = vec![0.0f32; n * 2];
+            let seconds = 3 * device_rate as usize;
+            let mut started = None;
+            for k in 0..seconds / n {
+                ring.delivery(n);
+                ring.push(&vec![0.5; n]);
+                st.fill(&mut out, 2);
+                if started.is_none() && out.iter().any(|x| x.abs() > 0.1) {
+                    started = Some((k, ring.underruns()));
+                }
+            }
+            let (at, before) = started.unwrap_or_else(|| panic!("{session_rate}/{device_rate} Hz, {n}: the input is never heard"));
+            assert!(at < 8, "{session_rate}/{device_rate} Hz, {n}: heard only from callback {at}");
+            assert_eq!(ring.underruns(), before, "{session_rate}/{device_rate} Hz, {n}: the monitor ran dry at a loop wrap");
+        }
+    }
 }
 
 /// Loop Record with the input left to the interface: every round, also across the callback in which the loop goes round,
@@ -8673,6 +8724,7 @@ fn opened_output(closed: &Arc<AtomicBool>) -> (Tried, Receiver<Cmd>, Sender<Vec<
         config: cpal::StreamConfig { channels: 2, sample_rate: 48_000, buffer_size: cpal::BufferSize::Default },
         buffer_range: None,
         running: Some(512),
+        input: None,
         #[cfg(all(windows, feature = "asio"))]
         asio_device: None,
         #[cfg(all(windows, feature = "asio"))]
@@ -8772,6 +8824,32 @@ fn an_output_that_answers_late_is_taken_up_then() {
     assert!(player.late_output(session, &Default::default()).is_none());
     drop(player);
     assert!(!closed.load(Ordering::Relaxed), "the stream belongs to the new player");
+}
+
+/// The input opened before the output comes with the player, once: also with an output that
+/// answered after the time limit (the open thread opened both).
+#[test]
+fn the_input_opened_first_comes_with_the_player_also_when_the_output_answers_late() {
+    let session = Arc::new(Session::default());
+    let closed = Arc::new(AtomicBool::new(false));
+    let (mut tried, _rx, _gtx) = opened_output(&closed);
+    if let Tried::Opened(output) = &mut tried {
+        let mut input = record::Recorder::detached("Interface", 48_000, 2);
+        input.opened_first = true;
+        output.input = Some(input);
+    }
+    let (release, held) = channel::<()>();
+    let player = Player::open_within(Arc::clone(&session), SHORT_LIMIT, &Default::default(), move || {
+        let _ = held.recv();
+        tried
+    })
+    .started(Arc::clone(&session), &Default::default());
+    assert!(player.take_opened_input().is_none(), "the silent clock has no input");
+    drop(release);
+    let late = within_five_seconds(|| player.late_output(Arc::clone(&session), &Default::default())).expect("the device answered");
+    let input = late.take_opened_input().expect("the input opened first comes with the late output");
+    assert!(input.opened_first && input.device_name == "Interface");
+    assert!(late.take_opened_input().is_none(), "taken once");
 }
 
 /// A knob's first move while the device still keeps the player waiting: Undo gives the plugin its own value back on the

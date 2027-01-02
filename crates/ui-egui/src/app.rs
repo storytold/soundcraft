@@ -83,6 +83,9 @@ impl SoundApp {
             play_end: None,
             punch_reached: false,
             recorder_failed: false,
+            default_input_unchecked: false,
+            default_input_tuner_checked: false,
+            input_problem: None,
             auto_reopened: None,
             reopen_pending: None,
             clock_stop: None,
@@ -400,10 +403,17 @@ impl SoundApp {
             player.set_auditions(self.engine.auditions());
             watch_inserts(&player, &[], &self.shown_plugin_windows);
             self.last_audition_rev = self.engine.auditions_rev();
+            // The input opened first on the output's device (see `Player::with_input`) comes with it.
+            let input = player.take_opened_input();
             self.player = Some(player);
             self.ready_to_read_settings();
             // The new player's MIDI output starts with no ports.
             self.applied_midi_output = None;
+            if input.is_some() {
+                self.adopt_input(input);
+            } else {
+                self.default_input_unchecked = false;
+            }
         }
     }
 
@@ -662,8 +672,7 @@ impl SoundApp {
         if !self.ui.show_tuner {
             self.release_tuner_input();
         }
-        // Tracks ask even with an input open or failed: one that only the tuner asked for may have to be opened anew.
-        if !output_pending && (audio::wants_audio_input(self.engine.session()) || (self.ui.show_tuner && self.recorder.is_none())) {
+        if !output_pending && self.input_wanted_now() {
             self.ensure_input();
         }
         self.tell_plugin_trouble();

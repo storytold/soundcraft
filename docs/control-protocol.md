@@ -152,6 +152,20 @@ computer's own disks:
 | `agent.folders` | `{}` | The folders an agent request may open (`read_folder`) and save (`write_folder`) files in; on `--control`, `unrestricted: true`. |
 | `engine.execute {command: "ui.agent_settings"}` | `{controlPort?, readRoot?, writeRoot?, whenAppClosed?}` | The agent settings of Settings › AI Agents and where the agents channel stands; with params, saves them. Refused for agents. |
 
+Beat Analysis clients should discover `event.beat_detective_apply` with `engine.commands` (MCP:
+`list_commands`) before sending edited `separation_points` or relying on the 2,000-cut limit.
+Use that command for preview-limited separation. A host without it rejects the command by ID.
+To get a `preview_context`, analyze with `event.beat_detective_apply` without `separate` or
+`set_tempo`, then echo the returned `preview_context` unchanged when applying
+`separation_points`. When the Apply will also set the tempo with a `subdivision`, add
+`preview_set_tempo: true` to the analysis: the subdivision's lines then follow the detected tempo,
+as they do when Apply cuts, and the session is not changed (it is refused with `separate` or
+`set_tempo`). Apply must resolve to the same tracks and sample bounds and use the same
+sensitivity and subdivision, and its `set_tempo` must match the analysis's `preview_set_tempo`
+when there is a subdivision. Track names or IDs and equivalent track orderings are accepted. Analyze again after
+changing any of those settings, editing or replacing the session, or restarting the host.
+The legacy `event.beat_detective` still analyzes and can apply its detected cuts without that limit.
+
 Scripted input (`ui.click`, `ui.drag`, `ui.scroll`, `ui.zoom`, `ui.key`, `ui.text`, `ui.move`) queues at most 4096 waiting events; a request that would exceed that bound fails with `synthetic input queue full` instead of growing the queue. A gesture's reply is delivered only after a UI pass has applied all of its events. Requests that follow it on the same connection (inspect, engine commands, screenshots) are therefore ordered after the gesture; requests already queued behind an undelivered gesture wait as well. If no UI pass can deliver the gesture within 15 s, it is canceled with `synthetic input was not delivered` and the request chain continues. Scripted input is automation, not a clipboard action: copy/selection commands it triggers are not published to the OS clipboard or PRIMARY selection. A command that renders a lot of audio (Consolidate, AudioSuite) goes on in the background when scripted input starts it, as it does for a person, and edits are refused until it is done; `engine.execute` and `ui.menu.invoke` answer when it is done.
 
 A save (`session.save`, `session.save_as`, `session.save_copy`, `session.save_template`) asks every hosted plugin for its current settings first. When one can't give them, the file is written with the settings the session last had for it, and the reply names it in `unread_plugins` (`[{plugin, track}]`) with a sentence in `warning`; the status line says the same.
