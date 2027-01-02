@@ -571,8 +571,12 @@ impl Action {
         text: std::sync::Arc<egui::Galley>,
         selected: Option<bool>,
     ) -> Response {
-        let response = ui.interact(rect, id, egui::Sense::click());
+        let mut response = ui.interact(rect, id, egui::Sense::click());
         let picker_rows = picker_rows(ui);
+        // The list opens under the pointer: the second click of a double click on the field chooses nothing.
+        if picker_rows.is_some() && (response.double_clicked() || response.triple_clicked()) {
+            response.flags.remove(egui::response::Flags::CLICKED);
+        }
         if response.enabled()
             && let Some(rows) = &picker_rows
         {

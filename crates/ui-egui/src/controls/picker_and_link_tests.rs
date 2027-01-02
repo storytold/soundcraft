@@ -89,6 +89,46 @@ fn a_list_opens_with_the_current_choice_over_the_field() {
     }
 }
 
+/// Near a window edge the list opens with another choice under the pointer. The second click of a double click on the
+/// field must not choose it.
+#[test]
+fn a_double_click_on_a_field_keeps_its_choice() {
+    for (first, space) in [(0, 0.), (1, 0.), (2, 0.), (0, 76.), (1, 76.), (2, 76.)] {
+        let mut h = Harness::builder()
+            .with_context_setup(crate::framework::install_headless)
+            .with_size(egui::vec2(360., 110.))
+            .with_step_dt(1. / 60.)
+            .build_ui_state(
+                move |ui, chosen: &mut usize| {
+                    ui.add_space(space);
+                    Picker::from_label("Format").selected_text(format!("Option {chosen}")).show_ui(ui, |ui| {
+                        for row in 0..3 {
+                            ui.choose(chosen, row, format!("Option {row}"));
+                        }
+                    });
+                },
+                first,
+            );
+        h.run_steps(3);
+        let pos = h.get_by_role(Role::ComboBox).rect().center();
+        h.event(egui::Event::PointerMoved(pos));
+        for pressed in [true, false, true, false] {
+            h.event(egui::Event::PointerButton { pos, button: PointerButton::Primary, pressed, modifiers: egui::Modifiers::NONE });
+            h.run_steps(2);
+        }
+        h.run_steps(3);
+        assert_eq!(*h.state(), first, "{space} below the top");
+        // A later click on another choice still takes it.
+        h.run_steps(30);
+        h.get_by_role(Role::ComboBox).click();
+        h.run_steps(30);
+        let other = (first + 1) % 3;
+        h.get_by_role_and_label(Role::ListBoxOption, &format!("Option {other}")).click();
+        h.run_steps(3);
+        assert_eq!(*h.state(), other);
+    }
+}
+
 #[test]
 fn assistive_click_opens_a_list_below_the_viewport() {
     let mut h = clickable_controls(true);
