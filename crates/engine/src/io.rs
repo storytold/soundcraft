@@ -552,7 +552,7 @@ pub(crate) use session::{
     still_write_again,
 };
 pub use session::{changed_on_disk, follow_saved_copy, open_session, save_copy, save_session, save_session_copy, session_copy_preview};
-pub(crate) use session::{held_by, save_session_copy_to};
+pub(crate) use session::{held_by, save_session_copy_to, sources_of};
 pub use strip::{StripMode, StripNames, StripScan, bounded_to_track, name_stripped_clips, strip_silence, strip_silence_ranges, transients_in};
 
 // ─── Checked file access ──────────────────────────────────────────────────────────────────────
