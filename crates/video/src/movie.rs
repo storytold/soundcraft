@@ -60,8 +60,12 @@ pub struct MovieInfo {
     pub height: u32,
     /// Pixel aspect ratio (1.0 = square pixels).
     pub pixel_aspect: f64,
-    /// Length of the picture track in seconds.
+    /// Length of the picture in seconds, without what an MP4's edit list leaves out.
     pub duration: f64,
+    /// Length with what the edit list leaves out at the start and the end. Sessions saved by older versions keep this
+    /// as the length of the movie.
+    #[serde(skip)]
+    pub untrimmed_duration: f64,
     /// Nominal frame rate (frames per second).
     pub frame_rate: f64,
     pub frame_count: usize,
@@ -156,6 +160,23 @@ impl<K: PartialEq + Copy> Lru<K> {
     fn contains(&self, k: K) -> bool {
         self.items.iter().any(|(x, _)| *x == k)
     }
+}
+
+/// How long the picture of an MP4 or MOV lasts by its edit list, in seconds. `end` is where its last picture ends, in the
+/// track's ticks. `None` when the list doesn't tell: it was written before the fragments that follow it, or it has
+/// several parts, which are not followed (the sound of such a movie is read whole, too).
+fn edited_duration(movie: &Mp4File, track: &isobmff::Track, end: i64) -> Option<f64> {
+    let (shown, before) = track.edits.split_last()?;
+    let one_part = shown.media_time >= 0 && shown.media_rate == 0x1_0000 && shown.segment_duration > 0 && before.iter().all(|e| e.media_time == -1);
+    if !one_part || movie.fragment_count > 0 || movie.timescale == 0 || end <= 0 {
+        return None;
+    }
+    let (movie_scale, track_scale) = (i128::from(movie.timescale), i128::from(track.timescale.max(1)));
+    let edit_end: i128 = track.edits.iter().map(|e| i128::from(e.segment_duration)).sum();
+    // An edit is counted in the movie's ticks, often thousandths of a second. Less than one tick short of the last
+    // picture's end is that end, rounded.
+    let ends_earlier = (edit_end + 1) * track_scale <= i128::from(end) * movie_scale;
+    Some(if ends_earlier { edit_end as f64 / movie_scale as f64 } else { end as f64 / track_scale as f64 })
 }
 
 fn matroska_avc_codec(track: &matroska::Track) -> Result<(Codec, String)> {
@@ -269,10 +290,9 @@ impl Movie {
         order.sort_by_key(|&i| (t.samples.get(i).map_or(0, |s| s.pts), i));
         let times: Vec<f64> = order.iter().map(|&i| t.presentation_pts(i).unwrap_or(0) as f64 / ts).collect();
         let first = times.first().copied().unwrap_or(0.0);
-        let end = order.iter().filter_map(|&i| Some(t.presentation_pts(i)?.saturating_add(i64::from(t.samples.get(i)?.duration)))).max().unwrap_or(0)
-            as f64
-            / ts;
-        let duration = (end - first.min(0.0)).max(0.0);
+        let end = order.iter().filter_map(|&i| Some(t.presentation_pts(i)?.saturating_add(i64::from(t.samples.get(i)?.duration)))).max().unwrap_or(0);
+        let untrimmed_duration = (end as f64 / ts - first.min(0.0)).max(0.0);
+        let duration = edited_duration(&mp4, t, end).unwrap_or(untrimmed_duration);
         // Nominal rate: the most common sample duration.
         let mut durs: Vec<u32> = t.samples.iter().map(|s| s.duration).filter(|&d| d > 0).collect();
         durs.sort_unstable();
@@ -288,8 +308,8 @@ impl Movie {
         }
         let frame_rate = if best.0 > 0 {
             ts / f64::from(best.0)
-        } else if duration > 0.0 {
-            n as f64 / duration
+        } else if untrimmed_duration > 0.0 {
+            n as f64 / untrimmed_duration
         } else {
             0.0
         };
@@ -332,6 +352,7 @@ impl Movie {
             height,
             pixel_aspect,
             duration,
+            untrimmed_duration,
             frame_rate,
             frame_count: n,
             codec: name.to_string(),
@@ -422,6 +443,7 @@ impl Movie {
             height,
             pixel_aspect,
             duration,
+            untrimmed_duration: duration,
             frame_rate,
             frame_count,
             codec: "h264".into(),
@@ -469,7 +491,8 @@ impl Movie {
     /// The frame shown at `secs` (presentation index), or `None` before the first / after the
     /// last frame.
     pub fn frame_index_at(&self, secs: f64) -> Option<usize> {
-        if !secs.is_finite() || secs < 0.0 || secs >= self.info.duration {
+        // A clip from an older version can run on to the untrimmed end: it keeps its last picture.
+        if !secs.is_finite() || secs < 0.0 || secs >= self.info.untrimmed_duration {
             return None;
         }
         // Allow for rounding of `secs` computed from sample positions.
@@ -688,6 +711,8 @@ impl Movie {
     /// Most samples one frame request feeds without a picture coming out: the reorder depth is
     /// at most 16, so a stream that produces nothing for this long will produce nothing.
     const MAX_SAMPLES_WITHOUT_PICTURE: usize = 256;
+    /// The deepest reordering H.264 allows (`max_dec_frame_buffering`).
+    const MAX_REORDER: usize = 16;
 
     /// The request budget: [`Self::MAX_REQUEST_BYTES`], or a smaller one a unit test sets.
     pub(crate) fn max_request_bytes(&self) -> usize {
@@ -781,6 +806,11 @@ impl Movie {
             // Pictures waiting for a later request (bounded by the reorder depth in practice).
             while st.ready.len() > 32 {
                 st.ready.pop_last();
+            }
+            // Pictures come out in presentation order. Once more later ones than the reorder depth are out, this one
+            // was damaged and won't come: decoding on would only stop at the end of the movie.
+            if !st.ready.contains_key(&index) && st.ready.len() > Self::MAX_REORDER {
+                break;
             }
         }
         Err(VideoError::Decode(last_err.unwrap_or_else(|| format!("frame {index} was not produced"))))

@@ -177,7 +177,7 @@ pub(super) fn drive(app: &mut SoundApp, ctx: &egui::Context, s: &Session, tl: Re
 }
 
 fn outline(painter: &egui::Painter, r: Rect) {
-    painter.rect_stroke(r, 2.0, Stroke::new(2.0, Tokens::current().accent), StrokeKind::Inside);
+    painter.rect_stroke(r, 2.0, Stroke::new(2.0, super::drop_mark(&Tokens::current())), StrokeKind::Inside);
 }
 
 /// While a block of `track` is held, draws it where the release leaves it.

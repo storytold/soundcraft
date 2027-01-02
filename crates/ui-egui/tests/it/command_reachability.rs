@@ -17,7 +17,6 @@ const KNOWN_UNREACHED: &[&str] = &[
     "edit.paste_clip_gain",
     "event.midi_note",
     "file.bounce_stems",
-    "mix.clear_mutes",
     "mix.insert_move",
     "mix.phase_invert",
     "mix.send_surround_pan",
@@ -25,7 +24,6 @@ const KNOWN_UNREACHED: &[&str] = &[
     "track.load_preset",
     "track.pin",
     "track.trim_automation_write",
-    "transport.pause",
     "transport.status",
     "video.offset",
 ];

@@ -7,6 +7,7 @@ use super::{
     IMidiMappingTrait, IPluginBaseTrait, MAX_BUS_CHANNELS, MAX_BUSES, MAX_PARAMS, MAX_STATE_BYTES, MIDI_CHANNELS, ManuallyDrop, Mutex, Ordering,
     PARAM_QUEUE_CAP, PITCH_BEND, PROGRAM_CHANGE, PoisonError, QUEUE_POINTS, STATE_MAGIC, Transport, Vst3Error, ok, read_c16, sb, sv,
 };
+use soundcraft_dsp::SysExQueue;
 
 // ---- instances -----------------------------------------------------------------------------
 
@@ -647,7 +648,7 @@ impl Instance {
     /// offset, the one with the higher order wins, and the parameter queues are made in the order
     /// of the winning points (see [`ParamChanges::set_all`]).
     pub fn process(&mut self, input: ProcessInput<'_>) -> Result<(), Vst3Error> {
-        let ProcessInput { frames, inputs, outputs, params, controls, notes, offset, project_time, transport } = input;
+        let ProcessInput { frames, inputs, outputs, params, controls, notes, sysex, offset, project_time, transport } = input;
         if !self.active {
             return Err(Vst3Error::Process("not active".into()));
         }
@@ -680,7 +681,7 @@ impl Instance {
             v.clear();
             if event_in {
                 for n in notes.iter().take(EVENT_CAP) {
-                    v.push(n.to_raw(offset));
+                    v.push(n.to_raw(sysex, offset));
                 }
             }
         });
@@ -708,8 +709,8 @@ impl Instance {
         };
         // SAFETY: valid, active processor. Every channel pointer refers to `frames` (or more) valid
         // f32s owned by `inputs`/`outputs`, borrowed for the whole call; the bus tables, the
-        // parameter/event objects and the context are owned by `self` and untouched until the
-        // call returns.
+        // parameter/event objects and the context are owned by `self`, and the SysEx bytes by `sysex`,
+        // borrowed for the whole call: untouched until the call returns.
         let r = unsafe { p.process(&mut data) };
         if ok(r) { Ok(()) } else { Err(Vst3Error::Process(format!("process returned {r}"))) }
     }
@@ -736,6 +737,8 @@ pub(crate) struct ProcessInput<'a> {
     pub params: &'a [(u32, f64, u64)],
     pub controls: &'a [ControlPoint],
     pub notes: &'a [NoteEvent],
+    /// The bytes of the SysEx messages among `notes`.
+    pub sysex: &'a SysExQueue,
     pub offset: u32,
     pub project_time: i64,
     pub transport: Option<&'a Transport>,
@@ -751,7 +754,7 @@ pub(crate) struct Hosted {
     made_on_ui: bool,
 }
 
-/// The plugins let go of, until the UI thread terminates them ([`release_dropped`]).
+/// The plugins let go of, until the UI thread terminates them with no call into them going on ([`release_dropped`]).
 static DROPPED: Mutex<Vec<Dropped>> = Mutex::new(Vec::new());
 
 /// The most plugins that wait at once, for when many bounces follow each other in one frame. More than one bounce of a
@@ -846,9 +849,14 @@ impl Drop for Hosted {
         // to the copy a bounce just used would find it gone, and take the app down.
         let here = super::window::on_main_thread();
         let round = ROUNDS.load(Ordering::Relaxed);
-        let waits = !here || (round > 0 && !inst.editor.has_window());
-        // (else it goes here and now)
-        if waits && inst.editor.leave_for_main(self.made_on_ui) {
+        // One dropped from inside a call into the plugin waits for that call first: asking it for its window could mean
+        // waiting for this thread's own lock.
+        let waits = if here {
+            inst.editor.leave_until_returned() || (round > 0 && !inst.editor.has_window() && inst.editor.leave_for_main(self.made_on_ui))
+        } else {
+            inst.editor.leave_for_main(self.made_on_ui)
+        };
+        if waits {
             let mut list = dropped();
             list.push(Dropped { inst, round });
             // The one that has waited longest goes now, as it did before any waited.
@@ -858,6 +866,7 @@ impl Drop for Hosted {
             drop(list);
             drop(oldest);
         }
+        // (else it goes here and now)
     }
 }
 

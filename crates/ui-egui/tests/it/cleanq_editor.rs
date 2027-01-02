@@ -1069,3 +1069,91 @@ fn the_window_shows_only_the_editor() {
     assert_eq!(rows_in(&h, "CleanQ"), 0, "no generic rows under CleanQ's editor");
     assert!(rows_in(&h, "Auto Pan") > 0, "another plugin's window keeps its parameter list");
 }
+
+/// The plugin parameters of `track` that have a lane with points, by id.
+fn plugin_lanes(h: &Harness<'_, SoundApp>, track: TrackId) -> Vec<String> {
+    let lanes = &h.state().engine.session().track(track).unwrap().automation;
+    lanes
+        .iter()
+        .filter(|l| !l.points.is_empty())
+        .filter_map(|l| match &l.param {
+            soundcraft_model::AutoParam::Plugin { slot, param } if usize::from(*slot) == SLOT => Some(param.clone()),
+            _ => None,
+        })
+        .collect()
+}
+
+/// A node dragged while the track is in Touch writes the lanes of what it moved, in CleanQ's own
+/// editor as in any plugin window: a drag sideways moves the frequency and leaves the gain, the
+/// solo and every other parameter without a lane. A band added writes none.
+#[test]
+fn dragging_a_node_in_touch_writes_the_lane_of_what_moved() {
+    let (mut h, track) = harness();
+    let name = h.state().engine.session().track(track).unwrap().name.clone();
+    h.state_mut().run("mix.automation_mode", json!({"tracks": [name], "mode": "touch"})).unwrap();
+    h.state_mut().run("transport.play", json!({})).unwrap();
+    h.run_steps(4);
+    // Not a hand: a new band sets several values at once.
+    let empty = graph(&h).center() + vec2(200.0, 0.0);
+    double_click_at(&mut h, empty);
+    h.run_steps(4);
+    h.state_mut().advance_test_clock(std::time::Duration::from_millis(100));
+    h.run_steps(4);
+    assert!(plugin_lanes(&h, track).is_empty(), "{:?}", plugin_lanes(&h, track));
+    let at = node(&h, 1).center();
+    drag(&mut h, at, vec2(80.0, 0.0), Modifiers::NONE);
+    h.state_mut().advance_test_clock(std::time::Duration::from_millis(100));
+    h.run_steps(4);
+    assert_eq!(plugin_lanes(&h, track), vec!["b01_freq".to_string()]);
+}
+
+/// Space with the CleanQ band card's Slope list focused plays without opening the slope list.
+#[test]
+fn space_with_slope_focused_plays_without_opening_the_slope_list() {
+    let (mut h, track) = harness();
+    let at = node(&h, 1).center();
+    click_at(&mut h, at, PointerButton::Primary);
+    h.get_by_role_and_label(Role::RadioButton, "High Cut").click();
+    h.run_steps(3);
+    let before = params(&h, track);
+    let slope = h.get_by_role_and_label(Role::ComboBox, "Slope");
+    assert_eq!(slope.rect().height(), h.get_by_label("Freq").rect().height());
+    assert!(
+        h.output()
+            .shapes
+            .iter()
+            .any(|s| { matches!(&s.shape, Shape::Text(t) if t.galley.text() == "12 dB/oct" && !t.galley.elided && t.galley.rows.len() == 1) }),
+        "the cut slope fits in a single line"
+    );
+    slope.focus();
+    h.run_steps(2);
+    h.key_press(Key::Space);
+    h.run_steps(3);
+    assert!(h.state().is_playing(), "Space starts playback from the focused Slope list");
+    assert!(!egui::Popup::is_any_open(&h.ctx), "Space must not open the Slope list");
+    assert_eq!(params(&h, track), before);
+    h.get_by_label("Slope").click();
+    h.run_steps(2);
+    assert!(h.ctx.any_popup_open());
+    let trigger = h.get_by_label("Slope").rect();
+    let choices = soundcraft_dsp::plugin_info("cleanq").unwrap().param("b01_slope").unwrap().choices;
+    let left: Vec<_> = choices
+        .iter()
+        .map(|&label| {
+            h.output()
+                .shapes
+                .iter()
+                .find_map(|s| match &s.shape {
+                    Shape::Text(t) if t.galley.text() == label && !trigger.contains(t.visual_bounding_rect().center()) => {
+                        Some(t.pos.x + t.galley.rect.left())
+                    }
+                    _ => None,
+                })
+                .unwrap_or_else(|| panic!("missing slope row {label}"))
+        })
+        .collect();
+    assert!(left.iter().all(|x| (x - left[0]).abs() < 0.5), "slope rows share their left edge: {left:?}");
+    h.get_by_label("24 dB/oct").click();
+    h.run_steps(2);
+    assert_eq!(params(&h, track)["b01_slope"], 3.0);
+}

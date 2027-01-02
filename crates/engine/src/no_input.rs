@@ -43,7 +43,7 @@ pub(crate) fn hardware_input_start(name: &str) -> Option<usize> {
 pub fn recorded_inputs(input: &Route, width: usize, available: usize) -> Vec<usize> {
     let first = match input {
         Route::None => return vec![NO_INPUT_CHANNEL; width],
-        Route::Hardware(name) => hardware_input_start(name).unwrap_or(0),
+        Route::Hardware(name) => recorded_input_start(name),
         _ => 0,
     };
     if available == 1 && first == 0 { vec![0; width] } else { (0..width).map(|k| first.saturating_add(k)).collect() }
@@ -52,6 +52,12 @@ pub fn recorded_inputs(input: &Route, width: usize, available: usize) -> Vec<usi
 /// Those of [`recorded_inputs`] the interface doesn't have: a track with any of them can't record.
 pub fn missing_inputs(input: &Route, width: usize, available: usize) -> Vec<usize> {
     recorded_inputs(input, width, available).into_iter().filter(|&i| i >= available && i != NO_INPUT_CHANNEL).collect()
+}
+
+/// The zero-based input channel recording starts at for the hardware input route `name`: the one
+/// it names ([`hardware_input_start`]), else the first.
+pub fn recorded_input_start(name: &str) -> usize {
+    hardware_input_start(name).unwrap_or(0)
 }
 
 fn parse_input_number(input: &str) -> Option<usize> {

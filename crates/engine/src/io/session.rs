@@ -1,7 +1,7 @@
 use super::bundle::save_session_bundle;
 #[cfg(test)]
 use super::import::add_source;
-use super::import::{MAX_IMPORT_SAMPLES, at_rate, relink_videos_saved_to};
+use super::import::{DecodedAudioUse, MAX_IMPORT_SAMPLES, at_rate, decode_whole, limit_within, relink_videos_saved_to, room_beside_disk};
 use super::open::{LoadedSession, OpenProgress, weight};
 use super::overviews::Overviews;
 use super::{
@@ -32,10 +32,10 @@ fn save_with_confirmation(e: &mut Engine, path: &str, sync: super::ConfirmDirect
     let scoped = crate::file_access::current().is_some();
     let mut warning = None;
     let mut pending = Vec::new();
+    let mut notes = None;
     if let Some(recovered) = &e.recovered {
         crate::file_access::check_write(&file).map_err(EngineError::Io)?;
         let (base, missing) = super::project_base(&file)?;
-        let dest = base.join(&missing);
         match recovered.pending_parents(&base, &missing) {
             Ok(parents) => pending = parents,
             // A full or missing autosave disk mustn't prevent saving elsewhere.
@@ -43,16 +43,12 @@ fn save_with_confirmation(e: &mut Engine, path: &str, sync: super::ConfirmDirect
             Err(err) if !scoped => {
                 log::warn!("saving recovered work without a note in its autosave: {err}");
                 warning = Some(format!("Could not update the recovery folder. Save again when it is available. {err}"));
-                e.unconfirmed_dirs.extend(dest.ancestors().take_while(|dir| *dir != base).map(Path::to_owned));
+                super::check_active_backup(&file)?;
             }
             Err(err) => return Err(err),
         }
-        if !scoped && !e.unconfirmed_dirs.is_empty() {
-            // Retry only ancestors of this destination, deepest first. A failed
-            // attempt elsewhere mustn't require access to that other location.
-            pending.extend(dest.ancestors().filter(|dir| e.unconfirmed_dirs.contains(*dir)).filter_map(Path::parent).map(Path::to_owned));
-            pending.sort_unstable_by_key(|dir| std::cmp::Reverse(dir.components().count()));
-            pending.dedup();
+        if !scoped {
+            notes = Some(crate::autosave::DestinationNotes::prepare(&base, &missing, warning.is_some(), &mut pending, sync)?);
         }
     }
     // Every save must protect recovered streams, even when the caller
@@ -62,15 +58,24 @@ fn save_with_confirmation(e: &mut Engine, path: &str, sync: super::ConfirmDirect
     separate_clashing_files(e, &file);
     let gone = gone_files(e, &file);
     let (mut given, mut left_out) = (NewFiles::new(), LeftOut::default());
-    let saved = write_session(e.session(), path, false, &mut given, Some(&mut left_out), may_retire.then_some(sync));
+    let mut published = None;
+    let saved = write_session(e.session(), path, false, &mut given, Some(&mut left_out), may_retire.then_some(sync), Some(&mut published));
     let retry = |e: &mut Engine| {
         write_again_where_taken(e, &file, &given);
         write_again_if_gone(e);
     };
-    let (mut fresh, written, p) = saved.inspect_err(|_| retry(e))?;
+    let (mut fresh, written, p, fingerprint) = saved.inspect_err(|_| {
+        if let Some(fp) = published {
+            record_published(e, &file, fp);
+        }
+        retry(e);
+    })?;
+    record_published(e, &file, fingerprint);
     if may_retire {
         pending.iter().map(PathBuf::as_path).try_for_each(sync).inspect_err(|_| retry(e))?;
-        e.unconfirmed_dirs.retain(|dir| !pending.iter().any(|parent| dir.parent() == Some(parent.as_path())));
+        if let Some(notes) = notes {
+            notes.confirmed();
+        }
     }
     write_again_after_undo(e, &fresh, &p, &gone);
     // A source saved as a link to its unreadable original stays an import here, so the next save
@@ -91,7 +96,11 @@ fn save_with_confirmation(e: &mut Engine, path: &str, sync: super::ConfirmDirect
     let held = e.clipboard.held_sources(e.session());
     let links: std::collections::HashSet<_> = e.session().sources.iter().filter(|src| linked(src)).map(|src| src.id).collect();
     // Keep the in-memory document in sync (paths, unsaved flags) without an undo step.
-    *e.session_mut() = fresh;
+    let before = std::mem::replace(e.session_mut(), fresh);
+    // The streams are bound already: a held take that plays from its file follows to the new one.
+    let mut takes = std::mem::take(&mut e.locked_takes);
+    takes.follow_save(&before, e.session());
+    e.locked_takes = takes;
     // Undo and Redo hold the session as it was: they play the copies too, not files that may go away.
     let copy_of = |s: &Session, src: &Source| {
         let audio = s.pool.get(src.id)?;
@@ -111,6 +120,7 @@ fn save_with_confirmation(e: &mut Engine, path: &str, sync: super::ConfirmDirect
     clipboard.rehold(e.session(), &held);
     e.clipboard = clipboard;
     e.path = Some(p.to_string_lossy().into_owned());
+    e.file_seen = Some(fingerprint);
     if left_out.links.is_empty() {
         e.mark_clean();
         if !scoped {
@@ -142,6 +152,12 @@ fn save_with_confirmation(e: &mut Engine, path: &str, sync: super::ConfirmDirect
     let why: Vec<String> = left_out.why.into_iter().chain(stuck).chain(warning).collect();
     why.iter().for_each(|w| e.message(w.clone()));
     Ok((written, why))
+}
+
+fn record_published(e: &mut Engine, file: &Path, fingerprint: blake3::Hash) {
+    if e.path.as_deref().is_some_and(|own| super::same_path(Path::new(own), file)) {
+        e.file_seen = Some(fingerprint);
+    }
 }
 
 /// A link in `links` that the save just made copied is that copy in the sessions Undo and Redo bring back too: the
@@ -412,9 +428,10 @@ fn rebind_streams(
         if super::same_path(st.path(), &abs) {
             continue;
         }
+        // From disk as before, however short it is.
         #[cfg(not(target_arch = "wasm32"))]
         let before = super::stamp(&abs);
-        match decode_file(&mut files, &abs, rate, quality, false, overviews) {
+        match decode_file(&mut files, &abs, rate, quality, Hold { whole: false, room: 0 }, overviews) {
             Ok(audio) => {
                 // Even a truncated WAV may open. Do not trade a full recovery
                 // stream for a shorter file and retire the checkpoint.
@@ -437,13 +454,17 @@ fn rebind_streams(
             )),
         }
     }
+    // Once every copy is open: opening them can take longer than what is read ahead lasts.
+    for (old, new) in &moved {
+        soundcraft_mix::hand_over(old, new);
+    }
     (moved, stuck)
 }
 
 /// Write a copy of the session (and any audio it needs) without touching the open document —
 /// used for autosave / crash recovery. Audio already written for a source is reused.
 pub fn save_copy(e: &Engine, path: &str) -> Result<usize> {
-    write_session(e.session(), path, true, &mut NewFiles::new(), None, None).map(|(_, n, _)| n)
+    write_session(e.session(), path, true, &mut NewFiles::new(), None, None, None).map(|(_, n, ..)| n)
 }
 
 /// Report what can be packaged from the open document, without reading or writing a destination.
@@ -570,13 +591,20 @@ pub(crate) fn save_session_copy_to(e: &mut Engine, file: PathBuf) -> Result<(Pat
     }
     let mut given = NewFiles::new();
     let mut left_out = LeftOut::default();
-    let saved = write_session_at(e.session(), file.clone(), false, &mut given, Some(&mut left_out), None, true);
+    let saved = write_session_at(
+        e.session(),
+        file.clone(),
+        false,
+        &mut given,
+        Some(&mut left_out),
+        super::Publish { confirm: None, explicit_copy: true, fingerprint: None },
+    );
     // Beside the open session, whose own files can be gone from there, the copy can take their names.
     write_again_where_taken(e, &file, &given);
     if let Some(kept) = &mut e.saved_copy {
         *kept = super::SavedCopy { file, given };
     }
-    saved.map(|(saved, n, path)| (path, n, saved.sources.iter().filter(|src| linked(src)).count(), left_out.why))
+    saved.map(|(saved, n, path, _)| (path, n, saved.sources.iter().filter(|src| linked(src)).count(), left_out.why))
 }
 
 /// Tells `open` which files `exporter`, an engine made from its session, wrote for the copy it saved:
@@ -588,13 +616,14 @@ pub fn follow_saved_copy(open: &mut Engine, exporter: &mut Engine) {
 }
 
 /// Open a `.scraft` session and decode its audio files (files that are missing or were cut short are reported,
-/// not fatal).
+/// not fatal). A backup in `Backups/` opens as a session not saved yet: its audio is the original's, and Save asks
+/// where to put it instead of writing into `Backups/`.
 pub fn open_session(e: &mut Engine, path: impl AsRef<Path>) -> Result<Vec<String>> {
     let path = path.as_ref();
     if let Some(opened) = e.open_offered(path) {
         return opened;
     }
-    let mut reader = SourceReader::new(e, 0);
+    let mut reader = SourceReader::new(e, 0, DecodedAudioUse::default());
     reader.overviews = Overviews::of_session(path, e);
     let loaded = load_session(reader, path, path, None, &OpenProgress::default())?;
     Ok(install_session(e, loaded))
@@ -606,7 +635,7 @@ pub fn open_session(e: &mut Engine, path: impl AsRef<Path>) -> Result<Vec<String
 pub(crate) fn open_session_linked(e: &mut Engine, path: &Path, links: &Path, origin: Option<&Path>) -> Result<Vec<String>> {
     // A never-saved session uses the checkpoint itself as its link base.
     // Even then, writing a waveform cache in it would change its contents.
-    let reader = SourceReader::new(e, 0);
+    let reader = SourceReader::new(e, 0, DecodedAudioUse::default());
     let loaded = load_session(reader, path, links, origin, &OpenProgress::default())?;
     Ok(install_session(e, loaded))
 }
@@ -620,13 +649,22 @@ pub(super) fn load_session(
     progress: &OpenProgress,
 ) -> Result<LoadedSession> {
     let text = read_session_text(path)?;
+    let seen = blake3::hash(text.as_bytes());
     let mut s = Session::from_json(&text).map_err(|err| EngineError::Io(err.to_string()))?;
+    let original = backup_original(path, &s);
+    let links = original.as_deref().unwrap_or(links);
+    let dir = original.as_deref().unwrap_or(path).parent().map(Path::to_path_buf).unwrap_or_default();
+    // A backup's waveforms are the original's: nothing is kept in `Backups/`.
+    if let Some(original) = &original {
+        reader.overviews = reader.overviews.take().and_then(|o| o.beside(original));
+    }
     let mut missing = Vec::new();
     let samples: std::collections::HashSet<_> = s.tracks.iter().flat_map(crate::plugin_sources).collect();
     reader.rate = s.sample_rate.hz();
     progress.begin(&s);
     let mut order: Vec<_> = s.sources.iter_mut().collect();
-    order.sort_by_key(|x| !samples.contains(&x.id));
+    // Then what can't play from disk, so that a file that can doesn't take the memory it needs.
+    order.sort_by_key(|x| (!samples.contains(&x.id), may_stream(x, reader.rate)));
     for src in order {
         progress.check()?;
         let from = followed_from(&src.path, links, origin);
@@ -641,21 +679,53 @@ pub(super) fn load_session(
     }
     progress.check()?;
     missing.extend(relink_videos_saved_to(&mut s, links, origin));
-    s.folder = Some(path.parent().map(Path::to_path_buf).unwrap_or_default());
-    Ok(LoadedSession { session: s, path: path.to_path_buf(), missing })
+    s.folder = Some(dir);
+    // The name Save suggests, so the backup isn't put over the original without a thought.
+    if original.is_some()
+        && let Some(stem) = path.file_stem().and_then(OsStr::to_str)
+    {
+        s.name = stem.to_owned();
+    }
+    Ok(LoadedSession { session: s, path: path.to_path_buf(), backup: original.is_some(), missing, seen })
+}
+
+/// Whether the file of `src` can play from disk in a session at `rate`, by what the session it is named in says of it.
+pub(crate) fn may_stream(src: &Source, rate: u32) -> bool {
+    use soundcraft_model::FileFormat::{Aiff, Mxf, Wav};
+    src.sample_rate == rate && matches!(src.format, Wav | Aiff | Mxf)
 }
 
 /// Make a session [`load_session`] read the open one. Returns the media that couldn't be loaded.
 pub(super) fn install_session(e: &mut Engine, loaded: LoadedSession) -> Vec<String> {
-    let LoadedSession { session, path, missing } = loaded;
+    let LoadedSession { session, path, backup, missing, seen } = loaded;
     e.replace_session(session);
     // Save writes back to `e.path`, which is text: a session at a name that isn't valid Unicode
     // opens as if never saved, rather than saving to a name with replacement characters.
-    e.path = path.to_str().map(str::to_owned);
+    e.path = if backup { None } else { path.to_str().map(str::to_owned) };
+    e.file_seen = (!backup).then_some(seen);
     for m in &missing {
         e.message(format!("missing media: {m}"));
     }
     missing
+}
+
+/// A fingerprint of what `file` holds, if it can be read.
+pub(crate) fn held_by(file: &Path) -> Option<blake3::Hash> {
+    super::read_file(file).ok().map(|bytes| blake3::hash(&bytes))
+}
+
+/// Whether `command` would save the open session over its own `file` after another copy of the app, or
+/// another program, changed that file. What is in the file is compared with what it held when the session was
+/// opened or last saved, never its date. When no fingerprint is stored (for instance after recovering while the
+/// file was missing or unreadable), a file that is still gone saves without asking, while one that is now
+/// present counts as changed. A file that is there but can't be read counts as changed; one that is gone
+/// doesn't. Where the automation roots don't allow reading the file, nothing is compared.
+pub fn changed_on_disk(e: &Engine, command: &str, file: &Path) -> bool {
+    let Some(own) = e.path.as_deref().map(Path::new) else { return false };
+    if !matches!(command, "session.save" | "session.save_as") || !super::same_path(own, file) || crate::file_access::check_read(own).is_err() {
+        return false;
+    }
+    held_by(own).map_or_else(|| super::writable_entry_found(own), |now| Some(now) != e.file_seen)
 }
 
 /// The session file to follow the stored path `stored` from: `links`, or `origin` for a full path that
@@ -665,10 +735,39 @@ pub(crate) fn followed_from<'a>(stored: &str, links: &'a Path, origin: Option<&'
     origin.filter(|o| Path::new(stored).is_absolute() && stored_path(stored, links).is_err() && stored_path(stored, o).is_ok()).unwrap_or(links)
 }
 
-/// Decode one source's audio file at the session rate, converting at `quality`.
-pub(super) fn decode_source(bytes: &[u8], ext: Option<&str>, rate: u32, quality: SrcQuality) -> std::result::Result<Arc<SourceAudio>, String> {
-    let (info, buf) = craft_audio::decode(bytes, ext).map_err(|err| err.to_string())?;
-    let buf = at_rate(buf, rate, quality, MAX_IMPORT_SAMPLES).map_err(|e| e.message("too large to load"))?;
+/// The session file that `s`, read from `path`, is a backup of (`Song.scraft` for
+/// `Backups/Song backup 3.scraft`): a backup is a copy of that file, so its paths mean that file's
+/// folder. A session saved in `Backups/` by hand has the name of its own file and is no backup, and
+/// neither is one renamed there to look like one, with no such original and another name in it.
+pub(crate) fn backup_original(path: &Path, s: &Session) -> Option<PathBuf> {
+    // (as given when the working directory is gone: the names below are all it takes)
+    let path = std::path::absolute(path).unwrap_or_else(|_| path.to_owned());
+    let (stem, ext) = (path.file_stem()?.to_str()?, path.extension()?.to_str()?);
+    // Windows and Mac open a file by its name in any case.
+    let (name, number) = stem.split_at_checked(stem.to_ascii_lowercase().rfind(" backup ")?)?;
+    let number = number.get(" backup ".len()..)?;
+    let folder = path.parent().filter(|f| f.file_name().is_some_and(|n| n.eq_ignore_ascii_case("Backups")))?;
+    // Only the numbers `back_up` gives count, written as it writes them.
+    let numbered = number.parse::<u32>().is_ok_and(|n| (1..=super::BACKUP_RUN_LIMIT).contains(&n) && n.to_string() == number);
+    if !numbered || super::is_named(&path, &s.name) {
+        return None;
+    }
+    let original = folder.with_file_name(format!("{name}.{ext}"));
+    // A backup of a file renamed outside SoundCraft still has the older name in it.
+    (super::is_named(&path, &format!("{} backup {number}", s.name)) || super::is_file(&original)).then_some(original)
+}
+
+/// Decode one source's audio file at the session rate, converting at `quality`, into a session with `room` left for it.
+pub(super) fn decode_source(
+    bytes: &[u8],
+    ext: Option<&str>,
+    rate: u32,
+    quality: SrcQuality,
+    room: u64,
+) -> std::result::Result<Arc<SourceAudio>, String> {
+    let (info, buf) = decode_whole(bytes, ext, room)?;
+    let (limit, why) = limit_within(room, MAX_IMPORT_SAMPLES, "too large to load");
+    let buf = at_rate(buf, rate, quality, limit).map_err(|e| e.message(why))?;
     let audio = Arc::new(SourceAudio::new(buf));
     super::in_memory::note(&audio, &info, rate);
     Ok(audio)
@@ -714,11 +813,29 @@ pub(crate) fn linked(src: &Source) -> bool {
     src.reference.external || src.media_identity.is_some()
 }
 
+/// What may be held in memory of a file that is loaded.
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct Hold {
+    /// All of it, however long it is: a sampler reads its sample directly.
+    pub(crate) whole: bool,
+    /// The most samples there is room for.
+    pub(crate) room: u64,
+}
+
+impl Hold {
+    /// How many samples a file that can play from disk has to hold to do so.
+    pub(super) fn stream_from(self) -> Option<u64> {
+        (!self.whole).then(|| stream_min_samples().min(room_beside_disk(self.room).saturating_add(1)))
+    }
+}
+
 /// Reads the audio files a session names.
 pub(crate) struct SourceReader {
     rate: u32,
     /// What a file at another rate is converted at ([`Engine::src_quality`]).
     quality: SrcQuality,
+    /// What the session holds in memory so far.
+    held: DecodedAudioUse,
     files: DecodedFiles,
     /// Where the overviews of takes played from disk are kept; `None` builds them each time.
     pub(super) overviews: Option<Overviews>,
@@ -736,11 +853,13 @@ pub(crate) struct SourceReader {
 type Found = std::result::Result<(PathBuf, Arc<SourceAudio>, Option<[u8; 32]>), String>;
 
 impl SourceReader {
-    /// A reader at `rate`, looking for identified recordings in `e`'s Media Folders.
-    pub(crate) fn new(e: &Engine, rate: u32) -> Self {
+    /// A reader for a session at `rate` that holds `held` in memory already, looking for identified
+    /// recordings in `e`'s Media Folders.
+    pub(crate) fn new(e: &Engine, rate: u32, held: DecodedAudioUse) -> Self {
         Self {
             rate,
             quality: e.src_quality(),
+            held,
             files: DecodedFiles::new(),
             overviews: None,
             #[cfg(any(unix, windows))]
@@ -753,9 +872,12 @@ impl SourceReader {
     }
 
     /// The audio of `src`, a source of the session file `links`. For a linked source, notes where
-    /// its file is or why it is offline. `whole` is [`decode_file`]'s.
+    /// its file is or why it is offline. `whole` is [`Hold::whole`].
     pub(crate) fn read(&mut self, src: &mut Source, links: &Path, whole: bool) -> std::result::Result<Arc<SourceAudio>, String> {
-        let found = self.find(src, links, whole);
+        let found = self.find(src, links, Hold { whole, room: self.held.remaining() });
+        if let Ok((_, audio, _)) = &found {
+            self.held.charge_source(audio);
+        }
         if linked(src) {
             src.reference.location = Some(found.as_ref().map(|(path, ..)| path.clone()).map_err(Clone::clone));
             src.reference.digest = src.reference.digest.or(found.as_ref().ok().and_then(|(_, _, digest)| *digest));
@@ -764,7 +886,7 @@ impl SourceReader {
         found.map(|(_, audio, _)| audio)
     }
 
-    fn find(&mut self, src: &Source, links: &Path, whole: bool) -> Found {
+    fn find(&mut self, src: &Source, links: &Path, hold: Hold) -> Found {
         let saved = stored_path(&src.path, links).map_err(|why| format!("{}: {why}", src.path));
         #[cfg(any(unix, windows))]
         if length_checked(src) {
@@ -775,21 +897,21 @@ impl SourceReader {
             if let Some((_, found)) = self.recordings.get(&key).and_then(|r| r.iter().find(|(x, _)| same(x))) {
                 return found.clone();
             }
-            let found = self.find_recording(src, saved, whole);
+            let found = self.find_recording(src, saved, hold);
             self.recordings.entry(key).or_default().push((src.clone(), found.clone()));
             return found;
         }
         // Legacy external links without either a digest or an ID still open by path.
         let path = saved?;
-        let audio = decode_file(&mut self.files, &path, self.rate, self.quality, whole, self.overviews.as_ref())?;
+        let audio = decode_file(&mut self.files, &path, self.rate, self.quality, hold, self.overviews.as_ref())?;
         Ok((path, audio, None))
     }
 
     /// Only an embedded identity allows searching Media Folders after the saved path fails.
     #[cfg(any(unix, windows))]
-    fn find_recording(&mut self, src: &Source, saved: std::result::Result<PathBuf, String>, whole: bool) -> Found {
+    fn find_recording(&mut self, src: &Source, saved: std::result::Result<PathBuf, String>, hold: Hold) -> Found {
         use super::managed::{Want, load_source};
-        let want = Want { rate: self.rate, quality: self.quality, whole, overviews: self.overviews.as_ref() };
+        let want = Want { rate: self.rate, quality: self.quality, hold, overviews: self.overviews.as_ref() };
         // A digestless AAF path is only a hint. Import may have refused it
         // because copies disagreed. Never grant it a digest by reopening.
         let unresolved = src.reference.digest.is_none() && matches!(src.media_identity, Some(soundcraft_model::MediaIdentity::Mxf { .. }));
@@ -802,7 +924,7 @@ impl SourceReader {
             Ok(path) => match if unresolved { self.finder.load_candidate(src, path, None, want) } else { load_source(src, path, want) } {
                 Ok(loaded) => {
                     if unresolved && let Some(identity) = &src.media_identity {
-                        self.finder.agrees(identity, path, loaded.digest).map_err(|err| err.to_string())?;
+                        self.finder.agrees(identity, path, loaded.digest, &|| false).map_err(|err| err.to_string())?;
                     }
                     return Ok((path.clone(), loaded.audio, Some(loaded.digest)));
                 }
@@ -824,7 +946,7 @@ type DecodedFiles = std::collections::HashMap<PathBuf, std::result::Result<Arc<S
 
 /// The audio of the file at `p` at `rate` (converted at `quality`), decoded the first time it is asked for. The error
 /// names the file.
-/// With `whole` the file is always decoded into memory (a sampler reads its sample directly); a file
+/// With [`Hold::whole`] the file is always decoded into memory; a file
 /// first asked for that way stays in memory for every source sharing it, so ask for those first.
 /// A file named in a session is hostile input too: a path that leaves the read root is not read.
 fn decode_file(
@@ -832,18 +954,20 @@ fn decode_file(
     p: &Path,
     rate: u32,
     quality: SrcQuality,
-    whole: bool,
+    hold: Hold,
     overviews: Option<&Overviews>,
 ) -> std::result::Result<Arc<SourceAudio>, String> {
     crate::file_access::check_read(p)?;
     files
         .entry(file_key(p))
         .or_insert_with(|| {
-            if !whole && let Ok(Some(audio)) = stream_file(p, rate, overviews) {
+            if let Some(min) = hold.stream_from()
+                && let Ok(Some(audio)) = stream_file(p, rate, min, overviews)
+            {
                 return Ok(audio);
             }
             let bytes = read_file(p).map_err(|_| p.display().to_string())?;
-            decode_source(&bytes, p.extension().and_then(OsStr::to_str), rate, quality).map_err(|err| format!("{}: {err}", p.display()))
+            decode_source(&bytes, p.extension().and_then(OsStr::to_str), rate, quality, hold.room).map_err(|err| format!("{}: {err}", p.display()))
         })
         .clone()
 }
@@ -881,17 +1005,18 @@ impl Drop for StreamThreshold {
     }
 }
 
-/// The file at `p` played from disk, its overview kept in `overviews` if given.
+/// The file at `p` played from disk, if it can be and holds at least `min` samples, its overview kept
+/// in `overviews` if given.
 #[cfg(not(target_arch = "wasm32"))]
-pub(super) fn stream_file(p: &Path, rate: u32, overviews: Option<&Overviews>) -> std::result::Result<Option<Arc<SourceAudio>>, String> {
+pub(super) fn stream_file(p: &Path, rate: u32, min: u64, overviews: Option<&Overviews>) -> std::result::Result<Option<Arc<SourceAudio>>, String> {
     match overviews {
-        Some(o) => soundcraft_mix::open_streamed_kept(p, rate, stream_min_samples(), &o.file_of(p)),
-        None => soundcraft_mix::open_streamed(p, rate, stream_min_samples()),
+        Some(o) => soundcraft_mix::open_streamed_kept(p, rate, min, &o.file_of(p)),
+        None => soundcraft_mix::open_streamed(p, rate, min),
     }
 }
 
 #[cfg(target_arch = "wasm32")]
-pub(super) fn stream_file(_: &Path, _: u32, _: Option<&Overviews>) -> std::result::Result<Option<Arc<SourceAudio>>, String> {
+pub(super) fn stream_file(_: &Path, _: u32, _: u64, _: Option<&Overviews>) -> std::result::Result<Option<Arc<SourceAudio>>, String> {
     Ok(None)
 }
 
@@ -1550,7 +1675,7 @@ mod save_tests {
         let project = parent.join("Created/Nested/Song.scraft");
         let name = project.to_str().unwrap();
         // A held checkpoint cannot record either new directory. Fail the
-        // first sync, then allow recording again with both folders present.
+        // first sync, then restart with both folders present.
         let held = claim(&left).unwrap();
         let fail = |dir: &Path| {
             if dir.ends_with("Created") { Err(EngineError::Io("inner sync failed".into())) } else { Ok(()) }
@@ -1558,15 +1683,94 @@ mod save_tests {
         assert!(save_with_confirmation(&mut e, name, fail).unwrap_err().to_string().contains("inner sync failed"));
         assert!(project.is_file() && e.is_dirty() && e.recovered.is_some());
         drop(held);
+        drop(e);
+        let mut e = Engine::default();
+        recover(&mut e, &leftovers(&root).remove(0)).unwrap();
         assert!(save_with_confirmation(&mut e, name, fail).unwrap_err().to_string().contains("inner sync failed"));
         let fail = |dir: &Path| {
             if dir.ends_with("Existing") { Err(EngineError::Io("outer sync failed".into())) } else { Ok(()) }
         };
         assert!(save_with_confirmation(&mut e, name, fail).unwrap_err().to_string().contains("outer sync failed"));
         assert!(e.is_dirty() && !leftovers(&root).is_empty());
+        drop(e);
+        let mut e = Engine::default();
+        recover(&mut e, &leftovers(&root).remove(0)).unwrap();
+        assert!(save_with_confirmation(&mut e, name, fail).unwrap_err().to_string().contains("outer sync failed"));
+        assert!(e.is_dirty() && !leftovers(&root).is_empty());
         save_session(&mut e, name).unwrap();
-        assert!(leftovers(&root).is_empty() && e.recovered.is_none() && e.unconfirmed_dirs.is_empty());
+        assert!(leftovers(&root).is_empty() && e.recovered.is_none());
+        assert_eq!(std::fs::read_dir(&parent).unwrap().count(), 1);
+        assert_eq!(std::fs::read_dir(parent.join("Created")).unwrap().count(), 1);
         assert_eq!(levels_at(name), [0.5]);
+    }
+
+    #[test]
+    fn failed_parent_confirmation_keeps_both_the_written_audio_and_the_recovery_copy() {
+        use crate::autosave::{Autosaver, claim, leftovers, recover};
+        let scratch = Scratch::new("recover-directory-no-sync");
+        let root = scratch.0.join("Autosave");
+        let writer = Autosaver::new(root.clone());
+        writer.write(with_take(0.5).session_arc(), None, None);
+        writer.flush().unwrap();
+        drop(writer);
+        let left = leftovers(&root).remove(0);
+        let mut e = Engine::default();
+        recover(&mut e, &left).unwrap();
+        let held = claim(&left).unwrap();
+        let parent = scratch.0.join("Existing");
+        std::fs::create_dir(&parent).unwrap();
+        let project = parent.join("Created/Song.scraft");
+        let name = project.to_str().unwrap();
+        // This parent accepts new entries but cannot be synced, before or after writing the session.
+        let fail = |dir: &Path| {
+            if dir.ends_with("Existing") { Err(EngineError::Io("cannot confirm parent".into())) } else { Ok(()) }
+        };
+        assert!(save_with_confirmation(&mut e, name, fail).unwrap_err().to_string().contains("cannot confirm parent"));
+        assert!(e.is_dirty() && e.recovered.is_some());
+        assert_eq!(levels_at(name), [0.5]);
+        drop(held);
+        drop(e);
+        let mut back = Engine::default();
+        assert!(recover(&mut back, &leftovers(&root).remove(0)).unwrap().is_empty());
+        save_session(&mut back, name).unwrap();
+        assert_eq!(levels_at(name), [0.5]);
+        assert!(leftovers(&root).is_empty() && back.recovered.is_none());
+    }
+
+    #[test]
+    fn a_replaced_destination_note_still_requires_confirmation_and_survives_cleanup() {
+        use crate::autosave::{Autosaver, claim, leftovers, recover};
+        let scratch = Scratch::new("recover-directory-changed-note");
+        let root = scratch.0.join("Autosave");
+        let writer = Autosaver::new(root.clone());
+        writer.write(with_take(0.5).session_arc(), None, None);
+        writer.flush().unwrap();
+        drop(writer);
+        let left = leftovers(&root).remove(0);
+        let mut e = Engine::default();
+        recover(&mut e, &left).unwrap();
+        let parent = scratch.0.join("Existing");
+        std::fs::create_dir(&parent).unwrap();
+        let dest = parent.join("Created/Song.scraft");
+        let held = claim(&left).unwrap();
+        let fail = |dir: &Path| {
+            if dir.ends_with("Existing") { Err(EngineError::Io("parent still unavailable".into())) } else { Ok(()) }
+        };
+        assert!(save_with_confirmation(&mut e, dest.to_str().unwrap(), fail).is_err());
+        drop(held);
+        drop(e);
+        let path = std::fs::read_dir(&parent).unwrap().map(|f| f.unwrap().path()).find(|p| p.is_file()).unwrap();
+        let mut replacement = std::fs::read(&path).unwrap();
+        replacement[0] ^= 1;
+        std::fs::write(&path, &replacement).unwrap();
+        let mut e = Engine::default();
+        recover(&mut e, &leftovers(&root).remove(0)).unwrap();
+        assert!(save_with_confirmation(&mut e, dest.to_str().unwrap(), fail).is_err());
+        assert!(e.is_dirty() && !leftovers(&root).is_empty());
+        save_session(&mut e, dest.to_str().unwrap()).unwrap();
+        assert_eq!(std::fs::read(path).unwrap(), replacement);
+        assert!(leftovers(&root).is_empty());
+        assert_eq!(levels_at(dest.to_str().unwrap()), [0.5]);
     }
 
     #[test]
@@ -1672,6 +1876,101 @@ mod save_tests {
         assert!(e.is_dirty() && !leftovers(&root).is_empty());
         save_session(&mut e, real.join(name).to_str().unwrap()).unwrap();
         assert!(leftovers(&root).is_empty());
+    }
+
+    #[test]
+    fn retrying_a_recovered_save_after_folder_sync_fails_is_not_refused() {
+        use crate::autosave::{Autosaver, leftovers, recover};
+        std::thread_local! {
+            static FAIL_DIR: std::cell::RefCell<Option<PathBuf>> = const { std::cell::RefCell::new(None) };
+        }
+        fn fail_folder_once(dir: &Path) -> Result<()> {
+            let hit = FAIL_DIR.with(|slot| {
+                let mut target = slot.borrow_mut();
+                if target.as_deref() == Some(dir) {
+                    *target = None;
+                    true
+                } else {
+                    false
+                }
+            });
+            if hit { Err(EngineError::Io("folder sync failed".into())) } else { Ok(()) }
+        }
+        let scratch = Scratch::new("recover-folder-sync-retry");
+        let dir = scratch.0.join("Project");
+        std::fs::create_dir_all(&dir).unwrap();
+        let song = dir.join("Song.scraft");
+        let other = dir.join("Other.scraft");
+        let mut original = Engine::default();
+        original.execute("track.new", &json!({"count": 1, "format": "mono", "name": "Kick"})).unwrap();
+        save_session(&mut original, song.to_str().unwrap()).unwrap();
+        // The autosave can get the same file time, which recovery counts as saved since.
+        let earlier = std::time::SystemTime::now() - std::time::Duration::from_secs(1);
+        std::fs::File::options().write(true).open(&song).unwrap().set_modified(earlier).unwrap();
+
+        let root = scratch.0.join("Autosave");
+        let writer = Autosaver::new(root.clone());
+        original.execute("track.new", &json!({"count": 1, "format": "mono", "name": "Bass"})).unwrap();
+        writer.write(original.session_arc(), Some(song.to_string_lossy().into_owned()), None);
+        writer.flush().unwrap();
+        drop(writer);
+
+        let mut e = Engine::default();
+        recover(&mut e, &leftovers(&root)[0]).unwrap();
+        let before = e.file_seen;
+        assert!(before.is_some());
+
+        // A failed Save As to another file must leave the session's own fingerprint unchanged.
+        FAIL_DIR.with(|slot| *slot.borrow_mut() = Some(dir.clone()));
+        assert!(save_with_confirmation(&mut e, other.to_str().unwrap(), fail_folder_once).is_err());
+        assert!(FAIL_DIR.with(|slot| slot.borrow().is_none()), "folder sync failure fired");
+        assert_eq!(e.file_seen, before);
+
+        // Failing the folder sync after renaming the session's own file still records the new fingerprint.
+        FAIL_DIR.with(|slot| *slot.borrow_mut() = Some(dir.clone()));
+        assert!(save_with_confirmation(&mut e, song.to_str().unwrap(), fail_folder_once).is_err());
+        assert!(FAIL_DIR.with(|slot| slot.borrow().is_none()), "folder sync failure fired");
+        assert_ne!(e.file_seen, before);
+        assert_eq!(e.file_seen, held_by(&song));
+
+        e.execute("session.save", &json!({})).unwrap();
+        assert!(leftovers(&root).is_empty());
+    }
+
+    #[test]
+    fn recovering_an_unreadable_file_still_refuses_a_file_written_outside() {
+        use crate::autosave::{Autosaver, leftovers, recover};
+        let scratch = Scratch::new("recover-unreadable-file-outside");
+        let dir = scratch.0.join("Project");
+        std::fs::create_dir_all(&dir).unwrap();
+        let song = dir.join("Song.scraft");
+        let mut original = Engine::default();
+        original.execute("track.new", &json!({"count": 1, "format": "mono", "name": "Kick"})).unwrap();
+        save_session(&mut original, song.to_str().unwrap()).unwrap();
+
+        std::thread::sleep(std::time::Duration::from_millis(20));
+        let root = scratch.0.join("Autosave");
+        let writer = Autosaver::new(root.clone());
+        original.execute("track.new", &json!({"count": 1, "format": "mono", "name": "Bass"})).unwrap();
+        writer.write(original.session_arc(), Some(song.to_string_lossy().into_owned()), None);
+        writer.flush().unwrap();
+        drop(writer);
+
+        let left = leftovers(&root).remove(0);
+        let mut e = Engine::default();
+        recover(&mut e, &left).unwrap();
+        assert!(e.path.is_some());
+        // No fingerprint, as when the file is there but can't be read while recovering.
+        e.file_seen = None;
+
+        std::fs::write(&song, b"written outside").unwrap();
+        let refused = e.execute("session.save", &json!({})).unwrap_err().to_string();
+        assert!(refused.contains("changed outside this session"), "{refused}");
+        assert_eq!(std::fs::read(&song).unwrap(), b"written outside");
+
+        // If the file is gone, saving goes ahead without asking.
+        std::fs::remove_file(&song).unwrap();
+        e.execute("session.save", &json!({})).unwrap();
     }
 
     fn with_take(level: f32) -> Engine {
@@ -1916,7 +2215,7 @@ mod save_tests {
         std::fs::write(dir.0.join("gone.wav"), b"gone").unwrap();
         let path = dir.0.join("Song/Song.scraft").to_string_lossy().into_owned();
         let (mut given, mut left_out) = (NewFiles::new(), LeftOut::default());
-        write_session(e.session(), &path, false, &mut given, Some(&mut left_out), None).unwrap();
+        write_session(e.session(), &path, false, &mut given, Some(&mut left_out), None, None).unwrap();
         assert_eq!(left_out.links.len(), 1);
         assert_eq!(given.keys().collect::<Vec<_>>(), ["Audio Files/here.wav"]);
         assert!(given.values().all(|new| new.whole));
@@ -1948,7 +2247,7 @@ mod save_tests {
             }
         });
         let (mut given, mut left_out) = (NewFiles::new(), LeftOut::default());
-        let (saved, ..) = write_session(e.session(), &path, false, &mut given, Some(&mut left_out), None).unwrap();
+        let (saved, ..) = write_session(e.session(), &path, false, &mut given, Some(&mut left_out), None, None).unwrap();
         let paths: Vec<_> = saved.sources.iter().map(|src| src.path.clone()).collect();
         assert_eq!(paths.len(), 2);
         assert_ne!(paths[0], paths[1], "each import has a file of its own");
@@ -2047,7 +2346,7 @@ mod save_tests {
             if streamed {
                 // The clip written first plays from disk.
                 let _threshold = StreamThreshold::set(1);
-                let audio = stream_file(&dir.0.join("Moved/Audio Files/Vox_01.wav"), 48_000, None).unwrap().unwrap();
+                let audio = stream_file(&dir.0.join("Moved/Audio Files/Vox_01.wav"), 48_000, stream_min_samples(), None).unwrap().unwrap();
                 let id = e.session().sources[0].id;
                 e.session_mut().pool.insert(id, audio);
             }
@@ -2075,7 +2374,7 @@ mod save_tests {
             std::fs::rename(&file, &kept).unwrap();
             if streamed {
                 let _threshold = StreamThreshold::set(1);
-                e.session_mut().pool.insert(id, stream_file(&kept, 48_000, None).unwrap().unwrap());
+                e.session_mut().pool.insert(id, stream_file(&kept, 48_000, stream_min_samples(), None).unwrap().unwrap());
             }
             let gone = crate::io::DiskGoes::after(0);
             assert!(e.execute("session.save", &json!({})).is_err());
@@ -2110,7 +2409,7 @@ mod save_tests {
             std::fs::rename(&file, &kept).unwrap();
             if streamed {
                 let _threshold = StreamThreshold::set(1);
-                e.session_mut().pool.insert(id, stream_file(&kept, 48_000, None).unwrap().unwrap());
+                e.session_mut().pool.insert(id, stream_file(&kept, 48_000, stream_min_samples(), None).unwrap().unwrap());
             }
             e.mark_clean();
             let full = crate::io::DiskGoes::full();
@@ -2691,6 +2990,39 @@ mod save_tests {
             let err = e.execute(command, &params).unwrap_err();
             assert!(err.to_string().contains("could not be read"), "{command}: {err}");
             assert_eq!(e.session(), &*before, "{command} changed the session on failure");
+        }
+    }
+
+    #[test]
+    #[cfg(not(target_arch = "wasm32"))]
+    fn registered_clip_exports_fail_without_writing_or_journaling_unreadable_audio() {
+        use crate::io::ClipExport;
+
+        for deferred in [false, true] {
+            let dir = Scratch::new("stream-clip-export");
+            let path = long_takes(&dir, 1, 4 * soundcraft_mix::STREAM_BLOCK);
+            let _threshold = StreamThreshold::set(1 << 10);
+            let mut e = reopen(&path);
+            let clip = e.session().tracks[0].clips()[0].id;
+            let file = dir.0.join("Long").join(&e.session().sources[0].path);
+            let output = dir.0.join("exports");
+            let params = json!({"clips": [clip.0], "dir": output});
+            let before = e.session_arc();
+            let journal = e.journal.clone();
+            std::fs::OpenOptions::new().write(true).open(&file).unwrap().set_len(1 << 16).unwrap();
+
+            let result = if deferred {
+                e.prepare_clip_export(&params).unwrap().run().map(|finished| {
+                    finished.finish(&mut e);
+                })
+            } else {
+                e.execute(ClipExport::COMMAND, &params).map(|_| ())
+            };
+            let err = result.unwrap_err().to_string();
+            assert!(err.contains("a streamed source could not be read"), "deferred={deferred}: {err}");
+            assert!(output.read_dir().unwrap().next().is_none(), "deferred={deferred}: wrote an export");
+            assert_eq!(e.journal, journal);
+            assert_eq!(e.session(), before.as_ref());
         }
     }
 
@@ -3308,6 +3640,198 @@ mod save_tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+    /// A backup read on a worker thread and handed over is still a backup: Save must not write over it.
+    #[test]
+    fn a_backup_read_ahead_is_not_saved_over() {
+        let dir = Scratch::new("backup-read-ahead");
+        let path = dir.0.join("Song.scraft");
+        let mut e = with_take(0.5);
+        save_session(&mut e, &path.to_string_lossy()).unwrap();
+        e.execute("track.new", &json!({"name": "Later"})).unwrap();
+        save_session(&mut e, &path.to_string_lossy()).unwrap();
+        let backup = dir.0.join("Backups/Song backup 1.scraft");
+        let kept = std::fs::read(&backup).unwrap();
+
+        let mut b = Engine::default();
+        let read = crate::io::OpenRequest::new(&b, &backup).read(&OpenProgress::default()).unwrap();
+        b.offer_session(read);
+        b.execute("session.open", &json!({"path": backup})).unwrap();
+        assert_eq!(b.session().pool.get(b.session().sources[0].id).unwrap().buffer.channels[0][0], 0.5);
+        b.execute("track.new", &json!({"name": "Mine"})).unwrap();
+        assert!(b.execute("session.save", &json!({})).is_err(), "Save asks for a place");
+        assert_eq!(std::fs::read(&backup).unwrap(), kept);
+    }
+
+    /// The waveforms of a backup's takes are the session's own: loaded from its folder, and none is saved in `Backups/`.
+    #[test]
+    fn a_backup_uses_the_sessions_overviews() {
+        let dir = Scratch::new("backup-overviews");
+        let path = long_takes(&dir, 1, 5 * soundcraft_mix::STREAM_BLOCK);
+        let _threshold = StreamThreshold::set(1 << 10);
+        let mut e = reopen(&path);
+        assert_eq!(loaded(&e), [false]);
+        e.execute("track.new", &json!({"name": "Later"})).unwrap();
+        save_session(&mut e, &path).unwrap();
+        let backups = dir.0.join("Long/Backups");
+        let backup = backups.join("Long backup 1.scraft").to_string_lossy().into_owned();
+        let read = crate::io::OpenRequest::new(&e, &backup).read(&OpenProgress::default()).unwrap();
+        let mut ahead = Engine::default();
+        ahead.offer_session(read);
+        ahead.execute("session.open", &json!({"path": backup})).unwrap();
+        for b in [reopen(&backup), ahead] {
+            assert_eq!(loaded(&b), [true]);
+        }
+        assert_eq!(peak_files(&backups), Vec::<PathBuf>::new());
+    }
+
+    /// Opened where it lies, a backup plays the session's audio. Saving it needs a place of its own:
+    /// nothing is written over it or beside it.
+    #[test]
+    fn a_backup_opens_with_the_sessions_audio_and_is_not_saved_over() {
+        let dir = std::env::temp_dir().join(format!("soundcraft-open-backup-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let path = dir.join("Song.scraft");
+        let mut e = with_take(0.5);
+        save_session(&mut e, &path.to_string_lossy()).unwrap();
+        e.execute("track.new", &json!({"name": "Later"})).unwrap();
+        save_session(&mut e, &path.to_string_lossy()).unwrap();
+        let backup = dir.join("Backups/Song backup 1.scraft");
+        let kept = std::fs::read(&backup).unwrap();
+        let level = |e: &Engine| e.session().pool.get(e.session().sources[0].id).unwrap().buffer.channels[0][0];
+
+        let mut b = Engine::default();
+        assert!(backup_original(&dir.join("backups/song BACKUP 1.scraft"), e.session()).is_some(), "opened by another case");
+        assert_eq!(open_session(&mut b, &backup).unwrap(), Vec::<String>::new());
+        assert_eq!(level(&b), 0.5);
+        assert!(!b.is_dirty());
+        assert!(b.execute("session.save", &json!({})).is_err(), "Save asks for a place");
+        let own = dir.join("Earlier/Earlier.scraft");
+        b.execute("session.save_as", &json!({"path": own})).unwrap();
+        assert_eq!(level(&reopen(&own.to_string_lossy())), 0.5);
+        assert_eq!(std::fs::read(&backup).unwrap(), kept);
+        assert_eq!(std::fs::read_dir(dir.join("Backups")).unwrap().count(), 1);
+
+        let mut other = Engine::default();
+        let imported = other.execute("file.import_session_data", &json!({"path": backup})).unwrap();
+        assert_eq!(imported["missing"], json!([]), "{imported}");
+
+        // The original renamed outside SoundCraft: its backups have the older name in them.
+        let renamed = dir.join("Backups/Tune backup 1.scraft");
+        std::fs::copy(&backup, &renamed).unwrap();
+        assert!(open_session(&mut Engine::default(), &renamed).is_ok_and(|missing| !missing.is_empty()), "no Tune.scraft: a session of its own");
+        std::fs::copy(&path, dir.join("Tune.scraft")).unwrap();
+        let mut t = Engine::default();
+        assert_eq!(open_session(&mut t, &renamed).unwrap(), Vec::<String>::new());
+        assert!(t.path.is_none());
+
+        // Saved in `Backups/` on purpose, a session has its audio beside it and stays where it is.
+        b.execute("session.save_as", &json!({"path": backup, "replace": true})).unwrap();
+        let mut c = Engine::default();
+        assert_eq!(open_session(&mut c, &backup).unwrap(), Vec::<String>::new());
+        assert!(c.path.is_some());
+
+        // It isn't one of the session's backups either, so later saves don't clear it away.
+        for n in 0..12 {
+            e.execute("track.new", &json!({"name": format!("Edit {n}")})).unwrap();
+            save_session(&mut e, &path.to_string_lossy()).unwrap();
+        }
+        assert!(backup.is_file(), "deleted as an old backup");
+        assert!(!dir.join("Backups/Song backup 2.scraft").exists(), "the session's own old backups still go");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// What can't be read may be the user's own session: it stays when old backups are cleared.
+    #[test]
+    fn files_in_backups_that_cannot_be_read_are_kept() {
+        let dir = Scratch::new("backups-unread");
+        let backups = dir.0.join("Backups");
+        let (large, newer) = (backups.join("Song backup 1.scraft"), backups.join("Song backup 2.scraft"));
+        let mut own = Engine::default();
+        for n in 0..60 {
+            own.execute("track.new", &json!({"name": format!("Mine {n}")})).unwrap();
+        }
+        save_session(&mut own, &large.to_string_lossy()).unwrap();
+        std::fs::write(&newer, json!({"format_version": u32::MAX, "name": "Song backup 2"}).to_string()).unwrap();
+        let _limit = crate::io::SessionLimit::set(std::fs::metadata(&large).unwrap().len() - 1);
+
+        let mut e = Engine::default();
+        for n in 0..14 {
+            e.execute("track.new", &json!({"name": format!("Edit {n}")})).unwrap();
+            save_session(&mut e, &dir.0.join("Song.scraft").to_string_lossy()).unwrap();
+        }
+        assert!(!backups.join("Song backup 3.scraft").exists(), "the session's own old backups still go");
+        assert!(large.is_file(), "too large to read");
+        assert!(newer.is_file(), "saved by a newer version");
+    }
+
+    /// The name in a session file can be anything: with a path in it, it is never looked up on the disk.
+    #[test]
+    fn a_session_name_with_a_path_in_it_is_no_file_name() {
+        let dir = Scratch::new("name-with-a-path");
+        let backups = dir.0.join("Backups");
+        std::fs::create_dir_all(&backups).unwrap();
+        let file = backups.join("Song backup 1.scraft");
+        std::fs::write(&file, "{}").unwrap();
+        assert!(super::super::is_named(&file, "Song backup 1"));
+        for name in ["../Backups/Song backup 1".to_owned(), backups.join("Song backup 1").to_string_lossy().into_owned()] {
+            assert!(!super::super::is_named(&file, &name), "{name}");
+        }
+    }
+
+    /// The Mac's panels give a name with its accents split, whatever way it is stored: with the original gone, that is
+    /// still a backup's name.
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn a_backup_picked_with_split_accents_opens_without_its_original() {
+        let dir = Scratch::new("split-accents");
+        let path = dir.0.join("\u{c9}tude.scraft");
+        let mut e = with_take(0.5);
+        save_session(&mut e, &path.to_string_lossy()).unwrap();
+        e.execute("track.new", &json!({"name": "Later"})).unwrap();
+        save_session(&mut e, &path.to_string_lossy()).unwrap();
+        std::fs::remove_file(&path).unwrap();
+        let mut b = Engine::default();
+        assert_eq!(open_session(&mut b, dir.0.join("Backups/E\u{301}tude backup 1.scraft")).unwrap(), Vec::<String>::new());
+        assert!(b.path.is_none(), "Save would write over the backup");
+    }
+
+    /// A session saved over a backup keeps the file's old spelling on a Mac, and is no backup all the same.
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn an_own_session_with_split_accents_is_not_pruned() {
+        let dir = Scratch::new("split-accents-own");
+        let path = dir.0.join("\u{c9}tude.scraft");
+        let mut e = with_take(0.5);
+        save_session(&mut e, &path.to_string_lossy()).unwrap();
+        e.execute("track.new", &json!({"name": "Later"})).unwrap();
+        save_session(&mut e, &path.to_string_lossy()).unwrap();
+        let own = dir.0.join("Backups/E\u{301}tude backup 1.scraft");
+        save_session(&mut with_take(0.25), &own.to_string_lossy()).unwrap();
+        for n in 0..10 {
+            e.execute("track.new", &json!({"name": format!("Edit {n}")})).unwrap();
+            save_session(&mut e, &path.to_string_lossy()).unwrap();
+        }
+        assert!(own.is_file(), "deleted as an old backup");
+    }
+
+    /// An own session saved over a backup by the panel's spelling, opened by the spelling the disk kept.
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn an_own_session_with_split_accents_keeps_its_own_audio() {
+        let dir = Scratch::new("split-accents-disk");
+        let path = dir.0.join("\u{c9}tude.scraft");
+        let mut e = with_take(0.5);
+        save_session(&mut e, &path.to_string_lossy()).unwrap();
+        e.execute("track.new", &json!({"name": "Later"})).unwrap();
+        save_session(&mut e, &path.to_string_lossy()).unwrap();
+        save_session(&mut with_take(0.25), &dir.0.join("Backups/E\u{301}tude backup 1.scraft").to_string_lossy()).unwrap();
+        let on_disk = std::fs::read_dir(dir.0.join("Backups")).unwrap().map(|f| f.unwrap().path()).find(|f| f.is_file()).unwrap();
+        let mut b = Engine::default();
+        let missing = open_session(&mut b, &on_disk).unwrap();
+        let level = b.session().pool.get(b.session().sources[0].id).map(|a| a.buffer.channels[0][0]);
+        assert_eq!((missing, level, b.path.is_some()), (Vec::<String>::new(), Some(0.25), true), "{on_disk:?}");
+    }
+
     /// The contents of every backup of `Song.scraft` in `dir` (every file in `Backups/`), sorted.
     fn backup_contents(dir: &std::path::Path) -> Vec<Vec<u8>> {
         let mut found: Vec<Vec<u8>> = std::fs::read_dir(dir.join("Backups"))
@@ -3902,6 +4426,157 @@ mod open_tests {
         let first = pool.get(sources[0].id).unwrap();
         assert!(sources.iter().all(|src| pool.get(src.id).is_some_and(|a| Arc::ptr_eq(a, first))));
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// `count` mono WAVs of `len` samples and then `last`, beside a session file that names them.
+    fn past_the_limit(
+        tag: &str,
+        count: usize,
+        len: usize,
+        last: Option<(&str, craft_audio::EncodeFormat)>,
+    ) -> (std::path::PathBuf, std::path::PathBuf) {
+        let dir = std::env::temp_dir().join(format!("soundcraft-past-{tag}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let audio = AudioBuffer { sample_rate: 48_000, channels: vec![vec![0.25; len]] };
+        let mut s = Session::default();
+        let mut add = |name: &str, format| {
+            std::fs::write(dir.join(name), craft_audio::encode(&audio, &EncodeOptions::new(format)).unwrap()).unwrap();
+            add_source(&mut s, name, audio.clone(), Some(name), FileFormat::Wav);
+        };
+        (0..count).for_each(|i| add(&format!("{i}.wav"), craft_audio::EncodeFormat::Wav));
+        if let Some((name, format)) = last {
+            add(name, format);
+        }
+        let path = dir.join("Song.scraft");
+        std::fs::write(&path, s.to_json().unwrap()).unwrap();
+        (dir, path)
+    }
+
+    #[test]
+    fn past_the_limit_an_impulse_response_still_loads() {
+        let (dir, path) = past_the_limit("ir", 3, 48_000, Some(("room.wav", craft_audio::EncodeFormat::Wav)));
+        let _room = crate::io::SessionAudioLimit::set(100_000);
+        let mut e = Engine::default();
+        assert_eq!(open_session(&mut e, &path).unwrap(), Vec::<String>::new());
+        let t = e.session_mut().add_track(soundcraft_model::TrackKind::Audio, soundcraft_model::ChannelFormat::Mono, None);
+        e.execute("mix.insert", &serde_json::json!({"track": t, "plugin": "ir_reverb", "slot": 0})).unwrap();
+        let r = e.execute("mix.impulse_load", &serde_json::json!({"track": t, "slot": 0, "path": dir.join("room.wav")}));
+        let _ = std::fs::remove_dir_all(&dir);
+        assert!(r.is_ok(), "{r:?}");
+    }
+
+    #[test]
+    fn past_the_limit_a_file_that_cannot_stream_opens() {
+        let (dir, path) = past_the_limit("flac", 3, 48_000, Some(("last.flac", craft_audio::EncodeFormat::Flac)));
+        let _room = crate::io::SessionAudioLimit::set(100_000);
+        let missing = open_session(&mut Engine::default(), &path).unwrap();
+        let _ = std::fs::remove_dir_all(&dir);
+        assert_eq!(missing, Vec::<String>::new());
+    }
+
+    /// #882. Three sources of one file count once; the file that no longer fits in memory plays from
+    /// disk instead of going missing, still does after Save As, and one that can't is named.
+    #[test]
+    fn a_session_past_what_fits_in_memory_plays_the_rest_from_disk() {
+        let dir = std::env::temp_dir().join(format!("soundcraft-open-budget-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let audio = AudioBuffer { sample_rate: 48_000, channels: vec![vec![0.25; 480]] };
+        let write = |name: &str, format| std::fs::write(dir.join(name), craft_audio::encode(&audio, &EncodeOptions::new(format)).unwrap()).unwrap();
+        write("a.wav", craft_audio::EncodeFormat::Wav);
+        write("b.wav", craft_audio::EncodeFormat::Wav);
+        write("c.flac", craft_audio::EncodeFormat::Flac);
+        let mut s = Session::default();
+        for name in ["a.wav", "a.wav", "a.wav", "b.wav", "c.flac"] {
+            add_source(&mut s, name, audio.clone(), Some(name), FileFormat::Wav);
+        }
+        let path = dir.join("Song.scraft");
+        std::fs::write(&path, s.to_json().unwrap()).unwrap();
+
+        let opened = |room| {
+            let _room = crate::io::SessionAudioLimit::set(room);
+            let mut e = Engine::default();
+            let missing = open_session(&mut e, &path).unwrap();
+            (e, missing)
+        };
+        let from_disk = |e: &Engine| -> Vec<Option<bool>> {
+            let s = e.session();
+            s.sources.iter().map(|x| s.pool.get(x.id).map(|a| soundcraft_mix::streamed(a).is_some())).collect()
+        };
+        let (e, missing) = opened(3 * 480);
+        assert_eq!((from_disk(&e), missing.len()), (vec![Some(false); 5], 0));
+        let (mut e, missing) = opened(700);
+        assert_eq!(from_disk(&e), [Some(false), Some(false), Some(false), Some(true), None]);
+        assert!(missing.len() == 1 && missing[0].contains("c.flac") && missing[0].contains("too large"), "{missing:?}");
+        save_session(&mut e, &dir.join("Other/Song.scraft").to_string_lossy()).unwrap();
+        assert_eq!(from_disk(&e)[3], Some(true));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A file that can't play from disk gets its memory before the ones that can, wherever the session names it.
+    #[test]
+    fn a_file_that_cannot_stream_opens_before_those_that_can() {
+        let dir = tempfile::tempdir().unwrap();
+        let audio = AudioBuffer { sample_rate: 48_000, channels: vec![vec![0.25; 480]] };
+        let mut s = Session::default();
+        for (name, format) in [("a.wav", FileFormat::Wav), ("b.wav", FileFormat::Wav), ("c.flac", FileFormat::Flac)] {
+            let encode = if format == FileFormat::Flac { craft_audio::EncodeFormat::Flac } else { craft_audio::EncodeFormat::Wav };
+            std::fs::write(dir.path().join(name), craft_audio::encode(&audio, &EncodeOptions::new(encode)).unwrap()).unwrap();
+            add_source(&mut s, name, audio.clone(), Some(name), format);
+        }
+        let path = dir.path().join("Song.scraft");
+        std::fs::write(&path, s.to_json().unwrap()).unwrap();
+        let _room = crate::io::SessionAudioLimit::set(700);
+        let mut e = Engine::default();
+        assert_eq!(open_session(&mut e, &path).unwrap(), Vec::<String>::new());
+        let s = e.session();
+        let from_disk: Vec<_> = s.sources.iter().map(|x| soundcraft_mix::streamed(s.pool.get(x.id).unwrap()).is_some()).collect();
+        assert_eq!(from_disk, [true, true, false]);
+    }
+
+    /// Import Session Data reads in that order too.
+    #[test]
+    fn an_imported_file_that_cannot_stream_is_read_before_those_that_can() {
+        let dir = tempfile::tempdir().unwrap();
+        let audio = AudioBuffer { sample_rate: 48_000, channels: vec![vec![0.25; 480]] };
+        let mut s = Session::default();
+        let t = s.add_track(soundcraft_model::TrackKind::Audio, soundcraft_model::ChannelFormat::Mono, None);
+        for (name, format) in [("a.wav", FileFormat::Wav), ("b.wav", FileFormat::Wav), ("c.flac", FileFormat::Flac)] {
+            let encode = if format == FileFormat::Flac { craft_audio::EncodeFormat::Flac } else { craft_audio::EncodeFormat::Wav };
+            std::fs::write(dir.path().join(name), craft_audio::encode(&audio, &EncodeOptions::new(encode)).unwrap()).unwrap();
+            let source = add_source(&mut s, name, audio.clone(), Some(name), format);
+            let clip = soundcraft_model::Clip::audio(s.new_clip_id(), name, source, 480 * source.0 as i64, 0, 480);
+            s.track_mut(t).unwrap().playlist_mut().unwrap().clips.push(clip);
+        }
+        let path = dir.path().join("Song.scraft");
+        std::fs::write(&path, s.to_json().unwrap()).unwrap();
+        let _room = crate::io::SessionAudioLimit::set(700);
+        let mut e = Engine::default();
+        e.execute("file.import_session_data", &serde_json::json!({"path": path})).unwrap();
+        let s = e.session();
+        for x in &s.sources {
+            let audio = s.pool.get(x.id).unwrap_or_else(|| panic!("{} is missing", x.path));
+            assert_eq!(soundcraft_mix::streamed(audio).is_some(), x.format != FileFormat::Flac, "{}", x.path);
+        }
+        assert_eq!(s.sources.len(), 3);
+    }
+
+    /// #882: many small files in a browser session are held to one limit too, and what a bundle may
+    /// hold always opens again.
+    #[test]
+    fn a_bundle_is_held_to_what_fits_in_memory() {
+        let mut s = Session::default();
+        for name in ["a", "b"] {
+            add_source(&mut s, name, AudioBuffer { sample_rate: 48_000, channels: vec![vec![0.25; 480]] }, None, FileFormat::Wav);
+        }
+        let (bytes, _) = crate::io::session_bundle(&s).unwrap();
+        let missing = |room| {
+            let _room = crate::io::SessionAudioLimit::set(room);
+            crate::io::open_session_bytes(&mut Engine::default(), "Song.scraftz", &bytes).unwrap()
+        };
+        assert_eq!(missing(960), Vec::<String>::new());
+        assert_eq!(missing(959).len(), 1);
     }
 
     #[test]

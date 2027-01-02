@@ -3,7 +3,7 @@ use egui::{Event, Id, Modifiers, PointerButton, Pos2, Rect, vec2};
 use egui_kittest::{Harness, kittest::Queryable};
 use serde_json::json;
 use soundcraft_dsp::ParamInfo;
-use soundcraft_model::TrackId;
+use soundcraft_model::{AutoParam, TrackId};
 use soundcraft_ui_egui::{Services, SoundApp};
 use std::collections::BTreeMap;
 
@@ -102,10 +102,11 @@ fn app_window(h: &mut Harness<'_, SoundApp>, track: TrackId, slot: usize) {
 fn plugin_window_sliders_move_a_tenth_as_far_with_ctrl_held() {
     let mut app = SoundApp::new(soundcraft_engine::demo::demo_engine(), None, Services::default());
     let kick = app.engine.session().track_by_name("Kick").unwrap().id;
+    app.run("mix.insert", json!({"track": kick.0, "slot": 1, "plugin": "expander_gate"})).unwrap();
     app.ui.plugin_windows = vec![(kick, 0)];
     let mut h = harness(app);
-    // EQ 7-Band shows its parameters on knobs, the compressor on sliders.
-    for (slot, plugin, ids) in [(0, "eq_7band", ["input_gain", "hpf_freq"]), (1, "compressor", ["threshold", "attack"])] {
+    // EQ 7-Band shows its parameters on knobs, the gate on sliders.
+    for (slot, plugin, ids) in [(0, "eq_7band", ["input_gain", "hpf_freq"]), (1, "expander_gate", ["threshold", "attack"])] {
         app_window(&mut h, kick, slot);
         let params = slider_params(plugin);
         for id in ids {
@@ -163,14 +164,15 @@ fn toggle_ctrl_during_a_drag(h: &mut Harness<'_, SoundApp>, what: &str, rail: Re
 fn pressing_and_releasing_ctrl_during_a_drag_keeps_the_value_of_a_logarithmic_slider() {
     let mut app = SoundApp::new(soundcraft_engine::demo::demo_engine(), None, Services::default());
     let kick = app.engine.session().track_by_name("Kick").unwrap().id;
+    app.run("mix.insert", json!({"track": kick.0, "slot": 1, "plugin": "expander_gate"})).unwrap();
     app.ui.plugin_windows = vec![(kick, 1)];
     let mut h = harness(app);
     let rails = window_sliders(&h, Id::unique(("plugin", kick.0, 1usize)));
-    let p = slider_params("compressor")[2];
+    let p = slider_params("expander_gate")[3];
     assert_eq!(p.id, "attack");
     let read = move |h: &Harness<'_, SoundApp>| f64::from(p.to_normalized(insert_param(h, kick, 1, p) as f32));
-    let plain = drag(&mut h, rails[2], 30.0, Modifiers::NONE, &read);
-    toggle_ctrl_during_a_drag(&mut h, p.name, rails[2], plain, &read);
+    let plain = drag(&mut h, rails[3], 30.0, Modifiers::NONE, &read);
+    toggle_ctrl_during_a_drag(&mut h, p.name, rails[3], plain, &read);
 }
 
 #[test]
@@ -196,24 +198,25 @@ fn pressing_and_releasing_ctrl_during_a_drag_keeps_a_whole_number_slider_whole()
 fn a_small_ctrl_drag_at_the_low_end_of_a_log_slider_moves_the_value() {
     let mut app = SoundApp::new(soundcraft_engine::demo::demo_engine(), None, Services::default());
     let kick = app.engine.session().track_by_name("Kick").unwrap().id;
-    let attack = slider_params("compressor")[2];
-    assert_eq!(attack.id, "attack");
-    app.run("mix.insert_param", json!({"track": kick.0, "slot": 1, "param": "attack", "value": attack.min})).unwrap();
+    app.run("mix.insert", json!({"track": kick.0, "slot": 1, "plugin": "freq_shifter"})).unwrap();
+    let frequency = slider_params("freq_shifter")[0];
+    assert_eq!(frequency.id, "frequency");
+    app.run("mix.insert_param", json!({"track": kick.0, "slot": 1, "param": "frequency", "value": frequency.min})).unwrap();
     app.engine.end_merge();
     app.ui.plugin_windows = vec![(kick, 1)];
     let mut h = harness(app);
     let rails = window_sliders(&h, Id::unique(("plugin", kick.0, 1usize)));
-    let from = rails[2].left_center() + vec2(1.0, 0.0);
+    let from = rails[0].left_center() + vec2(1.0, 0.0);
     hold(&mut h, Modifiers::COMMAND);
     move_to(&mut h, from);
     press(&mut h, from, true, Modifiers::COMMAND);
-    let start = insert_param(&h, kick, 1, attack);
-    assert_eq!(start, f64::from(attack.min), "the press moved Attack from its lowest value");
+    let start = insert_param(&h, kick, 1, frequency);
+    assert_eq!(start, f64::from(frequency.min), "the press moved Frequency from its lowest value");
     move_to(&mut h, from + vec2(1.0, 0.0));
-    let moved = insert_param(&h, kick, 1, attack);
+    let moved = insert_param(&h, kick, 1, frequency);
     press(&mut h, from + vec2(1.0, 0.0), false, Modifiers::COMMAND);
-    assert!(moved > start, "a one-point Ctrl-drag left Attack at {moved}");
-    assert_eq!(insert_param(&h, kick, 1, attack), moved, "releasing the button moved the value");
+    assert!(moved > start, "a one-point Ctrl-drag left Frequency at {moved}");
+    assert_eq!(insert_param(&h, kick, 1, frequency), moved, "releasing the button moved the value");
 }
 
 #[test]
@@ -371,6 +374,53 @@ fn audiosuite_value_boxes_move_a_tenth_as_far_with_ctrl_held() {
         let boxed = value_box(&h, rail);
         assert_tenth(label, plain_and_fine(&mut h, boxed, &read), 0.07..=0.13);
     }
+}
+
+/// Turning a slider of the plugin window while the track is in Touch writes that parameter's lane,
+/// and no other's.
+#[test]
+fn a_plugin_window_slider_writes_automation_in_touch() {
+    let mut app = SoundApp::new(soundcraft_engine::demo::demo_engine(), None, Services::default());
+    let kick = app.engine.session().track_by_name("Kick").unwrap().id;
+    app.ui.plugin_windows = vec![(kick, 0)];
+    app.run("mix.automation_mode", json!({"tracks": ["Kick"], "mode": "touch"})).unwrap();
+    app.run("transport.play", json!({})).unwrap();
+    let mut h = harness(app);
+    let lanes = |h: &Harness<'_, SoundApp>| {
+        let lanes = &h.state().engine.session().track(kick).unwrap().automation;
+        lanes.iter().filter(|l| matches!(l.param, AutoParam::Plugin { .. })).map(|l| (l.param.clone(), l.points.len())).collect::<Vec<_>>()
+    };
+    let before = lanes(&h);
+    let rail = window_sliders(&h, Id::unique(("plugin", kick.0, 0usize)))[0];
+    let input = slider_params("eq_7band")[0];
+    drag(&mut h, rail, 30.0, Modifiers::NONE, &|h| insert_param(h, kick, 0, input));
+    // However fast the drag went, the pass is due once more after it.
+    h.state_mut().advance_test_clock(std::time::Duration::from_millis(100));
+    h.run_steps(2);
+    let new: Vec<_> = lanes(&h).into_iter().filter(|l| !before.contains(l)).collect();
+    assert_eq!(new.len(), 1, "{new:?}");
+    assert_eq!(new[0].0, AutoParam::Plugin { slot: 0, param: input.id.into() });
+}
+
+/// A whole-number slider shows a value a command left between two numbers as the nearest one. That
+/// is not a hand on it.
+#[test]
+fn a_value_the_plugin_window_rounds_writes_no_automation() {
+    let mut app = SoundApp::new(soundcraft_engine::demo::demo_engine(), None, Services::default());
+    let t = app.run("track.new", json!({"name": "Hit", "kind": "instrument", "instrument": "sampler"})).unwrap()["tracks"][0].as_u64().unwrap();
+    app.ui.plugin_windows = vec![(TrackId(t), soundcraft_mix::INSTRUMENT_SLOT)];
+    app.run("mix.automation_mode", json!({"tracks": ["Hit"], "mode": "latch"})).unwrap();
+    app.run("transport.play", json!({})).unwrap();
+    let mut h = harness(app);
+    h.state_mut().run("mix.instrument_param", json!({"track": t, "param": "root_note", "value": 60.4})).unwrap();
+    // The window rounds it, and then the pass is due.
+    h.run_steps(1);
+    // Long enough for a pass to write what the window did.
+    h.state_mut().advance_test_clock(std::time::Duration::from_millis(100));
+    h.run_steps(8);
+    let track = h.state().engine.session().track(TrackId(t)).unwrap();
+    assert_eq!(track.instrument.as_ref().unwrap().params["root_note"], 60.0, "the window rounded it");
+    assert!(track.automation.is_empty(), "{:?}", track.automation);
 }
 
 /// A hosted plug-in's own curve sets where the handle sits (#1801): the middle of the rail is the
