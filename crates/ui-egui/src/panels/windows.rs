@@ -2182,9 +2182,12 @@ pub fn clip_effects(app: &mut SoundApp, ctx: &egui::Context) {
         let get = |app: &SoundApp, k: &str, d: f32| app.engine.session().edit.values.get(&format!("clip_fx.{}.{k}", cid.0)).map_or(d, |v| *v as f32);
         egui::ScrollArea::vertical().show(ui, |ui| {
             ui.columns(2, |cols| {
-                for (col, (title, plugin, prefix)) in cols.iter_mut().zip([("EQ", "eq_7band", "eq."), ("Dynamics", "compressor", "comp.")]) {
+                for (col, (title, info, prefix)) in cols
+                    .iter_mut()
+                    .zip([("EQ", soundcraft_dsp::plugin_info("eq_7band"), "eq."), ("Dynamics", Some(&soundcraft_dsp::CLIP_COMP_INFO), "comp.")])
+                {
                     col.label(egui::RichText::new(title).strong());
-                    let Some(info) = soundcraft_dsp::plugin_info(plugin) else { continue };
+                    let Some(info) = info else { continue };
                     for p in info.params {
                         let key = format!("{prefix}{}", p.id);
                         let mut v = get(app, &key, p.default);

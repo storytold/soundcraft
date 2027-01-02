@@ -188,7 +188,12 @@ impl ClipFx {
         }
     }
     fn make(&self, id: &str) -> Option<Box<dyn Plugin>> {
-        soundcraft_dsp::create(id).map(|mut p| {
+        let plugin: Option<Box<dyn Plugin>> = match id {
+            // A clip stores only what was changed, so its compressor starts with what it did when the song was made.
+            "compressor" => Some(Box::new(soundcraft_dsp::Compressor::for_clips())),
+            _ => soundcraft_dsp::create(id),
+        };
+        plugin.map(|mut p| {
             p.prepare(self.sr, 16_384, self.ch.max(1));
             p
         })
