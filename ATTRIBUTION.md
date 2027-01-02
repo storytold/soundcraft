@@ -91,9 +91,7 @@ here. The subset uses default_fonts; the parent face uses monochrome_emoji_fonts
 
 `crates/ui-egui/locales/pl/mod.rs` contains original AI-assisted translations (OpenAI ChatGPT)
 from SoundCraft's own English source and reference menu keys, under MIT OR Apache-2.0. No other
-product's translated strings or assets were consulted. The original 1,662 Polish entries were reviewed by the contributor,
-a native Polish speaker. The later Russian language-selector label in the Polish catalog
-was AI-assisted and has not been separately reviewed by a native speaker. Maintainer review and full application testing are pending.
+product's translated strings or assets were consulted. @wojko6 personally reviewed the original 1,662 Polish entries and the later Polish translation of the Russian language-selector label as a native Polish speaker (1,663 Polish entries in total). The reciprocal Russian translation is AI-assisted and has not received a separate native Russian-speaker review. Maintainer review and full application testing are pending.
 
 ## Code
 
