@@ -92,7 +92,9 @@ impl Project {
     /// Whether an audio file beside the project, which was read, is not in its folder: the file can name any.
     fn is_outside(&self, file: &SongFile) -> bool {
         let real = |path: &Path| crate::io::canonical_path(path).ok();
-        real(&self.folder).zip(real(&self.folder.join(&file.path))).is_none_or(|(folder, path)| !path.starts_with(folder))
+        // Opened by its name alone, the project is in the current folder.
+        let folder = if self.folder.as_os_str().is_empty() { Path::new(".") } else { &self.folder };
+        real(folder).zip(real(&folder.join(&file.path))).is_none_or(|(folder, path)| !path.starts_with(folder))
     }
 
     /// Looks at each audio file these tracks use, in the order of the song. Those that can't be read are named in `notes`.

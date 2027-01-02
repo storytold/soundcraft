@@ -202,6 +202,17 @@ fn a_clip_past_the_time_limit_is_named_and_the_rest_comes_in() {
     assert_eq!(warnings(&report), ["Left out: Clips that end past the session's time limit: Far"]);
 }
 
+/// Opened by its name alone, a project is in the current folder, and what it names there is beside it.
+#[test]
+fn a_project_opened_by_its_name_alone_knows_what_is_beside_it() {
+    let f = band();
+    let mut p = Project::open(&f.dir.path().join("Song.dawproject").to_string_lossy()).unwrap();
+    // The tests run in the folder of this crate.
+    p.folder = PathBuf::new();
+    let file = |path: &str| SongFile { path: path.into(), external: true };
+    assert!(!p.is_outside(&file("Cargo.toml")) && p.is_outside(&file("../dsp/Cargo.toml")));
+}
+
 /// Audio that a project keeps beside it is found there, and only inside the folders an agent was given.
 #[test]
 fn audio_beside_the_project_is_read_within_the_allowed_folders() {
