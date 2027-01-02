@@ -1680,7 +1680,7 @@ fn slot_rows(height: f32) -> usize {
 pub(super) fn insert_list_columns(app: &mut SoundApp, ui: &mut Ui, track: &Track, cols: usize, r: Rect) {
     let t = Tokens::current();
     let tint = app.insert_send_tint(rgb(track.color));
-    let fill = crate::theme::surface_color(t.column_bg, tint, 0, app.surface_brightness().inserts);
+    let fill = crate::look::insert_send_surface(t.column_bg, tint, app.surface_brightness().inserts);
     let background = (fill != t.column_bg).then_some(fill);
     ui.painter().rect_filled(r, 0.0, fill);
     // What the height allows decides between cells and squares; the cap on the rows comes after.
@@ -1713,7 +1713,7 @@ fn plugin_column(app: &mut SoundApp, ui: &mut Ui, track: &Track, col: &str, r: R
     } else {
         (app.insert_send_tint(rgb(track.color)), app.surface_brightness().inserts)
     };
-    let fill = crate::theme::surface_color(t.column_bg, tint, 0, brightness);
+    let fill = crate::look::insert_send_surface(t.column_bg, tint, brightness);
     ui.painter().rect_filled(r, 0.0, fill);
     let rows = slot_rows(r.height());
     let cell = |row: usize| Rect::from_min_size(pos2(r.min.x + 4.0, r.min.y + 1.0 + row as f32 * 18.0), vec2(r.width() - 8.0, 15.0));
@@ -1767,7 +1767,7 @@ fn plugin_column(app: &mut SoundApp, ui: &mut Ui, track: &Track, col: &str, r: R
     }
     if rows == 2 {
         for i in 0..5 {
-            ui.painter().rect_filled(square(i, 1), 1.5, crate::theme::surface_color(t.column_slot, tint, 0, app.surface_brightness().empty_slots));
+            ui.painter().rect_filled(square(i, 1), 1.5, crate::look::insert_send_surface(t.column_slot, tint, app.surface_brightness().empty_slots));
         }
     }
 }

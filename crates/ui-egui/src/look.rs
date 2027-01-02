@@ -64,6 +64,15 @@ pub(crate) fn shade_surface(base: Color32, brightness: i8) -> Color32 {
     crate::theme::surface_color(base, None, 0, brightness)
 }
 
+/// Fit the full tint to the surface before interpolating so the gamut limit does not flatten the slider.
+pub(crate) fn insert_send_surface(base: Color32, tint: Option<(Color32, f32)>, brightness: i8) -> Color32 {
+    let neutral = shade_surface(base, brightness);
+    tint.map_or(neutral, |(color, mix)| {
+        let full = crate::theme::surface_color(base, Some((color, 1.0)), 0, brightness);
+        neutral.lerp_to_gamma(full, mix)
+    })
+}
+
 pub(crate) fn tcp_control_ink(ink: Color32, fill: Color32) -> Color32 {
     let t = crate::theme::Tokens::current();
     let ink = if crate::theme::is_light() && ink == t.text { t.text_on(fill) } else { ink };
@@ -223,7 +232,7 @@ impl SoundApp {
     }
 
     pub(crate) fn insert_send_background(&self, base: Color32, tint: Color32) -> Color32 {
-        crate::theme::surface_color(base, self.insert_send_tint(tint), 0, self.surface_brightness().inserts)
+        insert_send_surface(base, self.insert_send_tint(tint), self.surface_brightness().inserts)
     }
 
     pub(crate) fn insert_send_tint(&self, color: Color32) -> Option<(Color32, f32)> {
@@ -1086,6 +1095,35 @@ mod tests {
     use super::*;
     use crate::Services;
     use crate::theme::{Tokens, lock_test_palette};
+
+    #[test]
+    fn insert_send_tint_keeps_its_endpoints_and_spreads_the_intermediate_colors() {
+        let mut app = app();
+        let color = Color32::from_rgb(245, 74, 37);
+        for tokens in [Tokens::DARK, Tokens::LIGHT] {
+            for base in [tokens.column_bg, tokens.column_slot] {
+                for brightness in [-30, 0, 40] {
+                    let neutral = shade_surface(base, brightness);
+                    let full = crate::theme::surface_color(base, Some((color, 1.0)), 0, brightness);
+                    let distance = |c: Color32| c.to_array().into_iter().zip(neutral.to_array()).map(|(a, b)| u32::from(a.abs_diff(b))).sum::<u32>();
+                    let mut before = 0;
+                    for percent in [0, 1, 5, 10, 20, 25, 50, 75, 90, 100] {
+                        app.ui.theme_adjustments.insert_tint = percent;
+                        let actual = insert_send_surface(base, app.insert_send_tint(color), brightness);
+                        match percent {
+                            0 => assert_eq!(actual, neutral),
+                            100 => assert_eq!(actual, full),
+                            5..=90 => assert_ne!(actual, full),
+                            _ => {}
+                        }
+                        let current = distance(actual);
+                        assert!(current >= before, "tint must not recede at {percent}%");
+                        before = current;
+                    }
+                }
+            }
+        }
+    }
 
     /// Puts SoundCraft's own colours back in force when a test ends, even a failing one, so the process-wide theme
     /// is the built-in one for the next test that takes the palette lock. Declare it after that lock.

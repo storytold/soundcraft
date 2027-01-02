@@ -209,7 +209,7 @@ pub(super) fn empty_slot(ui: &Ui, r: Rect, hovered: bool, mark: Mark, brightness
         (t.slot_empty, t.slot_mark, t.slot_mark.lerp_to_gamma(t.text, 0.55))
     };
     let tint = edit_slot_tint(ui);
-    let fill = crate::theme::surface_color(fill, tint, 0, brightness);
+    let fill = crate::look::insert_send_surface(fill, tint, brightness);
     let fill = if hovered { shade(fill, 0.06) } else { fill };
     let ink = if matches!(mark, Mark::Send { letter: Some(_), .. }) { letter } else { plain };
     let ink = if brightness != 0 || tint.is_some() { crate::look::tcp_control_ink(ink, fill) } else { ink };
