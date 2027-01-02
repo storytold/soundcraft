@@ -368,7 +368,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Track Input",
             [],
             None,
-            "{tracks?, input: none|existing bus name|In N[-M] (N >= 1, M >= N)|MIDI:<channel 1-16 or *>:<device or *> (MIDI and instrument tracks), hardware?: true takes a hardware name even if a bus has it, cascade?: bool (`In N`, N up to 1024, on the first track, the channels after it on the next; the reply's `tracks` lists each {track, input}), create_bus?: bool (default false)}",
+            "{tracks?, input: none|existing bus name|In N[-M] (N >= 1, M >= N)|inst:<track>:<output> (an output of an instrument: 0 is its main one)|MIDI:<channel 1-16 or *>:<device or *> (MIDI and instrument tracks), hardware?: true takes a hardware name even if a bus has it, cascade?: bool (`In N`, N up to 1024, on the first track, the channels after it on the next; the reply's `tracks` lists each {track, input}), create_bus?: bool (default false)}",
             has_selection,
             |e, p| route(e, p, true)
         ),
@@ -1948,7 +1948,13 @@ fn delete(e: &mut Engine, p: &Value) -> Result<Value> {
     for g in &mut s.groups {
         g.members.retain(|t| !tracks.contains(t));
     }
-    // A track's own markers go with it.
+    // An input from one of its instrument's outputs goes with it.
+    for t in &mut s.tracks {
+        if matches!(&t.mixer.input, Route::Instrument { track, .. } if tracks.contains(track)) {
+            t.mixer.input = Route::None;
+        }
+    }
+    // So do its own markers.
     s.markers.retain(|m| m.track.is_none_or(|t| !tracks.contains(&t)));
     for (bus, replacement) in removed_busses {
         s.busses.retain(|candidate| candidate.id != bus);
@@ -2260,11 +2266,13 @@ fn commit(e: &mut Engine, p: &Value) -> Result<Value> {
     let all = tracks.len().max(1) as f32;
     let (mut out, mut held) = (Vec::new(), std::collections::BTreeSet::new());
     let (mut failed, mut late, mut missing) = (Vec::new(), Vec::new(), Vec::new());
+    let mut committed = Vec::new();
     for (i, t) in tracks.into_iter().enumerate() {
         // Asked first: committing leaves the track inactive.
         let without = e.switched_off_on(t);
         if let Some(id) = part(i as f32 / all, (i + 1) as f32 / all, || crate::io::commit_track(e, t, &mut failed, &mut late, &mut missing))? {
             out.push(id);
+            committed.push(t);
             held.extend(without.into_iter().map(|(name, _)| name));
         }
     }
@@ -2273,6 +2281,18 @@ fn commit(e: &mut Engine, p: &Value) -> Result<Value> {
     crate::io::report_late_tracks(&mut reply, &late);
     crate::io::report_missing_plugins(&mut reply, &missing);
     crate::io::name_left_out(&mut reply, &held);
+    // The new track has the main output only.
+    let silent: Vec<&str> = (e.session().tracks.iter())
+        .filter(|t| !t.inactive && matches!(&t.mixer.input, Route::Instrument { track, .. } if committed.contains(track)))
+        .map(|t| t.name.as_str())
+        .collect();
+    if !silent.is_empty() {
+        crate::io::add_warning(
+            &mut reply,
+            format!("the instrument no longer plays into {}: record or bounce them first to keep that sound", silent.join(", ")),
+        );
+        reply["silent_inputs"] = json!(silent);
+    }
     Ok(reply)
 }
 
@@ -2431,11 +2451,11 @@ pub(crate) fn output_path_route(s: &soundcraft_model::Session, name: &str) -> Op
 }
 
 /// Whether the name `v` is one the input menus and the MIDI input selector submit for a hardware input ("In 3",
-/// "In 1-2") or a MIDI device and channel ("MIDI:…"). `track.input` takes a bus of that name before the hardware path,
+/// "In 1-2"), an instrument's output ("inst:…") or a MIDI device and channel ("MIDI:…"). `track.input` takes a bus of that name before the hardware path,
 /// and the MIDI reader takes any bus there for every device and channel, so a bus must not get such a name on its own.
 /// Busses are found by name ignoring ASCII case, so the prefixes are compared the same way.
 pub(crate) fn reads_as_hardware_selector(v: &str) -> bool {
-    ["in ", "MIDI:"].iter().any(|prefix| v.get(..prefix.len()).is_some_and(|p| p.eq_ignore_ascii_case(prefix)))
+    ["in ", "MIDI:", "inst:"].iter().any(|prefix| v.get(..prefix.len()).is_some_and(|p| p.eq_ignore_ascii_case(prefix)))
 }
 
 /// The error for a bus or output name `parse_route` reads as a built-in route.
@@ -2447,7 +2467,27 @@ pub(crate) fn parse_route(s: &soundcraft_model::Session, v: &str) -> Route {
     if v.is_empty() {
         return Route::None;
     }
+    if let Some(rest) = instrument_output(v) {
+        return instrument_route(s, rest);
+    }
     built_in_route(v).unwrap_or_else(|| s.bus_by_name(v).map_or_else(|| Route::Hardware(v.to_string()), |b| Route::Bus(b.id)))
+}
+
+/// What follows `inst:`, in any case: a bus of such a name could not be told from an instrument's output.
+fn instrument_output(v: &str) -> Option<&str> {
+    v.get(..5).filter(|prefix| prefix.eq_ignore_ascii_case("inst:")).and_then(|_| v.get(5..))
+}
+
+/// The route for `<track name or id>:<output bus>`: a multi-out instrument's auxiliary output
+/// picked as an input (soundcraft#1549). [`Route::None`] when it names no track that plays an instrument, or no bus.
+fn instrument_route(s: &soundcraft_model::Session, v: &str) -> Route {
+    let Some((name, bus)) = v.rsplit_once(':') else { return Route::None };
+    let track = name.parse::<u64>().ok().map(TrackId).filter(|id| s.track(*id).is_some()).or_else(|| s.track_by_name(name).map(|t| t.id));
+    let track = track.filter(|id| s.track(*id).is_some_and(|t| t.kind.is_midi()));
+    match (track, bus.parse::<u8>()) {
+        (Some(track), Ok(bus)) => Route::Instrument { track, bus },
+        _ => Route::None,
+    }
 }
 
 /// Refuses the input `r` when it is an audio input or a bus and one of `tracks` is a MIDI or
@@ -2523,6 +2563,14 @@ fn route(e: &mut Engine, p: &Value, input: bool) -> Result<Value> {
     let mut r = if hardware { Route::Hardware(v.clone()) } else { parse_route(e.session(), &v) };
     if input {
         midi_tracks_take_midi_inputs(e.session(), &tracks, &r)?;
+    }
+    if !hardware && instrument_output(&v).is_some() && !matches!(r, Route::Instrument { .. }) {
+        return Err(bad("track.route", format!("`{v}` is not an instrument output (inst:<track>:<bus>)")));
+    }
+    // An instrument's output bus is only ever an input (it can feed an aux, folder or an
+    // audio track that monitors or records it): it is never an output or send target.
+    if matches!(r, Route::Instrument { .. }) && !input {
+        return Err(bad("track.route", "an instrument output can only be a track input"));
     }
     let s = e.session();
     if !input
@@ -3698,6 +3746,44 @@ mod tests {
         assert_eq!(aux.mixer.input, Route::Bus(verb), "the aux input must keep the bus");
         let snare = e.session().track_by_name("Snare").unwrap();
         assert!(snare.mixer.sends.iter().flatten().any(|send| send.target == Route::Bus(verb)), "sends to the shared bus must survive");
+    }
+
+    #[test]
+    fn an_instrument_output_routes_to_a_track_input_only() {
+        // #1549: `inst:<track>:<bus>` picks a multi-out instrument's auxiliary output as an
+        // aux, folder or audio-track input; it is rejected as an output or send target.
+        let mut e = crate::demo::demo_engine();
+        let inst = e.execute("track.new", &json!({"kind": "instrument", "name": "Kit"})).unwrap();
+        let inst = TrackId(inst["tracks"][0].as_u64().unwrap());
+        let aux = e.execute("track.new", &json!({"kind": "aux", "name": "KickAux"})).unwrap();
+        let aux = TrackId(aux["tracks"][0].as_u64().unwrap());
+
+        e.execute("track.input", &json!({"tracks": [aux.0], "input": format!("inst:{}:1", inst.0)})).unwrap();
+        assert_eq!(e.session().track(aux).unwrap().mixer.input, Route::Instrument { track: inst, bus: 1 });
+        // The source can be named instead of numbered.
+        e.execute("track.input", &json!({"tracks": [aux.0], "input": "inst:Kit:2"})).unwrap();
+        assert_eq!(e.session().track(aux).unwrap().mixer.input, Route::Instrument { track: inst, bus: 2 });
+
+        // An audio track takes it too: it monitors or records that output.
+        let kick = e.session().track_by_name("Kick").unwrap().id;
+        e.execute("track.input", &json!({"tracks": [kick.0], "input": format!("inst:{}:1", inst.0)})).unwrap();
+        assert_eq!(e.session().track(kick).unwrap().mixer.input, Route::Instrument { track: inst, bus: 1 });
+
+        assert!(e.execute("track.output", &json!({"tracks": [aux.0], "output": format!("inst:{}:1", inst.0)})).is_err());
+        assert!(e.execute("track.input", &json!({"tracks": [aux.0], "input": "inst:nosuch:1"})).is_err());
+        assert!(e.execute("track.input", &json!({"tracks": [aux.0], "input": "inst:Kick:1"})).is_err(), "Kick has no instrument");
+
+        // The prefix is read in any case, and makes no bus of that name.
+        let busses = e.session().busses.len();
+        e.execute("track.input", &json!({"tracks": [aux.0], "input": "Inst:Kit:1"})).unwrap();
+        assert_eq!(e.session().track(aux).unwrap().mixer.input, Route::Instrument { track: inst, bus: 1 });
+        assert_eq!(e.session().busses.len(), busses);
+
+        e.execute("track.delete", &json!({"tracks": [inst.0]})).unwrap();
+        assert_eq!(e.session().track(aux).unwrap().mixer.input, Route::None, "its instrument is gone");
+        assert_eq!(e.session().track(kick).unwrap().mixer.input, Route::None);
+        assert!(e.undo());
+        assert_eq!(e.session().track(aux).unwrap().mixer.input, Route::Instrument { track: inst, bus: 1 });
     }
 
     #[test]

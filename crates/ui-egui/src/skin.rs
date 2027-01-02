@@ -22,6 +22,7 @@ pub(crate) use choice::{command, display_command, display_menu, entries};
 /// The window a look's wear was drawn for: it leaves the words and boxes there free.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub(crate) enum Window {
+    Convolution,
     Dynamics,
     Equalizer,
     Gate,
@@ -38,13 +39,14 @@ impl Window {
             Self::Dynamics => Some(&COMPRESSOR),
             Self::Gate => Some(&GATE),
             Self::DeEsser => Some(&DE_ESSER),
-            Self::Equalizer | Self::SingleBand | Self::ModDelay | Self::Reverb => None,
+            Self::Convolution | Self::Equalizer | Self::SingleBand | Self::ModDelay | Self::Reverb => None,
         }
     }
 
     /// The knobs in it, by their radius and whether they have a coloured cap.
     fn knobs(self) -> &'static [(f32, bool)] {
         match self {
+            Self::Convolution => &[(20.0, false), (22.0, true), (22.0, false), (12.0, true), (12.0, false)],
             Self::Dynamics => &[(14.0, false), (20.0, false), (25.0, false), (25.0, true)],
             Self::Gate => &[(14.0, false), (25.0, false), (25.0, true)],
             Self::DeEsser => &[(25.0, false), (25.0, true)],
@@ -136,6 +138,10 @@ impl Picture {
             (Art::Plate, _, true) => art!("plate-light"),
             (Art::Edge, _, false) => art!("edge-dark"),
             (Art::Edge, _, true) => art!("edge-light"),
+            (Art::Wear(Window::Convolution), false, false) => art!("wear-conv-metal-dark"),
+            (Art::Wear(Window::Convolution), false, true) => art!("wear-conv-metal-light"),
+            (Art::Wear(Window::Convolution), true, false) => art!("wear-conv-hardware-dark"),
+            (Art::Wear(Window::Convolution), true, true) => art!("wear-conv-hardware-light"),
             (Art::Wear(Window::Dynamics), false, false) => art!("wear-comp-metal-dark"),
             (Art::Wear(Window::Dynamics), false, true) => art!("wear-comp-metal-light"),
             (Art::Wear(Window::Dynamics), true, false) => art!("wear-comp-hardware-dark"),

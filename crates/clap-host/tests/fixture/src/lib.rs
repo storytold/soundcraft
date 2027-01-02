@@ -64,7 +64,7 @@ use clap_sys::plugin::*;
 use clap_sys::process::*;
 use clap_sys::stream::*;
 use clap_sys::version::CLAP_VERSION;
-use std::ffi::{CStr, c_char, c_void};
+use std::ffi::{CStr, CString, c_char, c_void};
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicBool, AtomicPtr, AtomicU8, AtomicU32, AtomicU64, Ordering};
 
@@ -421,20 +421,32 @@ fn apply(f: &Fx, h: &clap_event_header) -> bool {
     true
 }
 
-/// Fill every output channel with `fit` when all ports have the wide layout, else -1.0.
-unsafe fn fill_wide(pr: &clap_process, ports: u32, channels: u32, n: usize, fit: f32) {
-    let fits = |bufs: *const clap_audio_buffer, n: u32| n == ports && (0..n as usize).all(|i| unsafe { &*bufs.add(i) }.channel_count == channels);
+/// Fill output port `i` with `fit * (i + 1)` when all ports have the wide layout, else the first with
+/// -1.0. False, with nothing written, for an input the plugin gives up on (above [`WIDE_GIVES_UP`]).
+unsafe fn fill_wide(pr: &clap_process, ports: u32, channels: u32, n: usize, fit: f32) -> bool {
+    let fits = |bufs: *const clap_audio_buffer, n: u32| {
+        n == ports && (0..n as usize).all(|i| unsafe { &*bufs.add(i) }.channel_count == channels)
+    };
     let ok = fits(pr.audio_inputs, pr.audio_inputs_count) && fits(pr.audio_outputs, pr.audio_outputs_count);
-    if pr.audio_outputs_count > 0 {
-        let out = unsafe { &*pr.audio_outputs };
+    if ok && n > 0 && unsafe { **(*pr.audio_inputs).data32 } > WIDE_GIVES_UP {
+        return false;
+    }
+    let written = if ok { pr.audio_outputs_count as usize } else { pr.audio_outputs_count.min(1) as usize };
+    for port in 0..written {
+        let out = unsafe { &*pr.audio_outputs.add(port) };
+        let level = if ok { fit * (port + 1) as f32 } else { -1.0 };
         for c in 0..out.channel_count as usize {
             let o = unsafe { *out.data32.add(c) };
             for i in 0..n {
-                unsafe { *o.add(i) = if ok { fit } else { -1.0 } };
+                unsafe { *o.add(i) = level };
             }
         }
     }
+    true
 }
+
+/// An input sample louder than this makes a wide plugin report a processing error.
+const WIDE_GIVES_UP: f32 = 1000.0;
 
 /// Tell the host that the gain is now `value`.
 unsafe fn push_param(out_events: *const clap_output_events, param_id: u32, value: f64) {
@@ -514,8 +526,8 @@ unsafe fn process_block(f: &Fx, pr: &clap_process) -> clap_process_status {
     let ev = unsafe { &*pr.in_events };
     let count = unsafe { (ev.size.unwrap())(pr.in_events) };
     if let Some((ports, channels)) = f.wide {
-        unsafe { fill_wide(pr, ports, channels, n, if f.offline.load(Ordering::SeqCst) { 2.0 } else { 1.0 }) };
-        return CLAP_PROCESS_CONTINUE;
+        let played = unsafe { fill_wide(pr, ports, channels, n, if f.offline.load(Ordering::SeqCst) { 2.0 } else { 1.0 }) };
+        return if played { CLAP_PROCESS_CONTINUE } else { CLAP_PROCESS_ERROR };
     }
     if pr.audio_outputs_count != 1 {
         return CLAP_PROCESS_ERROR;
@@ -712,7 +724,8 @@ unsafe extern "C" fn ports_get(p: *const clap_plugin, index: u32, is_input: bool
         }
         let info = unsafe { &mut *info };
         info.id = index * 2 + u32::from(is_input);
-        write_name(&mut info.name, c"wide");
+        let name = CString::new(format!("wide {}", index + 1)).unwrap_or_default();
+        write_name(&mut info.name, &name);
         info.flags = if index == 0 { CLAP_AUDIO_PORT_IS_MAIN } else { 0 };
         info.channel_count = channels;
         info.port_type = std::ptr::null();

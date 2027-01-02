@@ -726,8 +726,13 @@ impl Default for MidiFeed {
             sysex_arriving: AtomicU64::new(0),
             #[cfg(test)]
             test_clock: AtomicI64::new(i64::MIN),
+            // Locked once here: on macOS the first lock of a `Mutex` takes memory, which the audio thread must not.
             #[cfg(test)]
-            on_next: Mutex::new(None),
+            on_next: {
+                let lock = Mutex::new(None);
+                drop(lock.lock());
+                lock
+            },
         }
     }
 }

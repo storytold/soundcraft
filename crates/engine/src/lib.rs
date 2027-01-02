@@ -1003,6 +1003,9 @@ pub struct Engine {
     dirty: bool,
     /// The document as last opened or saved, for `is_dirty`.
     saved: Arc<Session>,
+    /// The sources of the session file at `path` after a crash recovery, until the next save: `saved`
+    /// is empty then, and the file still plays them when it is opened again.
+    recovered_over: Option<Arc<Session>>,
     /// Protect recovered audio even when opening an earlier version or
     /// keeping an incomplete recording plan rules out retiring the history.
     pub(crate) protect_recovered_streams: bool,
@@ -1318,6 +1321,7 @@ impl Engine {
             plugin_crashes: Vec::new(),
             crashed_playing: None,
             saved: Arc::clone(&doc),
+            recovered_over: None,
             protect_recovered_streams: false,
             recovered: None,
             takes: Arc::default(),
@@ -1740,6 +1744,7 @@ impl Engine {
         self.unfrozen.clear();
         self.known_states.clear();
         self.saved = Arc::clone(&self.doc);
+        self.recovered_over = None;
         (self.takes, self.saved_takes) = Default::default();
         self.clear_auditions();
         self.inserts_retaken += 1;
@@ -1927,6 +1932,7 @@ impl Engine {
         self.saved_takes = Arc::clone(&self.takes);
         self.changed_outside = false;
         self.saved = Arc::clone(&self.doc);
+        self.recovered_over = None;
     }
 
     pub fn can_undo(&self) -> bool {
@@ -2227,7 +2233,7 @@ impl Engine {
 
     /// The documents other than the live one that can still come back: those Undo and Redo hold
     /// (with those a gesture's step displaced, which cancelling it puts back), and the session as
-    /// last saved, which reopening it brings back.
+    /// last saved, which reopening it brings back (after a crash recovery, the sources of its file).
     pub(crate) fn kept_docs(&self) -> impl Iterator<Item = &Session> {
         self.kept_doc_arcs().map(Arc::as_ref)
     }
@@ -2253,7 +2259,7 @@ impl Engine {
     pub(crate) fn kept_doc_arcs(&self) -> impl Iterator<Item = &Arc<Session>> {
         let displaced = self.merge_start.iter().flat_map(|m| m.redo.iter().chain(&m.evicted).chain(m.undo_before_zoom_cancel.iter().flatten()));
         let own = self.undo.iter().chain(&self.redo).chain(displaced).map(|h| &h.doc).chain(std::iter::once(&self.saved));
-        own.chain(&self.kept_elsewhere)
+        own.chain(&self.recovered_over).chain(&self.kept_elsewhere)
     }
 
     /// The quality audio at another sample rate is converted at as it comes in.
