@@ -856,6 +856,7 @@ impl SoundApp {
         if let Some(keys) = held {
             ctx.input_mut(|i| i.keys_down = keys);
         }
+        crate::agent_tour::take_enter(self, &ctx);
         self.sample_drop_targets.clear();
         self.file_drops.begin_frame();
         self.impulse_drop_targets.clear();

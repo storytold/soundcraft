@@ -462,3 +462,116 @@ fn a_tour_points_only_at_what_is_on_screen_and_not_at_its_own_card() {
     }
     assert!(named(agent_sends(&mut h, &tx, "ui.tour.targets", json!({"filter": "no such thing"}))).is_empty());
 }
+
+/// Types in the comments of Keys, in the Mix window.
+fn types_a_comment(h: &mut Harness<'_, SoundApp>) {
+    h.get_by_label("Comments for Keys").focus();
+    h.run_steps(2);
+    h.event(Event::Text("wet".into()));
+    h.run_steps(2);
+}
+
+/// Who pressed Next or Done from the keyboard and went on to type somewhere else keeps typing there.
+#[test]
+fn a_step_does_not_take_the_keyboard_from_a_field_of_the_window() {
+    for (step, button) in [(1, "Next"), (3, "Done")] {
+        let (mut h, tx) = window();
+        h.state_mut().run("window.mix", json!({})).unwrap();
+        h.state_mut().run("view.mix_section", json!({"section": "comments"})).unwrap();
+        h.run_steps(4);
+        shows(&mut h, &tx, "Kick track name", step);
+        h.get_by_label(button).focus();
+        h.run_steps(2);
+        press(&mut h, Modifiers::NONE, Key::Enter);
+        assert_eq!(state(&mut h, &tx)["answer"], button.to_lowercase());
+        types_a_comment(&mut h);
+        assert_eq!(shows(&mut h, &tx, "Kick track name", 2)["ok"], true);
+        assert!(h.get_by_label("Comments for Keys").is_focused(), "after {button}");
+    }
+}
+
+/// Done ends the tour: the first step of the next one leaves the keyboard alone.
+#[test]
+fn a_new_tour_does_not_take_the_focus() {
+    let (mut h, tx) = window();
+    shows(&mut h, &tx, "Count Off", 3);
+    h.get_by_label("Done").focus();
+    h.run_steps(2);
+    press(&mut h, Modifiers::NONE, Key::Enter);
+    assert_eq!(state(&mut h, &tx)["answer"], "done");
+    shows(&mut h, &tx, "Count Off", 1);
+    assert!(!h.get_by_label("Next").is_focused());
+}
+
+/// Enter in the question asks it, and is not OK in a dialog that is open beside the card.
+#[test]
+fn a_question_asked_beside_a_dialog_leaves_the_dialog_open() {
+    let (mut h, tx) = window();
+    shows(&mut h, &tx, "Count Off", 1);
+    agent_sends(&mut h, &tx, "ui.menu.invoke", json!({"id": "track.new"}));
+    h.run_steps(6);
+    let tracks = h.state().engine.session().tracks.len();
+    h.get_by_label("Ask about this…").focus();
+    h.run_steps(2);
+    h.event(Event::Text("How many?".into()));
+    h.run_steps(2);
+    press(&mut h, Modifiers::NONE, Key::Enter);
+    assert_eq!(h.state().engine.session().tracks.len(), tracks);
+    assert!(h.state().dialogs.open.is_some());
+    assert_eq!(state(&mut h, &tx)["question"], "How many?");
+}
+
+/// The element can go out of sight while someone types a question about it.
+#[test]
+fn a_question_half_typed_keeps_the_keyboard_when_the_element_goes() {
+    let (mut h, tx) = window();
+    shows(&mut h, &tx, "Kick track name", 1);
+    h.get_by_label("Ask about this…").focus();
+    h.run_steps(2);
+    h.event(Event::Text("Why".into()));
+    h.run_steps(2);
+    h.state_mut().run("track.hide", json!({"tracks": ["Kick"], "hidden": true})).unwrap();
+    h.run_steps(4);
+    assert!(h.query_by_label("It isn't on screen right now.").is_some());
+    assert!(h.get_by_label("Ask about this…").is_focused());
+    press(&mut h, Modifiers::NONE, Key::Space);
+    assert!(!h.state().is_playing(), "the space is the question's");
+}
+
+/// A Stop pressed while the agent had given up waiting is still to be told.
+#[test]
+fn a_stop_that_reached_nobody_holds() {
+    let (mut h, tx) = window();
+    shows(&mut h, &tx, "Count Off", 1);
+    let (request, answered) = ControlRequest::new("ui.tour.state", json!({"wait": 30}));
+    tx.send(request).unwrap();
+    h.run_steps(4);
+    drop(answered);
+    let stops: Vec<_> = h.query_all_by_label("Stop").collect();
+    stops.last().unwrap().click();
+    drop(stops);
+    h.run_steps(4);
+    let refused = shows(&mut h, &tx, "Count Off", 2);
+    assert!(refused["error"].as_str().unwrap_or_default().contains("stopped"), "{refused}");
+}
+
+/// Of several with one name, the step doesn't guess when nothing is called `near`.
+#[test]
+fn a_near_that_is_not_there_is_an_error() {
+    let (mut h, tx) = window();
+    let refused = agent_sends(&mut h, &tx, "ui.tour.show", json!({"target": "Playlists", "near": "Pda track name", "text": "What it is for"}));
+    assert!(refused["error"].as_str().unwrap_or_default().contains("Pda track name"), "{refused}");
+}
+
+/// A click in a dialog that lies over the element is not the person trying the element.
+#[test]
+fn a_click_in_a_dialog_over_the_element_is_no_try() {
+    let (mut h, tx) = window();
+    let shown = agent_sends(&mut h, &tx, "ui.tour.show", json!({"target": "Snare, Audio, Start: 5|", "text": "What it is for"}));
+    assert_eq!(shown["ok"], true, "{shown}");
+    agent_sends(&mut h, &tx, "ui.menu.invoke", json!({"id": "track.new"}));
+    h.run_steps(6);
+    press_shown(&mut h, &shown);
+    assert!(h.state().dialogs.open.is_some(), "the click was in the dialog");
+    assert_eq!(state(&mut h, &tx)["tried"], false);
+}

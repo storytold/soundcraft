@@ -155,6 +155,8 @@ pub(crate) struct Tour {
     settled: Vec<egui::LayerId>,
     /// The person went on from the keyboard: the next card's button gets the focus.
     focus: bool,
+    /// Enter was pressed in the question field in this pass ([`take_enter`]).
+    entered: bool,
     /// The card's own nodes, which are no part of what can be pointed at.
     own: Vec<NodeId>,
 }
@@ -175,14 +177,14 @@ impl Tour {
     /// Tells a waiting `ui.tour.state` how things are now.
     fn tell(&mut self) {
         if let Some((reply, _)) = self.listener.take() {
-            self.stopped = false;
-            let _ = reply.send(json!({"ok": true, "result": self.state()}));
+            // (one that gave up waiting wasn't told)
+            self.stopped &= reply.send(json!({"ok": true, "result": self.state()})).is_err();
         }
     }
 
     fn give(&mut self, answer: Answer) {
         if matches!(answer, Answer::Stop | Answer::Done) {
-            self.step = None;
+            (self.step, self.focus) = (None, false);
             self.stopped = answer == Answer::Stop;
             self.drop_queued();
         }
@@ -235,7 +237,7 @@ pub(crate) fn handle(app: &mut SoundApp, ctx: &egui::Context, method: &str, p: &
         return None;
     }
     if p.get("clear").and_then(Value::as_bool) == Some(true) {
-        app.tour.step = None;
+        (app.tour.step, app.tour.focus) = (None, false);
         // (a Stop the agent doesn't know of is still to be told)
         if !app.tour.stopped {
             app.tour.answer = None;
@@ -302,16 +304,18 @@ fn fit(name: &str, wanted: &str) -> Option<u8> {
     }
 }
 
-/// The element a step means: the one whose name fits best, and of equal ones the one closest to `near`.
-fn find<'a>(elements: &[&'a Element], step: &Step) -> Option<&'a Element> {
-    let near = step.near.as_ref().and_then(|name| {
+/// The element a step means: the one whose name fits best, and of equal ones the one closest to `near`. `Err`: the name
+/// that nothing has.
+fn find<'a>(elements: &[&'a Element], step: &Step) -> Result<&'a Element, String> {
+    let place = |name: &String| {
         let fits = elements.iter().filter_map(|e| Some((fit(&e.name, name)?, e.rect)));
-        fits.min_by_key(|(fit, _)| *fit).map(|(_, rect)| rect)
-    });
+        fits.min_by_key(|(fit, _)| *fit).map(|(_, rect)| rect).ok_or_else(|| name.clone())
+    };
+    let near = step.near.as_ref().map(place).transpose()?;
     let away = |e: &Element| near.map_or(0.0, |rect| rect.distance_to_pos(e.rect.center()));
     let of_role = |e: &&&Element| step.role.as_ref().is_none_or(|role| format!("{:?}", e.role).eq_ignore_ascii_case(role));
     let fits = elements.iter().filter(of_role).filter_map(|e| Some((fit(&e.name, &step.target)?, *e)));
-    fits.min_by(|(a, x), (b, y)| a.cmp(b).then(away(x).total_cmp(&away(y)))).map(|(_, e)| e)
+    fits.min_by(|(a, x), (b, y)| a.cmp(b).then(away(x).total_cmp(&away(y)))).map(|(_, e)| e).ok_or_else(|| step.target.clone())
 }
 
 /// The element a step found, where it is now. It is never looked up by name again: with its own track scrolled away, the
@@ -355,7 +359,7 @@ pub(crate) fn show(app: &mut SoundApp, ctx: &egui::Context) {
                 json!({"ok": true, "result": named.map(|e| told(e)).collect::<Vec<_>>()})
             }
             Ask::Show(mut step) => match find(&seen, &step) {
-                Some(e) => {
+                Ok(e) => {
                     step.found = Some((*e).clone());
                     (step.window, step.since) = (app.ui.window, ctx.input(|i| i.time));
                     step.layers = layers(ctx);
@@ -369,7 +373,7 @@ pub(crate) fn show(app: &mut SoundApp, ctx: &egui::Context) {
                     tour.serial += 1;
                     json!({"ok": true, "result": told(e)})
                 }
-                None => json!({"ok": false, "error": format!("nothing called `{}` is on screen; ui.tour.targets lists what is", step.target)}),
+                Err(name) => json!({"ok": false, "error": format!("nothing called `{name}` is on screen; ui.tour.targets lists what is")}),
             },
         };
         let _ = w.reply.send(answer);
@@ -389,7 +393,9 @@ pub(crate) fn show(app: &mut SoundApp, ctx: &egui::Context) {
         spotlight(ctx, screen, hole, if crate::panels::extra_windows::reduce_motion(app) { PULSE } else { ctx.input(|i| i.time) - step.since });
     }
     let clicked = ctx.input(|i| i.pointer.primary_clicked().then(|| i.pointer.interact_pos()).flatten());
-    if clicked.zip(hole).is_some_and(|(at, hole)| hole.contains(at)) && ctx.layer_id_at(clicked.unwrap_or_default()) != Some(card_layer()) {
+    // (not in the card, or in a dialog or menu that opened over the element)
+    let over = |layer: egui::LayerId| layer == card_layer() || up.contains(&layer) && !step.layers.contains(&layer);
+    if clicked.zip(hole).is_some_and(|(at, hole)| hole.contains(at) && !ctx.layer_id_at(at).is_some_and(over)) {
         app.tour.tried = true;
     }
     card(app, ctx, screen, hole, &step);
@@ -437,6 +443,17 @@ fn places(screen: Rect, hole: Option<Rect>, size: Vec2) -> Vec<Pos2> {
     let hides = |at: &Pos2| hole.is_some_and(|h| h.intersects(Rect::from_min_size(*at, size)));
     all.sort_by_key(hides);
     all
+}
+
+fn question_id() -> Id {
+    Id::NULL.with("agent_tour_question")
+}
+
+/// Takes Enter for the question field while it has the keyboard: a dialog that is open beside the card would take it for
+/// its default button. Called before the dialogs read the keys.
+pub(crate) fn take_enter(app: &mut SoundApp, ctx: &egui::Context) {
+    let asking = app.tour.step.is_some() && ctx.memory(|m| m.focused()) == Some(question_id());
+    app.tour.entered = asking && ctx.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Enter));
 }
 
 /// What is up over the window: menus, dialogs and the like, without tooltips and the tour's card.
@@ -546,6 +563,9 @@ fn card(app: &mut SoundApp, ctx: &egui::Context, screen: Rect, hole: Option<Rect
             } else if hole.is_none() {
                 say(ui, egui::RichText::new(tr("It isn't on screen right now.")).color(t.text_dim).size(12.0));
                 ui.add_space(8.0);
+            } else {
+                // The controls below keep their ids, and with them the keyboard, when the line above comes or goes.
+                ui.skip_ahead_auto_ids(1);
             }
             if waits {
                 say(ui, egui::RichText::new(tr("Waiting for your agent…")).color(t.text_dim).size(12.0));
@@ -553,6 +573,7 @@ fn card(app: &mut SoundApp, ctx: &egui::Context, screen: Rect, hole: Option<Rect
                 ui.horizontal(|ui| {
                     let width = CARD_WIDTH - 56.0;
                     let edit = egui::TextEdit::singleline(&mut app.tour.draft)
+                        .id(question_id())
                         .hint_text(tr("Ask about this…"))
                         .char_limit(MAX_QUESTION)
                         .min_size(vec2(0.0, 24.0))
@@ -560,7 +581,7 @@ fn card(app: &mut SoundApp, ctx: &egui::Context, screen: Rect, hole: Option<Rect
                     let r = ui.add(edit.desired_width(width));
                     keep(&r);
                     r.widget_info(|| egui::WidgetInfo::labeled(egui::Role::TextInput, true, tr("Ask about this…")));
-                    let entered = r.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
+                    let entered = std::mem::take(&mut app.tour.entered);
                     let question = app.tour.draft.trim().to_owned();
                     if (button(ui, !question.is_empty(), egui::Button::new(tr("Ask"))) || entered) && !question.is_empty() {
                         app.tour.draft.clear();
@@ -580,7 +601,8 @@ fn card(app: &mut SoundApp, ctx: &egui::Context, screen: Rect, hole: Option<Rect
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                     let next = if step.is_last() { tr("Done") } else { tr("Next") };
                     let next = add(ui, !waits, egui::Button::new(egui::RichText::new(next).color(Color32::WHITE)).fill(t.accent_dark));
-                    if !waits && std::mem::take(&mut app.tour.focus) {
+                    // (not from a field the person went to meanwhile)
+                    if !waits && std::mem::take(&mut app.tour.focus) && ctx.memory(|m| m.focused()).is_none_or(|id| id == next.id) {
                         next.request_focus();
                     }
                     if next.clicked() {
