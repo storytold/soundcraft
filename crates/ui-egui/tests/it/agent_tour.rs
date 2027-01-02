@@ -690,3 +690,84 @@ fn a_question_typed_while_the_agent_left_says_so_and_is_kept() {
     shows(&mut h, &tx, "Count Off", 1);
     assert!(h.query_by_label("Ask about this…").is_some());
 }
+
+/// The Mix drawn as a window of its own, in a pass inside the main window's, as in the desktop app. Elsewhere in these tests
+/// it is a panel in the main window.
+#[test]
+fn a_second_window_takes_nothing_from_the_tour() {
+    let (mut h, tx) = window();
+    crate::mix_separate::native_windows(&h.ctx);
+    h.state_mut().run("window.mix_separate", json!({"value": true})).unwrap();
+    h.run_steps(4);
+    let shown = shows(&mut h, &tx, "Count Off", 1);
+    assert_eq!(shown["ok"], true, "{shown}");
+    h.run_steps(4);
+    assert!(h.query_by_role_and_label(Role::Group, "Tour").is_some());
+    assert!(h.query_by_label("It isn't on screen right now.").is_none());
+    let listed = agent_sends(&mut h, &tx, "ui.tour.targets", json!({"filter": "count off"}));
+    assert_ne!(listed["result"], json!([]), "what the main window has");
+}
+
+/// A step in the Mix, which then gets a window of its own: nothing in this window brings it back.
+#[test]
+fn a_step_in_the_mix_says_when_it_moved_to_a_window_of_its_own() {
+    let (mut h, tx) = window();
+    h.state_mut().run("window.mix", json!({})).unwrap();
+    h.run_steps(4);
+    let listed = agent_sends(&mut h, &tx, "ui.tour.targets", json!({"filter": "mute"}));
+    let name = listed["result"][0]["name"].as_str().unwrap().to_owned();
+    let shown = shows(&mut h, &tx, &name, 1);
+    assert_eq!(shown["ok"], true, "{shown}");
+    h.state_mut().ui.mix_separate = true;
+    h.run_steps(4);
+    assert!(h.query_by_label("Back to the Mix window").is_none());
+    assert!(h.query_by_label("It is in the Mix window, which is a window of its own now.").is_some());
+    h.state_mut().ui.mix_separate = false;
+    h.run_steps(4);
+    assert!(h.query_by_label("It is in the Mix window, which is a window of its own now.").is_none());
+}
+
+/// What was typed about one element is no question about another, in a later tour.
+#[test]
+fn a_half_typed_question_ends_with_its_tour() {
+    for how in ["Stop", "Done", "clear"] {
+        let (mut h, tx) = window();
+        shows(&mut h, &tx, "Count Off", if how == "Done" { 3 } else { 1 });
+        h.get_by_label("Ask about this…").focus();
+        h.run_steps(2);
+        h.event(Event::Text("Why?".into()));
+        h.run_steps(2);
+        assert_eq!(h.get_by_label("Ask about this…").value().as_deref(), Some("Why?"));
+        if how == "clear" {
+            agent_sends(&mut h, &tx, "ui.tour.show", json!({"clear": true}));
+        } else {
+            click(&mut h, how);
+            state(&mut h, &tx);
+        }
+        assert_eq!(shows(&mut h, &tx, "Count Off", 1)["ok"], true, "{how}");
+        assert_eq!(h.get_by_label("Ask about this…").value().unwrap_or_default(), "", "{how}");
+    }
+}
+
+/// Asking what there is ends no tour, whatever else the request says.
+#[test]
+fn listing_what_is_on_screen_leaves_the_tour() {
+    let (mut h, tx) = window();
+    shows(&mut h, &tx, "Count Off", 1);
+    let listed = agent_sends(&mut h, &tx, "ui.tour.targets", json!({"filter": "count off", "clear": true}));
+    assert!(listed["result"].as_array().is_some_and(|found| !found.is_empty()), "{listed}");
+    assert!(h.query_by_role_and_label(Role::Group, "Tour").is_some());
+}
+
+/// A card that says that the agent left has nothing to wait for: the window isn't drawn over and over.
+#[test]
+fn a_card_without_an_agent_asks_for_no_frames() {
+    let (mut h, tx) = window();
+    seconds_pass(&mut h, 0);
+    shows(&mut h, &tx, "Count Off", 1);
+    seconds_pass(&mut h, 25);
+    h.run_steps(20);
+    assert!(h.query_by_label(NOT_LISTENING).is_some());
+    let why: Vec<_> = h.ctx.repaint_causes().iter().map(ToString::to_string).collect();
+    assert!(!why.iter().any(|cause| cause.contains("agent_tour")), "{why:?}");
+}
