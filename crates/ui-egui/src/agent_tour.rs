@@ -13,6 +13,7 @@ use egui::accesskit::{Live, NodeId, Role};
 use egui::{Align2, Color32, Id, Pos2, Rect, Stroke, StrokeKind, Vec2, vec2};
 use serde_json::{Value, json};
 use std::cell::RefCell;
+use std::collections::HashMap;
 use std::sync::mpsc::Sender;
 use std::time::Duration;
 use web_time::Instant;
@@ -25,10 +26,13 @@ const DRAW_TIMEOUT: Duration = Duration::from_secs(8);
 const MAX_WAIT: f64 = 60.0;
 /// How long the frame around a new element moves.
 const PULSE: f64 = 4.0;
+const STOPPED: &str = "the person stopped the tour";
 const MAX_TEXT: usize = 600;
 const MAX_QUESTION: usize = 500;
 const CARD_WIDTH: f32 = 320.0;
 const GAP: f32 = 14.0;
+/// The height of the card without its text, with room around it.
+const BUTTONS: f32 = 240.0;
 
 /// Something on screen that has a name.
 #[derive(Clone)]
@@ -58,11 +62,17 @@ impl egui::Plugin for ReadTree {
         let Some(update) = &output.platform_output.accesskit_update else { return };
         self.passes = self.passes.wrapping_add(1);
         self.elements.clear();
+        // What a scroll area hides of a control is not on screen, though its node has all of its bounds.
+        let visible: HashMap<NodeId, Rect> = ctx.viewport(|v| {
+            let widgets = v.prev_pass.widgets.layers().flat_map(|(_, widgets)| widgets);
+            widgets.map(|w| (w.id.accesskit_id(), w.interact_rect)).collect()
+        });
         // (the lines inside a text are nodes too, with the same words as the text they are part of)
         self.elements.extend(update.nodes.iter().filter(|(_, node)| node.role() != Role::TextRun).filter_map(|(id, node)| {
             let name = node.label().or_else(|| node.value()).map(str::trim).filter(|name| !name.is_empty())?;
             let b = node.bounds()?;
             let rect = Rect::from_min_max(Pos2::new(b.x0 as f32, b.y0 as f32), Pos2::new(b.x1 as f32, b.y1 as f32));
+            let rect = visible.get(id).map_or(rect, |part| rect.intersect(*part));
             rect.is_positive().then(|| Element { node: *id, name: name.to_owned(), role: node.role(), rect })
         }));
     }
@@ -79,8 +89,12 @@ struct Step {
     action: Option<String>,
     /// Its number, and of how many.
     number: Option<(u64, u64)>,
+    /// The element it found, and whether no other had as good a name.
+    found: Option<(Element, bool)>,
     /// Where its element was found.
     window: MainWindow,
+    /// The layers that were up then: a dialog can hold the element.
+    layers: Vec<egui::LayerId>,
     since: f64,
 }
 
@@ -123,6 +137,8 @@ pub(crate) struct Tour {
     /// Counts the steps: a new one is announced, and placed afresh.
     serial: u64,
     answer: Option<Answer>,
+    /// The person stopped the tour, and the agent wasn't told yet.
+    stopped: bool,
     /// The person clicked the element.
     tried: bool,
     waiting: Vec<Waiting>,
@@ -133,6 +149,8 @@ pub(crate) struct Tour {
     moved: Option<Pos2>,
     place: usize,
     size: Vec2,
+    /// What was up when the card got its place: it makes room for what opens after.
+    settled: Vec<egui::LayerId>,
     /// The person went on from the keyboard: the next card's button gets the focus.
     focus: bool,
     /// The card's own nodes, which are no part of what can be pointed at.
@@ -155,6 +173,7 @@ impl Tour {
     /// Tells a waiting `ui.tour.state` how things are now.
     fn tell(&mut self) {
         if let Some((reply, _)) = self.listener.take() {
+            self.stopped = false;
             let _ = reply.send(json!({"ok": true, "result": self.state()}));
         }
     }
@@ -162,9 +181,21 @@ impl Tour {
     fn give(&mut self, answer: Answer) {
         if matches!(answer, Answer::Stop | Answer::Done) {
             self.step = None;
+            self.stopped = answer == Answer::Stop;
+            self.drop_queued();
         }
         self.answer = Some(answer);
         self.tell();
+    }
+
+    /// Refuses the steps that wait to be shown: the tour has ended.
+    fn drop_queued(&mut self) {
+        let told = self.waiting.extract_if(.., |w| matches!(w.ask, Ask::Show(_)));
+        let told = told
+            .map(|w| w.reply.send(json!({"ok": false, "error": if self.stopped { STOPPED } else { "the tour has ended" }})))
+            .filter(Result::is_ok)
+            .count();
+        self.stopped &= told == 0;
     }
 }
 
@@ -193,6 +224,7 @@ pub(crate) fn handle(app: &mut SoundApp, ctx: &egui::Context, method: &str, p: &
     if method == "ui.tour.state" {
         let wait = p.get("wait").and_then(Value::as_f64).filter(|w| w.is_finite()).unwrap_or(0.0).clamp(0.0, MAX_WAIT);
         if wait == 0.0 || app.tour.answer.is_some() || app.tour.step.is_none() {
+            app.tour.stopped = false;
             return Some(Ok(app.tour.state()));
         }
         app.tour.tell();
@@ -202,7 +234,11 @@ pub(crate) fn handle(app: &mut SoundApp, ctx: &egui::Context, method: &str, p: &
     }
     if p.get("clear").and_then(Value::as_bool) == Some(true) {
         app.tour.step = None;
-        app.tour.answer = None;
+        // (a Stop the agent doesn't know of is still to be told)
+        if !app.tour.stopped {
+            app.tour.answer = None;
+            app.tour.drop_queued();
+        }
         app.tour.tell();
         ctx.request_repaint();
         return Some(Ok(json!({})));
@@ -213,6 +249,9 @@ pub(crate) fn handle(app: &mut SoundApp, ctx: &egui::Context, method: &str, p: &
         let Some(target) = field(p, "target") else {
             return Some(Err("`target` required: the name of what to point at, as ui.tour.targets gives it".into()));
         };
+        if std::mem::take(&mut app.tour.stopped) {
+            return Some(Err(STOPPED.into()));
+        }
         let number = |key: &str| p.get(key).and_then(Value::as_u64);
         Ask::Show(Box::new(Step {
             target,
@@ -222,7 +261,9 @@ pub(crate) fn handle(app: &mut SoundApp, ctx: &egui::Context, method: &str, p: &
             text: field(p, "text").unwrap_or_default(),
             action: field(p, "action"),
             number: number("step").zip(number("steps")),
+            found: None,
             window: app.ui.window,
+            layers: Vec::new(),
             since: 0.0,
         }))
     };
@@ -271,6 +312,17 @@ fn find<'a>(elements: &[&'a Element], step: &Step) -> Option<&'a Element> {
     fits.min_by(|(a, x), (b, y)| a.cmp(b).then(away(x).total_cmp(&away(y)))).map(|(_, e)| e)
 }
 
+/// The element a step found, where it is now. One with a namesake is never looked up by name again: with its own
+/// scrolled away, the step would move on to another track's.
+fn follow<'a>(elements: &[&'a Element], step: &Step) -> Option<&'a Element> {
+    let (found, only) = step.found.as_ref()?;
+    let same = |e: &&&Element| e.node == found.node && e.role == found.role;
+    let named = |e: &&&Element| e.name == found.name && e.role == found.role;
+    let by_name = || elements.iter().find(named).filter(|_| *only);
+    // (its name can change as it is used, and its node as what is before it comes and goes)
+    elements.iter().find(|e| same(e) && named(e)).or_else(by_name).or_else(|| elements.iter().find(same)).copied()
+}
+
 fn told(e: &Element) -> Value {
     let (min, max) = (e.rect.min.round(), e.rect.max.round());
     json!({"name": e.name, "role": format!("{:?}", e.role), "rect": [min.x, min.y, max.x, max.y]})
@@ -306,10 +358,17 @@ pub(crate) fn show(app: &mut SoundApp, ctx: &egui::Context) {
             }
             Ask::Show(mut step) => match find(&seen, &step) {
                 Some(e) => {
+                    let namesakes = seen.iter().filter(|other| other.name == e.name && other.role == e.role).count();
+                    step.found = Some((e.clone(), namesakes == 1));
                     (step.window, step.since) = (app.ui.window, ctx.input(|i| i.time));
+                    step.layers = layers(ctx);
+                    let step_layers = step.layers.clone();
                     let tour = &mut app.tour;
                     (tour.step, tour.answer, tour.tried) = (Some(*step), None, false);
                     (tour.moved, tour.place) = (None, 0);
+                    // (a menu that is still open is to be read; a dialog is where the agent points)
+                    let menu = crate::framework::any_popup_open(ctx);
+                    tour.settled = step_layers.into_iter().filter(|layer| !menu || layer.order != egui::Order::Foreground).collect();
                     tour.serial += 1;
                     json!({"ok": true, "result": told(e)})
                 }
@@ -318,11 +377,18 @@ pub(crate) fn show(app: &mut SoundApp, ctx: &egui::Context) {
         };
         let _ = w.reply.send(answer);
     }
-    let Some(step) = app.tour.step.clone() else { return };
+    let up = layers(ctx);
+    app.tour.settled.retain(|layer| up.contains(layer));
+    let Some(step) = &mut app.tour.step else { return };
+    // (one that closed and opens again is new)
+    step.layers.retain(|layer| up.contains(layer));
+    let step = step.clone();
     // Nothing is pointed at while its element is out of sight: in the other window, scrolled away or closed.
-    let hole = find(&seen, &step).map(|e| e.rect.expand(5.0).intersect(screen));
-    // A menu the person opened is there to be read.
-    if let Some(hole) = hole.filter(|_| !egui::Popup::is_any_open(ctx)) {
+    let here = (app.ui.window == step.window).then(|| follow(&seen, &step)).flatten();
+    let hole = here.map(|e| e.rect.expand(5.0).intersect(screen));
+    // A menu or a dialog the person opened is there to be read.
+    let opened = crate::framework::any_popup_open(ctx) || up.iter().any(|layer| !step.layers.contains(layer));
+    if let Some(hole) = hole.filter(|_| !opened) {
         spotlight(ctx, screen, hole, if crate::panels::extra_windows::reduce_motion(app) { PULSE } else { ctx.input(|i| i.time) - step.since });
     }
     let clicked = ctx.input(|i| i.pointer.primary_clicked().then(|| i.pointer.interact_pos()).flatten());
@@ -376,15 +442,10 @@ fn places(screen: Rect, hole: Option<Rect>, size: Vec2) -> Vec<Pos2> {
     all
 }
 
-/// Where the open menus are; none while no menu is open.
-fn open_menus(ctx: &egui::Context) -> Vec<Rect> {
-    if !egui::Popup::is_any_open(ctx) {
-        return Vec::new();
-    }
-    ctx.memory(|m| {
-        let layers = m.areas().visible_layer_ids();
-        layers.iter().filter(|layer| layer.order == egui::Order::Foreground).filter_map(|layer| m.area_rect(layer.id)).collect()
-    })
+/// What is up over the window: menus, dialogs and the like, without tooltips and the tour's card.
+fn layers(ctx: &egui::Context) -> Vec<egui::LayerId> {
+    let over = |layer: &egui::LayerId| matches!(layer.order, egui::Order::Middle | egui::Order::Foreground);
+    ctx.memory(|m| m.areas().visible_layer_ids().into_iter().filter(over).collect())
 }
 
 fn card_layer() -> egui::LayerId {
@@ -395,16 +456,21 @@ fn card(app: &mut SoundApp, ctx: &egui::Context, screen: Rect, hole: Option<Rect
     let t = Tokens::current();
     let size = if app.tour.size == Vec2::ZERO { vec2(CARD_WIDTH + 32.0, 180.0) } else { app.tour.size };
     let places = places(screen, hole, size);
-    // A menu the person opened is to be read: the card goes where it doesn't cover it, and stays there for this step.
-    let menus = open_menus(ctx);
-    let covers = |at: &Pos2| menus.iter().any(|menu| menu.intersects(Rect::from_min_size(*at, size)));
-    if app.tour.moved.is_none()
-        && places.get(app.tour.place % places.len().max(1)).is_some_and(covers)
+    // What the person opened is to be read: the card goes where it doesn't cover it, and stays there for this step. One
+    // they put somewhere themselves comes back after it.
+    let up = layers(ctx);
+    let new = up.iter().filter(|layer| !app.tour.settled.contains(layer));
+    let opened: Vec<Rect> = ctx.memory(|m| new.filter_map(|layer| m.area_rect(layer.id)).collect());
+    let covers = |at: &Pos2| opened.iter().any(|rect| rect.intersects(Rect::from_min_size(*at, size)));
+    let mut at = app.tour.moved.or_else(|| places.get(app.tour.place % places.len().max(1)).copied()).unwrap_or(screen.min);
+    if covers(&at)
         && let Some(free) = places.iter().position(|at| !covers(at))
     {
-        app.tour.place = free;
+        at = places[free];
+        if app.tour.moved.is_none() {
+            app.tour.place = free;
+        }
     }
-    let at = app.tour.moved.or_else(|| places.get(app.tour.place % places.len().max(1)).copied()).unwrap_or(screen.min);
     let waits = app.tour.answer.is_some();
     let mut answer = None;
     let own = RefCell::new(Vec::new());
@@ -421,15 +487,19 @@ fn card(app: &mut SoundApp, ctx: &egui::Context, screen: Rect, hole: Option<Rect
                 None => tr("From your agent").to_owned(),
             };
             say(ui, egui::RichText::new(&whose).color(t.text_dim).size(11.0));
-            if !step.title.is_empty() {
-                say(ui, egui::RichText::new(&step.title).color(t.text).size(16.0).strong());
-                ui.add_space(4.0);
-            }
-            say(ui, egui::RichText::new(&step.text).color(t.text).size(13.0));
-            if let Some(action) = &step.action {
-                ui.add_space(8.0);
-                say(ui, egui::RichText::new(format!("→ {action}")).color(t.text).size(13.0).strong());
-            }
+            // A long text scrolls, so that the buttons below it stay on screen.
+            let body = egui::ScrollArea::vertical().id_salt(app.tour.serial).max_height((screen.height() - BUTTONS).max(64.0));
+            body.show(ui, |ui| {
+                if !step.title.is_empty() {
+                    say(ui, egui::RichText::new(&step.title).color(t.text).size(16.0).strong());
+                    ui.add_space(4.0);
+                }
+                say(ui, egui::RichText::new(&step.text).color(t.text).size(13.0));
+                if let Some(action) = &step.action {
+                    ui.add_space(8.0);
+                    say(ui, egui::RichText::new(format!("→ {action}")).color(t.text).size(13.0).strong());
+                }
+            });
             // Spoken as it appears, without taking the focus from what the person does.
             let live = ui.unique_id().with(("agent_tour_said", app.tour.serial));
             ctx.register_accesskit_parent(live, ui.unique_id());
@@ -486,7 +556,7 @@ fn card(app: &mut SoundApp, ctx: &egui::Context, screen: Rect, hole: Option<Rect
                 }
                 // What dragging the card does, without dragging.
                 if button(ui, true, egui::Button::new(tr("Move"))) {
-                    (app.tour.moved, app.tour.place) = (None, app.tour.place + 1);
+                    (app.tour.moved, app.tour.place, app.tour.settled) = (None, app.tour.place + 1, up.clone());
                 }
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                     let next = if step.is_last() { tr("Done") } else { tr("Next") };
@@ -510,7 +580,7 @@ fn card(app: &mut SoundApp, ctx: &egui::Context, screen: Rect, hole: Option<Rect
     app.tour.size = shown.response.rect.size();
     app.tour.own = own.into_inner();
     if shown.response.dragged() {
-        app.tour.moved = Some(shown.response.rect.min);
+        (app.tour.moved, app.tour.settled) = (Some(shown.response.rect.min), up);
     }
     if back {
         let id = if step.window == MainWindow::Mix { "window.mix" } else { "window.edit" };

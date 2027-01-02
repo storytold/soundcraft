@@ -51,8 +51,21 @@ fn the_card_makes_room_for_a_menu_the_person_opens() {
     let (mut h, tx) = window();
     let params = json!({"target": "Playlists", "near": "Pad track name", "title": "A title", "text": "What it is for"});
     let shown = agent_sends(&mut h, &tx, "ui.tour.show", params);
+    let was = card(&h);
+    press_shown(&mut h, &shown);
+    assert!(egui::Popup::is_any_open(&h.ctx), "the menu is open");
+    let menu = h.ctx.memory(|m| {
+        let layers = m.areas().visible_layer_ids();
+        let menus = layers.iter().filter(|layer| layer.order == egui::Order::Foreground).filter_map(|layer| m.area_rect(layer.id));
+        menus.reduce(|a, b| a.union(b)).unwrap()
+    });
+    assert!(menu.intersects(was), "the card was in its way: {menu:?} {was:?}");
+    assert!(!menu.intersects(card(&h)), "{menu:?} {:?}", card(&h));
+}
+
+/// Presses the middle of what `shown` says it points at.
+fn press_shown(h: &mut Harness<'_, SoundApp>, shown: &Value) {
     let rect: Vec<f32> = shown["result"]["rect"].as_array().unwrap().iter().map(|v| v.as_f64().unwrap() as f32).collect();
-    let card = h.get_by_label("What it is for").rect().union(h.get_by_label("Next").rect());
     let at = egui::pos2((rect[0] + rect[2]) / 2.0, (rect[1] + rect[3]) / 2.0);
     for pressed in [true, false] {
         h.event(Event::PointerMoved(at));
@@ -60,15 +73,149 @@ fn the_card_makes_room_for_a_menu_the_person_opens() {
         h.step();
     }
     h.run_steps(4);
-    assert!(egui::Popup::is_any_open(&h.ctx), "the menu is open");
-    let menu = h.ctx.memory(|m| {
-        let layers = m.areas().visible_layer_ids();
-        let menus = layers.iter().filter(|layer| layer.order == egui::Order::Foreground).filter_map(|layer| m.area_rect(layer.id));
-        menus.reduce(|a, b| a.union(b)).unwrap()
-    });
-    assert!(menu.intersects(card), "the card was in its way: {menu:?} {card:?}");
-    let card = h.get_by_label("What it is for").rect().union(h.get_by_label("Next").rect());
-    assert!(!menu.intersects(card), "{menu:?} {card:?}");
+}
+
+fn card(h: &Harness<'_, SoundApp>) -> egui::Rect {
+    h.get_by_label("What it is for").rect().union(h.get_by_label("Next").rect())
+}
+
+/// A card the person dragged makes room for a menu too, and goes back to where they put it.
+#[test]
+fn a_dragged_card_makes_room_for_a_menu_and_comes_back() {
+    let (mut h, tx) = window();
+    let params = json!({"target": "Playlists", "near": "Pad track name", "title": "A title", "text": "What it is for"});
+    let shown = agent_sends(&mut h, &tx, "ui.tour.show", params);
+    // (a little to the side: still where the menu opens)
+    let from = h.get_by_label("A title").rect().right_center() + egui::vec2(40.0, 0.0);
+    let button = |pos, pressed| Event::PointerButton { pos, button: egui::PointerButton::Primary, pressed, modifiers: Modifiers::NONE };
+    h.event(Event::PointerMoved(from));
+    h.event(button(from, true));
+    h.step();
+    for part in 1..=4 {
+        h.event(Event::PointerMoved(from + egui::vec2(5.0 * part as f32, 0.0)));
+        h.step();
+    }
+    h.event(button(from + egui::vec2(20.0, 0.0), false));
+    h.run_steps(3);
+    let put = card(&h);
+    press_shown(&mut h, &shown);
+    let menus = |h: &Harness<'_, SoundApp>| {
+        h.ctx.memory(|m| {
+            let layers = m.areas().visible_layer_ids();
+            let menus = layers.iter().filter(|layer| layer.order == egui::Order::Foreground).filter_map(|layer| m.area_rect(layer.id));
+            menus.reduce(|a, b| a.union(b)).unwrap()
+        })
+    };
+    assert!(menus(&h).intersects(put), "the card was in its way");
+    assert!(!menus(&h).intersects(card(&h)));
+    press(&mut h, Modifiers::NONE, Key::Escape);
+    h.run_steps(4);
+    assert!(!egui::Popup::is_any_open(&h.ctx));
+    assert_eq!(card(&h).min, put.min);
+}
+
+/// Stop holds, also when the agent is already on its way with the next step.
+#[test]
+fn a_step_sent_after_stop_does_not_bring_the_tour_back() {
+    let (mut h, tx) = window();
+    let stop = |h: &mut Harness<'_, SoundApp>| {
+        let stops: Vec<_> = h.query_all_by_label("Stop").collect();
+        stops.last().unwrap().click();
+        drop(stops);
+        h.run_steps(1);
+    };
+    shows(&mut h, &tx, "Count Off", 1);
+    click(&mut h, "Next");
+    assert_eq!(state(&mut h, &tx)["answer"], "next");
+    stop(&mut h);
+    h.run_steps(3);
+    let refused = shows(&mut h, &tx, "Count Off", 2);
+    assert!(refused["error"].as_str().unwrap().contains("stopped"), "{refused}");
+    assert_eq!(state(&mut h, &tx)["showing"], false);
+
+    // Told of it, the agent can start again when it is asked to.
+    assert_eq!(shows(&mut h, &tx, "Count Off", 1)["ok"], true);
+    // One that waits for the window to be drawn is refused too.
+    let (request, answered) = ControlRequest::new("ui.tour.show", json!({"target": "Count Off"}));
+    tx.send(request).unwrap();
+    stop(&mut h);
+    h.run_steps(8);
+    let told = answered.try_recv().expect("answered");
+    assert!(told["error"].as_str().unwrap().contains("stopped"), "{told}");
+    assert_eq!(state(&mut h, &tx)["showing"], false);
+}
+
+/// With its track scrolled away, a step doesn't go on about the same button of another track.
+#[test]
+fn a_step_stays_with_the_control_it_found() {
+    let (mut h, tx) = window();
+    let params = json!({"target": "Playlists", "near": "Kick track name", "text": "What it is for"});
+    assert_eq!(agent_sends(&mut h, &tx, "ui.tour.show", params)["ok"], true);
+    assert!(h.query_by_label("It isn't on screen right now.").is_none());
+    h.state_mut().run("track.hide", json!({"tracks": ["Kick"], "hidden": true})).unwrap();
+    h.run_steps(6);
+    assert!(h.query_by_label("It isn't on screen right now.").is_some());
+}
+
+/// A dialog opened during a step is not dimmed, nor is the card in its way.
+#[test]
+fn the_card_makes_room_for_a_dialog_that_opens() {
+    let (mut h, tx) = window();
+    shows(&mut h, &tx, "Count Off", 1);
+    // (the part over the element: as wide as the window, but not all of it)
+    let dims = |h: &Harness<'_, SoundApp>| {
+        let all = h.ctx.content_rect();
+        let dim = |r: &egui::epaint::RectShape| {
+            r.fill == egui::Color32::from_black_alpha(150) && r.rect.width() == all.width() && r.rect.height() < all.height()
+        };
+        h.output().shapes.iter().filter(|s| matches!(&s.shape, egui::Shape::Rect(r) if dim(r))).count()
+    };
+    assert_eq!(dims(&h), 2, "above it and below it");
+    let opened = agent_sends(&mut h, &tx, "ui.menu.invoke", json!({"id": "file.bounce_mix"}));
+    assert_eq!(opened["ok"], true, "{opened}");
+    h.run_steps(6);
+    assert_eq!(dims(&h), 0);
+    let dialog = h.get_by_label("Bounce").rect();
+    assert!(!dialog.intersects(card(&h)), "{dialog:?} {:?}", card(&h));
+}
+
+/// Of a control that a scroll area hides in part, only the part in sight is pointed at.
+#[test]
+fn a_control_half_scrolled_away_is_pointed_at_where_it_shows() {
+    let (mut h, tx) = window();
+    let mut cut = 0;
+    // (a track's name is at the edge of the tracks at one of these)
+    for height in (600..690).step_by(6) {
+        h.set_size(egui::vec2(1200.0, height as f32));
+        h.run_steps(2);
+        let listed = agent_sends(&mut h, &tx, "ui.tour.targets", json!({"filter": "track name"}));
+        for e in listed["result"].as_array().unwrap() {
+            let whole = h.get_by_label(e["name"].as_str().unwrap()).rect();
+            let bottom = e["rect"][3].as_f64().unwrap() as f32;
+            assert!(bottom <= whole.max.y + 1.0, "{e} {whole:?}");
+            cut += usize::from(bottom < whole.max.y - 1.0);
+        }
+    }
+    assert!(cut > 0);
+}
+
+/// However long the text, the buttons are on screen and the text begins on it.
+#[test]
+fn a_long_text_scrolls_and_leaves_the_buttons_on_screen() {
+    let (mut h, tx) = window();
+    h.set_size(egui::vec2(960.0, 600.0));
+    h.run_steps(3);
+    let text = "A line\n".repeat(80);
+    let shown = agent_sends(&mut h, &tx, "ui.tour.show", json!({"target": "Kick track name", "title": "A title", "text": text}));
+    assert_eq!(shown["ok"], true, "{shown}");
+    h.run_steps(4);
+    for _ in 0..8 {
+        for label in ["A title", "Next", "Move"] {
+            let rect = h.get_by_label(label).rect();
+            assert!(h.ctx.content_rect().contains_rect(rect), "{label}: {rect:?}");
+        }
+        click(&mut h, "Move");
+    }
 }
 
 /// The card can be dragged away, and Move does the same for someone who can't drag.
